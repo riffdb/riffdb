@@ -1,12 +1,12 @@
 //! One held immutable transfer per connection, with fresh source fencing.
 use super::*;
 use crate::replication_bootstrap::HeldBootstrapSourceJob;
+use riffdb_commit::seam_ports::{self, SeamInstant};
 use riffdb_service::{ReplicationItem, ReplicationPhase};
 use riffdb_storage_api::{
     ChangelogCursorErrorV3, ReplicationBootstrapManifestV1 as Manifest,
     ReplicationSourceHoldIdV1 as HoldId,
 };
-use tokio::time::Instant;
 
 pub(super) fn storage_failure(error: ChangelogCursorErrorV3) -> ReplicationFailure {
     match error {
@@ -48,7 +48,7 @@ impl PublishedReplicationSource {
         request: ReplicationRequest,
         lineage: ChangelogLineageV3,
         permit: Arc<OwnedSemaphorePermit>,
-        expires: Instant,
+        expires: SeamInstant,
     ) -> Result<Box<dyn ReplicationItemSource>, ReplicationFailure> {
         let ReplicationPhase::Bootstrap {
             hold_id,
@@ -166,7 +166,7 @@ struct BootstrapItems {
     /// 6 decision 1); `None` until the first `check_current` reads one.
     stated: Option<ChangelogLineageV3>,
     permit: Arc<OwnedSemaphorePermit>,
-    expires: Instant,
+    expires: SeamInstant,
 }
 impl BootstrapItems {
     /// Checks the published snapshot still serves this transfer, and returns
@@ -175,7 +175,7 @@ impl BootstrapItems {
     /// writing nothing (ADR-0410 Amendment 6 decision 4); the receiver
     /// resumes and the resume states the lineage again.
     async fn check_current(&mut self) -> Result<ChangelogLineageV3, ReplicationFailure> {
-        if Instant::now() >= self.expires {
+        if seam_ports::now() >= self.expires {
             return Err(ReplicationFailure::Unavailable);
         }
         let pin = self

@@ -394,6 +394,60 @@ pub fn install_vote_epoch_source(
     vote_fence::install(source)
 }
 
+/// Enters a per-node vote-epoch source scope for single-threaded deterministic
+/// multi-node simulation (ADR-0423 decision 3). Test-fixtures only.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+#[must_use]
+pub fn enter_vote_epoch_source(
+    source: std::sync::Arc<dyn Fn() -> Option<riffdb_types::LeadershipEpochV1> + Send + Sync>,
+) -> vote_fence::VoteEpochGuard {
+    vote_fence::enter(source)
+}
+
+/// ADR-0423 decision 5 negative-control hooks for storage invariants.
+/// Absent from release builds.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub mod seam_storage_neg_controls {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static RELEASE_BEFORE_QUORUM: AtomicBool = AtomicBool::new(false);
+    static WRITE_PAST_HANDOFF: AtomicBool = AtomicBool::new(false);
+    static PERMISSION_SURVIVES_SWITCHOVER: AtomicBool = AtomicBool::new(false);
+
+    /// Arms or disarms the `NoAcknowledgedLoss` negative control.
+    pub fn set_release_before_quorum(armed: bool) {
+        RELEASE_BEFORE_QUORUM.store(armed, Ordering::SeqCst);
+    }
+
+    /// Arms or disarms the `NoCrossingOverAcknowledgedData` (`S_handoff`) negative control.
+    pub fn set_write_past_handoff(armed: bool) {
+        WRITE_PAST_HANDOFF.store(armed, Ordering::SeqCst);
+    }
+
+    /// Arms or disarms the `Permissions` negative control.
+    pub fn set_permission_survives_switchover(armed: bool) {
+        PERMISSION_SURVIVES_SWITCHOVER.store(armed, Ordering::SeqCst);
+    }
+
+    pub(crate) fn release_before_quorum() -> bool {
+        RELEASE_BEFORE_QUORUM.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn write_past_handoff() -> bool {
+        WRITE_PAST_HANDOFF.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn permission_survives_switchover() -> bool {
+        PERMISSION_SURVIVES_SWITCHOVER.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use vote_fence::VoteEpochGuard;
+
 /// The epoch step a canonical `EpochStep` receipt records, for archive
 /// consumers that cross a step (ADR-0403 decisions 6 and 9); `None` for any
 /// other receipt or a noncanonical one.

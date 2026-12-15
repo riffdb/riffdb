@@ -191,7 +191,7 @@ impl SharedMaintenanceStorage {
         self.online_receipt_lock.lock()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn from_storage(storage: RedbMaintenanceStorage) -> Self {
         let receipts = storage.receipt_reader();
         Self {

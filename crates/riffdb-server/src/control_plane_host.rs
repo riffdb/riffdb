@@ -31,7 +31,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use riffdb_api_grpc::{
@@ -68,9 +68,15 @@ mod join;
 
 mod material;
 mod member_tls;
-mod registrations;
+pub(crate) mod registrations;
+mod state;
 
 pub(crate) use registrations::{Registrar, registered};
+pub(crate) use state::HostState;
+
+fn host() -> Arc<crate::seam_node_state::SeamNodeState> {
+    crate::seam_node_state::current()
+}
 
 /// Concurrent inbound control RPCs one endpoint decodes at once.
 const MAX_INBOUND_CONTROL_RPCS: usize = 4 * MAX_CONTROL_MEMBERS_V1;
@@ -141,20 +147,12 @@ pub(crate) struct FirstBootstrap {
     pub(crate) history_incarnation: u64,
 }
 
-static SETTINGS: OnceLock<ControlPlaneSettings> = OnceLock::new();
-
-/// The cluster id of the control store this process opened or created at
-/// startup. Set only then: a node configured for a control plane whose store
-/// does not exist yet awaits `cluster init` and, until it restarts after it,
-/// runs no control plane and is gated like a node without one (ADR-0387
-/// decision 13), so it serves as the standalone primary it was.
-static ACTIVE: OnceLock<ControlClusterIdV1> = OnceLock::new();
-
-/// The settings of a control plane this process runs: configured, with its
+/// The settings of a control plane this node runs: configured, with its
 /// store opened at startup.
-fn active() -> Option<&'static ControlPlaneSettings> {
-    ACTIVE.get()?;
-    SETTINGS.get()
+fn active() -> Option<Arc<ControlPlaneSettings>> {
+    let state = host();
+    state.control_plane.active.get()?;
+    state.control_plane.settings.get().cloned()
 }
 
 /// The cluster listener of the configured control plane: direct TLS on the
@@ -168,7 +166,8 @@ pub(crate) fn cluster_listener()
         CanonicalHttpsEndpoint, DirectTlsListenerConfig, ListenerBounds, ProtectedFilePath,
         ServerTlsFiles,
     };
-    let settings = SETTINGS.get()?;
+    let state = host();
+    let settings = state.control_plane.settings.get()?;
     Some((|| {
         let public = CanonicalHttpsEndpoint::parse(&format!(
             "https://{}:{}",
@@ -193,16 +192,8 @@ pub(crate) fn cluster_listener()
 /// leaves against, when the configured control plane names one (ADR-0393
 /// decision 10).
 pub(crate) fn cluster_revocation_list() -> Option<PathBuf> {
-    SETTINGS.get()?.revocation_list.clone()
+    host().control_plane.settings.get()?.revocation_list.clone()
 }
-/// The control store opened by the maintenance owner at startup, until the
-/// service graph starts the plane over it.
-static STORE: Mutex<Option<Arc<dyn ControlStorePort>>> = Mutex::new(None);
-
-/// The cells built at startup over the boot-time lease clock, before the
-/// store is opened: the plane writes them and every admission reads them,
-/// across graph rebuilds, for the life of the process.
-static CELLS: Mutex<Option<ControlPlaneCells>> = Mutex::new(None);
 
 /// Why a configured control plane refuses to start.
 #[derive(Debug)]
@@ -247,8 +238,8 @@ const MAX_NODE_ENTROPY_DRAWS: usize = 8;
 /// Samples the entropy a new control store mints its node id from, through
 /// riffdb-server's ADR-0018 getrandom ownership, drawing again (bounded) on
 /// the one value that names no node id.
-fn sample_node_entropy(
-    fill: impl Fn(&mut [u8; 8]) -> Result<(), getrandom::Error>,
+fn sample_node_entropy<E>(
+    fill: impl Fn(&mut [u8; 8]) -> Result<(), E>,
 ) -> Result<ControlNodeEntropyV1, ControlPlaneStartError> {
     for _ in 0..MAX_NODE_ENTROPY_DRAWS {
         let mut bytes = [0; 8];
@@ -276,7 +267,7 @@ fn create_control_store(
     use riffdb_storage_api::{StorageError, StorageErrorKind};
     let entropy = match entropy {
         Some(entropy) => entropy,
-        None => sample_node_entropy(|bytes| getrandom::fill(bytes))?,
+        None => sample_node_entropy(|bytes| crate::seam_ports_prod::fill_entropy(bytes))?,
     };
     let node_id = entropy.node_id().ok_or(ControlPlaneStartError::Entropy)?;
     let genesis = genesis(ControlStoreIdentityV1 {
@@ -293,8 +284,8 @@ const MAX_CLUSTER_ID_DRAWS: usize = 8;
 /// Samples a new cluster id for `cluster init` (ADR-0387 decision 11)
 /// through riffdb-server's ADR-0018 getrandom ownership, drawing again
 /// (bounded) on the one value that names no cluster.
-fn sample_cluster_id(
-    fill: impl Fn(&mut [u8; 16]) -> Result<(), getrandom::Error>,
+fn sample_cluster_id<E>(
+    fill: impl Fn(&mut [u8; 16]) -> Result<(), E>,
 ) -> Result<ControlClusterIdV1, ControlPlaneStartError> {
     for _ in 0..MAX_CLUSTER_ID_DRAWS {
         let mut bytes = [0; 16];
@@ -330,27 +321,13 @@ pub(crate) struct Initialised {
     pub(crate) policy: riffdb_storage_api::control_store::ControlReplicationPolicyV1,
 }
 
-/// Set once `cluster init` created this node's store in this process.
-static INITIALISED: Mutex<bool> = Mutex::new(false);
-
-/// `cluster init` (ADR-0387 decisions 11, 12 and 14, ADR-0393 decision 5):
-/// on a node configured for a control plane that holds no control store,
-/// creates one under a cluster id sampled from the operating system and
-/// commits the cluster's own single-voter entries: its membership of this
-/// node and `ClusterInit` naming the database, the store's epoch as the
-/// epoch base, and `policy`. The plane starts when the daemon next starts,
-/// and its first designation continues the store's lineage (`Continue`).
-///
-/// # Errors
-///
-/// The store could not be created or seeded, or no entropy was available;
-/// a store already created stays and is refused at the next init.
 pub(crate) fn initialise(
     owner: &riffdb_storage_redb::RedbMaintenanceStorage,
     history: ChangelogHistoryStateV3,
     policy: riffdb_storage_api::control_store::ControlReplicationPolicyV1,
 ) -> Result<Result<Initialised, InitRefusal>, ControlPlaneStartError> {
-    let Some(settings) = SETTINGS.get() else {
+    let state = host();
+    let Some(settings) = state.control_plane.settings.get().cloned() else {
         return Ok(Err(InitRefusal::NotConfigured));
     };
     if !riffdb_replication::policy_well_formed(&policy) {
@@ -359,9 +336,13 @@ pub(crate) fn initialise(
     if !riffdb_replication::acknowledgement_in_range(&policy, 1) {
         return Ok(Err(InitRefusal::AcknowledgementOutOfRange));
     }
-    let mut initialised = INITIALISED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut initialised = state
+        .control_plane
+        .initialised
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if *initialised
-        || ACTIVE.get().is_some()
+        || state.control_plane.active.get().is_some()
         || settings.seed.is_some()
         || settings.initial.is_some()
     {
@@ -370,7 +351,7 @@ pub(crate) fn initialise(
     // The plane this init prepares never runs without a suspension-counting
     // clock, so a platform without one is refused before anything exists.
     lease_clock(boottime_source())?;
-    let cluster_id = sample_cluster_id(|bytes| getrandom::fill(bytes))?;
+    let cluster_id = sample_cluster_id(|bytes| crate::seam_ports_prod::fill_entropy(bytes))?;
     // The node's own record carries the registration hold a later primary
     // registers it under (ADR-0410 decision 4).
     let member = ControlMemberV1 {
@@ -458,7 +439,7 @@ fn boottime_source_with_freeze(freeze_file: Option<std::path::PathBuf>) -> Suspe
 }
 
 /// Fresh cells over `clock`.
-fn cells_over(clock: Arc<BoottimeLeaseClock>) -> ControlPlaneCells {
+fn cells_over(clock: Arc<dyn riffdb_commit::ControlLeaseClock>) -> ControlPlaneCells {
     ControlPlaneCells {
         authority: Arc::new(AdmissionAuthorityCell::closed()),
         vote: Arc::new(ControlVoteCell::new()),
@@ -469,7 +450,12 @@ fn cells_over(clock: Arc<BoottimeLeaseClock>) -> ControlPlaneCells {
 /// The cells `open_store` built over the boot-time lease clock, or `None`
 /// when it built none: the plane never starts on any other clock.
 fn plane_cells() -> Option<ControlPlaneCells> {
-    CELLS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    host()
+        .control_plane
+        .cells
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// The vote cell of the configured control plane, which fences this node's
@@ -493,37 +479,39 @@ pub(crate) fn admission(
         riffdb_commit::ControlAdmission::new(cells.authority, cells.vote, cells.clock, data_epoch)
             .with_registration(Arc::new(registrations::PlaneRegistrations)),
     );
-    *ADMISSION.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&admission));
+    *host()
+        .control_plane
+        .admission
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&admission));
     Some(admission)
 }
 
-/// The latest graph's control admission, which `cluster switchover` closes
-/// for its hand-off (ADR-0387 Amendment 2 item 4).
-static ADMISSION: Mutex<Option<std::sync::Weak<riffdb_commit::ControlAdmission>>> =
-    Mutex::new(None);
-
 /// The latest graph's control admission, while that graph runs.
 pub(crate) fn current_admission() -> Option<Arc<riffdb_commit::ControlAdmission>> {
-    ADMISSION
+    host()
+        .control_plane
+        .admission
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         .and_then(std::sync::Weak::upgrade)
 }
 
-/// The database's cutover hold route, behind which `cluster switchover`
-/// drains in-flight commits (ADR-0387 Amendment 2 item 4.2, REP-011).
-static CUTOVER: Mutex<Option<std::sync::Weak<crate::cutover_hold_gate::CutoverHoldRoute>>> =
-    Mutex::new(None);
-
 /// Records the database's cutover hold route.
 pub(crate) fn hold_cutover_route(route: &Arc<crate::cutover_hold_gate::CutoverHoldRoute>) {
-    *CUTOVER.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(route));
+    *host()
+        .control_plane
+        .cutover
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(route));
 }
 
 /// The database's cutover hold route, while it exists.
 pub(crate) fn cutover_route() -> Option<Arc<crate::cutover_hold_gate::CutoverHoldRoute>> {
-    CUTOVER
+    host()
+        .control_plane
+        .cutover
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
@@ -539,21 +527,23 @@ pub(crate) struct PrimaryReleaseProgress {
     pub(crate) acknowledgements: tokio::sync::watch::Receiver<u64>,
 }
 
-static PRIMARY_PROGRESS_NEXT_ID: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
-static PRIMARY_PROGRESS: Mutex<Option<(u64, Arc<PrimaryReleaseProgress>)>> = Mutex::new(None);
-
-/// RAII guard that releases this primary generation's `PRIMARY_PROGRESS` entry
+/// RAII guard that releases this primary generation's `primary_progress` entry
 /// when the graph shuts down, so no `SharedRedbOperationalPorts` handle leaks
 /// across deposition, hibernation, or offline maintenance.
-pub(crate) struct PrimaryProgressGuard(u64);
+pub(crate) struct PrimaryProgressGuard {
+    id: u64,
+    state: Arc<crate::seam_node_state::SeamNodeState>,
+}
 
 impl Drop for PrimaryProgressGuard {
     fn drop(&mut self) {
-        let mut slot = PRIMARY_PROGRESS
+        let mut slot = self
+            .state
+            .control_plane
+            .primary_progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if slot.as_ref().is_some_and(|(id, _)| *id == self.0) {
+        if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
             *slot = None;
         }
     }
@@ -562,16 +552,24 @@ impl Drop for PrimaryProgressGuard {
 /// Records the active primary generation's release progress handles and
 /// returns a guard that withdraws them on graph shutdown.
 pub(crate) fn publish_primary_progress(progress: PrimaryReleaseProgress) -> PrimaryProgressGuard {
-    let id = PRIMARY_PROGRESS_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    *PRIMARY_PROGRESS
+    let state = host();
+    let id = state
+        .control_plane
+        .primary_progress_next_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *state
+        .control_plane
+        .primary_progress
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some((id, Arc::new(progress)));
-    PrimaryProgressGuard(id)
+    PrimaryProgressGuard { id, state }
 }
 
 /// The latest active primary generation's release progress handles.
 pub(crate) fn current_primary_progress() -> Option<Arc<PrimaryReleaseProgress>> {
-    PRIMARY_PROGRESS
+    host()
+        .control_plane
+        .primary_progress
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
@@ -583,7 +581,7 @@ pub(crate) fn current_primary_progress() -> Option<Arc<PrimaryReleaseProgress>> 
 const MAX_HOLD_DRAWS: usize = 8;
 
 /// Samples a new member's registration hold (ADR-0387 decision 3, ADR-0410
-/// decision 4) through riffdb-server's ADR-0018 getrandom ownership.
+/// decision 4) through riffdb-server's ADR-0018 entropy ownership.
 pub(crate) fn sample_registration_hold() -> Option<[u8; 16]> {
     sample_hold_avoiding(&ControlMembershipV1::default())
 }
@@ -591,7 +589,7 @@ pub(crate) fn sample_registration_hold() -> Option<[u8; 16]> {
 fn sample_hold_avoiding(membership: &ControlMembershipV1) -> Option<[u8; 16]> {
     for _ in 0..MAX_HOLD_DRAWS {
         let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).ok()?;
+        crate::seam_ports_prod::fill_entropy(&mut bytes).ok()?;
         if riffdb_storage_api::ReplicationSourceHoldIdV1::new(bytes).is_some()
             && !membership
                 .members()
@@ -605,14 +603,13 @@ fn sample_hold_avoiding(membership: &ControlMembershipV1) -> Option<[u8; 16]> {
 }
 
 /// Mints a member `member add` records (ADR-0414 decision 1): its node id
-/// and registration hold, drawn on the designated primary from the
-/// operating system through riffdb-server's ADR-0018 getrandom ownership,
-/// drawn again (bounded) on zero or on a value a member of `membership`
-/// records. `None` when the source fails or keeps colliding.
+/// and registration hold, drawn on the designated primary through the
+/// entropy port, drawn again (bounded) on zero or on a value a member of
+/// `membership` records. `None` when the source fails or keeps colliding.
 pub(crate) fn mint_member(membership: &ControlMembershipV1) -> Option<(ControlNodeIdV1, [u8; 16])> {
     let node = (0..MAX_NODE_ENTROPY_DRAWS).find_map(|_| {
         let mut bytes = [0; 8];
-        getrandom::fill(&mut bytes).ok()?;
+        crate::seam_ports_prod::fill_entropy(&mut bytes).ok()?;
         ControlNodeEntropyV1::from_bytes(bytes)
             .node_id()
             .filter(|id| !membership.members().contains_key(id))
@@ -622,18 +619,14 @@ pub(crate) fn mint_member(membership: &ControlMembershipV1) -> Option<(ControlNo
 
 /// The running plane's read-index confirmation: a node with no running plane
 /// confirms nothing.
-struct PlaneRound;
+pub(super) struct PlaneRound;
 
 impl riffdb_commit::ControlConfirmationRound for PlaneRound {
     fn confirm(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
             #[cfg(feature = "test-fixtures")]
             fixture::hold_round().await;
-            let plane = RUNNING
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                .and_then(std::sync::Weak::upgrade);
+            let plane = running();
             match plane {
                 Some(plane) => plane.confirm_read_index().await,
                 None => false,
@@ -642,21 +635,12 @@ impl riffdb_commit::ControlConfirmationRound for PlaneRound {
     }
 }
 
-/// The batched release gate every linearizable read and local-acknowledgement
-/// release of this process waits on (ADR-0387 decision 7, annex 4.9).
-static GATE: std::sync::LazyLock<Arc<riffdb_commit::ControlReleaseGate>> =
-    std::sync::LazyLock::new(|| riffdb_commit::ControlReleaseGate::new(Arc::new(PlaneRound)));
-
-/// The release gate of this process's control plane, handed out only with
+/// The release gate of this node's control plane, handed out only with
 /// its `admission` so that nothing without a control plane waits on a
 /// confirmation round (decision 13).
 pub(crate) fn release_gate() -> Arc<riffdb_commit::ControlReleaseGate> {
-    Arc::clone(&GATE)
+    Arc::clone(&host().control_plane.gate)
 }
-
-/// The running control plane, once started, whose applied state the data
-/// plane reads. Held weakly: the plane's own task owns it.
-static RUNNING: Mutex<Option<std::sync::Weak<ControlPlane>>> = Mutex::new(None);
 
 /// Reads the registration holds of the voter population: the voters, over
 /// every configuration, of the control plane's applied membership.
@@ -672,8 +656,11 @@ pub(crate) type VoterPopulation =
 /// nothing.
 pub(crate) fn voter_population() -> Option<VoterPopulation> {
     active()?;
-    Some(Arc::new(|| {
-        let plane = RUNNING
+    let state = host();
+    Some(Arc::new(move || {
+        let plane = state
+            .control_plane
+            .running
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
@@ -714,15 +701,25 @@ pub(crate) type QuorumConfigurations = Arc<dyn Fn() -> Vec<VoterConfiguration> +
 /// primary.
 pub(crate) fn quorum_configurations() -> Option<QuorumConfigurations> {
     active()?;
-    Some(Arc::new(|| {
-        let Some(plane) = running() else {
+    let state = host();
+    Some(Arc::new(move || {
+        let Some(plane) = state
+            .control_plane
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        else {
             return Vec::new();
         };
         let membership = plane.applied().membership;
         let mut configurations = voter_configurations(&membership, plane.node_id());
         // Annex 4.4: from the start of a voter-drop barrier, the proposed
         // configuration counts too, last.
-        if let Some(proposed) = BARRIER
+        if let Some(proposed) = state
+            .control_plane
+            .barrier
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
@@ -741,59 +738,59 @@ pub(crate) fn quorum_configurations() -> Option<QuorumConfigurations> {
     }))
 }
 
-/// The voter configuration a running voter-drop barrier counts beside the
-/// applied ones (ADR-0387 annex 4.4), from `begin_barrier` to `end_barrier`.
-static BARRIER: Mutex<Option<std::collections::BTreeSet<ControlNodeIdV1>>> = Mutex::new(None);
-
 /// Starts counting `proposed` in every quorum release.
 pub(crate) fn begin_barrier(proposed: std::collections::BTreeSet<ControlNodeIdV1>) {
-    *BARRIER.lock().unwrap_or_else(PoisonError::into_inner) = Some(proposed);
+    *host()
+        .control_plane
+        .barrier
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(proposed);
 }
 
 /// Stops counting the barrier's configuration.
 pub(crate) fn end_barrier() {
-    *BARRIER.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *host()
+        .control_plane
+        .barrier
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
 }
-
-/// Active voter-membership changes in flight on this primary (`ADR-0380`
-/// decision 13: no proposal starts while a barrier, joint phase, or voter
-/// change / learner promotion is pending; learner additions/removals do not
-/// increment this).
-static MEMBERSHIP_VOTER_CHANGES_IN_FLIGHT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 
 /// RAII guard marking a voter-membership change in flight.
 #[must_use = "the membership-change guard ends when dropped"]
-pub(crate) struct MembershipVoterChangeGuard(());
+pub(crate) struct MembershipVoterChangeGuard(Arc<crate::seam_node_state::SeamNodeState>);
 
 impl Drop for MembershipVoterChangeGuard {
     fn drop(&mut self) {
-        MEMBERSHIP_VOTER_CHANGES_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0
+            .control_plane
+            .membership_voter_changes_in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
 /// Marks a voter-membership change in flight until the guard drops.
 pub(crate) fn enter_membership_voter_change() -> MembershipVoterChangeGuard {
-    MEMBERSHIP_VOTER_CHANGES_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    MembershipVoterChangeGuard(())
+    let state = host();
+    state
+        .control_plane
+        .membership_voter_changes_in_flight
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    MembershipVoterChangeGuard(state)
 }
-
-/// Monotonic instant when the most recent online contract cutover swap
-/// completed on this primary (`ADR-0380` decision 13). A `cluster switchover`
-/// that raced `Activating` waits for the swap (which closes member streams
-/// with `source_ended` while followers rename their stages); within one lease
-/// of that swap, `switchover` waits for the target's stream to re-attach
-/// rather than refusing `TargetBehind` instantaneously.
-static LAST_CUTOVER_SWAP_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 pub(crate) fn note_cutover_swap_completed() {
-    *LAST_CUTOVER_SWAP_AT
+    *host()
+        .control_plane
+        .last_cutover_swap_at
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(std::time::Instant::now());
+        .unwrap_or_else(PoisonError::into_inner) = Some(riffdb_commit::seam_ports::now());
 }
 
-pub(crate) fn last_cutover_swap_at() -> Option<std::time::Instant> {
-    *LAST_CUTOVER_SWAP_AT
+pub(crate) fn last_cutover_swap_at() -> Option<riffdb_commit::seam_ports::SeamInstant> {
+    *host()
+        .control_plane
+        .last_cutover_swap_at
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
@@ -805,10 +802,18 @@ pub(crate) fn membership_change_in_flight() -> bool {
     if !hosted() {
         return false;
     }
-    if MEMBERSHIP_VOTER_CHANGES_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+    let state = host();
+    if state
+        .control_plane
+        .membership_voter_changes_in_flight
+        .load(std::sync::atomic::Ordering::Acquire)
+        > 0
+    {
         return true;
     }
-    if BARRIER
+    if state
+        .control_plane
+        .barrier
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .is_some()
@@ -849,7 +854,9 @@ pub(crate) fn cutover_counting_sets() -> Option<Vec<CutoverCountingSetSpec>> {
     };
     let mut sets: Vec<CutoverCountingSetSpec> =
         membership.configurations().iter().map(to_spec).collect();
-    if let Some(proposed) = BARRIER
+    if let Some(proposed) = host()
+        .control_plane
+        .barrier
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
@@ -859,9 +866,11 @@ pub(crate) fn cutover_counting_sets() -> Option<Vec<CutoverCountingSetSpec>> {
     (!sets.is_empty()).then_some(sets)
 }
 
-/// The running control plane of this process, once started.
+/// The running control plane of this node, once started.
 pub(crate) fn running() -> Option<Arc<ControlPlane>> {
-    RUNNING
+    host()
+        .control_plane
+        .running
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
@@ -887,8 +896,11 @@ pub(crate) type DesignationPolicy = Arc<
 /// configuration's; none until the plane runs.
 pub(crate) fn designation_policy() -> Option<DesignationPolicy> {
     active()?;
-    Some(Arc::new(|epoch| {
-        let plane = RUNNING
+    let state = host();
+    Some(Arc::new(move |epoch| {
+        let plane = state
+            .control_plane
+            .running
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
@@ -913,7 +925,7 @@ pub(crate) fn check_startup(
     databases: &[crate::config::DatabaseConfig],
 ) -> Result<(), crate::config::ServerConfigError> {
     use crate::config::ServerConfigError;
-    if let Some(settings) = SETTINGS.get() {
+    if let Some(settings) = host().control_plane.settings.get().cloned() {
         return match databases {
             [database] if database.alias().as_str() == settings.database => Ok(()),
             _ => Err(ServerConfigError::ControlPlaneDatabase),
@@ -933,10 +945,10 @@ pub(crate) fn check_startup(
     Ok(())
 }
 
-/// Whether a control plane is configured for this process, running or
+/// Whether a control plane is configured for this node, running or
 /// awaiting `cluster init`: the cluster operator surface is served.
 pub(crate) fn hosted() -> bool {
-    SETTINGS.get().is_some()
+    host().control_plane.settings.get().is_some()
 }
 
 /// Why no epoch can be designated for a promotion of this node.
@@ -960,13 +972,8 @@ pub(crate) fn promotion_epoch(
 ) -> Result<riffdb_types::LeadershipEpochV1, PromotionEpochRefusal> {
     // Any configured plane, running or not, makes the designation the only
     // authority: a node awaiting init or not yet opened fails closed.
-    let target = if SETTINGS.get().is_some() {
-        let plane = RUNNING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or(PromotionEpochRefusal::NotDesignated)?;
+    let target = if hosted() {
+        let plane = running().ok_or(PromotionEpochRefusal::NotDesignated)?;
         let designation = plane
             .applied()
             .designation
@@ -988,7 +995,7 @@ pub(crate) fn promotion_epoch(
 /// node reports, and so the anchor its designation recorded.
 pub(crate) fn bound_history() -> Option<ChangelogHistoryStateV3> {
     active()?;
-    GRAPH.history()
+    host().control_plane.graph.history()
 }
 
 /// Why a designation promotion was refused before its cutover.
@@ -1014,13 +1021,13 @@ pub(crate) fn verify_designation(
     evidence: &riffdb_storage_api::DesignationFenceEvidenceV1,
     database_id: riffdb_types::DatabaseId,
 ) -> Result<(), DesignationRefusal> {
-    let cluster_id = *ACTIVE.get().ok_or(DesignationRefusal::NotDesignated)?;
-    let plane = RUNNING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .and_then(std::sync::Weak::upgrade)
+    let state = host();
+    let cluster_id = *state
+        .control_plane
+        .active
+        .get()
         .ok_or(DesignationRefusal::NotDesignated)?;
+    let plane = running().ok_or(DesignationRefusal::NotDesignated)?;
     let applied = plane.applied();
     let designated = applied.designation.is_some_and(|designation| {
         designation.node_id == plane.node_id()
@@ -1138,7 +1145,7 @@ pub(crate) fn freeze_for_designation(
 ) -> Result<FrozenReports, DesignationRefusal> {
     let checked = verify_designation(evidence, database_id).and_then(|()| {
         let vote = vote_cell().ok_or(DesignationRefusal::NotDesignated)?;
-        freeze_reports(&vote, &GRAPH, evidence.epoch())
+        freeze_reports(&vote, &host().control_plane.graph, evidence.epoch())
     });
     #[cfg(feature = "test-fixtures")]
     if let Err(refusal) = &checked {
@@ -1328,8 +1335,10 @@ pub(crate) fn configure(
         }),
     };
     // A plane the fixture environment configured is not configured twice.
-    SETTINGS
-        .set(settings)
+    host()
+        .control_plane
+        .settings
+        .set(Arc::new(settings))
         .map_err(|_| ServerConfigError::InvalidControlPlaneConfiguration)
 }
 
@@ -1467,7 +1476,7 @@ pub(crate) fn bind_member_source(
     config: &mut crate::config::ServerConfig,
 ) -> Result<(), MemberSourceError> {
     use crate::config::{ControlPlaneJoinRefusal as Refusal, ServerConfigError, ServerMode};
-    let Some(settings) = SETTINGS.get() else {
+    let Some(settings) = host().control_plane.settings.get().cloned() else {
         return Ok(());
     };
     let follower_mode = config.mode() == ServerMode::Follower;
@@ -1489,7 +1498,7 @@ pub(crate) fn bind_member_source(
         // A primary store a `Fork` of another node deposed starts no
         // primary: its follower start probes that designee over the closed
         // store (ADR-0410 Amendment 9 decision 1, Amendment 10 decision 1).
-        if let Some(source) = deposed_at_start(settings, database)? {
+        if let Some(source) = deposed_at_start(&settings, database)? {
             database.set_follower_override(Some(source));
             config.set_mode_override(ServerMode::Follower);
             return Ok(());
@@ -1689,10 +1698,8 @@ pub(crate) fn bind_member_source(
 /// designee sent its anchor alone, or a rebuild, requested when the designee
 /// answered `BEHIND_FORK_ANCHOR`. Either is taken by the next start of its
 /// follower generation before it reopens the store.
-static FORK_CROSSING: Mutex<ForkCrossing> = Mutex::new(ForkCrossing::Idle);
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ForkCrossing {
+pub(super) enum ForkCrossing {
     Idle,
     /// The designee sent its anchor alone: the next start crosses it in
     /// place.
@@ -1711,7 +1718,12 @@ enum ForkCrossing {
 /// False, and nothing is requested, once a crossing or rebuild was refused;
 /// a pending rebuild stays one.
 pub(crate) fn request_fork_crossing() -> bool {
-    let mut state = FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner);
+    let host = host();
+    let mut state = host
+        .control_plane
+        .fork_crossing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     match *state {
         ForkCrossing::Refused => false,
         ForkCrossing::Rebuild => true,
@@ -1725,7 +1737,12 @@ pub(crate) fn request_fork_crossing() -> bool {
 /// Requests a rebuild from the designee at the next start of the follower
 /// generation (ADR-0410 Amendment 5 decision 3), unless one was refused.
 pub(crate) fn request_rebuild() {
-    let mut state = FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner);
+    let host = host();
+    let mut state = host
+        .control_plane
+        .fork_crossing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if *state != ForkCrossing::Refused {
         *state = ForkCrossing::Rebuild;
     }
@@ -1735,14 +1752,23 @@ pub(crate) fn request_rebuild() {
 /// rebuild its store.
 pub(crate) fn fork_crossing_requested() -> bool {
     matches!(
-        *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner),
+        *host()
+            .control_plane
+            .fork_crossing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
         ForkCrossing::Requested | ForkCrossing::Rebuild
     )
 }
 
 /// Takes a requested crossing for the start that will attempt it.
 pub(crate) fn take_fork_crossing() -> bool {
-    let mut state = FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner);
+    let host = host();
+    let mut state = host
+        .control_plane
+        .fork_crossing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let requested = *state == ForkCrossing::Requested;
     if requested {
         *state = ForkCrossing::Idle;
@@ -1769,7 +1795,11 @@ pub(crate) enum CrossingOutcome {
 
 /// Records a taken crossing's outcome.
 pub(crate) fn fork_crossing_done(outcome: CrossingOutcome) {
-    *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner) = match outcome {
+    *host()
+        .control_plane
+        .fork_crossing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = match outcome {
         CrossingOutcome::Behind => ForkCrossing::Rebuild,
         CrossingOutcome::Foreign => ForkCrossing::Refused,
         CrossingOutcome::Crossed | CrossingOutcome::Unavailable => ForkCrossing::Idle,
@@ -1779,7 +1809,12 @@ pub(crate) fn fork_crossing_done(outcome: CrossingOutcome) {
 /// Whether this start rebuilds its store from the designee (ADR-0410
 /// decision 3) instead of reopening it.
 pub(crate) fn rebuild_pending() -> bool {
-    *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner) == ForkCrossing::Rebuild
+    *host()
+        .control_plane
+        .fork_crossing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        == ForkCrossing::Rebuild
 }
 
 /// Records a rebuild's outcome: swapped in (`Some(true)`), refused because
@@ -1787,57 +1822,75 @@ pub(crate) fn rebuild_pending() -> bool {
 /// which is terminal, or not completed (`None`), which the next start
 /// resumes.
 pub(crate) fn rebuild_done(rebuilt: Option<bool>) {
-    *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner) = match rebuilt {
+    *host()
+        .control_plane
+        .fork_crossing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = match rebuilt {
         Some(true) => ForkCrossing::Idle,
         Some(false) => ForkCrossing::Refused,
         None => ForkCrossing::Rebuild,
     };
 }
 
-/// Whether a deposed primary's graph closed so that its follower start probes
-/// the designee over the closed store (ADR-0410 Amendment 9 decision 6,
-/// Amendment 10 decision 1); set by the close, taken by that start.
-static DEPOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The epoch of the latest applied `Fork` of another node this process found
-/// while it held a primary store: from it on, the store writes no history
-/// frame of its own, lifecycle, hold, reclamation and checkpoint records
-/// included (ADR-0410 Amendment 10 decision 1). Zero when none.
-static DEPOSED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Fences this process's primary store at `epoch`, the designation of
+/// Fences this node's primary store at `epoch`, the designation of
 /// another node that deposed it: the store's receipt owner then refuses
 /// every receipt of its own below that epoch, as a vote that maps there does
 /// (ADR-0408 decision 7, ADR-0410 Amendment 10 decision 1).
 pub(crate) fn depose(epoch: riffdb_types::LeadershipEpochV1) {
-    DEPOSED_EPOCH.fetch_max(epoch.get(), std::sync::atomic::Ordering::SeqCst);
+    host()
+        .control_plane
+        .deposed_epoch
+        .fetch_max(epoch.get(), std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The fence epoch [`depose`] set, if any.
 fn deposed_epoch() -> Option<riffdb_types::LeadershipEpochV1> {
-    riffdb_types::LeadershipEpochV1::new(DEPOSED_EPOCH.load(std::sync::atomic::Ordering::SeqCst))
+    riffdb_types::LeadershipEpochV1::new(
+        host()
+            .control_plane
+            .deposed_epoch
+            .load(std::sync::atomic::Ordering::SeqCst),
+    )
 }
 
 /// Records that a deposed primary's graph is closing for its follower start.
 pub(crate) fn deposed_closed() {
-    DEPOSED.store(true, std::sync::atomic::Ordering::SeqCst);
+    host()
+        .control_plane
+        .deposed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Whether a deposed primary's graph closed to start its follower runtime.
 pub(crate) fn deposed_restart_pending() -> bool {
-    DEPOSED.load(std::sync::atomic::Ordering::SeqCst)
+    host()
+        .control_plane
+        .deposed
+        .load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Whether this process's primary store has been deposed (either closing for
+/// Whether this node's primary store has been deposed (either closing for
 /// follower restart or permanently fenced at a successor epoch).
 pub(crate) fn is_deposed() -> bool {
-    DEPOSED.load(std::sync::atomic::Ordering::SeqCst)
-        || DEPOSED_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != 0
+    let state = host();
+    state
+        .control_plane
+        .deposed
+        .load(std::sync::atomic::Ordering::SeqCst)
+        || state
+            .control_plane
+            .deposed_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0
 }
 
 /// Takes the deposed primary's pending follower start.
 pub(crate) fn take_deposed_restart() -> bool {
-    DEPOSED.swap(false, std::sync::atomic::Ordering::SeqCst)
+    host()
+        .control_plane
+        .deposed
+        .swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
 /// What deposed this node: the latest applied designation names another
@@ -1886,7 +1939,12 @@ pub(crate) async fn hold_primary_open_until_deposed() {
     loop {
         let deposed = running().is_some_and(|plane| {
             let me = plane.node_id();
-            let store = STORE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let store = host()
+                .control_plane
+                .store
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             store
                 .and_then(|store| store.read_state_machine().ok())
                 .and_then(|state| deposing_designation(&state, me))
@@ -1958,7 +2016,7 @@ pub(crate) fn deposed_source(
     crate::config::FollowerSourceConfig,
     riffdb_types::LeadershipEpochV1,
 )> {
-    let settings = SETTINGS.get()?;
+    let settings = host().control_plane.settings.get().cloned()?;
     if settings.database != alias.as_str() || deposed_restart_pending() {
         return None;
     }
@@ -1967,9 +2025,9 @@ pub(crate) fn deposed_source(
     let me = plane.node_id();
     let designation = deposing_designation(&applied, me)?;
     // Only a primary graph steps; a follower's has no stepper.
-    GRAPH.stepper()?;
+    host().control_plane.graph.stepper()?;
     depose(designation.epoch);
-    let history = GRAPH.history()?;
+    let history = host().control_plane.graph.history()?;
     let hold = applied
         .membership
         .members()
@@ -1995,7 +2053,9 @@ pub(crate) fn deposed_source(
 /// of that lineage or that source means the file is stale (ADR-0414
 /// Amendments 1 to 3).
 pub(crate) fn first_bootstrap_from_join_file() -> bool {
-    SETTINGS
+    host()
+        .control_plane
+        .settings
         .get()
         .is_some_and(|settings| settings.first_bootstrap.is_some())
 }
@@ -2007,7 +2067,7 @@ pub(crate) fn first_bootstrap_from_join_file() -> bool {
 /// other member its join file records, in node id order, never itself; at
 /// most `MAX_CONTROL_MEMBERS_V1 - 1` opens.
 pub(crate) fn bootstrap_round(hinted: Option<std::num::NonZeroU64>) -> Vec<String> {
-    let Some(settings) = SETTINGS.get() else {
+    let Some(settings) = host().control_plane.settings.get().cloned() else {
         return Vec::new();
     };
     let first = hinted
@@ -2053,7 +2113,9 @@ pub(crate) fn bootstrap_round(hinted: Option<std::num::NonZeroU64>) -> Vec<Strin
 /// Whether this node's join file records a member with node id `node`
 /// (ADR-0410 Amendment 7 decision 4).
 pub(crate) fn join_file_records(node: std::num::NonZeroU64) -> bool {
-    SETTINGS
+    host()
+        .control_plane
+        .settings
         .get()
         .and_then(|settings| settings.initial.as_ref())
         .is_some_and(|initial| {
@@ -2173,7 +2235,7 @@ pub(crate) fn designee_identity() -> Option<(
 /// (Amendment 1). `None` when none is known or this node is the designee, so
 /// the stream is unavailable for now and retried.
 pub(crate) fn designee_endpoint() -> Option<String> {
-    let settings = SETTINGS.get()?;
+    let settings = host().control_plane.settings.get().cloned()?;
     let (me, designated, membership) = match running() {
         Some(plane) => {
             let applied = plane.applied();
@@ -2183,7 +2245,13 @@ pub(crate) fn designee_endpoint() -> Option<String> {
                 Some(applied.membership),
             )
         }
-        None => match STORE.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+        None => match host()
+            .control_plane
+            .store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
             Some(store) => {
                 let state = store.read_state_machine().ok()?;
                 (
@@ -2302,27 +2370,20 @@ fn check_join(
     Ok(())
 }
 
-/// Configures this process's control plane; only the first call takes effect.
+/// Configures this node's control plane; only the first call takes effect.
 #[cfg(feature = "test-fixtures")]
 pub(crate) fn install(settings: ControlPlaneSettings) -> bool {
-    SETTINGS.set(settings).is_ok()
+    host()
+        .control_plane
+        .settings
+        .set(Arc::new(settings))
+        .is_ok()
 }
 
-/// Set once a control store has been opened in this process.
-static OPENED: OnceLock<()> = OnceLock::new();
-
-/// Handle for advancing the external same-disk rollback marker's acknowledged
-/// tail (at `FrontierReport` and clean shutdown) or writing the durable
-/// quarantine marker if rollback is detected at runtime.
-static ROLLBACK_WRITER: Mutex<
-    Option<(
-        riffdb_storage_api::control_store::ControlStoreIdentityV1,
-        riffdb_storage_redb::ControlRollbackWriter,
-    )>,
-> = Mutex::new(None);
-
 fn advance_external_acked_tail(epoch: u64, sequence: u64) {
-    let writer = ROLLBACK_WRITER
+    let writer = host()
+        .control_plane
+        .rollback_writer
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
@@ -2334,7 +2395,9 @@ fn advance_external_acked_tail(epoch: u64, sequence: u64) {
 fn write_external_quarantine(
     quarantine: riffdb_storage_api::control_store::ControlRollbackQuarantineV1,
 ) {
-    let writer = ROLLBACK_WRITER
+    let writer = host()
+        .control_plane
+        .rollback_writer
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
@@ -2354,7 +2417,7 @@ pub(crate) fn open_store(
     opened_tail: Option<(u64, u64)>,
 ) -> Result<(), ControlPlaneStartError> {
     use riffdb_storage_api::{StorageError, StorageErrorKind};
-    let Some(settings) = SETTINGS.get() else {
+    let Some(settings) = host().control_plane.settings.get().cloned() else {
         return Ok(());
     };
     // Annex 4.8: a configured acknowledgement mode or count that disagrees
@@ -2378,7 +2441,8 @@ pub(crate) fn open_store(
             Ok(())
         }
     };
-    if OPENED.set(()).is_err() {
+    let state = host();
+    if state.control_plane.opened.set(()).is_err() {
         return Err(StorageError::new(StorageErrorKind::InvariantViolation, None).into());
     }
     let existing = match owner.open_control_store() {
@@ -2387,7 +2451,7 @@ pub(crate) fn open_store(
         Err(error) if error.kind() == StorageErrorKind::InvariantViolation => None,
         Err(error) => return Err(error.into()),
     };
-    check_join(owner, settings, existing.as_ref(), follower, opened_tail)?;
+    check_join(owner, &settings, existing.as_ref(), follower, opened_tail)?;
     // A node with no store that neither seeds a cluster nor joins one awaits
     // `cluster init`: it builds no cells, so it admits as the standalone
     // primary it was and runs no plane until it restarts after the init.
@@ -2396,10 +2460,23 @@ pub(crate) fn open_store(
     }
     // Off Linux there is no CLOCK_BOOTTIME: the configured control plane
     // refuses to start, and never falls back to CLOCK_MONOTONIC.
-    let clock = lease_clock(boottime_source())?;
-    let cells = cells_over(Arc::new(clock));
+    #[cfg(feature = "test-fixtures")]
+    let clock: Arc<dyn riffdb_commit::ControlLeaseClock> =
+        if let Some(sim_clock) = riffdb_commit::seam_ports::try_sim_lease_clock() {
+            sim_clock
+        } else {
+            Arc::new(lease_clock(boottime_source())?)
+        };
+    #[cfg(not(feature = "test-fixtures"))]
+    let clock: Arc<dyn riffdb_commit::ControlLeaseClock> =
+        Arc::new(lease_clock(boottime_source())?);
+    let cells = cells_over(clock);
     let vote = Arc::clone(&cells.vote);
-    *CELLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(cells);
+    *state
+        .control_plane
+        .cells
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(cells);
     let store = match existing {
         Some(store) => {
             check(applied_policy(Some(&store as &dyn ControlStorePort))?)?;
@@ -2436,11 +2513,13 @@ pub(crate) fn open_store(
     if store_counter > 0 {
         owner.advance_control_rollback_marker(store.identity(), store_counter, 0, 0)?;
     }
-    *ROLLBACK_WRITER
+    *state
+        .control_plane
+        .rollback_writer
         .lock()
         .unwrap_or_else(PoisonError::into_inner) =
         Some((store.identity(), owner.control_rollback_writer()));
-    let _ = ACTIVE.set(store.identity().cluster_id);
+    let _ = state.control_plane.active.set(store.identity().cluster_id);
     // The persisted vote fences this member's received frames from now on,
     // before any follower receiver starts and whether or not the plane ever
     // starts (decision 6a, CPC-006); the plane publishes later votes.
@@ -2463,7 +2542,11 @@ pub(crate) fn open_store(
             .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
     }
     let store: Arc<dyn ControlStorePort> = Arc::new(store);
-    *STORE.lock().unwrap_or_else(PoisonError::into_inner) = Some(store);
+    *state
+        .control_plane
+        .store
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(store);
     Ok(())
 }
 
@@ -2539,7 +2622,13 @@ fn read_local_durable_tail(
 /// rollback check before voting, acknowledging, or serving (ADR-0387 Amendment
 /// 10 item 2).
 pub(crate) fn needs_peer_rollback_check() -> bool {
-    let Some(store) = STORE.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+    let Some(store) = host()
+        .control_plane
+        .store
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    else {
         return false;
     };
     let Ok(state) = store.read_state_machine() else {
@@ -2575,10 +2664,16 @@ pub(crate) async fn verify_peers_before_start(
     if !needs_peer_rollback_check() {
         return Ok(());
     }
-    let Some(store) = STORE.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+    let Some(store) = host()
+        .control_plane
+        .store
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    else {
         return Ok(());
     };
-    let Some(transport) = GrpcControlTransport::load(settings).await else {
+    let Some(transport) = GrpcControlTransport::load(Arc::clone(&settings)).await else {
         return Ok(());
     };
     let tls = Arc::clone(&transport.tls);
@@ -2806,25 +2901,34 @@ impl ControlPlaneRpcHandler for ControlEndpointProxy {
     }
 }
 
-static ENDPOINT_PROXY: Mutex<Option<Arc<ControlEndpointProxy>>> = Mutex::new(None);
-
 fn install_endpoint_proxy(
     alias: riffdb_types::DatabaseAlias,
     phase: ControlEndpointPhase,
 ) -> Arc<ControlEndpointProxy> {
-    let mut slot = ENDPOINT_PROXY
+    let state = host();
+    let mut slot = state
+        .control_plane
+        .endpoint_proxy
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(existing) = slot.as_ref() {
         existing.set_phase(phase);
-        let hold = ENDPOINT_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+        let hold = state
+            .control_plane
+            .endpoint_hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         hold.register();
         return Arc::clone(existing);
     }
     let proxy = Arc::new(ControlEndpointProxy::new(phase));
     *slot = Some(Arc::clone(&proxy));
     drop(slot);
-    let mut hold = ENDPOINT_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut hold = state
+        .control_plane
+        .endpoint_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     hold.endpoint = Some((
         alias,
         Arc::clone(&proxy) as Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>,
@@ -2833,14 +2937,9 @@ fn install_endpoint_proxy(
     proxy
 }
 
-static ENDPOINT_HOLD: Mutex<EndpointHold> = Mutex::new(EndpointHold {
-    routes: None,
-    endpoint: None,
-});
-
-struct EndpointHold {
-    routes: Option<std::sync::Weak<riffdb_api_grpc::GrpcDatabaseRoutes>>,
-    endpoint: Option<(
+pub(super) struct EndpointHold {
+    pub(super) routes: Option<std::sync::Weak<riffdb_api_grpc::GrpcDatabaseRoutes>>,
+    pub(super) endpoint: Option<(
         riffdb_types::DatabaseAlias,
         Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>,
     )>,
@@ -2864,7 +2963,12 @@ impl EndpointHold {
 /// The database's current lifecycle route in the served gRPC registry, when
 /// one is registered (`ADR-0380` Amendment 4 item 1).
 fn current_lifecycle_route() -> Option<Arc<dyn riffdb_api_grpc::GrpcLifecycleRoute>> {
-    let hold = ENDPOINT_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = host();
+    let hold = state
+        .control_plane
+        .endpoint_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let routes = hold.routes.as_ref()?.upgrade()?;
     let (alias, _) = hold.endpoint.as_ref()?;
     routes.route(alias)
@@ -2874,31 +2978,27 @@ fn current_lifecycle_route() -> Option<Arc<dyn riffdb_api_grpc::GrpcLifecycleRou
 /// host: the plane's endpoint is registered there, now if the plane already
 /// started, else when it starts.
 pub(crate) fn serve_on(routes: &Arc<riffdb_api_grpc::GrpcDatabaseRoutes>) {
-    let mut hold = ENDPOINT_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = host();
+    let mut hold = state
+        .control_plane
+        .endpoint_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     hold.routes = Some(Arc::downgrade(routes));
     hold.register();
 }
 
-/// The graph the running plane acts on; every graph's attach rebinds it.
-static GRAPH: std::sync::LazyLock<Arc<graph::GraphCell>> =
-    std::sync::LazyLock::new(|| Arc::new(graph::GraphCell::default()));
-
 /// The latest graph's lifecycle and policy, and, once the plane runs, what
 /// its endpoint is built from. One lock orders an attach against the start,
 /// so every graph's lifecycle receives the endpoint exactly once.
-struct EndpointInstaller {
-    lifecycle: Option<(Arc<ProductionLifecycleRoute>, Arc<dyn CurrentPolicyPort>)>,
-    running: Option<(
+pub(super) struct EndpointInstaller {
+    pub(super) lifecycle: Option<(Arc<ProductionLifecycleRoute>, Arc<dyn CurrentPolicyPort>)>,
+    pub(super) running: Option<(
         std::sync::Weak<ControlPlane>,
         ControlClusterIdV1,
         Arc<MemberTlsSource>,
     )>,
 }
-
-static INSTALLER: Mutex<EndpointInstaller> = Mutex::new(EndpointInstaller {
-    lifecycle: None,
-    running: None,
-});
 
 impl EndpointInstaller {
     /// Installs the running plane's endpoint into the latest lifecycle.
@@ -2942,14 +3042,13 @@ pub(crate) fn attach(
     prepared_drainer: Option<PreparedCutoverDrainer>,
 ) -> Option<ControlGraphBinding> {
     active()?;
+    let state = host();
     // A primary graph registers every member and learner before it admits
     // anything (ADR-0410 decision 4); its registrar stops with the graph.
-    let registrations = registrar.and_then(|registrar| {
-        let runtime = tokio::runtime::Handle::try_current().ok()?;
-        Some(runtime.spawn(registrations::run(registrar)).abort_handle())
-    });
+    let registrations = registrar
+        .and_then(|registrar| riffdb_commit::seam_ports::try_spawn(registrations::run(registrar)));
     let binding = ControlGraphBinding {
-        binding: GRAPH.bind(
+        binding: state.control_plane.graph.bind(
             history,
             stepper,
             promoter,
@@ -2959,9 +3058,14 @@ pub(crate) fn attach(
         ),
         lifecycle: Arc::downgrade(lifecycle),
         registrations,
+        state: Arc::clone(&state),
     };
     {
-        let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut installer = state
+            .control_plane
+            .installer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         installer.lifecycle = Some((Arc::clone(lifecycle), policy));
         if installer.running.is_some() {
             let _ = installer.install();
@@ -2973,7 +3077,7 @@ pub(crate) fn attach(
 }
 
 /// Starts the configured plane over the store [`open_store`] opened, once
-/// per process, whether or not a graph has bound yet: the first graph's
+/// per node, whether or not a graph has bound yet: the first graph's
 /// [`attach`] starts it, and so does a member that must take part in the
 /// control plane before it has one, such as a member rebuilding its lost
 /// store from the designee. Without a serving generation the plane still
@@ -2984,20 +3088,23 @@ pub(crate) fn start_held() {
     let Some(settings) = active() else {
         return;
     };
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
+    let state = host();
     // The opened store stays readable here while the plane starts, for the
     // checks that read it until the plane runs.
-    let Some(store) = STORE.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+    let Some(store) = state
+        .control_plane
+        .store
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    else {
         return;
     };
-    static STARTED: OnceLock<()> = OnceLock::new();
-    if STARTED.set(()).is_err() {
+    if state.control_plane.started.set(()).is_err() {
         return;
     }
-    runtime.spawn(async move {
-        let started = start(settings, store).await;
+    let _ = riffdb_commit::seam_ports::try_spawn(async move {
+        let started = start(Arc::clone(&settings), store).await;
         #[cfg(feature = "test-fixtures")]
         if let Some(driver) = &settings.driver {
             fixture::drive(driver, started).await;
@@ -3017,12 +3124,18 @@ pub(crate) struct ControlGraphBinding {
     binding: u64,
     lifecycle: std::sync::Weak<ProductionLifecycleRoute>,
     /// The primary graph's registrar task.
-    registrations: Option<tokio::task::AbortHandle>,
+    registrations: Option<riffdb_commit::seam_ports::SeamJoinHandle<()>>,
+    state: Arc<crate::seam_node_state::SeamNodeState>,
 }
 
 impl Drop for ControlGraphBinding {
     fn drop(&mut self) {
-        if let Some((history, _, _)) = GRAPH.history_handoff_and_prepared() {
+        if let Some((history, _, _)) = self
+            .state
+            .control_plane
+            .graph
+            .history_handoff_and_prepared()
+        {
             advance_external_acked_tail(
                 history.lineage().leadership_epoch().get(),
                 history.tail().sequence().get(),
@@ -3031,8 +3144,13 @@ impl Drop for ControlGraphBinding {
         if let Some(registrations) = self.registrations.take() {
             registrations.abort();
         }
-        GRAPH.unbind(self.binding);
-        let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
+        self.state.control_plane.graph.unbind(self.binding);
+        let mut installer = self
+            .state
+            .control_plane
+            .installer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let own = installer.lifecycle.as_ref().is_some_and(|(lifecycle, _)| {
             std::ptr::eq(Arc::as_ptr(lifecycle), self.lifecycle.as_ptr())
         });
@@ -3052,10 +3170,11 @@ impl std::fmt::Debug for ControlGraphBinding {
 }
 
 async fn start(
-    settings: &'static ControlPlaneSettings,
+    settings: Arc<ControlPlaneSettings>,
     store: Arc<dyn ControlStorePort>,
 ) -> Option<Arc<ControlPlane>> {
-    let transport = GrpcControlTransport::load(settings).await?;
+    let state = host();
+    let transport = GrpcControlTransport::load(Arc::clone(&settings)).await?;
     let tls = Arc::clone(&transport.tls);
     // The node's own leaf must be valid for its identity and for no other
     // member's that it binds against: its initial membership while joining,
@@ -3086,7 +3205,7 @@ async fn start(
             .await
             .ok()?,
     );
-    let graph = Arc::clone(&GRAPH);
+    let graph = Arc::clone(&state.control_plane.graph);
     let frontier = Arc::new(HistoryFrontier {
         graph: Arc::clone(&graph),
         vote,
@@ -3111,8 +3230,16 @@ async fn start(
             route_override: None,
         })),
     );
-    *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&plane));
-    let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
+    *state
+        .control_plane
+        .running
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&plane));
+    let mut installer = state
+        .control_plane
+        .installer
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     installer.running = Some((Arc::downgrade(&plane), cluster_id, tls));
     // A plane started before any graph bound has no lifecycle yet; the first
     // graph's attach installs the endpoint into its own.
@@ -3122,11 +3249,14 @@ async fn start(
     // quarantine durably, stop serving control RPCs, and halt OpenRaft.
     let mut rollback_rx = plane.rollback_watch();
     let quarantine_plane = Arc::clone(&plane);
-    tokio::spawn(async move {
+    let quarantine_state = Arc::clone(&state);
+    riffdb_commit::seam_ports::spawn(async move {
         loop {
             let detected = *rollback_rx.borrow_and_update();
             if let Some(quarantine) = detected {
-                if let Some(proxy) = ENDPOINT_PROXY
+                if let Some(proxy) = quarantine_state
+                    .control_plane
+                    .endpoint_proxy
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone()
@@ -3567,6 +3697,7 @@ impl MemberStreamGuard for MemberStream {
             let node = self.node.get();
             Box::pin(async move {
                 tokio::select! {
+                    biased;
                     () = close.notified() => {}
                     () = fixture::until_member_streams_refused(node) => {}
                 }
@@ -3611,10 +3742,12 @@ type ClientKey = (String, String, Vec<String>);
 /// This node's member TLS material: the member CA, its own leaf and key
 /// (ADR-0393 decisions 1, 2 and 6) and the member CRL (decision 10), read
 /// outside the async runtime.
-async fn load_member_tls(settings: &'static ControlPlaneSettings) -> Option<member_tls::MemberTls> {
-    tokio::task::spawn_blocking(|| read_member_tls(settings).map(|(tls, _)| tls))
-        .await
-        .ok()?
+async fn load_member_tls(settings: Arc<ControlPlaneSettings>) -> Option<member_tls::MemberTls> {
+    riffdb_commit::seam_ports::spawn_blocking(move || {
+        read_member_tls(&settings).map(|(tls, _)| tls)
+    })
+    .await
+    .ok()?
 }
 
 /// The identities of the files one member TLS snapshot was read from: the
@@ -3683,8 +3816,8 @@ const MEMBER_TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 /// in-request leaf checks then use. A snapshot that cannot be read, or whose
 /// member CA does not verify this node's own leaf for its identity, is
 /// rejected and the last one kept; the same files are not read again.
-struct MemberTlsSource {
-    settings: &'static ControlPlaneSettings,
+pub(super) struct MemberTlsSource {
+    settings: Arc<ControlPlaneSettings>,
     state: Mutex<MemberTlsState>,
 }
 
@@ -3692,21 +3825,23 @@ struct MemberTlsState {
     current: Arc<member_tls::MemberTls>,
     files: Option<MemberTlsFiles>,
     rejected: Option<MemberTlsFiles>,
-    checked: std::time::Instant,
+    checked: riffdb_commit::seam_ports::SeamInstant,
 }
 
 impl MemberTlsSource {
-    async fn load(settings: &'static ControlPlaneSettings) -> Option<Self> {
-        let (tls, files) = tokio::task::spawn_blocking(|| read_member_tls(settings))
-            .await
-            .ok()??;
+    async fn load(settings: Arc<ControlPlaneSettings>) -> Option<Self> {
+        let reader = Arc::clone(&settings);
+        let (tls, files) =
+            riffdb_commit::seam_ports::spawn_blocking(move || read_member_tls(&reader))
+                .await
+                .ok()??;
         Some(Self {
             settings,
             state: Mutex::new(MemberTlsState {
                 current: Arc::new(tls),
                 files: Some(files),
                 rejected: None,
-                checked: std::time::Instant::now(),
+                checked: riffdb_commit::seam_ports::now(),
             }),
         })
     }
@@ -3721,12 +3856,12 @@ impl MemberTlsSource {
     }
 
     fn reload(&self, state: &mut MemberTlsState) {
-        state.checked = std::time::Instant::now();
-        let observed = member_tls_files(self.settings);
+        state.checked = riffdb_commit::seam_ports::now();
+        let observed = member_tls_files(&self.settings);
         if observed.is_none() || observed == state.files || observed == state.rejected {
             return;
         }
-        match read_member_tls(self.settings) {
+        match read_member_tls(&self.settings) {
             Some((tls, files)) if tls.own_leaf_valid(&self.settings.own.tls_identity, &[]) => {
                 state.current = Arc::new(tls);
                 state.files = Some(files);
@@ -3752,7 +3887,7 @@ impl MemberTlsSource {
 /// recorded member's endpoint is `endpoint`, or when the member material or
 /// the recorded membership cannot be read.
 pub(crate) async fn member_source_channel(endpoint: &str) -> Option<tonic::transport::Channel> {
-    let settings = SETTINGS.get()?;
+    let settings = host().control_plane.settings.get().cloned()?;
     let wanted = riffdb_config::CanonicalHttpsEndpoint::parse(endpoint).ok()?;
     let members = recorded_members()?
         .into_iter()
@@ -3778,17 +3913,20 @@ pub(crate) async fn member_source_channel(endpoint: &str) -> Option<tonic::trans
 /// without one never streams as a member, so it refuses to follow rather
 /// than wait on a source that refuses it.
 pub(crate) async fn own_member_leaf_usable() -> bool {
-    let Some(settings) = SETTINGS.get() else {
+    let state = host();
+    let Some(settings) = state.control_plane.settings.get().cloned() else {
         return false;
     };
-    let Some(tls) = load_member_tls(settings).await else {
+    let Some(tls) = load_member_tls(Arc::clone(&settings)).await else {
         return false;
     };
     // The running plane holds the store once it starts; before then the
     // opened store names this node.
     let me = match running() {
         Some(plane) => Some(plane.node_id()),
-        None => STORE
+        None => state
+            .control_plane
+            .store
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
@@ -3810,6 +3948,7 @@ pub(crate) async fn own_member_leaf_usable() -> bool {
 /// membership, else the opened store's applied or initial one. `None` when
 /// none can be read.
 fn recorded_members() -> Option<Vec<(ControlNodeIdV1, ControlMemberV1)>> {
+    let state = host();
     let membership = match running() {
         // A plane started before its node's first graph (`start_held`) has
         // applied no membership recording it while it joins: like the
@@ -3818,7 +3957,9 @@ fn recorded_members() -> Option<Vec<(ControlNodeIdV1, ControlMemberV1)>> {
             let applied = plane.applied();
             let recorded = applied.membership_log_id.is_some()
                 && applied.membership.members().contains_key(&plane.node_id());
-            match SETTINGS
+            match state
+                .control_plane
+                .settings
                 .get()
                 .and_then(|settings| settings.initial.as_ref())
             {
@@ -3827,7 +3968,9 @@ fn recorded_members() -> Option<Vec<(ControlNodeIdV1, ControlMemberV1)>> {
             }
         }
         None => {
-            let store = STORE
+            let store = state
+                .control_plane
+                .store
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()?;
@@ -3847,11 +3990,12 @@ fn recorded_members() -> Option<Vec<(ControlNodeIdV1, ControlMemberV1)>> {
 }
 
 impl GrpcControlTransport {
-    async fn load(settings: &'static ControlPlaneSettings) -> Option<Self> {
+    async fn load(settings: Arc<ControlPlaneSettings>) -> Option<Self> {
+        let database = Arc::from(settings.database.as_str());
         let tls = MemberTlsSource::load(settings).await?;
         Some(Self {
             tls: Arc::new(tls),
-            database: Arc::from(settings.database.as_str()),
+            database,
             clients: Mutex::new((None, BTreeMap::new())),
         })
     }
@@ -4227,7 +4371,9 @@ pub(crate) mod fixture {
     /// Whether this fixture process's environment-installed control plane
     /// hosts database `alias`.
     pub(crate) fn hosts(alias: &str) -> bool {
-        super::SETTINGS
+        super::host()
+            .control_plane
+            .settings
             .get()
             .is_some_and(|settings| settings.database == alias)
     }
@@ -5039,6 +5185,155 @@ pub(crate) mod fixture {
     }
 }
 
+#[cfg(feature = "test-fixtures")]
+pub(crate) mod sim_support {
+    use super::*;
+
+    /// Callback invoked on a simulated node when production `StoreDesignee::promote`
+    /// submits a committed `Fork` (or switchover `Continue`) designation.
+    pub type SimPromoterCallback = Arc<
+        dyn Fn(
+                riffdb_storage_api::control_store::ControlClusterIdV1,
+                riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
+                BTreeMap<
+                    ControlNodeIdV1,
+                    riffdb_storage_api::control_store::ControlReportDigestInputV1,
+                >,
+            ) -> bool
+            + Send
+            + Sync,
+    >;
+
+    /// RAII handle releasing a simulated graph binding on drop.
+    pub struct SimGraphBinding {
+        binding: u64,
+        state: Arc<crate::seam_node_state::SeamNodeState>,
+        promoter_task: Option<riffdb_commit::seam_ports::SeamJoinHandle<()>>,
+    }
+
+    impl Drop for SimGraphBinding {
+        fn drop(&mut self) {
+            if let Some(task) = self.promoter_task.take() {
+                task.abort();
+            }
+            self.state.control_plane.graph.unbind(self.binding);
+        }
+    }
+
+    /// Starts a production [`ControlPlane`] inside the active [`SeamNodeState`]
+    /// over a caller-supplied [`ControlStorePort`], [`ControlLeaseClock`], and
+    /// [`ControlPeerTransport`], attaching the production [`HistoryFrontier`]
+    /// and [`StoreDesignee`] (ADR-0423 decision 3).
+    pub(crate) async fn start_sim_plane(
+        store: Arc<dyn ControlStorePort>,
+        config: riffdb_replication::ControlPlaneConfig,
+        clock: Arc<dyn riffdb_commit::ControlLeaseClock>,
+        transport: Arc<dyn riffdb_replication::rpc::ControlPeerTransport>,
+    ) -> Result<(Arc<ControlPlane>, ControlPlaneCells), riffdb_replication::ControlPlaneError> {
+        let state = host();
+        let identity = store.identity();
+        let _ = state.control_plane.active.set(identity.cluster_id);
+        *state
+            .control_plane
+            .store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&store));
+        let cells = cells_over(clock);
+        let vote = Arc::clone(&cells.vote);
+        *state
+            .control_plane
+            .cells
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(cells.clone());
+        let plane = Arc::new(
+            ControlPlane::start_with_peers(store, config, cells.clone(), transport).await?,
+        );
+        let graph = Arc::clone(&state.control_plane.graph);
+        let frontier = Arc::new(HistoryFrontier {
+            graph: Arc::clone(&graph),
+            vote,
+        });
+        plane.attach_frontier_source(frontier.clone());
+        graph.serve_plane(&plane);
+        plane.start_designation(Arc::new(StoreDesignee { frontier, graph }));
+        *state
+            .control_plane
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&plane));
+        Ok((plane, cells))
+    }
+
+    /// Binds a simulated node's data-store history, optional epoch stepper,
+    /// optional promoter callback, and optional handoff reader into the active
+    /// [`HostState`] graph cell.
+    pub(crate) fn bind_sim_graph(
+        history: HistoryReader,
+        stepper: Option<EpochStepper>,
+        promoter_cb: Option<SimPromoterCallback>,
+        handoff: Option<HandoffReader>,
+    ) -> SimGraphBinding {
+        let state = host();
+        let (promoter, promoter_task) = match promoter_cb {
+            Some(cb) => {
+                let (controller, mut rx) =
+                    crate::promotion_admission::PromotionController::channel();
+                let handle = riffdb_commit::seam_ports::spawn(async move {
+                    while let Some(trigger) = rx.recv().await {
+                        if let crate::promotion_admission::PromotionTrigger::Designated {
+                            designated,
+                            completion,
+                        } = trigger
+                        {
+                            let ok = cb(
+                                designated.cluster_id,
+                                designated.designation,
+                                designated.reports,
+                            );
+                            let _ = completion.send(ok);
+                        }
+                    }
+                });
+                (Some(controller), Some(handle))
+            }
+            None => (None, None),
+        };
+        let binding = state
+            .control_plane
+            .graph
+            .bind(history, stepper, promoter, handoff, None, None);
+        SimGraphBinding {
+            binding,
+            state,
+            promoter_task,
+        }
+    }
+
+    /// Marks `epoch` as registered on the active node's registrar state (for
+    /// simulated nodes that run control-plane registration directly against
+    /// their store).
+    pub(crate) fn set_registered_epoch(epoch: u64) {
+        registrations::set_registered_epoch_for_sim(epoch);
+    }
+
+    /// Returns whether `PlaneRegistrations::authorizes` permits a registration
+    /// at `epoch` for `hold`.
+    pub(crate) fn registrations_authorize(
+        epoch: riffdb_types::LeadershipEpochV1,
+        hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    ) -> bool {
+        use riffdb_commit::ControlRegistrationAuthority;
+        registrations::PlaneRegistrations.authorizes(epoch, hold)
+    }
+
+    /// Returns whether `PlaneRegistrations::authorizes_handoff` permits
+    /// recording a hand-off or accepted-loss permission at `epoch`.
+    pub(crate) fn registrations_authorize_handoff(epoch: riffdb_types::LeadershipEpochV1) -> bool {
+        use riffdb_commit::ControlRegistrationAuthority;
+        registrations::PlaneRegistrations.authorizes_handoff(epoch)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// WP-984 review I2 and N7: a promotion refuses a `Continue` of another
@@ -5180,7 +5475,7 @@ mod tests {
         assert!(matches!(
             super::sample_node_entropy(|bytes| {
                 *bytes = [0; 8];
-                Ok(())
+                Ok::<(), ()>(())
             }),
             Err(super::ControlPlaneStartError::Entropy)
         ));
@@ -5199,7 +5494,7 @@ mod tests {
             super::sample_cluster_id(|bytes| {
                 draws.set(draws.get() + 1);
                 *bytes = [0; 16];
-                Ok(())
+                Ok::<(), ()>(())
             }),
             Err(super::ControlPlaneStartError::Entropy)
         ));
@@ -5244,7 +5539,13 @@ mod tests {
     #[test]
     fn the_plane_starts_only_on_the_boot_time_lease_clock() {
         use std::sync::{Arc, PoisonError};
-        let slot = || super::CELLS.lock().unwrap_or_else(PoisonError::into_inner);
+        let host = super::host();
+        let slot = || {
+            host.control_plane
+                .cells
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
         let saved = slot().take();
         assert!(super::plane_cells().is_none());
         assert!(super::admission(None).is_none(), "no plane, no lease check");
@@ -5257,7 +5558,8 @@ mod tests {
         let after = riffdb_storage_redb::boottime::read_boottime_nanos().unwrap();
         assert!(before <= reading && reading <= after);
 
-        let clock = Arc::new(super::lease_clock(source).unwrap());
+        let clock: Arc<dyn riffdb_commit::ControlLeaseClock> =
+            Arc::new(super::lease_clock(source).unwrap());
         *slot() = Some(super::cells_over(Arc::clone(&clock)));
         let cells = super::plane_cells().unwrap();
         assert_eq!(
@@ -5346,31 +5648,30 @@ mod tests {
         let crl = |number, revoked: &[&IssuedTlsIdentityPem]| {
             issue_member_test_crl(&rng, &ca, revoked, number, now - 60, now + 3_600).unwrap()
         };
-        let settings: &'static super::ControlPlaneSettings =
-            Box::leak(Box::new(super::ControlPlaneSettings {
-                node_entropy: None,
-                cluster_id: None,
-                seed: None,
-                initial: None,
-                trust_root: write("member-ca.pem", ca.certificate_pem(), false),
-                revocation_list: Some(write("member.crl", &crl(1, &[]), false)),
-                listen: "127.0.0.1:7444".parse().unwrap(),
-                own: riffdb_storage_api::control_store::ControlMemberV1 {
-                    endpoint: "https://node-2.example.com:7444".to_owned(),
-                    tls_identity: "node-2.example.com".to_owned(),
-                    registration_hold: None,
-                },
-                credential_file: dir.path().join("credential"),
-                certificate_chain: write("member.pem", own.certificate_pem(), false),
-                private_key: write("member.key", own.private_key_pem(), true),
-                database: "default".to_owned(),
-                config: riffdb_replication::ControlPlaneConfig::default(),
-                #[cfg(feature = "test-fixtures")]
-                driver: None,
-                joins_from_file: false,
-                join_refusal: None,
-                first_bootstrap: None,
-            }));
+        let settings = Arc::new(super::ControlPlaneSettings {
+            node_entropy: None,
+            cluster_id: None,
+            seed: None,
+            initial: None,
+            trust_root: write("member-ca.pem", ca.certificate_pem(), false),
+            revocation_list: Some(write("member.crl", &crl(1, &[]), false)),
+            listen: "127.0.0.1:7444".parse().unwrap(),
+            own: riffdb_storage_api::control_store::ControlMemberV1 {
+                endpoint: "https://node-2.example.com:7444".to_owned(),
+                tls_identity: "node-2.example.com".to_owned(),
+                registration_hold: None,
+            },
+            credential_file: dir.path().join("credential"),
+            certificate_chain: write("member.pem", own.certificate_pem(), false),
+            private_key: write("member.key", own.private_key_pem(), true),
+            database: "default".to_owned(),
+            config: riffdb_replication::ControlPlaneConfig::default(),
+            #[cfg(feature = "test-fixtures")]
+            driver: None,
+            joins_from_file: false,
+            join_refusal: None,
+            first_bootstrap: None,
+        });
         let source = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
@@ -5506,27 +5807,26 @@ mod tests {
             },
         )
         .unwrap();
-        let settings: &'static super::ControlPlaneSettings =
-            Box::leak(Box::new(super::ControlPlaneSettings {
-                node_entropy: None,
-                cluster_id: None,
-                seed: None,
-                initial: None,
-                trust_root: write("member-ca.pem", ca.certificate_pem(), false),
-                revocation_list: None,
-                listen: "127.0.0.1:7444".parse().unwrap(),
-                own: node2_member,
-                credential_file: root.join("credential"),
-                certificate_chain: write("member.pem", node2_pem.certificate_pem(), false),
-                private_key: write("member.key", node2_pem.private_key_pem(), true),
-                database: "default".to_owned(),
-                config: riffdb_replication::ControlPlaneConfig::default(),
-                #[cfg(feature = "test-fixtures")]
-                driver: None,
-                joins_from_file: false,
-                join_refusal: None,
-                first_bootstrap: None,
-            }));
+        let settings = Arc::new(super::ControlPlaneSettings {
+            node_entropy: None,
+            cluster_id: None,
+            seed: None,
+            initial: None,
+            trust_root: write("member-ca.pem", ca.certificate_pem(), false),
+            revocation_list: None,
+            listen: "127.0.0.1:7444".parse().unwrap(),
+            own: node2_member,
+            credential_file: root.join("credential"),
+            certificate_chain: write("member.pem", node2_pem.certificate_pem(), false),
+            private_key: write("member.key", node2_pem.private_key_pem(), true),
+            database: "default".to_owned(),
+            config: riffdb_replication::ControlPlaneConfig::default(),
+            #[cfg(feature = "test-fixtures")]
+            driver: None,
+            joins_from_file: false,
+            join_refusal: None,
+            first_bootstrap: None,
+        });
         let tls = Arc::new(super::MemberTlsSource::load(settings).await.unwrap());
         let clock = Arc::new(super::lease_clock(super::boottime_source()).unwrap());
         let plane = Arc::new(

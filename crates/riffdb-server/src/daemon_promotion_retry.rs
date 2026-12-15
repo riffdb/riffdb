@@ -65,11 +65,12 @@ pub(super) async fn await_retry(
             return Err(DaemonError::MaintenanceDriver);
         }
         let root = database.replication_receiver_root();
-        let repository =
-            tokio::task::spawn_blocking(move || RedbBootstrapReceiverRepository::open(&root))
-                .await
-                .map_err(|_| DaemonError::MaintenanceDriver)?
-                .map_err(DaemonError::MaintenanceStorage)?;
+        let repository = riffdb_commit::seam_ports::spawn_blocking(move || {
+            RedbBootstrapReceiverRepository::open(&root)
+        })
+        .await
+        .map_err(|_| DaemonError::MaintenanceDriver)?
+        .map_err(DaemonError::MaintenanceStorage)?;
         let jobs = BootstrapReceiverJobs::from_repository(repository);
         let opened = tokio::select! {
             biased;
@@ -220,16 +221,18 @@ pub(super) async fn await_retry(
             let current = current
                 .map_err(|_| Failure::StorageUnavailable)?
                 .ok_or(Failure::AuthorizationDenied)?;
-            let peer =
-                tokio::time::timeout(Duration::from_secs(30), follower::connect(source.clone()))
-                    .await
-                    .map_err(|_| Failure::FenceUnavailable)?
-                    .map_err(|_| Failure::FenceUnavailable)?;
+            let peer = riffdb_commit::seam_ports::timeout(
+                Duration::from_secs(30),
+                follower::connect(source.clone()),
+            )
+            .await
+            .map_err(|_| Failure::FenceUnavailable)?
+            .map_err(|_| Failure::FenceUnavailable)?;
             let request_id = ProductionIdentifierSources::new()
                 .request_ids()
                 .next_request_id()
                 .map_err(|_| Failure::StorageUnavailable)?;
-            let proof = tokio::time::timeout(
+            let proof = riffdb_commit::seam_ports::timeout(
                 Duration::from_secs(30),
                 peer.authenticated_primary_fence(
                     PrimaryFenceRequestV1::new(
@@ -329,7 +332,7 @@ pub(super) async fn await_retry(
                 let profile = config.redb_commit_profile();
                 let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let flag = cancellation.clone();
-                let mut cutover = tokio::task::spawn_blocking(move || {
+                let mut cutover = riffdb_commit::seam_ports::spawn_blocking(move || {
                     let outcome = (|| {
                         if flag.load(Ordering::Acquire) {
                             return Err(Failure::StorageUnavailable);

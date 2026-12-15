@@ -284,27 +284,27 @@ impl Shared {
             return;
         }
         let weak = Arc::downgrade(self);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                // Coalesce bursts of inbound heartbeats/appends before writing.
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                let Some(shared) = weak.upgrade() else {
-                    return;
-                };
-                shared.flush_dirty_peer_high_water().await;
-                shared
-                    .peer_high_water_flush_scheduled
-                    .store(false, Ordering::SeqCst);
-                let still_dirty = shared
-                    .peer_high_water
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .1;
-                if still_dirty {
-                    shared.schedule_peer_high_water_flush();
-                }
-            });
-        } else {
+        if riffdb_commit::seam_ports::try_spawn(async move {
+            // Coalesce bursts of inbound heartbeats/appends before writing.
+            riffdb_commit::seam_ports::sleep(std::time::Duration::from_millis(25)).await;
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            shared.flush_dirty_peer_high_water().await;
+            shared
+                .peer_high_water_flush_scheduled
+                .store(false, Ordering::SeqCst);
+            let still_dirty = shared
+                .peer_high_water
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .1;
+            if still_dirty {
+                shared.schedule_peer_high_water_flush();
+            }
+        })
+        .is_none()
+        {
             self.peer_high_water_flush_scheduled
                 .store(false, Ordering::SeqCst);
         }

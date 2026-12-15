@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+# req: SIM-001, SIM-002, SIM-004, CPC-004
+"""ADR-0423 OBL-0423-3: Teeth verification for the seam simulator.
+
+For each of the four WP-984 seam bug fixes named in ADR-0423 Checks:
+  - c21aca4e0: lifecycle receipt written past S_handoff
+  - d0ebe107e: failed transfer / accepted-loss permissions surviving switchover
+  - 3bc494e31: designee answering from a designation older than its vote
+  - b8add1e54: follower quarantined after Fork crossing with retained manifest
+
+this script builds a scratch worktree of the current tree, reverts only that
+fix's production code, runs the unmodified seam simulator over the per-change
+seed budget, asserts that the expected ADR-0423 decision 4 invariant fires,
+records (commit, seed, invariant, trace_digest), and replays that exact seed
+against the un-reverted tree to prove the fix stops its own violation.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class TeethCase:
+    commit: str
+    description: str
+    expected_invariants: tuple[str, ...]
+    seed_start: int
+    seed_budget: int
+
+
+CASES: tuple[TeethCase, ...] = (
+    TeethCase(
+        commit="c21aca4e0",
+        description="lifecycle receipt written past S_handoff on dirty reopen",
+        expected_invariants=("no_crossing_over_acknowledged_data", "one_writer_per_epoch"),
+        seed_start=1,
+        seed_budget=2000,
+    ),
+    TeethCase(
+        commit="d0ebe107e",
+        description="control write on HandedOff / accepted-loss permission surviving switchover",
+        expected_invariants=("permissions",),
+        seed_start=1,
+        seed_budget=2000,
+    ),
+    TeethCase(
+        commit="3bc494e31",
+        description="restarted deposed Fork designee answering older than its durable vote",
+        expected_invariants=("one_writer_per_epoch", "no_crossing_over_acknowledged_data"),
+        seed_start=1,
+        seed_budget=2000,
+    ),
+    TeethCase(
+        commit="b8add1e54",
+        description="follower quarantined after Fork crossing with retained bootstrap manifest",
+        expected_invariants=("liveness",),
+        seed_start=1,
+        seed_budget=2000,
+    ),
+)
+
+VIOLATION_RE = re.compile(
+    r"SEAM_SIM_VIOLATION\s+invariant=(\S+)\s+seed=(\d+)\s+trace_v=(\d+)\s+digest=(0x[0-9a-fA-F]+)\s+step=(\d+)"
+)
+OK_RE = re.compile(
+    r"SEAM_SIM_OK\s+seed=(\d+)\s+trace_v=(\d+)\s+digest=(0x[0-9a-fA-F]+)"
+)
+
+
+def repo_root() -> Path:
+    out = subprocess.check_output(
+        ["git", "rev-parse", "--show-toplevel"], text=True
+    ).strip()
+    return Path(out)
+
+
+def replace_exact(path: Path, old: str, new: str, label: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    count = text.count(old)
+    if count != 1:
+        raise RuntimeError(
+            f"{label}: expected 1 match in {path}, found {count}"
+        )
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
+def revert_fix(tree: Path, commit: str) -> None:
+    """Reverts the exact production bug-fix hunks of `commit` inside `tree`."""
+    if commit == "c21aca4e0":
+        # 1. Remove hand-off deferral in store_changelog_lifecycle::prepare().
+        lifecycle = tree / "crates/riffdb-storage-redb/src/store_changelog_lifecycle.rs"
+        replace_exact(
+            lifecycle,
+            """    // Likewise once this lineage is handed off: a former primary writes no
+    // frame at its epoch past `S_handoff` (ADR-0387 Amendment 2 item 1), so
+    // its activation and close leave the history ending at the hand-off.
+    {
+        #[cfg(feature = "test-fixtures")]
+        let skip_handoff_defer = crate::seam_storage_neg_controls::write_past_handoff();
+        #[cfg(not(feature = "test-fixtures"))]
+        let skip_handoff_defer = false;
+        let meta = transaction.open_table(META).map_err(table_error)?;
+        if !skip_handoff_defer
+            && crate::primary_admission_roots::read(&meta)?.is_some_and(|admission| {
+                admission
+                    .handoff()
+                    .is_some_and(|handoff| handoff.lineage() == history.lineage())
+            })
+        {
+            return Ok(None);
+        }
+    }""",
+            "    // c21aca4e0 reverted for teeth check: no deferral on handed-off lineage",
+            "c21aca4e0/store_changelog_lifecycle",
+        )
+        # 2. Restore allowing empty DirtyActivation/CleanClose/ReplicationSourceHold
+        #    receipts on a HandedOff row in primary_admission_roots.rs.
+        roots = tree / "crates/riffdb-storage-redb/src/primary_admission_roots.rs"
+        replace_exact(
+            roots,
+            """    if admission.handoff().is_some() {
+        #[cfg(feature = "test-fixtures")]
+        let allow_past_handoff = crate::seam_storage_neg_controls::write_past_handoff()
+            && attribution == A::DirtyActivation
+            && is_empty;
+        #[cfg(not(feature = "test-fixtures"))]
+        let allow_past_handoff = false;
+        if !allow_past_handoff {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+    }""",
+            """    if let Some(handoff) = admission.handoff() {
+        let lifecycle = matches!(
+            attribution,
+            A::CleanClose | A::DirtyActivation | A::ReplicationSourceHold
+        ) && is_empty;
+        let head = handoff.handoff().frontier().application();
+        if !lifecycle
+            || binding.predecessor_frontier.application() != head
+            || binding.covered_frontier.application() != head
+        {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        return Ok(());
+    }""",
+            "c21aca4e0/primary_admission_roots",
+        )
+    elif commit == "d0ebe107e":
+        # Revert Review I5 + N6 in replication_administration_write.rs:
+        # permit_accepted_loss unconditionally returns Replayed on request_id match
+        # (ignoring node mismatch and lapse across switchover), and control
+        # registration is not refused on HandedOff.
+        admin = tree / "crates/riffdb-storage-redb/src/replication_administration_write.rs"
+        replace_exact(
+            admin,
+            """    if let Some(found) = find_record(&write, |record| {
+        record.action() == Action::PermitAcceptedLoss
+            && matches!(record.origin(), Origin::Explicit { request_id, .. } if *request_id == request.request_id())
+    })? {
+        #[cfg(feature = "test-fixtures")]
+        if crate::seam_storage_neg_controls::permission_survives_switchover() {
+            return Ok(Outcome::Replayed(Box::new(found)));
+        }
+        let permission = *found.accepted_loss_permission().ok_or_else(invariant)?;
+        if permission.node_id() != request.node_id() {
+            return Ok(Outcome::Refused(Refusal::RequestReused));
+        }
+        let held = admission.as_ref().is_some_and(|admission| {
+            admission
+                .accepted_loss_permissions()
+                .iter()
+                .any(|entry| entry.node_id() == permission.node_id())
+        });
+        if held
+            || find_record_after(&write, found.administration_sequence(), |record| {
+                record.suffix_discard().is_some_and(|discard| {
+                    discard.accepted_loss()
+                        && discard.node_id() == permission.node_id()
+                        && Some(discard.predecessor_incarnation())
+                            == permission.predecessor_incarnation()
+                })
+            })?
+            .is_some()
+        {
+            return Ok(Outcome::Replayed(Box::new(found)));
+        }
+    }""",
+            """    if let Some(found) = find_record(&write, |record| {
+        record.action() == Action::PermitAcceptedLoss
+            && matches!(record.origin(), Origin::Explicit { request_id, .. } if *request_id == request.request_id())
+    })? {
+        return Ok(Outcome::Replayed(Box::new(found)));
+    }""",
+            "d0ebe107e/permit_accepted_loss",
+        )
+    elif commit == "3bc494e31":
+        # Revert ADR-0414 Amendment 4 decision 2 guard in fork_designee_readiness().
+        host = tree / "crates/riffdb-server/src/control_plane_host.rs"
+        replace_exact(
+            host,
+            """    // ADR-0414 Amendment 4 decision 2: a designee that does not know its
+    // term's leader, or has not applied that term's designation, serves no
+    // member stream.
+    if !plane.designation_view_current() {
+        return Err(());
+    }""",
+            "    // 3bc494e31 reverted for teeth check: no designation_view_current guard",
+            "3bc494e31/fork_designee_readiness",
+        )
+    elif commit == "b8add1e54":
+        # Revert retire_before_fork_crossing in daemon_follower::try_cross_fork_anchor().
+        follower = tree / "crates/riffdb-server/src/daemon_follower.rs"
+        replace_exact(
+            follower,
+            """    #[cfg(feature = "test-fixtures")]
+    let skip_retire = crate::seam_sim_bridge::skip_retire_before_fork_crossing();
+    #[cfg(not(feature = "test-fixtures"))]
+    let skip_retire = false;
+    if !skip_retire {
+        let retiring = (repository.clone(), path.to_path_buf());
+        let retired = riffdb_commit::seam_ports::spawn_blocking(move || {
+            let (repository, path) = retiring;
+            match repository.attachment_manifest()? {
+                Some(_) => repository.retire_before_fork_crossing(&path, local),
+                None => Ok(()),
+            }
+        })
+        .await;
+        if !matches!(retired, Ok(Ok(()))) {
+            return CrossingOutcome::Unavailable;
+        }
+    }""",
+            "    let _ = (repository, path); // b8add1e54 reverted for teeth check",
+            "b8add1e54/try_cross_fork_anchor",
+        )
+    else:
+        raise RuntimeError(f"unknown teeth commit: {commit}")
+
+
+def sync_dirty_working_tree(src: Path, dst: Path) -> None:
+    """Copies any uncommitted tracked/untracked edits in src into scratch worktree dst
+    so seam-sim-teeth validates the exact tree under test (both pre-commit and in CI)."""
+    status = subprocess.check_output(
+        ["git", "-C", str(src), "status", "--porcelain", "-uall", "-z"],
+        text=False,
+    )
+    entries = status.split(b"\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        code = entry[:2].decode("utf-8", errors="replace")
+        rel = entry[3:].decode("utf-8")
+        if code.startswith("R") or code.startswith("C"):
+            # Skip the second path entry of rename/copy in -z output.
+            i += 1
+        # Only sync files inside crates/ and Cargo files needed to build seam_sim.
+        if not (
+            rel.startswith("crates/")
+            or rel in ("Cargo.toml", "Cargo.lock")
+        ):
+            continue
+        src_path = src / rel
+        dst_path = dst / rel
+        if "D" in code and not src_path.exists():
+            if dst_path.exists():
+                dst_path.unlink()
+        elif src_path.is_file():
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_path, dst_path)
+
+
+def run_seam_sim(
+    tree: Path,
+    target_dir: Path,
+    extra_env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    env.update(extra_env)
+    cmd = [
+        "cargo",
+        "test",
+        "-p",
+        "riffdb-sim",
+        "--test",
+        "seam_sim",
+        "seam_sim_sweep_driver",
+        "--",
+        "--ignored",
+        "--nocapture",
+    ]
+    return subprocess.run(
+        cmd,
+        cwd=tree,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def main() -> int:
+    root = repo_root()
+    # Confirm all 4 cited commits exist in git history.
+    for case in CASES:
+        res = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "-e", f"{case.commit}^{{commit}}"],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            print(f"ERROR: cited WP-984 commit {case.commit} not found in git history", file=sys.stderr)
+            return 1
+
+    target_dir = root / "target" / "seam-sim-teeth"
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pre-build the un-reverted baseline test binary once so each scratch tree
+    # only recompiles its single reverted crate.
+    print("seam-sim-teeth: building baseline seam_sim binary...")
+    build = subprocess.run(
+        ["cargo", "test", "-p", "riffdb-sim", "--test", "seam_sim", "--no-run"],
+        cwd=root,
+        env={**os.environ, "CARGO_TARGET_DIR": str(target_dir)},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if build.returncode != 0:
+        print(build.stdout)
+        print(build.stderr, file=sys.stderr)
+        return 1
+
+    records: list[tuple[str, str, str, str]] = []
+    with tempfile.TemporaryDirectory(prefix="riffdb-seam-teeth-") as tmp:
+        tmp_path = Path(tmp)
+        for case in CASES:
+            wt = tmp_path / f"wt-{case.commit}"
+            try:
+                subprocess.check_call(
+                    ["git", "-C", str(root), "worktree", "add", "--detach", "--quiet", str(wt), "HEAD"]
+                )
+                sync_dirty_working_tree(root, wt)
+                revert_fix(wt, case.commit)
+
+                print(f"seam-sim-teeth: testing reverted {case.commit} ({case.description})...")
+                res = run_seam_sim(
+                    wt,
+                    target_dir,
+                    {
+                        "RIFFDB_SEAM_SIM_START": str(case.seed_start),
+                        "RIFFDB_SEAM_SIM_COUNT": str(case.seed_budget),
+                    },
+                )
+                combined = res.stdout + "\n" + res.stderr
+                if res.returncode == 0:
+                    print(
+                        f"FAIL: reverting {case.commit} was NOT caught within {case.seed_budget} seeds!",
+                        file=sys.stderr,
+                    )
+                    print(combined, file=sys.stderr)
+                    return 1
+
+                match = VIOLATION_RE.search(combined)
+                if not match:
+                    print(
+                        f"FAIL: reverting {case.commit} failed without SEAM_SIM_VIOLATION output:",
+                        file=sys.stderr,
+                    )
+                    print(combined, file=sys.stderr)
+                    return 1
+
+                invariant, seed_str, trace_v, digest, step = match.groups()
+                if invariant not in case.expected_invariants:
+                    print(
+                        f"FAIL: reverting {case.commit} fired unexpected invariant '{invariant}' "
+                        f"(expected one of {case.expected_invariants})",
+                        file=sys.stderr,
+                    )
+                    print(combined, file=sys.stderr)
+                    return 1
+
+                print(
+                    f"  CAUGHT {case.commit}: seed={seed_str} invariant={invariant} "
+                    f"trace_v={trace_v} digest={digest} step={step}"
+                )
+
+                # Replay the exact caught seed on the un-reverted tree to prove the
+                # fix stops its own violation.
+                verify = run_seam_sim(
+                    root,
+                    target_dir,
+                    {"RIFFDB_SEAM_SIM_REPLAY": seed_str},
+                )
+                verify_out = verify.stdout + "\n" + verify.stderr
+                if verify.returncode != 0 or not OK_RE.search(verify_out):
+                    print(
+                        f"FAIL: un-reverted tree did NOT pass caught seed {seed_str} for {case.commit}:",
+                        file=sys.stderr,
+                    )
+                    print(verify_out, file=sys.stderr)
+                    return 1
+                ok_match = OK_RE.search(verify_out)
+                assert ok_match is not None
+                fixed_digest = ok_match.group(3)
+                print(
+                    f"  FIXED  {case.commit}: seed={seed_str} passed on un-reverted tree (digest={fixed_digest})"
+                )
+                records.append((case.commit, seed_str, invariant, digest))
+            finally:
+                subprocess.run(
+                    ["git", "-C", str(root), "worktree", "remove", "--force", str(wt)],
+                    capture_output=True,
+                    check=False,
+                )
+
+    print("\n=== SEAM-SIM-TEETH SUMMARY (OBL-0423-3) ===")
+    for commit, seed_str, invariant, digest in records:
+        print(f"  {commit}  seed={seed_str:<6}  invariant={invariant:<34}  violation_digest={digest}")
+    print("ALL 4 WP-984 SEAM BUGS RE-FOUND AND STOPPED BY THEIR FIXES.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

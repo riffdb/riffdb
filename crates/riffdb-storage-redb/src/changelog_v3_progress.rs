@@ -116,6 +116,10 @@ impl Counting<'_> {
         let (Self::InMemory(points) | Self::InMemoryElsePersisted(points)) = self else {
             return None;
         };
+        #[cfg(feature = "test-fixtures")]
+        if crate::seam_storage_neg_controls::release_before_quorum() {
+            return Some(history.tail());
+        }
         points
             .iter()
             .find(|(id, _, _)| *id == hold)

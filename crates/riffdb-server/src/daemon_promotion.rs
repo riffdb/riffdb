@@ -286,11 +286,14 @@ async fn execute(
     let (direct_peer, initial) = async {
         // A separate configured connection leaves the receiver's single active
         // stream untouched while first-time fence proof is obtained.
-        let peer = tokio::time::timeout(Duration::from_secs(30), follower::connect(source.clone()))
-            .await
-            .map_err(|_| Failure::FenceUnavailable)?
-            .map_err(|_| Failure::FenceUnavailable)?;
-        let mut initial = tokio::time::timeout(
+        let peer = riffdb_commit::seam_ports::timeout(
+            Duration::from_secs(30),
+            follower::connect(source.clone()),
+        )
+        .await
+        .map_err(|_| Failure::FenceUnavailable)?
+        .map_err(|_| Failure::FenceUnavailable)?;
+        let mut initial = riffdb_commit::seam_ports::timeout(
             Duration::from_secs(30),
             peer.authenticated_primary_fence(proof_request()?, before),
         )
@@ -304,9 +307,9 @@ async fn execute(
         if request.lossless_switchover() && !lossless_fence_applied(initial.evidence()) {
             let observed_seq = initial.evidence().fence().observed().sequence();
             let fence_admin_seq = initial.evidence().fence().administration_sequence();
-            let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            while tokio::time::Instant::now() < catchup_deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            let catchup_deadline = riffdb_commit::seam_ports::now() + Duration::from_secs(10);
+            while riffdb_commit::seam_ports::now() < catchup_deadline {
+                riffdb_commit::seam_ports::sleep(Duration::from_millis(10)).await;
                 let current_tail = generation
                     .lifecycle
                     .follower_history()
@@ -319,7 +322,7 @@ async fn execute(
                     break;
                 }
             }
-            initial = tokio::time::timeout(
+            initial = riffdb_commit::seam_ports::timeout(
                 Duration::from_secs(5),
                 peer.authenticated_primary_fence(proof_request()?, before),
             )
@@ -385,7 +388,7 @@ async fn execute(
     let path = database.database_path().to_path_buf();
     let inputs = prepared.startup_inputs.clone();
     let capability = authorization.principal().capability_id();
-    let (state, current, dropped_cutover) = tokio::task::spawn_blocking(move || {
+    let (state, current, dropped_cutover) = riffdb_commit::seam_ports::spawn_blocking(move || {
         // ADR-0380 decision 14: without a control plane, a prepared
         // direct-fence promotion target commits `C` from its durable marker
         // before promoting (retaining the marker so the promoted primary arms
@@ -419,7 +422,7 @@ async fn execute(
     .await
     .map_err(|_| Failure::StorageUnavailable)??;
     let (_, applied, _) = state.attached_state().ok_or(Failure::FenceInvalid)?;
-    let final_proof = tokio::time::timeout(
+    let final_proof = riffdb_commit::seam_ports::timeout(
         Duration::from_secs(30),
         direct_peer.authenticated_primary_fence(proof_request()?, applied),
     )
@@ -622,7 +625,7 @@ async fn cut_over(
     let owner = maintenance.storage();
     let inputs = prepared.startup_inputs.clone();
     let profile = config.redb_commit_profile();
-    let startup = tokio::task::spawn_blocking(move || {
+    let startup = riffdb_commit::seam_ports::spawn_blocking(move || {
         let mut owner_slot = owner.write().map_err(|_| Failure::StorageUnavailable)?;
         let mut owner = owner_slot
             .ordinary_mut()

@@ -604,9 +604,9 @@ impl ControlPlane {
         &self,
         phase: ControlMembershipV1,
     ) -> Result<(), ControlMembershipRefusal> {
-        let deadline = tokio::time::Instant::now() + PHASE_BOUND;
+        let deadline = riffdb_commit::seam_ports::now() + PHASE_BOUND;
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(riffdb_commit::seam_ports::now());
             if remaining.is_zero() {
                 return Err(ControlMembershipRefusal::InProgress);
             }
@@ -629,9 +629,9 @@ impl ControlPlane {
     /// the next phase, and the operator's next change, starts from it.
     async fn phase_committed(
         &self,
-        deadline: tokio::time::Instant,
+        deadline: riffdb_commit::seam_ports::SeamInstant,
     ) -> Result<(), ControlMembershipRefusal> {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(riffdb_commit::seam_ports::now());
         if self.binding.wait_membership_committed(remaining).await {
             return Ok(());
         }

@@ -46368,6 +46368,30 @@ work_packages:
     interface_safety: Ports are crate-internal with one production implementation each; riffdb-sim stays dev-only.
     scale: At most 5 nodes per run, a fixed step budget and bounded simulated disk.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: "2026-12-15"
+    requirements_satisfied: [CPC-004, SIM-001, SIM-002, SIM-007]
+    decisions_taken:
+    - Route seam clocks, timers, spawns, StoreWorker, and entropy through riffdb-commit::seam_ports with static zero-overhead production dispatch when test-fixtures is disabled (SIM-008).
+    - Move all 22+ process-global control-plane host statics in riffdb-server into per-node SeamNodeState entered per poll on the single-threaded SimExecutor.
+    - Implement OpenRaft's AsyncRuntime over seam_ports (SeamOpenRaftRuntime) reusing openraft::rt::deterministic_rng::DeterministicRng without adding rand/tokio dependencies to riffdb-sim.
+    - Add SimDisk::fork_durable so simulated nodes stamp out real redb stores from a synced compiled-contract template and the invariant checker reads durable state independently of live handles.
+    - Wire PromotionController into seam_sim_bridge::bind_sim_graph so production raft/driver.rs executes real Fork designations end-to-end and feeds its exact collected frontier reports into the invariant checker.
+    - Record the verified teeth run (c21aca4e0, d0ebe107e, 3bc494e31, b8add1e54) in fixtures/seam-sim/teeth-receipt.json and replay every caught seed in seam_sim_teeth_receipt_replays_all_four_wp984_fixes.
+    summary:
+    - Added Decision 3 seam ports (SeamClock, SeamRuntime, SeamEntropy, SeamNodeState, SeamOpenRaftRuntime, RedbControlStore backend constructors, thread-local VoteEpochGuard) and verified seam_ports_have_no_ambient_effects RED (256 violations) -> GREEN (0 violations).
+    - Built the seeded single-threaded SimExecutor and production seam simulator (crates/riffdb-sim/tests/seam_sim/) running N=3..5 nodes with real OpenRaft ControlPlane, RedbControlStore, RedbStore on SimDisk/SimBackend/SimJournalMedia, ControlAdmission, ADR-0413 release counting, hand-off/revert, accepted-loss permissions, and daemon_follower::try_cross_fork_anchor.
+    - Verified all 6 ADR-0423 decision 4 invariants checked after every step with all 6 decision 5 negative controls catching their expected invariants, plus SIM-001 byte-for-byte digest replay and sensitivity.
+    - Added scripts/seam-sim-teeth and verified all four WP-984 seam fixes (c21aca4e0 seed 1, d0ebe107e seed 1, 3bc494e31 seed 2, b8add1e54 seed 8) are re-found when reverted and stopped on the fixed tree.
+    verification:
+    - cargo test -p riffdb-sim --test architecture --test seam_architecture
+    - cargo test -p riffdb-sim --test seam_sim
+    - ./scripts/seam-sim-teeth
+    - ./scripts/check-allowed-paths --wp WP-1020
+    - ./scripts/acceptance --wp WP-1020
+    known_limitations: Per-change and nightly CI sweeps, governance/tiers.yaml triggers, and SPEC SIM-010 text land in WP-1021.
+    deferred: []
 - id: WP-1021
   name: Seam simulation sweeps run on every seam change and nightly, and every failing seed replays
   tier: guarantee

@@ -13,11 +13,12 @@
 //! acknowledgement (Amendment 9 item 1). The catch-up itself is judged on
 //! the target's registration progress, from any of its streams.
 
+use riffdb_commit::seam_ports::{self, SeamInstant as Instant};
 use std::collections::BTreeMap;
 #[cfg(feature = "test-fixtures")]
 use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use riffdb_api_grpc::{MemberStreamEnd, MemberStreamPhase};
 use riffdb_service::ReplicationFailure;
@@ -52,16 +53,27 @@ struct Streams {
     open: BTreeMap<u64, Stream>,
 }
 
-static STREAMS: Mutex<Streams> = Mutex::new(Streams {
-    next: 0,
-    open: BTreeMap::new(),
-});
-
 /// When each (member, key) was last written, and how many records were
 /// suppressed since.
 type Written = BTreeMap<(u64, &'static str), (Instant, u64)>;
 
-static WRITTEN: Mutex<Written> = Mutex::new(BTreeMap::new());
+/// Per-node active member-stream registry and logging rate-limit state.
+pub(crate) struct State {
+    streams: Mutex<Streams>,
+    written: Mutex<Written>,
+}
+
+impl State {
+    pub(crate) fn new() -> Self {
+        Self {
+            streams: Mutex::new(Streams {
+                next: 0,
+                open: BTreeMap::new(),
+            }),
+            written: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
 
 /// An established member stream's place in the registry, held by its guard.
 pub(crate) struct Registered {
@@ -108,15 +120,20 @@ const fn refusal_name(failure: ReplicationFailure) -> &'static str {
     }
 }
 
-fn streams() -> std::sync::MutexGuard<'static, Streams> {
-    STREAMS.lock().unwrap_or_else(PoisonError::into_inner)
+fn with_streams<R>(f: impl FnOnce(&mut Streams) -> R) -> R {
+    let state = crate::seam_node_state::current();
+    let mut guard = state
+        .member_streams
+        .streams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    f(&mut guard)
 }
 
 /// Registers member `node`'s stream, established in `phase`, and records it.
 /// `None` when the registry is full.
 pub(crate) fn established(node: u64, phase: MemberStreamPhase) -> Option<Registered> {
-    let registered = {
-        let mut streams = streams();
+    let registered = with_streams(|streams| {
         if streams.open.len() >= MAX_STREAMS {
             None
         } else {
@@ -140,8 +157,14 @@ pub(crate) fn established(node: u64, phase: MemberStreamPhase) -> Option<Registe
                 close,
             })
         }
-    };
-    if let Some(suppressed) = admit(&WRITTEN, node, "opened", Instant::now()) {
+    });
+    let state = crate::seam_node_state::current();
+    if let Some(suppressed) = admit(
+        &state.member_streams.written,
+        node,
+        "opened",
+        seam_ports::now(),
+    ) {
         crate::operational_logging::emit(
             crate::operational_logging::OperationalEvent::MemberStreamOpened {
                 node_id: node,
@@ -155,9 +178,17 @@ pub(crate) fn established(node: u64, phase: MemberStreamPhase) -> Option<Registe
 
 /// `stream` ended for `end`: it leaves the registry and is recorded.
 pub(crate) fn ended(stream: Registered, end: MemberStreamEnd) {
-    streams().open.remove(&stream.id);
+    with_streams(|streams| {
+        streams.open.remove(&stream.id);
+    });
     let reason = end_name(end);
-    if let Some(suppressed) = admit(&WRITTEN, stream.node, reason, Instant::now()) {
+    let state = crate::seam_node_state::current();
+    if let Some(suppressed) = admit(
+        &state.member_streams.written,
+        stream.node,
+        reason,
+        seam_ports::now(),
+    ) {
         crate::operational_logging::emit(
             crate::operational_logging::OperationalEvent::MemberStreamEnded {
                 node_id: stream.node,
@@ -173,24 +204,25 @@ pub(crate) fn ended(stream: Registered, end: MemberStreamEnd) {
 /// stream, whose open is its first acknowledgement (ADR-0387 Amendment 9
 /// item 1).
 pub(crate) fn attached(node: u64) -> bool {
-    streams().open.values().any(|stream| stream.node == node)
+    with_streams(|streams| streams.open.values().any(|stream| stream.node == node))
 }
 
 /// Closes every established stream of member `node`, which leaves the
 /// registry at once; returns how many.
 #[cfg(feature = "test-fixtures")]
 pub(crate) fn close_streams_of(node: u64) -> usize {
-    let mut streams = streams();
-    let mut closed = 0;
-    streams.open.retain(|_, stream| {
-        if stream.node != node {
-            return true;
-        }
-        stream.close.notify_one();
-        closed += 1;
-        false
-    });
-    closed
+    with_streams(|streams| {
+        let mut closed = 0;
+        streams.open.retain(|_, stream| {
+            if stream.node != node {
+                return true;
+            }
+            stream.close.notify_one();
+            closed += 1;
+            false
+        });
+        closed
+    })
 }
 
 /// Whether a record of member `node_id` under `key` at `now` is written,

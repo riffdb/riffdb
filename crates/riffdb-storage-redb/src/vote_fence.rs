@@ -17,6 +17,35 @@ pub(crate) type VoteEpochSource =
 
 static VOTE_EPOCH: std::sync::OnceLock<VoteEpochSource> = std::sync::OnceLock::new();
 
+#[cfg(feature = "test-fixtures")]
+thread_local! {
+    static SCOPED_VOTE_EPOCH: std::cell::RefCell<Option<VoteEpochSource>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard restoring the previous thread-local simulated vote-epoch source.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub struct VoteEpochGuard {
+    previous: Option<VoteEpochSource>,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl Drop for VoteEpochGuard {
+    fn drop(&mut self) {
+        SCOPED_VOTE_EPOCH.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+/// Installs a per-node vote-epoch source for the current thread until dropped.
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn enter(source: VoteEpochSource) -> VoteEpochGuard {
+    let previous = SCOPED_VOTE_EPOCH.with(|slot| slot.borrow_mut().replace(source));
+    VoteEpochGuard { previous }
+}
+
 /// Installs the vote source; only the first call takes effect.
 pub(crate) fn install(source: VoteEpochSource) -> bool {
     VOTE_EPOCH.set(source).is_ok()
@@ -25,6 +54,13 @@ pub(crate) fn install(source: VoteEpochSource) -> bool {
 /// Whether this node may write a receipt of its own on a history whose
 /// lineage epoch is `epoch`: not once its vote maps above it.
 pub(crate) fn permits(epoch: LeadershipEpochV1) -> bool {
+    #[cfg(feature = "test-fixtures")]
+    {
+        let scoped = SCOPED_VOTE_EPOCH.with(|slot| slot.borrow().clone());
+        if let Some(source) = scoped {
+            return source().is_none_or(|vote| vote <= epoch);
+        }
+    }
     VOTE_EPOCH
         .get()
         .and_then(|source| source())

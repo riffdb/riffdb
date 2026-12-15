@@ -513,6 +513,28 @@ impl CutoverQuorum {
         self.record_opened(self.stamp_open(), hold, epoch, acknowledged, reports, now);
     }
 
+    /// Convenience wrapper using the cutover quorum's current monotonic time.
+    pub(crate) fn record_opened_now(
+        &self,
+        opened: OpenStamp,
+        hold: [u8; 16],
+        epoch: u64,
+        acknowledged: ChangelogHistoryPointV3,
+        reports: CutoverStreamReportsV1,
+    ) {
+        self.record_opened(opened, hold, epoch, acknowledged, reports, Instant::now());
+    }
+
+    /// Convenience wrapper renewing a hold at the cutover quorum's current monotonic time.
+    pub(crate) fn renew_now(
+        &self,
+        hold: [u8; 16],
+        epoch: u64,
+        acknowledged: ChangelogHistoryPointV3,
+    ) {
+        self.renew(hold, epoch, acknowledged, Instant::now());
+    }
+
     /// Records an open of a registered follower once its acknowledgement is
     /// applied (`ADR-0416` decision 2). A later open replaces the member's
     /// previous report, so an open without a readiness report leaves

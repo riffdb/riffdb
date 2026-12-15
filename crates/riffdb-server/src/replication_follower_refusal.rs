@@ -13,8 +13,9 @@
 //! The records carry only the closed reason and durations: no endpoint,
 //! address, credential, hold or lineage.
 
+use riffdb_commit::seam_ports::{self, SeamInstant as Instant};
 use riffdb_service::{ReplicationFailure, ReplicationStreamErrorV3};
-use tokio::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long a refusal lasts before it is reported. Twenty seconds outlasts
 /// the planned interruptions a healthy follower rides through without an
@@ -212,7 +213,7 @@ impl SourceRefusalMonitor {
     /// refusal has lasted the stall period, so the follower's replication
     /// health is degraded; writes `RDB-LOG-0309` when it is due.
     pub(crate) fn refused(&mut self, failure: ReplicationFailure) -> bool {
-        let now = Instant::now();
+        let now = seam_ports::now();
         let since = *self.since.get_or_insert(now);
         let lasted = now.saturating_duration_since(since);
         if lasted < self.period {
@@ -267,7 +268,7 @@ impl SourceRefusalMonitor {
     }
 
     fn report_terminal(&mut self, reason: SourceRefusalReason) -> bool {
-        let now = Instant::now();
+        let now = seam_ports::now();
         let since = self.since.take().unwrap_or(now);
         self.reported = None;
         crate::operational_logging::emit(
@@ -278,7 +279,10 @@ impl SourceRefusalMonitor {
             },
         );
         if reason == SourceRefusalReason::BehindForkAnchor {
-            *REBUILDING_SINCE
+            let state = crate::seam_node_state::current();
+            *state
+                .follower_refusal
+                .rebuilding_since
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(since);
         }
@@ -289,7 +293,10 @@ impl SourceRefusalMonitor {
     /// this process reported its store behind a `Fork` anchor, writes
     /// `RDB-LOG-0310` once for it (ADR-0410 Amendment 5 decision 3).
     pub(crate) fn reattached() {
-        let rebuilt = REBUILDING_SINCE
+        let state = crate::seam_node_state::current();
+        let rebuilt = state
+            .follower_refusal
+            .rebuilding_since
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -297,7 +304,7 @@ impl SourceRefusalMonitor {
             crate::operational_logging::emit(
                 crate::operational_logging::OperationalEvent::FollowerSourceAccepted {
                     reason: SourceRefusalReason::BehindForkAnchor,
-                    refused_for: Instant::now().saturating_duration_since(since),
+                    refused_for: seam_ports::now().saturating_duration_since(since),
                 },
             );
         }
@@ -313,7 +320,7 @@ impl SourceRefusalMonitor {
             crate::operational_logging::emit(
                 crate::operational_logging::OperationalEvent::FollowerSourceAccepted {
                     reason,
-                    refused_for: Instant::now().saturating_duration_since(since),
+                    refused_for: seam_ports::now().saturating_duration_since(since),
                 },
             );
         }
@@ -326,11 +333,19 @@ impl SourceRefusalMonitor {
     }
 }
 
-/// When this process reported its store behind a `Fork` anchor, until the
-/// rebuild's first accepted attempt writes `RDB-LOG-0310` (ADR-0410
-/// Amendment 5 decision 3). The rebuild restarts the follower generation, so
-/// this outlives one monitor.
-static REBUILDING_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// Per-node rebuild refusal timestamp (outlives one monitor across follower
+/// generation restart).
+pub(crate) struct State {
+    rebuilding_since: std::sync::Mutex<Option<Instant>>,
+}
+
+impl State {
+    pub(crate) fn new() -> Self {
+        Self {
+            rebuilding_since: std::sync::Mutex::new(None),
+        }
+    }
+}
 
 /// [`STALL_PERIOD`], or a test daemon's `RIFFDB_TEST_FOLLOWER_REFUSAL_STALL_MS`.
 fn configured_period() -> Duration {

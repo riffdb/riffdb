@@ -77,10 +77,10 @@ impl RunningRegistrationMaintenance {
             let stop = Arc::clone(&cancellation);
             let worker_hold = Arc::clone(&hold);
             let runtime = tokio::runtime::Handle::current();
-            let result = std::thread::Builder::new()
-                .name("riffdb-registration".into())
-                .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
-                .spawn(move || {
+            let result = crate::seam_ports_prod::spawn_worker_thread(
+                "riffdb-registration",
+                crate::PRODUCTION_THREAD_STACK_BYTES,
+                Box::new(move || {
                     let result = runtime.block_on(pump(
                         || observe(&mut publications, counting.as_ref()),
                         || async {
@@ -126,7 +126,8 @@ impl RunningRegistrationMaintenance {
                             ),
                         );
                     }
-                });
+                }),
+            );
             match result {
                 Ok(thread) => Some(thread),
                 Err(_) => {
@@ -259,7 +260,7 @@ async fn pump<F: Future<Output = Result<Step, ()>>>(
         } else {
             RETRY_DELAY
         };
-        if unless_cancelled(tokio::time::sleep(delay), stop)
+        if unless_cancelled(riffdb_commit::seam_ports::sleep(delay), stop)
             .await
             .is_none()
         {

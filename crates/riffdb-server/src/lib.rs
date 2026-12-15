@@ -105,6 +105,15 @@ mod retention_worker;
 mod runtime_support;
 mod saga_worker;
 mod scrub_worker;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub mod seam_node_state;
+#[cfg(not(feature = "test-fixtures"))]
+mod seam_node_state;
+mod seam_ports_prod;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub mod seam_sim_bridge;
 mod server_generation;
 mod shutdown_census;
 #[cfg(test)]

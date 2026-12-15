@@ -113,7 +113,7 @@ impl PeerClient {
         );
         // The transport bounds the call by `timeout` too; this bound holds
         // even if it does not.
-        let outcome = match tokio::time::timeout(timeout, call).await {
+        let outcome = match riffdb_commit::seam_ports::timeout(timeout, call).await {
             Ok(result) => result,
             Err(_) => Err(ControlTransportError::Timeout),
         };
@@ -145,7 +145,7 @@ impl PeerClient {
                 timeout,
             );
             if let Ok(Ok(ControlRpcReply::RollbackCheck(reply))) =
-                tokio::time::timeout(timeout, verify_call).await
+                riffdb_commit::seam_ports::timeout(timeout, verify_call).await
                 && (reply.member_removed
                     || reply.observed.is_some_and(|observed| {
                         observed.rollback_counter > self.shared.rollback_counter()

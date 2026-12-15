@@ -178,36 +178,58 @@ struct Confirmed {
     holds: BTreeSet<ReplicationSourceHoldIdV1>,
 }
 
-static CONFIRMED: Mutex<Confirmed> = Mutex::new(Confirmed {
-    epoch: None,
-    holds: BTreeSet::new(),
-});
+/// Per-node registrar confirmation and wake state.
+pub(crate) struct State {
+    confirmed: Mutex<Confirmed>,
+    wake: tokio::sync::Notify,
+    round: tokio::sync::watch::Sender<u64>,
+    registered_epoch: std::sync::atomic::AtomicU64,
+}
 
-/// Wakes the registrar early, and tells waiters a round ended.
-static WAKE: std::sync::LazyLock<tokio::sync::Notify> =
-    std::sync::LazyLock::new(tokio::sync::Notify::new);
-static ROUND: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
-    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+impl State {
+    pub(crate) fn new() -> Self {
+        Self {
+            confirmed: Mutex::new(Confirmed {
+                epoch: None,
+                holds: BTreeSet::new(),
+            }),
+            wake: tokio::sync::Notify::new(),
+            round: tokio::sync::watch::channel(0).0,
+            registered_epoch: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
 
-/// The latest epoch at which this process's registrar registered every
-/// member and learner and opened admission; zero before any.
-static REGISTERED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Whether this process's registrar has registered every member and learner
+/// Whether this node's registrar has registered every member and learner
 /// at `epoch` (ADR-0410 decision 4), as a `Fork` designee's readiness
 /// requires (Amendment 5 decision 1).
 pub(crate) fn registered_at(epoch: LeadershipEpochV1) -> bool {
-    REGISTERED_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == epoch.get()
+    crate::seam_node_state::current()
+        .registrations
+        .registered_epoch
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == epoch.get()
+}
+
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn set_registered_epoch_for_sim(epoch: u64) {
+    crate::seam_node_state::current()
+        .registrations
+        .registered_epoch
+        .store(epoch, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Waits, at most `timeout`, until the registrar has registered `hold` at
 /// this node's current epoch. Wakes it first.
 pub(crate) async fn registered(hold: ReplicationSourceHoldIdV1, timeout: Duration) -> bool {
-    let mut rounds = ROUND.subscribe();
-    WAKE.notify_one();
-    tokio::time::timeout(timeout, async move {
+    let state = crate::seam_node_state::current();
+    let mut rounds = state.registrations.round.subscribe();
+    state.registrations.wake.notify_one();
+    riffdb_commit::seam_ports::timeout(timeout, async move {
         loop {
-            if CONFIRMED
+            if state
+                .registrations
+                .confirmed
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .holds
@@ -232,10 +254,15 @@ pub(crate) struct Registrar {
 
 /// Runs `registrar` until its graph's binding drops the task.
 pub(super) async fn run(registrar: Registrar) {
+    let state = crate::seam_node_state::current();
     loop {
         round(&registrar).await;
-        ROUND.send_modify(|round| *round = round.wrapping_add(1));
-        let _woken = tokio::time::timeout(RECHECK, WAKE.notified()).await;
+        state
+            .registrations
+            .round
+            .send_modify(|round| *round = round.wrapping_add(1));
+        let _woken =
+            riffdb_commit::seam_ports::timeout(RECHECK, state.registrations.wake.notified()).await;
     }
 }
 
@@ -264,7 +291,12 @@ async fn round(registrar: &Registrar) {
         return;
     }
     let pending = {
-        let mut confirmed = CONFIRMED.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = crate::seam_node_state::current();
+        let mut confirmed = state
+            .registrations
+            .confirmed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if confirmed.epoch != Some(epoch) {
             *confirmed = Confirmed {
                 epoch: Some(epoch),
@@ -297,7 +329,12 @@ async fn round(registrar: &Registrar) {
                 ControlRegistrationOutcomeV1::Registered(_)
                 | ControlRegistrationOutcomeV1::AlreadyRegistered,
             ) => {
-                let mut confirmed = CONFIRMED.lock().unwrap_or_else(PoisonError::into_inner);
+                let state = crate::seam_node_state::current();
+                let mut confirmed = state
+                    .registrations
+                    .confirmed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 if confirmed.epoch == Some(epoch) {
                     confirmed.holds.insert(hold);
                 }
@@ -325,7 +362,10 @@ async fn round(registrar: &Registrar) {
     }
     if complete && first {
         registrar.admission.mark_registered(epoch);
-        REGISTERED_EPOCH.store(epoch.get(), std::sync::atomic::Ordering::SeqCst);
+        crate::seam_node_state::current()
+            .registrations
+            .registered_epoch
+            .store(epoch.get(), std::sync::atomic::Ordering::SeqCst);
         #[cfg(feature = "test-fixtures")]
         super::fixture::observe(&format!("registered\t{}", epoch.get()));
     }

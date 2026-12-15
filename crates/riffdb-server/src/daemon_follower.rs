@@ -126,7 +126,7 @@ pub(super) async fn start_online(
     } else {
         None
     };
-    tokio::time::timeout(
+    riffdb_commit::seam_ports::timeout(
         Duration::from_secs(30),
         start_inner(
             config,
@@ -265,11 +265,12 @@ async fn start_inner(
                 None => Arc::clone(&peer),
             };
             let root = database.replication_receiver_root();
-            let repository =
-                tokio::task::spawn_blocking(move || RedbBootstrapReceiverRepository::open(&root))
-                    .await
-                    .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
-                    .map_err(|error| DaemonError::Replication(storage(error)))?;
+            let repository = riffdb_commit::seam_ports::spawn_blocking(move || {
+                RedbBootstrapReceiverRepository::open(&root)
+            })
+            .await
+            .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
+            .map_err(|error| DaemonError::Replication(storage(error)))?;
             let jobs = BootstrapReceiverJobs::from_repository(repository.clone());
             let opening = open_managed_with_maintenance(
                 &jobs,
@@ -386,10 +387,10 @@ async fn start_inner(
                     result.map_err(DaemonError::ShutdownSignal)?;
                     return Ok(None);
                 }
-                () = tokio::time::sleep(retry) => {}
+                () = riffdb_commit::seam_ports::sleep(retry) => {}
             }
         } else {
-            tokio::time::sleep(retry).await;
+            riffdb_commit::seam_ports::sleep(retry).await;
         }
         retry = retry.saturating_mul(2).min(OPEN_RETRY_MAXIMUM);
     };
@@ -462,11 +463,12 @@ pub(super) async fn connect(
     source: FollowerSourceConfig,
 ) -> Result<Arc<replication_peer::VerifiedReplicationPeer>, ReplicationFailure> {
     let path = source.credential.as_path().to_path_buf();
-    let credential =
-        tokio::task::spawn_blocking(move || riffdb_auth::load_capability_token_file(&path))
-            .await
-            .map_err(|_| ReplicationFailure::Unavailable)?
-            .map_err(|_| ReplicationFailure::Unavailable)?;
+    let credential = riffdb_commit::seam_ports::spawn_blocking(move || {
+        riffdb_auth::load_capability_token_file(&path)
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?
+    .map_err(|_| ReplicationFailure::Unavailable)?;
     // Under a control plane the source is a member: the stream runs on its
     // cluster listener under this node's member leaf (ADR-0393 decisions 6
     // and 8, CPC-024). It is whichever primary the plane last designated,
@@ -517,11 +519,12 @@ impl DesigneePeer {
             .await
             .ok_or(ReplicationFailure::Unavailable)?;
         let path = self.source.credential.as_path().to_path_buf();
-        let credential =
-            tokio::task::spawn_blocking(move || riffdb_auth::load_capability_token_file(&path))
-                .await
-                .map_err(|_| ReplicationFailure::Unavailable)?
-                .map_err(|_| ReplicationFailure::Unavailable)?;
+        let credential = riffdb_commit::seam_ports::spawn_blocking(move || {
+            riffdb_auth::load_capability_token_file(&path)
+        })
+        .await
+        .map_err(|_| ReplicationFailure::Unavailable)?
+        .map_err(|_| ReplicationFailure::Unavailable)?;
         Ok(
             replication_peer::VerifiedReplicationPeer::over_member_channel(
                 channel,
@@ -625,16 +628,17 @@ pub(super) async fn open_managed_with_maintenance(
     (settled, rounds): (Option<DeposedSettled>, ProbeRounds),
 ) -> Result<FollowerReceiver, ReplicationFailure> {
     let probe_path = path.clone();
-    let exists = tokio::task::spawn_blocking(move || match fs::symlink_metadata(probe_path) {
-        Ok(metadata) if metadata.is_file() => Ok(true),
-        Ok(_) => Err(ReplicationFailure::Source(
-            riffdb_service::ReplicationStreamErrorV3::CorruptHistory,
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(ReplicationFailure::Unavailable),
-    })
-    .await
-    .map_err(|_| ReplicationFailure::Unavailable)??;
+    let exists =
+        riffdb_commit::seam_ports::spawn_blocking(move || match fs::symlink_metadata(probe_path) {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Ok(_) => Err(ReplicationFailure::Source(
+                riffdb_service::ReplicationStreamErrorV3::CorruptHistory,
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(ReplicationFailure::Unavailable),
+        })
+        .await
+        .map_err(|_| ReplicationFailure::Unavailable)??;
     let mut lineage = source.lineage;
     // The history of a store this start rebuilds from the designee instead
     // of reopening (ADR-0410 decision 3), and whether it is a deposed
@@ -658,7 +662,7 @@ pub(super) async fn open_managed_with_maintenance(
                 // sidecar, and non-terminal receipt before streaming as a
                 // follower.
                 if let Some(maint) = maintenance_storage.cloned() {
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let _ = riffdb_commit::seam_ports::spawn_blocking(move || {
                         if let Ok(slot) = maint.read()
                             && let Ok(owner) = slot.ordinary_ref()
                         {
@@ -732,7 +736,7 @@ pub(super) async fn open_managed_with_maintenance(
                 // its suffix `P -> C` through the sibling-store path under the
                 // designee's suffix receipt, then deletes the marker.
                 let marker_path = path.clone();
-                if let Ok(Ok(Some(marker))) = tokio::task::spawn_blocking(move || {
+                if let Ok(Ok(Some(marker))) = riffdb_commit::seam_ports::spawn_blocking(move || {
                     riffdb_storage_redb::read_active_follower_prepared_marker(&marker_path)
                 })
                 .await
@@ -775,7 +779,7 @@ pub(super) async fn open_managed_with_maintenance(
             && let Some(op_id) = abandoned_cutover_marker
         {
             let marker_db = intent_path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = riffdb_commit::seam_ports::spawn_blocking(move || {
                 riffdb_storage_redb::discard_follower_prepared_marker(&marker_db, op_id)
             })
             .await;
@@ -786,7 +790,7 @@ pub(super) async fn open_managed_with_maintenance(
             && rebuilding_primary
             && let Some(maint) = maintenance_storage.cloned()
         {
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = riffdb_commit::seam_ports::spawn_blocking(move || {
                 if let Ok(slot) = maint.read()
                     && let Ok(owner) = slot.ordinary_ref()
                 {
@@ -854,7 +858,7 @@ pub(super) async fn open_managed_with_maintenance(
                 // Only a retained complete transfer may attempt the existing
                 // candidate-publication recovery. The publisher still checks its
                 // exact fence, inode bindings and non-regressing follower target.
-                let recoverable = tokio::task::spawn_blocking(move || {
+                let recoverable = riffdb_commit::seam_ports::spawn_blocking(move || {
                     repository.recover_transfer().map(|stage| {
                         stage.is_some_and(|stage| {
                             stage.progress().page_count()
@@ -995,7 +999,7 @@ async fn local_follower_history(
     maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
 ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, ReplicationFailure> {
     let maint_read = maintenance_storage.clone();
-    tokio::task::spawn_blocking(move || {
+    riffdb_commit::seam_ports::spawn_blocking(move || {
         let slot = maint_read.read().ok()?;
         let owner = slot.ordinary_ref().ok()?;
         owner.read_attached_follower_history_state().ok().flatten()
@@ -1011,7 +1015,7 @@ async fn local_primary_history(
     maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
 ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, ReplicationFailure> {
     let maint_read = maintenance_storage.clone();
-    let read = tokio::task::spawn_blocking(move || {
+    let read = riffdb_commit::seam_ports::spawn_blocking(move || {
         let slot = maint_read.read().map_err(|_| "slot".to_owned())?;
         let owner = slot
             .ordinary_ref()
@@ -1040,7 +1044,7 @@ async fn convert_deposed_primary(
 ) -> Result<riffdb_storage_api::ChangelogLineageV3, riffdb_storage_api::StorageErrorKind> {
     use riffdb_storage_api::StorageErrorKind;
     let maint_write = maintenance_storage.clone();
-    tokio::task::spawn_blocking(move || {
+    riffdb_commit::seam_ports::spawn_blocking(move || {
         let _custody = maint_write
             .acquire_custody_blocking(riffdb_service::MaintenanceBusyV1::startup_or_recovery());
         let mut slot = maint_write
@@ -1089,7 +1093,7 @@ async fn settle_deposed_primary(
     // start decides anything, so no later start retires a follower's own
     // journal under it (ADR-0410 Amendment 9 decision 3).
     let marked = (path.to_path_buf(), source.database.clone());
-    tokio::task::spawn_blocking(move || {
+    riffdb_commit::seam_ports::spawn_blocking(move || {
         crate::replication_role_state::remove_conversion_marker(&marked.0, &marked.1)
     })
     .await
@@ -1251,7 +1255,7 @@ async fn deposed_primary_start(
         if rounds == ProbeRounds::Once {
             return Ok(None);
         }
-        tokio::time::sleep(retry).await;
+        riffdb_commit::seam_ports::sleep(retry).await;
         retry = retry.saturating_mul(2).min(DEPOSED_PROBE_MAXIMUM);
     }
 }
@@ -1342,7 +1346,7 @@ async fn truncate(
         ),
     };
     let (store, alias) = (path.to_path_buf(), source.database.clone());
-    tokio::task::spawn_blocking(move || {
+    riffdb_commit::seam_ports::spawn_blocking(move || {
         crate::replication_role_state::persist_suffix_intent(&store, &alias, &intent)
     })
     .await
@@ -1442,7 +1446,7 @@ async fn read_proposed_cutover_fork_point(
     fork_hash: [u8; 32],
 ) -> Result<Option<riffdb_storage_api::ChangelogHistoryPointV3>, ReplicationFailure> {
     let maint = maintenance_storage.clone();
-    let proposal = tokio::task::spawn_blocking(move || {
+    let proposal = riffdb_commit::seam_ports::spawn_blocking(move || {
         let slot = maint
             .read()
             .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
@@ -1496,7 +1500,7 @@ async fn discard_in_place(
             }
             _ if rounds == ProbeRounds::Once => return Ok(None),
             _ => {
-                tokio::time::sleep(retry).await;
+                riffdb_commit::seam_ports::sleep(retry).await;
                 retry = retry.saturating_mul(2).min(DEPOSED_PROBE_MAXIMUM);
             }
         }
@@ -1522,7 +1526,7 @@ pub(super) async fn remove_suffix_intent(
     alias: &DatabaseAlias,
 ) -> Result<(), ReplicationFailure> {
     let (store, alias) = (path.to_path_buf(), alias.clone());
-    tokio::task::spawn_blocking(move || {
+    riffdb_commit::seam_ports::spawn_blocking(move || {
         crate::replication_role_state::remove_suffix_intent(&store, &alias)
     })
     .await
@@ -1549,7 +1553,7 @@ async fn convert(
     // retirement of the primary's sidecars, so the next start retires them
     // before any follower open (ADR-0410 Amendment 9 decision 3).
     let marked = (path.to_path_buf(), alias.clone());
-    tokio::task::spawn_blocking(move || {
+    riffdb_commit::seam_ports::spawn_blocking(move || {
         crate::replication_role_state::persist_conversion_marker(&marked.0, &marked.1)
     })
     .await
@@ -1572,7 +1576,7 @@ async fn convert(
     let converted = converted.ok();
     if converted.is_some() {
         let marked = (path.to_path_buf(), alias.clone());
-        tokio::task::spawn_blocking(move || {
+        riffdb_commit::seam_ports::spawn_blocking(move || {
             crate::replication_role_state::remove_conversion_marker(&marked.0, &marked.1)
         })
         .await
@@ -1596,7 +1600,7 @@ async fn read_primary_suffix(
     fork_sequence: riffdb_storage_api::ChangelogTransactionSequence,
 ) -> Result<Option<riffdb_storage_redb::PrimarySuffixV1>, ReplicationFailure> {
     let maint_read = maintenance_storage.clone();
-    tokio::task::spawn_blocking(move || {
+    riffdb_commit::seam_ports::spawn_blocking(move || {
         let slot = maint_read
             .read()
             .map_err(|_| ReplicationFailure::Unavailable)?;
@@ -1695,16 +1699,18 @@ pub(super) async fn probe_designee(
         maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: MAX_STAGED_COMMANDS as u64,
     };
-    let mut stream = match tokio::time::timeout(DEPOSED_PROBE_OPEN, peer.open(request)).await {
-        Err(_) => return DeposedProbe::Retry,
-        Ok(Err(failure)) => return answered(failure),
-        Ok(Ok(stream)) => stream,
-    };
-    let first = match tokio::time::timeout(DEPOSED_PROBE_ANSWER, stream.next_item()).await {
-        Err(_) => return DeposedProbe::Retry,
-        Ok(Err(failure)) => return answered(failure),
-        Ok(Ok(first)) => first,
-    };
+    let mut stream =
+        match riffdb_commit::seam_ports::timeout(DEPOSED_PROBE_OPEN, peer.open(request)).await {
+            Err(_) => return DeposedProbe::Retry,
+            Ok(Err(failure)) => return answered(failure),
+            Ok(Ok(stream)) => stream,
+        };
+    let first =
+        match riffdb_commit::seam_ports::timeout(DEPOSED_PROBE_ANSWER, stream.next_item()).await {
+            Err(_) => return DeposedProbe::Retry,
+            Ok(Err(failure)) => return answered(failure),
+            Ok(Ok(first)) => first,
+        };
     drop(stream);
     match offered_anchor(first, lineage) {
         AnchorOffer::Anchor(encoded) => DeposedProbe::Cross(encoded),
@@ -1778,7 +1784,7 @@ pub(super) fn offered_anchor(
 /// lineage in one durable transaction. A refusal arriving as the stream's
 /// first item is the same answer as one returned by the open, and is decoded
 /// as such (Amendment 5 decision 3); the store is unchanged unless crossed.
-async fn try_cross_fork_anchor(
+pub(crate) async fn try_cross_fork_anchor(
     maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
     peer: &dyn ReplicationSourcePort,
     repository: &RedbBootstrapReceiverRepository,
@@ -1817,11 +1823,13 @@ async fn try_cross_fork_anchor(
         Ok(stream) => stream,
         Err(failure) => return answered(failure),
     };
-    let first = match tokio::time::timeout(Duration::from_secs(10), stream.next_item()).await {
-        Err(_) => return CrossingOutcome::Unavailable,
-        Ok(Err(failure)) => return answered(failure),
-        Ok(Ok(first)) => first,
-    };
+    let first =
+        match riffdb_commit::seam_ports::timeout(Duration::from_secs(10), stream.next_item()).await
+        {
+            Err(_) => return CrossingOutcome::Unavailable,
+            Ok(Err(failure)) => return answered(failure),
+            Ok(Ok(first)) => first,
+        };
     drop(stream);
     // An anchor this store cannot cross fails closed, with the store kept;
     // anything but one anchor decides nothing.
@@ -1834,20 +1842,26 @@ async fn try_cross_fork_anchor(
     // which the crossed store never continues: it is settled here, at the
     // tail the designee answered, so the follower reopens over the crossed
     // store under its registration at the anchor (CPC-011, CPC-012).
-    let retiring = (repository.clone(), path.to_path_buf());
-    let retired = tokio::task::spawn_blocking(move || {
-        let (repository, path) = retiring;
-        match repository.attachment_manifest()? {
-            Some(_) => repository.retire_before_fork_crossing(&path, local),
-            None => Ok(()),
+    #[cfg(feature = "test-fixtures")]
+    let skip_retire = crate::seam_sim_bridge::skip_retire_before_fork_crossing();
+    #[cfg(not(feature = "test-fixtures"))]
+    let skip_retire = false;
+    if !skip_retire {
+        let retiring = (repository.clone(), path.to_path_buf());
+        let retired = riffdb_commit::seam_ports::spawn_blocking(move || {
+            let (repository, path) = retiring;
+            match repository.attachment_manifest()? {
+                Some(_) => repository.retire_before_fork_crossing(&path, local),
+                None => Ok(()),
+            }
+        })
+        .await;
+        if !matches!(retired, Ok(Ok(()))) {
+            return CrossingOutcome::Unavailable;
         }
-    })
-    .await;
-    if !matches!(retired, Ok(Ok(()))) {
-        return CrossingOutcome::Unavailable;
     }
     let maint_write = maintenance_storage.clone();
-    let crossed = tokio::task::spawn_blocking(move || {
+    let crossed = riffdb_commit::seam_ports::spawn_blocking(move || {
         let _custody = maint_write
             .acquire_custody_blocking(riffdb_service::MaintenanceBusyV1::startup_or_recovery());
         let mut slot = maint_write.write().ok()?;
@@ -1870,7 +1884,7 @@ async fn try_repoint_follower_across_switchover(
     source: &FollowerSourceConfig,
 ) -> Result<bool, ReplicationFailure> {
     let maint_read = maintenance_storage.clone();
-    let local_opt = tokio::task::spawn_blocking(move || {
+    let local_opt = riffdb_commit::seam_ports::spawn_blocking(move || {
         let slot = maint_read.read().ok()?;
         let owner = slot.ordinary_ref().ok()?;
         owner.read_attached_follower_history_state().ok().flatten()
@@ -1905,11 +1919,12 @@ async fn try_repoint_follower_across_switchover(
         Ok(s) => s,
         Err(_) => return Ok(false),
     };
-    let first_item = tokio::time::timeout(Duration::from_secs(10), stream.next_item())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten();
+    let first_item =
+        riffdb_commit::seam_ports::timeout(Duration::from_secs(10), stream.next_item())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
     drop(stream);
     let Some(riffdb_service::ReplicationItem::Frame(frame_bytes)) = first_item else {
         return Ok(false);
@@ -1928,7 +1943,7 @@ async fn try_repoint_follower_across_switchover(
     };
     let maint_write = maintenance_storage.clone();
     let new_lineage = source.lineage;
-    let advanced = tokio::task::spawn_blocking(move || {
+    let advanced = riffdb_commit::seam_ports::spawn_blocking(move || {
         let _custody = maint_write
             .acquire_custody_blocking(riffdb_service::MaintenanceBusyV1::startup_or_recovery());
         let mut slot = maint_write.write().ok()?;
@@ -1964,15 +1979,15 @@ pub(super) fn spawn_deposed_probe(
     database_index: usize,
     alias: &DatabaseAlias,
     events: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
-) -> Option<TokioJoinHandle<()>> {
+) -> Option<riffdb_commit::seam_ports::SeamJoinHandle<()>> {
     if !crate::control_plane_host::hosted() {
         return None;
     }
     let (alias, events) = (alias.clone(), events.clone());
-    Some(tokio::spawn(async move {
+    Some(riffdb_commit::seam_ports::spawn(async move {
         let mut last_sent_epoch: Option<riffdb_types::LeadershipEpochV1> = None;
         loop {
-            tokio::time::sleep(DEPOSED_PROBE_INITIAL).await;
+            riffdb_commit::seam_ports::sleep(DEPOSED_PROBE_INITIAL).await;
             let Some((source, epoch)) = crate::control_plane_host::deposed_source(&alias) else {
                 continue;
             };

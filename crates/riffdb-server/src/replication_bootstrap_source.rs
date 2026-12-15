@@ -1,5 +1,6 @@
 //! Bounded async custody for source artifacts. No authorization or wire release
 //! is implied here; authenticated composition must check each outbound item.
+use riffdb_commit::seam_ports::{self, SeamInstant};
 use riffdb_storage_api::{
     ChangelogCursorErrorV3 as Refusal, ChangelogHistoryPointV3,
     ReplicationBootstrapManifestV1 as Manifest, ReplicationBootstrapPageV3 as Page,
@@ -10,10 +11,7 @@ use riffdb_storage_redb::{
     RedbOperationalPorts,
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
-    time::Instant,
-};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 const MAX_JOBS: usize = 4;
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
@@ -281,7 +279,7 @@ impl BootstrapSourceJobs {
         };
         run_step(
             owner,
-            Instant::now() + LIFETIME,
+            seam_ports::now() + LIFETIME,
             move |backend| match backend {
                 SourceBackend::Direct(ports) => {
                     ports.attach_replication_bootstrap_at_v3(manifest, lineage, acknowledged)
@@ -329,7 +327,7 @@ impl BootstrapSourceJobs {
                         lineage,
                         acknowledged,
                     ),
-                    Instant::now() + LIFETIME,
+                    seam_ports::now() + LIFETIME,
                     |request, serial| {
                         self.acknowledge_follower_ordered(
                             request,
@@ -353,7 +351,7 @@ impl BootstrapSourceJobs {
         };
         run_step(
             owner,
-            Instant::now() + LIFETIME,
+            seam_ports::now() + LIFETIME,
             move |backend| match backend {
                 SourceBackend::Direct(ports) => {
                     ports.acknowledge_replication_follower_v3(id, lineage, acknowledged)
@@ -375,7 +373,7 @@ impl BootstrapSourceJobs {
         coordinator: riffdb_commit::ControlPlaneExecutor,
         mut source: crate::replication_publication::ReplicationPublishedSnapshots,
     ) -> Result<(), Refusal> {
-        let deadline = Instant::now() + LIFETIME;
+        let deadline = seam_ports::now() + LIFETIME;
         let owner = OwnedJob {
             value: self.backend.clone(),
             permit: Arc::clone(&self.capacity)
@@ -427,12 +425,12 @@ impl BootstrapSourceJobs {
             // waiter cannot retract an accepted write or admit its replacement.
             let returned = run_step(owner, deadline, move |preparation| {
                 let complete = tokio::runtime::Handle::current().block_on(async {
-                    let capacity = tokio::time::timeout_at(deadline, executor.reserve_capacity())
+                    let capacity = seam_ports::timeout_at(deadline, executor.reserve_capacity())
                         .await
                         .map_err(|_| unavailable())?
                         .map_err(|_| unavailable())?;
                     // A deadline before submission remains a certain refusal.
-                    if Instant::now() >= deadline {
+                    if seam_ports::now() >= deadline {
                         return Err(unavailable());
                     }
                     match capacity.submit_follower_acknowledgement(preparation.request()) {
@@ -461,7 +459,7 @@ impl BootstrapSourceJobs {
             // installed a finished one; wait for it off the lease, bounded by
             // this request's deadline, before retrying (ADR-0417 decision 9).
             // Any other yield retries at once, as before.
-            let std_deadline = deadline.into_std();
+            let std_deadline = deadline.to_std_deadline();
             owner = run_step(owner, deadline, move |preparation| {
                 preparation.wait_for_source_checkpoint(std_deadline)?;
                 Ok(preparation)
@@ -480,7 +478,7 @@ impl BootstrapSourceJobs {
         let permit = Arc::clone(&self.capacity)
             .try_acquire_owned()
             .map_err(|_| unavailable())?;
-        let deadline = Instant::now() + LIFETIME;
+        let deadline = seam_ports::now() + LIFETIME;
         let owner = OwnedJob {
             value: self.backend.clone(),
             permit,
@@ -532,7 +530,7 @@ impl<T> OwnedJob<T> {
 /// handle while its bounded storage step retains ownership through completion.
 pub struct BootstrapSourceJob {
     owner: Option<OwnedJob<RedbBootstrapSourceBuild>>,
-    deadline: Instant,
+    deadline: SeamInstant,
     complete: bool,
 }
 
@@ -578,7 +576,7 @@ impl BootstrapSourceJob {
 /// required to remove the source hold. Current authorization is caller-owned.
 pub struct HeldBootstrapSourceJob {
     owner: Option<OwnedJob<RedbHeldBootstrapSource>>,
-    deadline: Instant,
+    deadline: SeamInstant,
 }
 
 enum BootstrapRead {
@@ -621,12 +619,9 @@ impl HeldBootstrapSourceJob {
                 permit: returned.permit,
             };
             if !ready {
-                tokio::time::timeout_at(
-                    self.deadline,
-                    tokio::time::sleep(Duration::from_millis(1)),
-                )
-                .await
-                .map_err(|_| unavailable())?;
+                seam_ports::timeout_at(self.deadline, seam_ports::sleep(Duration::from_millis(1)))
+                    .await
+                    .map_err(|_| unavailable())?;
                 continue;
             }
             let returned = run_step(owner, self.deadline, move |mut custody| {
@@ -661,25 +656,25 @@ impl HeldBootstrapSourceJob {
 
 async fn run_step<T: Send + 'static, U: Send + 'static>(
     owner: OwnedJob<T>,
-    deadline: Instant,
+    deadline: SeamInstant,
     step: impl FnOnce(T) -> Result<U, Refusal> + Send + 'static,
 ) -> Result<OwnedJob<U>, Refusal> {
-    if Instant::now() >= deadline {
+    if seam_ports::now() >= deadline {
         return Err(unavailable());
     }
-    let task = tokio::task::spawn_blocking(move || {
+    let task = seam_ports::spawn_blocking(move || {
         // Ownership, including capacity, follows the actual storage operation.
         // Dropping its async waiter cannot admit overlapping replacement work.
-        if Instant::now() >= deadline {
+        if seam_ports::now() >= deadline {
             return Err(unavailable());
         }
         owner.map(step)
     });
-    let result = tokio::time::timeout_at(deadline, task)
+    let result = seam_ports::timeout_at(deadline, task)
         .await
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())??;
-    if Instant::now() >= deadline {
+    if seam_ports::now() >= deadline {
         return Err(unavailable());
     }
     Ok(result)
@@ -690,7 +685,7 @@ async fn run_step<T: Send + 'static, U: Send + 'static>(
 /// it ends with a refusal as soon as the source is declared unavailable, so a
 /// paced follower reconnect never holds a quiescing source's service drain.
 async fn rest_before_submission(
-    deadline: Instant,
+    deadline: SeamInstant,
     wait: Duration,
     source: &mut crate::replication_publication::ReplicationPublishedSnapshots,
 ) -> Result<(), Refusal> {
@@ -706,7 +701,7 @@ async fn rest_before_submission(
     tokio::select! {
         biased;
         () = source.unavailable() => Err(unavailable()),
-        rested = tokio::time::timeout_at(deadline, tokio::time::sleep(wait)) => {
+        rested = seam_ports::timeout_at(deadline, seam_ports::sleep(wait)) => {
             rested.map_err(|_| unavailable())
         }
     }
@@ -816,7 +811,7 @@ mod tests {
     // req: REP-003, PERF-007
     async fn ack_pacing_rest_refuses_once_the_source_is_declared_unavailable() {
         use riffdb_storage_api::ChangelogPublicationPort;
-        let deadline = Instant::now() + LIFETIME;
+        let deadline = seam_ports::now() + LIFETIME;
         let rest = Duration::from_secs(19);
 
         let (publisher, mut source) =
@@ -832,7 +827,7 @@ mod tests {
 
         let (_publisher, mut source) =
             crate::replication_publication::ReplicationPublication::channel();
-        let started = Instant::now();
+        let started = seam_ports::now();
         rest_before_submission(deadline, rest, &mut source)
             .await
             .expect("an available source rests its full pacing wait");
@@ -853,11 +848,15 @@ mod tests {
         };
         let (started, observing) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::sync_channel(1);
-        let waiter = tokio::spawn(run_step(owner, Instant::now() + LIFETIME, move |value| {
-            started.send(()).unwrap();
-            blocked.recv().unwrap();
-            Ok(value)
-        }));
+        let waiter = tokio::spawn(run_step(
+            owner,
+            seam_ports::now() + LIFETIME,
+            move |value| {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(value)
+            },
+        ));
         observing.await.unwrap();
         waiter.abort();
         assert!(matches!(waiter.await, Err(error) if error.is_cancelled()));
@@ -878,7 +877,7 @@ mod tests {
             permit: Arc::clone(&capacity).try_acquire_owned().unwrap(),
         };
         assert!(
-            run_step(owner, Instant::now(), |_| -> Result<(), Refusal> {
+            run_step(owner, seam_ports::now(), |_| -> Result<(), Refusal> {
                 panic!("expired work must never start")
             })
             .await
@@ -899,11 +898,15 @@ mod tests {
         };
         let (started, observing) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::sync_channel(1);
-        let waiter = tokio::spawn(run_step(owner, Instant::now() + LIFETIME, move |value| {
-            started.send(()).unwrap();
-            blocked.recv().unwrap();
-            Ok(value)
-        }));
+        let waiter = tokio::spawn(run_step(
+            owner,
+            seam_ports::now() + LIFETIME,
+            move |value| {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(value)
+            },
+        ));
         observing.await.unwrap();
         tokio::time::advance(LIFETIME).await;
         assert!(waiter.await.unwrap().is_err());

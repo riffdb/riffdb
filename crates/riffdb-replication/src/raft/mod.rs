@@ -11,6 +11,7 @@ mod driver;
 mod inbound;
 mod log_store;
 mod network;
+mod seam_rt;
 mod shared;
 mod state_machine;
 mod types;
@@ -23,6 +24,7 @@ use std::time::Duration;
 
 use openraft::type_config::async_runtime::WatchReceiver as _;
 use openraft::{Config, Precondition, Raft, ServerState, SnapshotPolicy};
+use riffdb_commit::seam_ports::{self, SeamInstant, SeamJoinHandle};
 use riffdb_commit::{AdmissionAuthorityCell, ControlLeaseClock, ControlVoteCell};
 use riffdb_storage_api::control_store::{
     ControlApplyOutcomeV1, ControlClusterIdV1, ControlClusterInitV1, ControlDesignatePrimaryV1,
@@ -73,7 +75,7 @@ pub(crate) struct Binding {
     /// an applied membership. Only a store without either is empty.
     recorded: bool,
     writer: WriterSlot,
-    authority: Option<tokio::task::JoinHandle<()>>,
+    authority: Option<SeamJoinHandle<()>>,
     /// The designation driver's latest (term, outcome).
     attempts: tokio::sync::watch::Sender<Option<(u64, ControlDesignationAttempt)>>,
     /// Whether a data generation serves on this node (ADR-0393 Amendment 1
@@ -106,7 +108,7 @@ struct Serving {
     serving: bool,
     /// When the last serving generation stopped; `None` while one serves or
     /// before any did.
-    stopped_at: Option<tokio::time::Instant>,
+    stopped_at: Option<SeamInstant>,
 }
 
 /// Whether every member is reached over TLS: its endpoint is `https://`
@@ -363,7 +365,7 @@ impl Binding {
         )
         .await
         .map_err(|_| ControlPlaneError::Stopped)?;
-        let authority = tokio::spawn(authority::run(
+        let authority = seam_ports::spawn(authority::run(
             raft.clone(),
             shared.clone(),
             me,
@@ -394,7 +396,7 @@ impl Binding {
             attempts: tokio::sync::watch::Sender::new(None),
             serving: Mutex::new(Serving {
                 serving: false,
-                stopped_at: Some(tokio::time::Instant::now()),
+                stopped_at: Some(seam_ports::now()),
             }),
             promoting: AtomicUsize::new(0),
             reporters: Mutex::new((0, BTreeSet::new())),
@@ -409,7 +411,7 @@ impl Binding {
         let mut state = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
         if state.serving != serving {
             state.serving = serving;
-            state.stopped_at = (!serving).then(tokio::time::Instant::now);
+            state.stopped_at = (!serving).then(seam_ports::now);
         }
         self.raft
             .runtime_config()
@@ -678,7 +680,7 @@ impl Binding {
             return false;
         }
         matches!(
-            tokio::time::timeout(
+            seam_ports::timeout(
                 self.lease_duration,
                 self.raft
                     .ensure_linearizable(openraft::ReadPolicy::ReadIndex),
@@ -768,7 +770,7 @@ impl Binding {
                     timeout,
                 );
                 async move {
-                    let reply = match tokio::time::timeout(timeout, call).await {
+                    let reply = match seam_ports::timeout(timeout, call).await {
                         Ok(Ok(ControlRpcReply::FrontierReport(report))) => Ok(report),
                         Ok(Ok(_)) => Err(ControlTransportError::Corrupt),
                         Ok(Err(error)) => Err(error),
@@ -832,8 +834,8 @@ impl Binding {
     pub(crate) fn spawn_driver(
         self: &Arc<Self>,
         designee: Arc<dyn crate::control_plane::ControlDesignee>,
-    ) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(driver::run(
+    ) -> SeamJoinHandle<()> {
+        seam_ports::spawn(driver::run(
             Arc::downgrade(self),
             designee,
             self.me,
@@ -909,7 +911,7 @@ impl Binding {
     /// the bound passes, the library stops, or this node stops leading.
     pub(crate) async fn wait_membership_committed(&self, bound: Duration) -> bool {
         let mut metrics = self.raft.metrics();
-        tokio::time::timeout(bound, async {
+        seam_ports::timeout(bound, async {
             loop {
                 if self.leader_metrics().is_err() {
                     return false;
@@ -932,7 +934,7 @@ impl Binding {
     pub(crate) async fn wait_metrics_change(&self, bound: Duration) -> bool {
         let mut metrics = self.raft.metrics();
         matches!(
-            tokio::time::timeout(bound, metrics.changed()).await,
+            seam_ports::timeout(bound, metrics.changed()).await,
             Ok(Ok(()))
         )
     }
@@ -1086,7 +1088,7 @@ impl Binding {
             local_durable_epoch,
             local_durable_sequence,
         });
-        let started = tokio::time::Instant::now();
+        let started = seam_ports::now();
         let mut clean_voters: BTreeSet<ControlNodeIdV1> = BTreeSet::new();
         let rpc_timeout = lease_duration.min(Duration::from_millis(500));
 
@@ -1113,7 +1115,7 @@ impl Binding {
                     body: check_body.clone(),
                 };
                 async move {
-                    let reply = match tokio::time::timeout(
+                    let reply = match seam_ports::timeout(
                         rpc_timeout,
                         transport.call(&member, &others, request, rpc_timeout),
                     )
@@ -1187,7 +1189,7 @@ impl Binding {
             if quorum_covered && started.elapsed() >= lease_duration {
                 return Ok(crate::control_plane::ControlRollbackCheckOutcome::Clean);
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            seam_ports::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -1205,11 +1207,9 @@ impl Binding {
 impl Drop for Binding {
     fn drop(&mut self) {
         self.revoke();
-        if !self.stopped
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
+        if !self.stopped {
             let raft = self.raft.clone();
-            runtime.spawn(async move {
+            let _ = seam_ports::try_spawn(async move {
                 let _ = raft.shutdown().await;
             });
         }

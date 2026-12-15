@@ -129,7 +129,7 @@ impl BootstrapReceiverJobs {
                 .try_acquire_owned()
                 .map_err(|_| unavailable())?,
             cancellation: Arc::new(AtomicBool::new(false)),
-            deadline: Instant::now() + LIFETIME,
+            deadline: seam_ports::now() + LIFETIME,
         };
         let repository = owner.repository.clone();
         let receiver_inputs = inputs.clone();
@@ -295,7 +295,7 @@ struct TailStream {
     /// The lineage the stream's handshake bound; every acknowledgement on
     /// it names a point of this lineage, under this epoch.
     lineage: ChangelogLineageV3,
-    deadline: Instant,
+    deadline: SeamInstant,
     claim_pending: bool,
     /// Durable frames applied from this stream and not yet acknowledged.
     frames: u8,
@@ -345,7 +345,7 @@ impl FollowerReceiver {
         StorageError,
     > {
         let mut owner = self.owner.take().ok_or_else(unavailable)?;
-        owner.deadline = Instant::now() + LIFETIME;
+        owner.deadline = seam_ports::now() + LIFETIME;
         let returned = run_step(owner, |applier, cancellation| {
             check_cancel(cancellation)?;
             let captured = applier.capture_read_progress_snapshot()?;
@@ -567,7 +567,7 @@ impl FollowerReceiver {
         let mut attempt = self.reads.attempt();
         let mut owner = self.owner.take().ok_or_else(unavailable)?;
         check_cancel(&owner.cancellation)?;
-        owner.deadline = Instant::now() + LIFETIME;
+        owner.deadline = seam_ports::now() + LIFETIME;
         let mut projection = self.projection.take().ok_or_else(unavailable)?;
         let returned = run_step(owner, move |applier, _| {
             let history = applier.durable_history()?;
@@ -639,7 +639,7 @@ impl FollowerReceiver {
         let mut owner = self.owner.take().ok_or_else(busy)?;
         let stream = self.stream.take();
         check_cancel(&owner.cancellation).map_err(storage)?;
-        owner.deadline = Instant::now() + LIFETIME;
+        owner.deadline = seam_ports::now() + LIFETIME;
         // F-48: If a cutover frame arrived while backfill was still in progress,
         // drive one bounded backfill slice per step (refreshing `owner.deadline`
         // each step) before accepting any new stream frames.
@@ -723,7 +723,7 @@ impl FollowerReceiver {
             if let Some(pending) = still_pending {
                 self.pending_cutover = Some(pending);
                 // The unread stream is simply retained.
-                self.stream = stream.filter(|stream| Instant::now() < stream.deadline);
+                self.stream = stream.filter(|stream| seam_ports::now() < stream.deadline);
                 self.owner = Some(owner);
                 publication_attempt.complete();
                 return Ok(None);
@@ -737,7 +737,7 @@ impl FollowerReceiver {
                     stream.claim_pending = false;
                 }
                 stream.applied(applied, 1);
-                if !swapped_generation && Instant::now() < stream.deadline {
+                if !swapped_generation && seam_ports::now() < stream.deadline {
                     self.stream = Some(stream);
                 }
             }
@@ -801,31 +801,32 @@ impl FollowerReceiver {
             let acknowledgement_owed = self.acknowledgement_sendable(&stream);
             let reopen_owed = self.stream_cannot_acknowledge(&stream);
             let item_deadline = if has_pending_backfill {
-                base_deadline.min(Instant::now() + Duration::from_millis(200))
+                base_deadline.min(seam_ports::now() + Duration::from_millis(200))
             } else {
                 base_deadline
             };
             let item_deadline = if self.under_control_plane() {
-                item_deadline.min(Instant::now() + DESIGNEE_CHECK_INTERVAL)
+                item_deadline.min(seam_ports::now() + DESIGNEE_CHECK_INTERVAL)
             } else {
                 item_deadline
             };
             let item_deadline = if acknowledgement_owed || reopen_owed {
-                item_deadline.min(Instant::now() + ACKNOWLEDGEMENT_QUIET)
+                item_deadline.min(seam_ports::now() + ACKNOWLEDGEMENT_QUIET)
             } else {
                 item_deadline
             };
-            let received = if Instant::now() >= item_deadline {
+            let received = if seam_ports::now() >= item_deadline {
                 Some(None)
             } else {
                 // A pending pull dropped at its deadline keeps the stream.
                 stop.network(async {
-                    let item = tokio::time::timeout_at(item_deadline, stream.source.next_item());
+                    let item = seam_ports::timeout_at(item_deadline, stream.source.next_item());
                     // A test's generation restart ends the quiet window as
                     // its deadline does.
                     #[cfg(feature = "test-fixtures")]
                     let item = async {
                         tokio::select! {
+                            biased;
                             item = item => item.ok(),
                             () = crate::control_plane_host::fixture::generation_restart_pending() => None,
                         }
@@ -856,7 +857,7 @@ impl FollowerReceiver {
                 if let Err(error) = self.acknowledge_on_stream(&mut stream, stop).await {
                     return self.acknowledgement_failed(owner, error, publication_attempt);
                 }
-                if !has_pending_backfill && Instant::now() < base_deadline {
+                if !has_pending_backfill && seam_ports::now() < base_deadline {
                     continue;
                 }
             } else if reopen_owed {
@@ -870,7 +871,7 @@ impl FollowerReceiver {
                 return Ok(None);
             } else if self.under_control_plane()
                 && !has_pending_backfill
-                && Instant::now() < base_deadline
+                && seam_ports::now() < base_deadline
             {
                 // The designee check fired while the stream is still bound to
                 // the current designee: keep the healthy stream open.
@@ -885,10 +886,10 @@ impl FollowerReceiver {
             // keep flowing without stream teardown churn (F-48).
             if has_pending_backfill {
                 let remaining_until_base = base_deadline
-                    .saturating_duration_since(Instant::now())
+                    .saturating_duration_since(seam_ports::now())
                     .min(Duration::from_secs(2));
                 let step_budget = remaining_until_base.max(Duration::from_millis(25));
-                owner.deadline = Instant::now() + LIFETIME;
+                owner.deadline = seam_ports::now() + LIFETIME;
                 let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
                 let returned = run_step(owner, move |applier, cancellation| match online_migration
                     .advance_pending_backfill_step(&applier, cancellation, step_budget)
@@ -922,7 +923,7 @@ impl FollowerReceiver {
                 }
                 // Only retain the open stream if `base_deadline` has not elapsed
                 // during the backfill slice and cutover readiness did not change.
-                if !ready_changed && Instant::now() < base_deadline && step_outcome.is_ok() {
+                if !ready_changed && seam_ports::now() < base_deadline && step_outcome.is_ok() {
                     self.stream = Some(stream);
                 }
                 publication_attempt.complete();
@@ -956,7 +957,7 @@ impl FollowerReceiver {
                 // lock, commits `C` on its stage, renames, reopens, replays
                 // projections on the successor, deletes the marker, publishes
                 // reads, and only then acknowledges `C` on the next open.
-                owner.deadline = Instant::now() + LIFETIME;
+                owner.deadline = seam_ports::now() + LIFETIME;
                 let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
                 let mut projection = self.projection.take().ok_or_else(busy)?;
                 let startup_inputs = self.startup_inputs.clone();
@@ -1100,7 +1101,7 @@ impl FollowerReceiver {
                 .map_err(storage)?
         {
             let stream_epoch = stream.lineage.leadership_epoch();
-            owner.deadline = Instant::now() + LIFETIME;
+            owner.deadline = seam_ports::now() + LIFETIME;
             let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
             let vote = self.vote.clone();
             let returned = run_step(owner, move |applier, _| {
@@ -1170,7 +1171,7 @@ impl FollowerReceiver {
         };
         // A received batch gets its own bounded storage step, without
         // extending that connection's network lifetime.
-        owner.deadline = Instant::now() + LIFETIME;
+        owner.deadline = seam_ports::now() + LIFETIME;
         let mut projection = self.projection.take().ok_or_else(busy)?;
         let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
         let startup_inputs = self.startup_inputs.clone();
@@ -1344,7 +1345,7 @@ impl FollowerReceiver {
                 self.reads.publish(view, &[]).map_err(storage)?;
             }
             self.pending_cutover = Some((pending_bytes, source_head));
-            if refused_epoch.is_none() && Instant::now() < stream.deadline {
+            if refused_epoch.is_none() && seam_ports::now() < stream.deadline {
                 self.stream = Some(stream);
             }
             self.owner = Some(owner);
@@ -1391,7 +1392,7 @@ impl FollowerReceiver {
         if !ready_changed
             && refused_epoch.is_none()
             && !swapped_generation
-            && Instant::now() < stream.deadline
+            && seam_ports::now() < stream.deadline
         {
             self.stream = Some(stream);
         }
@@ -1516,7 +1517,7 @@ impl FollowerReceiver {
         let deadline = stream.deadline;
         match stop
             .network(async {
-                tokio::time::timeout_at(deadline, acknowledgements.acknowledge(point)).await
+                seam_ports::timeout_at(deadline, acknowledgements.acknowledge(point)).await
             })
             .await
         {
@@ -1742,9 +1743,9 @@ impl FollowerReceiver {
         // own, so delivery never waits on a reopen's acknowledgement.
         let deadline = owner.deadline;
         let opened_designee = crate::control_plane_host::designee_identity();
-        let open_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
+        let open_deadline = deadline.min(seam_ports::now() + Duration::from_secs(30));
         let opened = match stop
-            .network(async { tokio::time::timeout_at(open_deadline, peer.open(request)).await })
+            .network(async { seam_ports::timeout_at(open_deadline, peer.open(request)).await })
             .await
         {
             Some(Ok(Ok(mut source))) => Opened::Stream(Box::new(TailStream {
@@ -1774,7 +1775,7 @@ impl FollowerReceiver {
         self.reads.withdraw();
         let mut owner = self.owner.take().ok_or_else(unavailable)?;
         self.stream.take();
-        owner.deadline = Instant::now() + LIFETIME;
+        owner.deadline = seam_ports::now() + LIFETIME;
         run_step(owner, |applier, _| applier.close()).await?;
         Ok(())
     }
@@ -1861,7 +1862,7 @@ async fn retire_scratch(
     let Some(repository) = owner.repository.clone() else {
         return Ok(owner);
     };
-    owner.deadline = Instant::now() + LIFETIME;
+    owner.deadline = seam_ports::now() + LIFETIME;
     run_step(owner, move |mut applier, cancellation| {
         check_cancel(cancellation)?;
         applier.retire_bootstrap_scratch(&repository)?;

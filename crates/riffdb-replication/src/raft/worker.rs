@@ -93,17 +93,24 @@ impl StoreWorker {
         let (jobs, mut queue) = mpsc::channel::<StoreJob>(STORE_QUEUE_DEPTH);
         let failed = Arc::new(AtomicBool::new(false));
         let exit = MarkFailedOnExit(Arc::clone(&failed));
-        std::thread::Builder::new()
-            .name("riffdb-control-store".to_owned())
-            .spawn(move || {
+        if riffdb_commit::seam_ports::runs_store_worker_as_task() {
+            let sync_latency = riffdb_commit::seam_ports::control_store_sync_latency();
+            drop(riffdb_commit::seam_ports::spawn(async move {
                 let exit = exit;
                 let mut next = None;
-                while let Some(job) = next.take().or_else(|| queue.blocking_recv()) {
-                    // A job queued before an earlier one failed is dropped
-                    // unrun; dropping it reports its own failure.
+                loop {
+                    let Some(job) = (match next.take() {
+                        Some(job) => Some(job),
+                        None => queue.recv().await,
+                    }) else {
+                        break;
+                    };
                     if exit.0.load(Ordering::SeqCst) {
                         drop(job);
                         continue;
+                    }
+                    if !sync_latency.is_zero() {
+                        riffdb_commit::seam_ports::sleep(sync_latency).await;
                     }
                     let ok = match job {
                         StoreJob::Call(call) => call(store.as_ref()).is_ok(),
@@ -123,7 +130,41 @@ impl StoreWorker {
                         exit.0.store(true, Ordering::SeqCst);
                     }
                 }
-            })?;
+            }));
+        } else {
+            riffdb_commit::seam_ports::spawn_store_worker(
+                "riffdb-control-store",
+                Box::new(move || {
+                    let exit = exit;
+                    let mut next = None;
+                    while let Some(job) = next.take().or_else(|| queue.blocking_recv()) {
+                        // A job queued before an earlier one failed is dropped
+                        // unrun; dropping it reports its own failure.
+                        if exit.0.load(Ordering::SeqCst) {
+                            drop(job);
+                            continue;
+                        }
+                        let ok = match job {
+                            StoreJob::Call(call) => call(store.as_ref()).is_ok(),
+                            StoreJob::Append { records, report } => {
+                                let (ok, after) = append_group(
+                                    store.as_ref(),
+                                    &rollback_counter,
+                                    &mut queue,
+                                    records,
+                                    report,
+                                );
+                                next = after;
+                                ok
+                            }
+                        };
+                        if !ok {
+                            exit.0.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }),
+            )?;
+        }
         Ok(Self { jobs, failed })
     }
 

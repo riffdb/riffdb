@@ -914,7 +914,12 @@ async fn proxy(
             .map_or(Instant::from_std(arrival_deadline), |connection| {
                 connection.min(Instant::from_std(arrival_deadline))
             });
-        if !route.wait_for_successor_routes(until).await {
+        if !route
+            .wait_for_successor_routes(riffdb_commit::seam_ports::SeamInstant::from_std_deadline(
+                until.into_std(),
+            ))
+            .await
+        {
             return swap_storage_unavailable_response();
         }
     }

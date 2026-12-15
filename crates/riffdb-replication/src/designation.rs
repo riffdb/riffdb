@@ -300,16 +300,21 @@ pub fn rank_reports(
             return Err(ControlRankingRefusal::Corrupt);
         }
     }
-    let best = sealed
-        .values()
-        .map(|report| {
-            (
-                report.position.leadership_epoch,
-                report.position.transaction_sequence,
-            )
-        })
-        .max()
-        .ok_or(ControlRankingRefusal::NoQuorum)?;
+    let best_iter = sealed.values().map(|report| {
+        (
+            report.position.leadership_epoch,
+            report.position.transaction_sequence,
+        )
+    });
+    #[cfg(feature = "test-fixtures")]
+    let best = if seam_neg_controls::inverted_ranking() {
+        best_iter.min()
+    } else {
+        best_iter.max()
+    };
+    #[cfg(not(feature = "test-fixtures"))]
+    let best = best_iter.max();
+    let best = best.ok_or(ControlRankingRefusal::NoQuorum)?;
     let tied = sealed
         .iter()
         .map(|(id, report)| (**id, report.position))
@@ -340,4 +345,22 @@ pub fn rank_reports(
         .map(|(id, report)| (*id, *report))
         .collect();
     Ok(ControlRanking { top, used })
+}
+
+/// ADR-0423 decision 5 negative-control hook (`Ranking`). Absent from release builds.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub mod seam_neg_controls {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static INVERTED_RANKING: AtomicBool = AtomicBool::new(false);
+
+    /// Arms or disarms the `Ranking` negative control.
+    pub fn set_inverted_ranking(armed: bool) {
+        INVERTED_RANKING.store(armed, Ordering::SeqCst);
+    }
+
+    pub(super) fn inverted_ranking() -> bool {
+        INVERTED_RANKING.load(Ordering::SeqCst)
+    }
 }

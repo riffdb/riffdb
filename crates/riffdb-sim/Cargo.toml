@@ -15,14 +15,19 @@ riffdb-storage-redb = { version = "0.2.5", path = "../riffdb-storage-redb", defa
 
 [dev-dependencies]
 riffdb-catalog = { version = "0.2.5", path = "../riffdb-catalog", default-features = false }
-riffdb-commit = { version = "0.2.5", path = "../riffdb-commit", default-features = false, features = ["simulation"] }
+riffdb-commit = { version = "0.2.5", path = "../riffdb-commit", default-features = false, features = ["simulation", "test-fixtures"] }
 riffdb-conflict = { version = "0.2.5", path = "../riffdb-conflict", default-features = false, features = ["shuttle"] }
 riffdb-contract-compiler = { version = "0.2.5", path = "../riffdb-contract-compiler", default-features = false }
+riffdb-replication = { version = "0.2.5", path = "../riffdb-replication", default-features = false, features = ["test-fixtures"] }
+riffdb-server = { version = "0.2.5", path = "../riffdb-server", default-features = false, features = ["test-fixtures"] }
+riffdb-service = { version = "0.2.5", path = "../riffdb-service", default-features = false, features = ["test-fixtures"] }
 riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api" }
+riffdb-storage-redb = { version = "0.2.5", path = "../riffdb-storage-redb", default-features = false, features = ["test-fixtures"] }
 riffdb-testkit = { version = "0.2.5", path = "../riffdb-testkit", default-features = false }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types" }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 shuttle = { version = "0.9.1", default-features = false }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

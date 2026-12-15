@@ -152,7 +152,15 @@ fn validate_write_receipt_fields(
     // receipt is refused, and the lifecycle receipts are deferred before
     // they reach this check.
     if admission.handoff().is_some() {
-        return Err(storage_error(StorageErrorKind::Unavailable));
+        #[cfg(feature = "test-fixtures")]
+        let allow_past_handoff = crate::seam_storage_neg_controls::write_past_handoff()
+            && attribution == A::DirtyActivation
+            && is_empty;
+        #[cfg(not(feature = "test-fixtures"))]
+        let allow_past_handoff = false;
+        if !allow_past_handoff {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
     }
     let Some(fence) = admission.fence() else {
         return Ok(());

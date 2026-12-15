@@ -9,6 +9,7 @@ pub use connection::BootstrapReceiverConnection;
 pub use follower::{
     FollowerReadSnapshots, FollowerReadView, FollowerReceiver, RunningFollowerReceiver,
 };
+use riffdb_commit::seam_ports::{self, SeamInstant};
 use riffdb_storage_api::{
     MAX_REPLICATION_BOOTSTRAP_PAGE_BYTES, ReplicationBootstrapManifestV1 as Manifest,
     ReplicationBootstrapProgressV1 as Progress, StartupValidationInputs, StorageError,
@@ -27,10 +28,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
-    time::Instant,
-};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
 
@@ -106,7 +104,7 @@ impl BootstrapReceiverJobs {
             repository: self.repository.clone(),
             permit,
             cancellation: Arc::new(AtomicBool::new(false)),
-            deadline: Instant::now() + LIFETIME,
+            deadline: seam_ports::now() + LIFETIME,
         };
         let owner = run_step(owner, move |(), _| {
             if resume {
@@ -131,12 +129,12 @@ struct Custody<T> {
     repository: Option<RedbBootstrapReceiverRepository>,
     permit: OwnedSemaphorePermit,
     cancellation: Arc<AtomicBool>,
-    deadline: Instant,
+    deadline: SeamInstant,
 }
 impl<T> Custody<T> {
     fn check(&self) -> Result<(), StorageError> {
         check_cancel(&self.cancellation)?;
-        if Instant::now() >= self.deadline {
+        if seam_ports::now() >= self.deadline {
             return Err(unavailable());
         }
         Ok(())
@@ -578,8 +576,8 @@ async fn run_step<T: Send + 'static, U: Send + 'static>(
     owner.check()?;
     let deadline = owner.deadline;
     let mut cancellation = CancelWaiter(Some(Arc::clone(&owner.cancellation)));
-    let task = tokio::task::spawn_blocking(move || owner.map(step));
-    let returned = tokio::time::timeout_at(deadline, task)
+    let task = seam_ports::spawn_blocking(move || owner.map(step));
+    let returned = seam_ports::timeout_at(deadline, task)
         .await
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())??;

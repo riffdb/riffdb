@@ -413,7 +413,7 @@ impl CutoverHoldGate {
         let gate = Arc::clone(self);
         CutoverPermitAttempt::Parked(Box::pin(async move {
             let mut rx = rx;
-            let received = match tokio::time::timeout(timeout, &mut rx).await {
+            let received = match riffdb_commit::seam_ports::timeout(timeout, &mut rx).await {
                 Ok(received) => received,
                 // Past the ceiling, a caller parked behind a committed swap
                 // waits for the release; its own deadline, enforced by the
@@ -635,7 +635,10 @@ impl CutoverHoldRoute {
     /// authenticates only after this wait, so only an authenticated request
     /// ever parks in the gate (item 1). Routing stopped for shutdown ends the
     /// wait with no routes.
-    pub(crate) async fn wait_for_successor_routes(&self, until: tokio::time::Instant) -> bool {
+    pub(crate) async fn wait_for_successor_routes(
+        &self,
+        until: riffdb_commit::seam_ports::SeamInstant,
+    ) -> bool {
         loop {
             let notified = self.installed.notified();
             tokio::pin!(notified);
@@ -648,7 +651,10 @@ impl CutoverHoldRoute {
             }
             #[cfg(test)]
             self.swap_waiter_entered.notify_waiters();
-            if tokio::time::timeout_at(until, notified).await.is_err() {
+            if riffdb_commit::seam_ports::timeout_at(until, notified)
+                .await
+                .is_err()
+            {
                 return self.routes_installed();
             }
         }
@@ -732,7 +738,7 @@ impl GrpcLifecycleRoute for CutoverHoldRoute {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
         Box::pin(CutoverHoldRoute::wait_for_successor_routes(
             self,
-            tokio::time::Instant::from_std(until),
+            riffdb_commit::seam_ports::SeamInstant::from_std_deadline(until),
         ))
     }
 

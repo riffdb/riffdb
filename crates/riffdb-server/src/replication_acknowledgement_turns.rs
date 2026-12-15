@@ -16,9 +16,9 @@ use std::future::Future;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use riffdb_commit::seam_ports::{self, SeamInstant};
 use riffdb_storage_api::{ChangelogCursorErrorV3 as Refusal, StorageError, StorageErrorKind};
 use tokio::sync::watch;
-use tokio::time::Instant;
 
 /// One follower's acknowledgement, as the turns coalesce it.
 pub(crate) trait Coalesced: Copy + Send {
@@ -111,7 +111,7 @@ impl<K: Copy + Eq + Hash + Send, P: Coalesced> AcknowledgementTurns<K, P> {
         &self,
         key: K,
         wanted: P,
-        deadline: Instant,
+        deadline: SeamInstant,
         turn: F,
     ) -> Result<(), Refusal>
     where
@@ -124,7 +124,7 @@ impl<K: Copy + Eq + Hash + Send, P: Coalesced> AcknowledgementTurns<K, P> {
                 Next::Run(current) => return self.run(key, current, deadline, &turn).await,
                 Next::Wait(changed) => changed,
             };
-            tokio::time::timeout_at(deadline, changed.changed())
+            seam_ports::timeout_at(deadline, changed.changed())
                 .await
                 .map_err(|_| unavailable())?
                 .map_err(|_| unavailable())?;
@@ -163,7 +163,7 @@ impl<K: Copy + Eq + Hash + Send, P: Coalesced> AcknowledgementTurns<K, P> {
         &self,
         key: K,
         current: P,
-        deadline: Instant,
+        deadline: SeamInstant,
         turn: &F,
     ) -> Result<(), Refusal>
     where
@@ -195,15 +195,15 @@ impl<K: Copy + Eq + Hash + Send, P: Coalesced> AcknowledgementTurns<K, P> {
 pub(crate) struct SerialTurn {
     serial: Arc<tokio::sync::Mutex<()>>,
     held: Option<tokio::sync::OwnedMutexGuard<()>>,
-    deadline: Instant,
+    deadline: SeamInstant,
 }
 
 impl SerialTurn {
     async fn acquire(
         serial: Arc<tokio::sync::Mutex<()>>,
-        deadline: Instant,
+        deadline: SeamInstant,
     ) -> Result<Self, Refusal> {
-        let held = tokio::time::timeout_at(deadline, Arc::clone(&serial).lock_owned())
+        let held = seam_ports::timeout_at(deadline, Arc::clone(&serial).lock_owned())
             .await
             .map_err(|_| unavailable())?;
         Ok(Self {
@@ -220,7 +220,7 @@ impl SerialTurn {
         drop(self.held.take());
         let rested = rest.await;
         self.held = Some(
-            tokio::time::timeout_at(self.deadline, Arc::clone(&self.serial).lock_owned())
+            seam_ports::timeout_at(self.deadline, Arc::clone(&self.serial).lock_owned())
                 .await
                 .map_err(|_| unavailable())?,
         );
@@ -329,8 +329,8 @@ mod tests {
         }
     }
 
-    fn deadline() -> Instant {
-        Instant::now() + std::time::Duration::from_secs(30)
+    fn deadline() -> SeamInstant {
+        seam_ports::now() + std::time::Duration::from_secs(30)
     }
 
     /// ADR-0296 Amendment 1 decision 1: an acknowledgement arriving during

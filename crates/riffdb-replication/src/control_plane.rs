@@ -306,7 +306,7 @@ pub enum ControlPromotionInitiator {
 /// A running control plane of one database on this node.
 pub struct ControlPlane {
     pub(crate) binding: Arc<Binding>,
-    driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    driver: Mutex<Option<riffdb_commit::seam_ports::SeamJoinHandle<()>>>,
     /// The data plane designation drives, once started; an operator
     /// promotion designates through it too.
     designee: Mutex<Option<Arc<dyn ControlDesignee>>>,

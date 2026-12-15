@@ -1,7 +1,7 @@
 //! Supervised continuous tail: one receiver, bounded retry, actual custody drain.
 use super::*;
+use riffdb_commit::seam_ports::{self, SeamJoinHandle};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 
 const INITIAL_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(30);
@@ -16,7 +16,7 @@ pub(crate) const STALL_REPORT_ATTEMPTS: u32 = 8;
 /// to drain a cancelled blocking operation even when its caller disappears.
 pub struct RunningFollowerReceiver {
     stop: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<Result<(), Failure>>>,
+    task: Option<SeamJoinHandle<Result<(), Failure>>>,
     result: Option<Result<(), Failure>>,
 }
 impl RunningFollowerReceiver {
@@ -46,7 +46,7 @@ impl RunningFollowerReceiver {
         let capacity = Arc::clone(receiver.owner.as_ref().ok_or_else(busy)?.permit.semaphore());
         let (stop, stopped) = oneshot::channel();
         let guard = ReceiverRoutingGuard(routing);
-        let task = tokio::spawn(async move {
+        let task = seam_ports::spawn(async move {
             let _guard = guard;
             run(receiver, peer, stopped, capacity).await
         });
@@ -289,7 +289,7 @@ async fn run(
         tokio::select! {
             biased;
             _ = stopped.wait() => break Ok(()),
-            () = tokio::time::sleep(retry) => {},
+            () = seam_ports::sleep(retry) => {},
         }
         if result.is_err() {
             retry = retry.saturating_mul(2).min(MAX_RETRY);

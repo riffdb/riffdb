@@ -8,7 +8,7 @@
 #[path = "daemon_demotion.rs"]
 mod demotion;
 #[path = "daemon_follower.rs"]
-mod follower;
+pub(crate) mod follower;
 #[path = "daemon_promotion.rs"]
 pub(crate) mod promotion;
 #[path = "daemon_promotion_retry.rs"]
@@ -2535,7 +2535,7 @@ async fn run_multi_database_server(
             event_sender.clone(),
         ));
         let probe = follower::spawn_deposed_probe(database_index, &graph.alias, &event_sender);
-        monitors.extend(probe);
+        monitors.extend(probe.and_then(|h| h.into_tokio_handle()));
     }
 
     let mut reloadable_inventory =

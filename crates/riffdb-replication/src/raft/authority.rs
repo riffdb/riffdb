@@ -29,12 +29,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use openraft::type_config::async_runtime::WatchReceiver as _;
-use openraft::{Instant as _, RaftMetrics, ServerState, TokioInstant};
+use openraft::{RaftMetrics, ServerState};
+use riffdb_commit::seam_ports;
 use riffdb_commit::{AuthorityInstant, AuthorityWriter, ControlLeaseClock};
 use riffdb_storage_api::control_store::{ControlNodeIdV1, ControlStateMachineV1};
 use riffdb_types::LeadershipEpochV1;
 
 use super::ControlRaft;
+use super::seam_rt::SeamOpenRaftInstant;
 use super::shared::Shared;
 use super::types::ControlConfig;
 
@@ -48,7 +50,7 @@ pub(crate) fn lease_window(lease: Duration, rho_ppm: u32) -> u64 {
 
 /// Offset samples between the monotonic clock and the lease clock.
 pub(crate) struct OffsetSamples {
-    origin: TokioInstant,
+    origin: SeamOpenRaftInstant,
     /// (monotonic nanoseconds since `origin`, lease clock minus monotonic),
     /// oldest first; the offsets never decrease.
     samples: VecDeque<(u64, i128)>,
@@ -70,19 +72,19 @@ impl OffsetSamples {
     /// Samples covering `2L`, at least `L/32` apart.
     pub(crate) fn new(lease: Duration) -> Self {
         Self {
-            origin: TokioInstant::now(),
+            origin: SeamOpenRaftInstant(seam_ports::now()),
             samples: VecDeque::new(),
             keep: nanos(lease).saturating_mul(2),
             spacing: nanos(lease / 32),
         }
     }
 
-    fn monotonic(&self, instant: TokioInstant) -> Option<u64> {
+    fn monotonic(&self, instant: SeamOpenRaftInstant) -> Option<u64> {
         (instant >= self.origin).then(|| nanos(instant - self.origin))
     }
 
     /// Records the offset of `lease` read just before `monotonic`.
-    pub(crate) fn record(&mut self, lease: AuthorityInstant, monotonic: TokioInstant) {
+    pub(crate) fn record(&mut self, lease: AuthorityInstant, monotonic: SeamOpenRaftInstant) {
         let Some(at) = self.monotonic(monotonic) else {
             return;
         };
@@ -106,7 +108,7 @@ impl OffsetSamples {
     }
 
     /// `sent` on the lease clock, by the newest sample taken at or before it.
-    pub(crate) fn convert(&self, sent: TokioInstant) -> Option<u64> {
+    pub(crate) fn convert(&self, sent: SeamOpenRaftInstant) -> Option<u64> {
         let at = self.monotonic(sent)?;
         let (_, offset) = self
             .samples
@@ -228,7 +230,7 @@ pub(crate) async fn run(
         // deadline, and the samples stay usable once reads succeed again.
         let reading = clock.try_now();
         if let Some(reading) = reading {
-            samples.record(reading, TokioInstant::now());
+            samples.record(reading, SeamOpenRaftInstant(seam_ports::now()));
         }
         let decided = {
             let current = metrics.borrow_watched();
@@ -255,7 +257,7 @@ pub(crate) async fn run(
         }
         // A timeout only re-evaluates the lease; a closed watch means the
         // library stopped.
-        if let Ok(Err(_)) = tokio::time::timeout(refresh, metrics.changed()).await {
+        if let Ok(Err(_)) = seam_ports::timeout(refresh, metrics.changed()).await {
             break;
         }
     }

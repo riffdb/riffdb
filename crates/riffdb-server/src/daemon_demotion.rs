@@ -101,8 +101,9 @@ pub(super) async fn execute_prepare_handoff(
     }
     let _hold_guard = HoldReleaseGuard(cutover_route.map(Arc::as_ref));
 
-    let (control, _cancel_guard) =
-        RequestControl::new(std::time::Instant::now() + Duration::from_secs(30));
+    let (control, _cancel_guard) = RequestControl::new(
+        (riffdb_commit::seam_ports::now() + Duration::from_secs(30)).to_std_deadline(),
+    );
     let ctx = RequestContext::new(
         request_id,
         principal,
@@ -398,11 +399,12 @@ async fn verify_successor_attachment_proof(
     expected_anchor: ChangelogHistoryPointV3,
 ) -> Result<(), PrimaryDemotionPortError> {
     let cred_path = source_cfg.credential.as_path().to_path_buf();
-    let credential =
-        tokio::task::spawn_blocking(move || riffdb_auth::load_capability_token_file(&cred_path))
-            .await
-            .map_err(|_| PrimaryDemotionPortError::Unavailable)?
-            .map_err(|_| PrimaryDemotionPortError::SelectionConflict)?;
+    let credential = riffdb_commit::seam_ports::spawn_blocking(move || {
+        riffdb_auth::load_capability_token_file(&cred_path)
+    })
+    .await
+    .map_err(|_| PrimaryDemotionPortError::Unavailable)?
+    .map_err(|_| PrimaryDemotionPortError::SelectionConflict)?;
     let peer = crate::VerifiedReplicationPeer::connect(
         source_cfg
             .tls
@@ -430,7 +432,7 @@ async fn verify_successor_attachment_proof(
         maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: MAX_STAGED_COMMANDS as u64,
     };
-    let stream = tokio::time::timeout(Duration::from_secs(10), peer.open(request))
+    let stream = riffdb_commit::seam_ports::timeout(Duration::from_secs(10), peer.open(request))
         .await
         .map_err(|_| PrimaryDemotionPortError::Unavailable)?
         .map_err(|_| PrimaryDemotionPortError::SelectionConflict)?;
@@ -556,38 +558,39 @@ pub(super) async fn reconcile_pending_attachment_intents(
         let backup_root = db.backup_root().to_path_buf();
         let new_lineage = source_cfg.lineage;
         let new_hold = source_cfg.hold;
-        let store_instance = tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
-            let mut owner =
-                RedbMaintenanceStorage::acquire_for_startup_recovery(&db_path, &backup_root)
-                    .map_err(|_| DaemonError::MaintenanceDriver)?;
-            if let Some(history) = owner
-                .finalize_demoted_follower_post_commit_cleanup()
-                .map_err(|_| DaemonError::MaintenanceDriver)?
-            {
-                if history.lineage() != new_lineage
-                    || history.tail().sequence() < expected_anchor.sequence()
+        let store_instance =
+            riffdb_commit::seam_ports::spawn_blocking(move || -> Result<_, DaemonError> {
+                let mut owner =
+                    RedbMaintenanceStorage::acquire_for_startup_recovery(&db_path, &backup_root)
+                        .map_err(|_| DaemonError::MaintenanceDriver)?;
+                if let Some(history) = owner
+                    .finalize_demoted_follower_post_commit_cleanup()
+                    .map_err(|_| DaemonError::MaintenanceDriver)?
                 {
-                    return Err(DaemonError::MaintenanceDriver);
+                    if history.lineage() != new_lineage
+                        || history.tail().sequence() < expected_anchor.sequence()
+                    {
+                        return Err(DaemonError::MaintenanceDriver);
+                    }
+                } else {
+                    let anchor = owner
+                        .apply_demotion_to_attached_follower(
+                            expected_handoff,
+                            new_lineage,
+                            new_hold,
+                            &receipt_bytes,
+                        )
+                        .map_err(|_| DaemonError::MaintenanceDriver)?;
+                    if anchor != expected_anchor {
+                        return Err(DaemonError::MaintenanceDriver);
+                    }
                 }
-            } else {
-                let anchor = owner
-                    .apply_demotion_to_attached_follower(
-                        expected_handoff,
-                        new_lineage,
-                        new_hold,
-                        &receipt_bytes,
-                    )
-                    .map_err(|_| DaemonError::MaintenanceDriver)?;
-                if anchor != expected_anchor {
-                    return Err(DaemonError::MaintenanceDriver);
-                }
-            }
-            owner
-                .read_store_instance_id()
-                .map_err(|_| DaemonError::MaintenanceDriver)
-        })
-        .await
-        .map_err(|_| DaemonError::MaintenanceDriver)??;
+                owner
+                    .read_store_instance_id()
+                    .map_err(|_| DaemonError::MaintenanceDriver)
+            })
+            .await
+            .map_err(|_| DaemonError::MaintenanceDriver)??;
 
         persist_role_state(
             db.database_path(),
@@ -870,7 +873,7 @@ pub(super) async fn run_multi(
     let owner = maintenance.storage();
     let new_lineage = source_cfg.lineage;
     let receipt_bytes = handoff_promotion_receipt;
-    let anchor_res = tokio::task::spawn_blocking(move || {
+    let anchor_res = riffdb_commit::seam_ports::spawn_blocking(move || {
         let mut slot = owner
             .write()
             .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, false))?;
@@ -1216,7 +1219,7 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
 
     let owner = maintenance.storage();
     let new_lineage = source_cfg.lineage;
-    let anchor_res = tokio::task::spawn_blocking(move || {
+    let anchor_res = riffdb_commit::seam_ports::spawn_blocking(move || {
         let mut slot = owner
             .write()
             .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, false))?;
@@ -1356,6 +1359,7 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
 
     loop {
         tokio::select! {
+            biased;
             signal = process_signal.received() => {
                 signal.map_err(DaemonError::ShutdownSignal)?;
                 break;

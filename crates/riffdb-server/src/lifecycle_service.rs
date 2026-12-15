@@ -133,7 +133,12 @@ async fn park_within_deadline(
     >,
     deadline: std::time::Instant,
 ) -> riffdb_service::ServiceResult<riffdb_api_grpc::CutoverInFlightGuard> {
-    match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), parked).await {
+    match riffdb_commit::seam_ports::timeout_at(
+        riffdb_commit::seam_ports::SeamInstant::from_std_deadline(deadline),
+        parked,
+    )
+    .await
+    {
         Ok(Ok(guard)) => Ok(guard),
         Ok(Err(error)) => Err(error.into()),
         Err(_elapsed) => Err(riffdb_service::ServiceFailure::DeadlineExceeded),
@@ -1584,7 +1589,7 @@ impl ProductionApplicationService {
             return Err(PublicError::outcome_unknown());
         };
         let mut rx = ack_receiver.clone();
-        tokio::time::timeout(timeout, async move {
+        riffdb_commit::seam_ports::timeout(timeout, async move {
             loop {
                 if !self.control_released(admission) {
                     return Err(PublicError::outcome_unknown());
@@ -1647,7 +1652,7 @@ impl ProductionApplicationService {
             return Ok(());
         }
         let mut rx = ack_receiver.clone();
-        tokio::time::timeout(timeout, async move {
+        riffdb_commit::seam_ports::timeout(timeout, async move {
             loop {
                 if !self.control_released(admission) {
                     return Err(PublicError::outcome_unknown());

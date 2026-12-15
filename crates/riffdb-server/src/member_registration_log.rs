@@ -5,9 +5,10 @@
 //! most once a minute per member and reason, so every stalled member is
 //! named. It names the member's node id and the closed reason, nothing else.
 
+use riffdb_commit::seam_ports::{self, SeamInstant as Instant};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use riffdb_storage_api::ControlRegistrationRefusalV1 as Refusal;
 use riffdb_storage_api::control_store::MAX_CONTROL_MEMBERS_V1;
@@ -65,7 +66,18 @@ pub(crate) const fn describe(reason: Refusal) -> (&'static str, &'static str) {
     }
 }
 
-static LAST: Mutex<Written> = Mutex::new(BTreeMap::new());
+/// Per-node rate-limit state for member registration refusal logging.
+pub(crate) struct State {
+    last: Mutex<Written>,
+}
+
+impl State {
+    pub(crate) fn new() -> Self {
+        Self {
+            last: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
 
 /// Whether a refusal of member `node_id`'s registration for `reason` at
 /// `now` writes a record. The map stays within [`TRACKED`] entries: expired
@@ -102,7 +114,13 @@ fn admit(last: &Mutex<Written>, node_id: u64, reason: Refusal, now: Instant) -> 
 /// Records that the registrar's registration of member `node_id`'s hold
 /// was refused for `reason`.
 pub(crate) fn refused(node_id: u64, reason: Refusal) {
-    if admit(&LAST, node_id, reason, Instant::now()) {
+    let state = crate::seam_node_state::current();
+    if admit(
+        &state.member_registration_log.last,
+        node_id,
+        reason,
+        seam_ports::now(),
+    ) {
         crate::operational_logging::emit(
             crate::operational_logging::OperationalEvent::MemberRegistrationRefused {
                 node_id,

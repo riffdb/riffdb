@@ -320,6 +320,10 @@ fn permit_accepted_loss(
         record.action() == Action::PermitAcceptedLoss
             && matches!(record.origin(), Origin::Explicit { request_id, .. } if *request_id == request.request_id())
     })? {
+        #[cfg(feature = "test-fixtures")]
+        if crate::seam_storage_neg_controls::permission_survives_switchover() {
+            return Ok(Outcome::Replayed(Box::new(found)));
+        }
         let permission = *found.accepted_loss_permission().ok_or_else(invariant)?;
         if permission.node_id() != request.node_id() {
             return Ok(Outcome::Refused(Refusal::RequestReused));

@@ -2520,12 +2520,16 @@ dependencies = [
  "riffdb-commit",
  "riffdb-conflict",
  "riffdb-contract-compiler",
+ "riffdb-replication",
+ "riffdb-server",
+ "riffdb-service",
  "riffdb-storage-api",
  "riffdb-storage-redb",
  "riffdb-testkit",
  "riffdb-types",
  "serde_json",
  "shuttle",
+ "tempfile",
 ]
 
 [[package]]

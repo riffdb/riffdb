@@ -65,8 +65,8 @@ const LIFETIME_LIMIT: Duration = Duration::from_secs(15 * 60);
 async fn bounded_read<T: Send + 'static>(
     permit: Arc<OwnedSemaphorePermit>,
     read: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(move || {
+) -> Result<T, riffdb_commit::seam_ports::SeamJoinError> {
+    riffdb_commit::seam_ports::spawn_blocking(move || {
         let value = read();
         // Cancellation of the async waiter cannot free capacity while this
         // non-cancellable bounded storage read still runs.
@@ -258,7 +258,7 @@ struct PersistRequest {
 struct PersistSlot {
     pending: Option<PersistRequest>,
     running: bool,
-    last: Option<tokio::time::Instant>,
+    last: Option<riffdb_commit::seam_ports::SeamInstant>,
 }
 
 /// Persists each hold lazily to its in-memory point, off every
@@ -363,7 +363,7 @@ impl HoldPersistence {
             return;
         }
         if !slots.contains_key(&hold) && slots.len() >= hold_limit() {
-            let now = tokio::time::Instant::now();
+            let now = riffdb_commit::seam_ports::now();
             let interval = self.interval;
             slots.retain(|_, slot| {
                 slot.running
@@ -392,7 +392,7 @@ impl HoldPersistence {
         drop(slots);
         let persistence = Arc::clone(self);
         let jobs = Arc::clone(jobs);
-        tokio::spawn(async move {
+        riffdb_commit::seam_ports::spawn(async move {
             persistence.run(&jobs, hold).await;
             // The jobs go before the count does: once close sees no worker,
             // none holds the source's jobs.
@@ -418,14 +418,15 @@ impl HoldPersistence {
                     .and_then(|slot| slot.last)
                     .map(|last| {
                         (last + self.interval)
-                            .saturating_duration_since(tokio::time::Instant::now())
+                            .saturating_duration_since(riffdb_commit::seam_ports::now())
                     })
                     .unwrap_or_default()
             };
             if !wait.is_zero() {
                 let mut closed = self.closed.subscribe();
                 tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
+                    biased;
+                    () = riffdb_commit::seam_ports::sleep(wait) => {}
                     _ = closed.wait_for(|closed| *closed) => {}
                 }
             }
@@ -441,7 +442,7 @@ impl HoldPersistence {
                 }
                 match slot.pending.take() {
                     Some(request) => {
-                        slot.last = Some(tokio::time::Instant::now());
+                        slot.last = Some(riffdb_commit::seam_ports::now());
                         request
                     }
                     None => {
@@ -475,7 +476,7 @@ impl HoldPersistence {
         self.settled().await;
         let pending = {
             let mut slots = self.slots();
-            let now = tokio::time::Instant::now();
+            let now = riffdb_commit::seam_ports::now();
             slots
                 .iter_mut()
                 .filter_map(|(hold, slot)| {
@@ -610,7 +611,7 @@ async fn acknowledge_or_validate(
     // is cancelled, and keeps its admission until then.
     let jobs = Arc::clone(jobs);
     let source = publications.clone();
-    tokio::spawn(async move {
+    riffdb_commit::seam_ports::spawn(async move {
         let acknowledged = jobs.acknowledge_follower(id, lineage, point, source).await;
         drop(admission);
         acknowledged
@@ -829,7 +830,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 .map_err(ReplicationFailure::Source)?
                 .ok_or(ReplicationFailure::Unavailable)?;
             let latest_held_cutover = self.latest_held_cutover.clone();
-            let evidence = tokio::time::timeout(
+            let evidence = riffdb_commit::seam_ports::timeout(
                 IDLE_LIMIT,
                 bounded_read(permit, move || {
                     let v1 = pin.primary_fence_source_evidence_v1(request, applied)?;
@@ -910,7 +911,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     return Err(ReplicationFailure::NotMember);
                 }
             }
-            let expires = tokio::time::Instant::now() + LIFETIME_LIMIT;
+            let expires = riffdb_commit::seam_ports::now() + LIFETIME_LIMIT;
             if matches!(
                 request.phase,
                 riffdb_service::ReplicationPhase::Bootstrap { .. }
@@ -1323,7 +1324,7 @@ fn fork_anchor_items(
         riffdb_storage_api::AuthoritativeTransactionV3,
     ),
     publications: ReplicationPublishedSnapshots,
-    expires: tokio::time::Instant,
+    expires: riffdb_commit::seam_ports::SeamInstant,
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Result<Box<dyn ReplicationItemSource>, ReplicationFailure> {
     let corrupt =
@@ -1350,7 +1351,7 @@ fn fork_anchor_items(
 struct ForkAnchorItems {
     frame: Option<Vec<u8>>,
     publications: ReplicationPublishedSnapshots,
-    expires: tokio::time::Instant,
+    expires: riffdb_commit::seam_ports::SeamInstant,
     _permit: Arc<OwnedSemaphorePermit>,
 }
 impl ReplicationItemSource for ForkAnchorItems {
@@ -1367,7 +1368,7 @@ impl ReplicationItemSource for ForkAnchorItems {
             let Some(frame) = self.frame.take() else {
                 return Ok(None);
             };
-            if tokio::time::Instant::now() >= self.expires {
+            if riffdb_commit::seam_ports::now() >= self.expires {
                 return Err(ReplicationFailure::Unavailable);
             }
             self.publications
@@ -1382,7 +1383,7 @@ impl ReplicationItemSource for ForkAnchorItems {
 struct FenceItems {
     evidence: Option<PrimaryFenceSourceEvidenceV2>,
     publications: ReplicationPublishedSnapshots,
-    expires: tokio::time::Instant,
+    expires: riffdb_commit::seam_ports::SeamInstant,
     _permit: Arc<OwnedSemaphorePermit>,
 }
 impl ReplicationItemSource for FenceItems {
@@ -1398,7 +1399,7 @@ impl ReplicationItemSource for FenceItems {
             let Some(evidence) = self.evidence.take() else {
                 return Ok(None);
             };
-            if tokio::time::Instant::now() >= self.expires {
+            if riffdb_commit::seam_ports::now() >= self.expires {
                 return Err(ReplicationFailure::Unavailable);
             }
             self.publications
@@ -1419,9 +1420,9 @@ struct PublishedFrames {
     /// A bounded storage read in flight, holding the cursor. It is kept
     /// across a dropped `next_item` poll, so the next poll resumes it and no
     /// frame is lost or reordered (the trait's cancel-safety contract).
-    read: Option<tokio::task::JoinHandle<(ChangelogFrameCursorV3, CursorRead)>>,
+    read: Option<riffdb_commit::seam_ports::SeamJoinHandle<(ChangelogFrameCursorV3, CursorRead)>>,
     pending: FrameBatch,
-    expires: tokio::time::Instant,
+    expires: riffdb_commit::seam_ports::SeamInstant,
     idle_limit: Duration,
     acknowledgements: Option<PublishedAcknowledgements>,
     /// The composed proposed `C` frame while the primary is `Proposed`
@@ -1560,7 +1561,7 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
         // exactly when its acknowledgement is applied. The task keeps the
         // stream's capacity permit until it ends, so detached tasks stay
         // within the stream limit.
-        let applied = tokio::spawn(async move {
+        let applied = riffdb_commit::seam_ports::spawn(async move {
             // Bound in this order, the jobs drop before the permit on every
             // return, so a held permit covers every holder of the jobs.
             let permit = permit;
@@ -1650,23 +1651,21 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
                 Err(error) => return Err(bootstrap::storage_failure(error)),
             }
             if let Some(quorum) = &cutover_quorum {
-                let now = std::time::Instant::now();
                 match opening {
                     // Only a registered follower's acknowledged open
                     // reports, under the stream's epoch (`ADR-0380`
                     // decisions 1 and 2), once its acknowledgement applied.
-                    Some(opening) => quorum.record_opened(
+                    Some(opening) => quorum.record_opened_now(
                         opening.opened.unwrap_or_else(|| quorum.stamp_open()),
                         *hold.as_bytes(),
                         request.leadership_epoch,
                         point,
                         opening.reports,
-                        now,
                     ),
                     // The acknowledged position and liveness of the hold's
                     // latest open report; its cutover reports are the
                     // open's.
-                    None => quorum.renew(*hold.as_bytes(), request.leadership_epoch, point, now),
+                    None => quorum.renew_now(*hold.as_bytes(), request.leadership_epoch, point),
                 }
             }
             #[cfg(feature = "test-fixtures")]
@@ -1698,7 +1697,7 @@ impl PublishedFrames {
     ) -> Result<(), ReplicationFailure> {
         let mut cursor = self.cursor.take().ok_or(ReplicationFailure::Unavailable)?;
         let permit = Arc::clone(&self.permit);
-        self.read = Some(tokio::task::spawn_blocking(move || {
+        self.read = Some(riffdb_commit::seam_ports::spawn_blocking(move || {
             let outcome = read(&mut cursor);
             // Cancellation of the async waiter cannot free capacity while this
             // non-cancellable bounded storage read still runs.
@@ -1767,7 +1766,7 @@ impl ReplicationItemSource for PublishedFrames {
                         }
                         let deadline = self
                             .expires
-                            .min(tokio::time::Instant::now() + self.idle_limit);
+                            .min(riffdb_commit::seam_ports::now() + self.idle_limit);
                         let held = self.held.as_mut();
                         let proposed = self.proposed_frame.as_mut();
                         let publications = &mut self.publications;
@@ -1784,22 +1783,27 @@ impl ReplicationItemSource for PublishedFrames {
                         let changed = async move {
                             match (held, proposed) {
                                 (Some(held), Some(proposed)) => tokio::select! {
+                                    biased;
                                     pin = publications.changed() => WaitWake::Pin(pin),
                                     notice = held.changed() => WaitWake::HeldChanged(notice.is_err()),
                                     prop = proposed.changed() => WaitWake::ProposedChanged(prop.is_err()),
                                 },
                                 (Some(held), None) => tokio::select! {
+                                    biased;
                                     pin = publications.changed() => WaitWake::Pin(pin),
                                     notice = held.changed() => WaitWake::HeldChanged(notice.is_err()),
                                 },
                                 (None, Some(proposed)) => tokio::select! {
+                                    biased;
                                     pin = publications.changed() => WaitWake::Pin(pin),
                                     prop = proposed.changed() => WaitWake::ProposedChanged(prop.is_err()),
                                 },
                                 (None, None) => WaitWake::Pin(publications.changed().await),
                             }
                         };
-                        let pin = match tokio::time::timeout_at(deadline, changed).await {
+                        let pin = match riffdb_commit::seam_ports::timeout_at(deadline, changed)
+                            .await
+                        {
                             Ok(WaitWake::HeldChanged(false)) => continue,
                             Ok(WaitWake::HeldChanged(true)) => {
                                 self.held = None;
@@ -1825,7 +1829,7 @@ impl ReplicationItemSource for PublishedFrames {
                     }
                     None => {}
                 }
-                if tokio::time::Instant::now() >= self.expires {
+                if riffdb_commit::seam_ports::now() >= self.expires {
                     return Ok(None);
                 }
                 let newer = self

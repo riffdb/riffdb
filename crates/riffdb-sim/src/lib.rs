@@ -16,6 +16,7 @@
 mod backend;
 mod coordinator;
 mod disk;
+mod executor;
 mod media;
 mod rng;
 mod trace;
@@ -26,6 +27,9 @@ pub use coordinator::{
     CoordinatorScheduleError, MAX_COORDINATOR_LANES, coordinator_decision_digest,
 };
 pub use disk::{FaultConfig, FaultCounters, SimDisk};
+pub use executor::{
+    NodeScopeEnter, SimClockSkew, SimExecutor, SimNodeKey, SimTaskId, SimTimerFuture, StepOutcome,
+};
 pub use media::SimJournalMedia;
 pub use rng::SplitMix64;
 pub use trace::{TRACE_FORMAT_VERSION, TraceHash, fnv1a64};

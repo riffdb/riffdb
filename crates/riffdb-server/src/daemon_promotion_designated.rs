@@ -179,7 +179,7 @@ pub(super) async fn drain_prepared_cutover(
     let drain_path = path.clone();
     let inputs = prepared.startup_inputs.clone();
     let marker_clone = marker.clone();
-    let drained = tokio::task::spawn_blocking(move || {
+    let drained = riffdb_commit::seam_ports::spawn_blocking(move || {
         commit_follower_prepared_marker_closed(&drain_path, inputs, &marker_clone)
     })
     .await
@@ -348,7 +348,7 @@ pub(crate) async fn restore_follower(
     // generation has exited and dropped its `RedbSharedPorts` before opening
     // the store in follower mode.
     let stop_maint = maintenance.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = riffdb_commit::seam_ports::spawn_blocking(move || {
         stop_maint.stop_any_online_worker(std::time::Duration::from_secs(10))
     })
     .await;
@@ -568,7 +568,7 @@ async fn execute(
     take_offline(generation, routes, hosted_mcp, hosted_http, &owner, attempt).await?;
     let path = database.database_path().to_path_buf();
     let inputs = prepared.startup_inputs.clone();
-    let (history, state) = tokio::task::spawn_blocking(move || {
+    let (history, state) = riffdb_commit::seam_ports::spawn_blocking(move || {
         let checked = crate::startup::open_redb_follower_startup(&path, inputs)
             .map_err(|_| Failure::ValidationFailed)?;
         let (history, state, snapshot) = checked

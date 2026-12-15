@@ -185,7 +185,7 @@ impl ReleaseBarrier {
         let Some(mut acknowledgements) = ack_rx else {
             return false;
         };
-        tokio::time::timeout(budget, async move {
+        riffdb_commit::seam_ports::timeout(budget, async move {
             loop {
                 let _ = acknowledgements.borrow_and_update();
                 match held() {
@@ -261,7 +261,7 @@ impl ControlMembershipBarrier for ReleaseBarrier {
     fn settle_cutover(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
             let settler = Arc::clone(&self.settler);
-            let outcome = tokio::task::spawn_blocking(move || {
+            let outcome = riffdb_commit::seam_ports::spawn_blocking(move || {
                 settler(CutoverSettleMode::SettleForMembership)
             })
             .await
@@ -295,7 +295,7 @@ impl ControlMembershipBarrier for ReleaseBarrier {
                     cutover_sequence,
                 }) => {
                     let settler = Arc::clone(&self.settler);
-                    let swapped = tokio::task::spawn_blocking(move || {
+                    let swapped = riffdb_commit::seam_ports::spawn_blocking(move || {
                         settler(CutoverSettleMode::WaitForSwapComplete)
                     })
                     .await
@@ -435,7 +435,7 @@ async fn initialise(
     policy: ClusterPolicy,
 ) -> Result<ClusterResult, ClusterAdministrationPortError> {
     use control_plane_host::InitRefusal;
-    let answer = tokio::task::spawn_blocking(move || initialiser(policy_to(policy)))
+    let answer = riffdb_commit::seam_ports::spawn_blocking(move || initialiser(policy_to(policy)))
         .await
         .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
         .ok_or(ClusterAdministrationPortError::OutcomeUnknown)?;
@@ -727,9 +727,20 @@ impl Drop for SwitchoverHold {
 /// acknowledgement arrives sooner.
 const SWITCHOVER_TICK: Duration = Duration::from_millis(20);
 
-/// One switchover at a time on this node: a second while one runs is
-/// refused `IN_PROGRESS`, so no revert races another hand-off.
-static SWITCHOVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Per-node switchover serialization and post-revert hold-off state.
+pub(crate) struct State {
+    switchover: tokio::sync::Mutex<()>,
+    reopened: std::sync::Mutex<Option<riffdb_commit::seam_ports::SeamInstant>>,
+}
+
+impl State {
+    pub(crate) fn new() -> Self {
+        Self {
+            switchover: tokio::sync::Mutex::new(()),
+            reopened: std::sync::Mutex::new(None),
+        }
+    }
+}
 
 /// Step 1's checks (ADR-0387 Amendment 2 item 4): this node leads with its
 /// own applied designation, no membership change is in progress, and
@@ -788,7 +799,7 @@ async fn caught_up(
     let Some(tail) = barrier.tail() else {
         return false;
     };
-    let deadline = tokio::time::Instant::now() + lease;
+    let deadline = riffdb_commit::seam_ports::now() + lease;
     let mut acknowledgements = barrier.acknowledgements.clone();
     loop {
         let acknowledged = barrier
@@ -797,28 +808,26 @@ async fn caught_up(
         if acknowledged.is_some_and(|point| point.sequence().get() >= tail) {
             return true;
         }
-        let now = tokio::time::Instant::now();
+        let now = riffdb_commit::seam_ports::now();
         if now >= deadline {
             return false;
         }
         let pause = SWITCHOVER_TICK.min(deadline - now);
         match acknowledgements.as_mut() {
             Some(watch) => {
-                let _ = tokio::time::timeout(pause, watch.changed()).await;
+                let _ = riffdb_commit::seam_ports::timeout(pause, watch.changed()).await;
             }
-            None => tokio::time::sleep(pause).await,
+            None => riffdb_commit::seam_ports::sleep(pause).await,
         }
     }
 }
 
-/// When this primary last reopened admission from a reverted hold
-/// (ADR-0387 Amendment 8 item 5).
-static REOPENED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-
 /// Whether admission reopened from a reverted hold less than `lease`
 /// before `now`, so no switchover may close it again yet.
-fn reopened_within(lease: Duration, now: std::time::Instant) -> bool {
-    REOPENED
+fn reopened_within(lease: Duration, now: riffdb_commit::seam_ports::SeamInstant) -> bool {
+    crate::seam_node_state::current()
+        .cluster_admin
+        .reopened
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_some_and(|reopened| now.saturating_duration_since(reopened) < lease)
@@ -841,9 +850,12 @@ async fn revert_handoff(executor: &riffdb_commit::ControlPlaneExecutor) -> bool 
     control_plane_host::fixture::observe(&format!("switchover-revert\t{outcome:?}"));
     let reopened = matches!(outcome, Some(Outcome::Reverted | Outcome::Active));
     if reopened {
-        *REOPENED
+        *crate::seam_node_state::current()
+            .cluster_admin
+            .reopened
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(riffdb_commit::seam_ports::now());
     }
     reopened
 }
@@ -870,7 +882,8 @@ async fn switchover(
     target: NonZeroU64,
 ) -> Result<ClusterResult, ClusterAdministrationPortError> {
     let refused = |refusal| Ok(ClusterResult::Refused(refusal));
-    let Ok(_serial) = SWITCHOVER.try_lock() else {
+    let node_state = crate::seam_node_state::current();
+    let Ok(_serial) = node_state.cluster_admin.switchover.try_lock() else {
         return refused(ClusterRefusal::InProgress);
     };
     // ADR-0380 decision 13: `cluster switchover` answers a typed retryable
@@ -878,18 +891,19 @@ async fn switchover(
     // first while `Activating`.
     {
         let settler = Arc::clone(&barrier.settler);
-        let state =
-            tokio::task::spawn_blocking(move || settler(CutoverSettleMode::SwitchoverInspect))
-                .await
-                .ok()
-                .flatten();
+        let state = riffdb_commit::seam_ports::spawn_blocking(move || {
+            settler(CutoverSettleMode::SwitchoverInspect)
+        })
+        .await
+        .ok()
+        .flatten();
         match state {
             Some(CutoverSettlement::Proposed) | None => {
                 return Err(ClusterAdministrationPortError::Unavailable);
             }
             Some(CutoverSettlement::Activating { .. }) => {
                 let settler = Arc::clone(&barrier.settler);
-                let waited = tokio::task::spawn_blocking(move || {
+                let waited = riffdb_commit::seam_ports::spawn_blocking(move || {
                     settler(CutoverSettleMode::WaitForSwapComplete)
                 })
                 .await
@@ -914,7 +928,7 @@ async fn switchover(
     let lease = plane.lease_duration();
     // Amendment 8 item 5: not within a lease of reopening from a reverted
     // hold.
-    if reopened_within(lease, std::time::Instant::now()) {
+    if reopened_within(lease, riffdb_commit::seam_ports::now()) {
         #[cfg(feature = "test-fixtures")]
         control_plane_host::fixture::observe("switchover-held-off");
         return refused(ClusterRefusal::TargetBehind);
@@ -929,16 +943,16 @@ async fn switchover(
                 crate::control_plane_host::last_cutover_swap_at()
                 && swap_at.elapsed() < lease
             {
-                let deadline = tokio::time::Instant::from_std(swap_at + lease);
+                let deadline = swap_at + lease;
                 loop {
                     if crate::member_streams::attached(target.get()) {
                         break true;
                     }
-                    let now = tokio::time::Instant::now();
+                    let now = riffdb_commit::seam_ports::now();
                     if now >= deadline {
                         break false;
                     }
-                    tokio::time::sleep(SWITCHOVER_TICK.min(deadline - now)).await;
+                    riffdb_commit::seam_ports::sleep(SWITCHOVER_TICK.min(deadline - now)).await;
                 }
             } else {
                 false
@@ -981,7 +995,7 @@ async fn switchover(
     // Steps 3 and 4: the record is written only once the target holds the
     // store's tail, which the writer checks again inside the transaction.
     // A retry from the record checks this target against it too.
-    let deadline = tokio::time::Instant::now() + lease;
+    let deadline = riffdb_commit::seam_ports::now() + lease;
     let mut acknowledgements = barrier.acknowledgements.clone();
     let recorded = loop {
         let acknowledged = barrier
@@ -1015,16 +1029,16 @@ async fn switchover(
             }
             Some(Outcome::TargetBehind | Outcome::Reverted | Outcome::Active) | None => {}
         }
-        let now = tokio::time::Instant::now();
+        let now = riffdb_commit::seam_ports::now();
         if now >= deadline {
             break false;
         }
         let pause = SWITCHOVER_TICK.min(deadline - now);
         match acknowledgements.as_mut() {
             Some(watch) => {
-                let _ = tokio::time::timeout(pause, watch.changed()).await;
+                let _ = riffdb_commit::seam_ports::timeout(pause, watch.changed()).await;
             }
-            None => tokio::time::sleep(pause).await,
+            None => riffdb_commit::seam_ports::sleep(pause).await,
         }
     };
     if !recorded {
@@ -1050,15 +1064,15 @@ async fn switchover(
     }
     // Step 6: the status once the target's designation is applied, or as it
     // stands after L.
-    let deadline = tokio::time::Instant::now() + lease;
+    let deadline = riffdb_commit::seam_ports::now() + lease;
     while transferred
         && plane
             .applied()
             .designation
             .is_none_or(|designation| designation.node_id != target)
-        && tokio::time::Instant::now() < deadline
+        && riffdb_commit::seam_ports::now() < deadline
     {
-        tokio::time::sleep(SWITCHOVER_TICK).await;
+        riffdb_commit::seam_ports::sleep(SWITCHOVER_TICK).await;
     }
     // Amendment 5 item 1: a transfer that failed, or that left this node
     // leading its term with its own designation still the latest, is
@@ -1218,7 +1232,8 @@ impl ClusterAdministrationPort for ClusterAdministration {
                     Ok(ClusterResult::Refused(ClusterRefusal::AlreadyInitialised))
                 });
             }
-            let task = tokio::spawn(initialise(Arc::clone(&self.initialiser), policy));
+            let task =
+                riffdb_commit::seam_ports::spawn(initialise(Arc::clone(&self.initialiser), policy));
             return Box::pin(async move {
                 task.await
                     .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
@@ -1230,7 +1245,7 @@ impl ClusterAdministrationPort for ClusterAdministration {
         // The change runs to completion on its own task: dropping the
         // caller's wait never leaves a barrier open or a phase half-walked.
         if let ClusterChange::SwitchoverTo(target) = request {
-            let task = tokio::spawn(switchover(
+            let task = riffdb_commit::seam_ports::spawn(switchover(
                 plane,
                 Arc::clone(&self.barrier),
                 self.executor.clone(),
@@ -1242,13 +1257,23 @@ impl ClusterAdministrationPort for ClusterAdministration {
             });
         }
         if let ClusterChange::RebootstrapMember(node_id) = request {
-            let task = tokio::spawn(rebootstrap(plane, self.executor.clone(), node_id, operator));
+            let task = riffdb_commit::seam_ports::spawn(rebootstrap(
+                plane,
+                self.executor.clone(),
+                node_id,
+                operator,
+            ));
             return Box::pin(async move {
                 task.await
                     .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
             });
         }
-        let task = tokio::spawn(change(plane, Arc::clone(&self.barrier), request, operator));
+        let task = riffdb_commit::seam_ports::spawn(change(
+            plane,
+            Arc::clone(&self.barrier),
+            request,
+            operator,
+        ));
         Box::pin(async move {
             task.await
                 .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
@@ -1289,7 +1314,7 @@ impl ClusterAdministrationPort for FollowerClusterAdministration {
             return Box::pin(async { Ok(ClusterResult::Refused(ClusterRefusal::NotConfigured)) });
         };
         // Run to completion on its own task, as on a primary.
-        let task = tokio::spawn(promote(plane, target, accept_loss, operator));
+        let task = riffdb_commit::seam_ports::spawn(promote(plane, target, accept_loss, operator));
         Box::pin(async move {
             task.await
                 .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?

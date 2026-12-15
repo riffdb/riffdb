@@ -320,6 +320,50 @@ impl SimDisk {
         }
     }
 
+    /// Creates an independent `SimDisk` containing only the synced durable
+    /// bytes of every file on this disk, initialized with `config`.
+    ///
+    /// Used both to stamp out per-node disks from a synced template and to
+    /// inspect durable state independently of live handles.
+    #[must_use]
+    pub fn fork_durable(&self, config: FaultConfig) -> Self {
+        assert!(
+            config.torn_write_granularity > 0,
+            "torn_write_granularity must be nonzero"
+        );
+        let guard = self.lock();
+        let files = guard
+            .files
+            .iter()
+            .map(|(name, file)| {
+                (
+                    name.clone(),
+                    SimFile {
+                        durable: file.durable.clone(),
+                        volatile: file.durable.clone(),
+                        unsynced: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        drop(guard);
+        let mut inner = DiskInner {
+            files,
+            rng: SplitMix64::new(config.seed),
+            config,
+            trace: TraceHash::new(),
+            counters: FaultCounters::default(),
+            crashed: false,
+            epoch: 0,
+            operations_until_crash: None,
+            faults_enabled: true,
+        };
+        inner.operations_until_crash = inner.draw_crash_countdown();
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+        }
+    }
+
     /// Whether the disk is crashed and awaiting recovery.
     #[must_use]
     pub fn is_crashed(&self) -> bool {

@@ -77,7 +77,7 @@ impl Binding {
                 .is_some_and(|id| id.term >= term)
         };
         let mut metrics = self.raft.metrics();
-        let waited = tokio::time::timeout(self.lease_duration, async {
+        let waited = riffdb_commit::seam_ports::timeout(self.lease_duration, async {
             while !applied() {
                 if metrics.changed().await.is_err() {
                     return Err(ControlPlaneError::Stopped);
@@ -287,7 +287,7 @@ impl Binding {
                 Err(ControlPlaneError::Refused(ControlRefusalV1::EpochMismatch)) => {
                     return Attempt::Idle;
                 }
-                Err(ControlPlaneError::NotLeader) => tokio::time::sleep(step).await,
+                Err(ControlPlaneError::NotLeader) => riffdb_commit::seam_ports::sleep(step).await,
                 Err(_) => return Attempt::Failed,
             }
         }
@@ -416,7 +416,7 @@ impl Binding {
             if designee.step(self.cluster_id, designation).await {
                 return Attempt::Designated;
             }
-            tokio::time::sleep(step).await;
+            riffdb_commit::seam_ports::sleep(step).await;
         }
         Attempt::Failed
     }
@@ -586,7 +586,7 @@ pub(crate) async fn run(
             let attempt = binding.designate_once(designee.as_ref()).await;
             binding.attempts.send_replace(Some((term, attempt)));
             if attempt == Attempt::Failed {
-                tokio::time::sleep(retry).await;
+                riffdb_commit::seam_ports::sleep(retry).await;
                 if !binding.hand_over().await {
                     attempted = None;
                 }
@@ -594,7 +594,7 @@ pub(crate) async fn run(
         }
         // A timeout re-reads the metrics: an applied designation does not
         // always change them.
-        if let Ok(Err(_)) = tokio::time::timeout(retry, metrics.changed()).await {
+        if let Ok(Err(_)) = riffdb_commit::seam_ports::timeout(retry, metrics.changed()).await {
             return;
         }
     }

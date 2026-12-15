@@ -2871,7 +2871,10 @@ fn only_commit_durable_advances_a_root_an_operational_reader_can_select() {
         // ADR-0387 decision 11: the node-local control store is a separate
         // redb engine committed with immediate durability; database readers
         // never select its roots and command commits never wait on it.
+        // `create_with_backend` is the ADR-0423 decision 3 test-fixtures
+        // constructor over `SimBackend` for the same control-store engine.
         ("control_store.rs", "create"),
+        ("control_store.rs", "create_with_backend"),
         ("control_store.rs", "write"),
     ];
 

@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "trace_format_version": 3,
+  "script": "scripts/seam-sim-teeth",
+  "verified_at": "2026-12-15",
+  "cases": [
+    {
+      "commit": "c21aca4e0",
+      "description": "lifecycle receipt written past S_handoff on dirty reopen",
+      "seed": 1,
+      "invariant": "no_crossing_over_acknowledged_data",
+      "violation_digest": "0x6ca5b51a248c55ed",
+      "fixed_digest": "0xb50e808fc50b931a"
+    },
+    {
+      "commit": "d0ebe107e",
+      "description": "control write on HandedOff / accepted-loss permission surviving switchover",
+      "seed": 1,
+      "invariant": "permissions",
+      "violation_digest": "0x95cc4b5a4c0453e4",
+      "fixed_digest": "0xb50e808fc50b931a"
+    },
+    {
+      "commit": "3bc494e31",
+      "description": "restarted deposed Fork designee answering older than its durable vote",
+      "seed": 2,
+      "invariant": "one_writer_per_epoch",
+      "violation_digest": "0x911a0b7e01d27bb4",
+      "fixed_digest": "0xecfa732c3f848b72"
+    },
+    {
+      "commit": "b8add1e54",
+      "description": "follower quarantined after Fork crossing with retained bootstrap manifest",
+      "seed": 8,
+      "invariant": "liveness",
+      "violation_digest": "0xe56be935fdca1363",
+      "fixed_digest": "0x930cf4d55b190314"
+    }
+  ]
+}

@@ -43,6 +43,7 @@ mod primary_admission_gate;
 mod provenance;
 mod read_only_execution;
 mod read_only_preparation;
+pub mod seam_ports;
 #[cfg(feature = "test-fixtures")]
 mod selection_test_probe;
 mod service_values;
@@ -81,6 +82,9 @@ pub use command_preparation::{
     CommandRequestControl, PostEvaluationAuthorizationError, PostEvaluationCommandAuthorizer,
     queued_preparation_units,
 };
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use control_authority::seam_neg_controls as seam_commit_neg_controls;
 pub use control_authority::{
     AdmissionAuthorityCell, AdmissionRefusal, AdmittedEpoch, AuthorityInstant, AuthorityWriter,
     BoottimeLeaseClock, ControlAdmission, ControlLeaseClock, ControlVoteCell,

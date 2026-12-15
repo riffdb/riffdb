@@ -12,13 +12,23 @@ amends:
 supersedes: []
 requirements: [CPC-004, SIM-001, SIM-002, SIM-004, SIM-007]
 packages: [WP-1020, WP-1021]
-# No proof exists before WP-1020 builds. Each obligation below is declared by its
-# owning package when its proof lands, as ADR-0419 and ADR-0420 do.
-obligations: []
-# OBL-0423-1 (owner WP-1020, proof seam_simulation_reproduces_a_seed_byte_for_byte): decision 1, SIM-001 digest identity and sensitivity.
-# OBL-0423-2 (owner WP-1020, proof seam_simulation_checks_every_invariant_after_every_step): decisions 4 and 5, each invariant with a negative control.
-# OBL-0423-3 (owner WP-1020, proof scripts/seam-sim-teeth): the Checks section's revert-and-refind of four WP-984 fixes.
-# OBL-0423-4 (owner WP-1020, proof seam_ports_have_no_ambient_effects): decision 3's architecture test.
+obligations:
+  - id: OBL-0423-1
+    package: WP-1020
+    proof: seam_simulation_reproduces_a_seed_byte_for_byte
+    says: "Decision 1 and SIM-001 trace digest identity across repeated runs of the same seed and divergence on a different seed or changed fault decision."
+  - id: OBL-0423-2
+    package: WP-1020
+    proof: seam_simulation_checks_every_invariant_after_every_step
+    says: "Decisions 4 and 5: all six invariants pass on clean production code and each fails with its expected invariant under its test-fixtures negative control."
+  - id: OBL-0423-3
+    package: WP-1020
+    proof: seam_sim_teeth_receipt_replays_all_four_wp984_fixes
+    says: "Checks teeth verification via scripts/seam-sim-teeth reverting and re-finding c21aca4e0, d0ebe107e, 3bc494e31, and b8add1e54, with every caught seed recorded in fixtures/seam-sim/teeth-receipt.json and replayed cleanly on the fixed tree."
+  - id: OBL-0423-4
+    package: WP-1020
+    proof: seam_ports_have_no_ambient_effects
+    says: "Decision 3 architecture test forbidding ambient clocks, timers, spawns, threads, and OS entropy outside the seam port implementation modules."
 # OBL-0423-5 (owner WP-1021, proof scripts/seam-sim-sweep): decision 7, path-triggered and nightly sweeps and seed replay.
 review_triggers:
   - Code on the seam (decision 2) reaches a clock, timer, spawn, thread, socket, file or entropy source other than through a decision 3 port.

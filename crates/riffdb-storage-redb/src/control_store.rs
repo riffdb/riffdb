@@ -509,6 +509,101 @@ impl RedbControlStore {
         })
     }
 
+    /// Creates a real redb control store backed by an injected
+    /// [`redb::StorageBackend`] (such as `SimBackend`) for deterministic
+    /// simulation (ADR-0423 decision 3). Test-fixtures only.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn create_with_backend(
+        backend: Box<dyn redb::StorageBackend>,
+        node_entropy: ControlNodeEntropyV1,
+        cluster_id: ControlClusterIdV1,
+        genesis: Option<&ControlStoreGenesisV1>,
+    ) -> Result<Self, StorageError> {
+        let node_id = node_entropy.node_id().ok_or_else(invariant)?;
+        let genesis = genesis
+            .map(|genesis| Genesis::encode(genesis, node_id, cluster_id))
+            .transpose()?;
+        let identity = ControlStoreIdentityV1 {
+            node_id,
+            cluster_id,
+        };
+        let encoded = encode_control_identity(&identity).map_err(codec)?;
+        let engine = Database::builder()
+            .create_with_backend(crate::media::DynStorageBackend(backend))
+            .map_err(database_error)?;
+        let mut write = engine.begin_write().map_err(transaction_error)?;
+        write
+            .set_durability(Durability::Immediate)
+            .map_err(|_| invariant())?;
+        {
+            let mut meta = write.open_table(META).map_err(table_error)?;
+            meta.insert(KEY_FORMAT, FORMAT_V1)
+                .map_err(precommit_storage_error)?;
+            meta.insert(KEY_IDENTITY, encoded.as_slice())
+                .map_err(precommit_storage_error)?;
+            let initial_counter = encode_control_rollback_counter(1);
+            meta.insert(KEY_ROLLBACK_COUNTER, initial_counter.as_slice())
+                .map_err(precommit_storage_error)?;
+            let mut log = write.open_table(LOG).map_err(table_error)?;
+            match &genesis {
+                None => {}
+                Some(Genesis::Seed {
+                    entries,
+                    committed,
+                    vote,
+                }) => {
+                    for (index, bytes) in entries {
+                        log.insert(*index, bytes.as_slice())
+                            .map_err(precommit_storage_error)?;
+                    }
+                    meta.insert(KEY_COMMITTED, committed.as_slice())
+                        .map_err(precommit_storage_error)?;
+                    meta.insert(KEY_VOTE, vote.as_slice())
+                        .map_err(precommit_storage_error)?;
+                }
+                Some(Genesis::Initial(initial)) => {
+                    meta.insert(KEY_INITIAL_MEMBERSHIP, initial.as_slice())
+                        .map_err(precommit_storage_error)?;
+                }
+            }
+        }
+        write.commit().map_err(commit_error)?;
+        Ok(Self {
+            engine,
+            identity,
+            custody: Arc::new(RwLock::new(true)),
+            kill: std::sync::Mutex::default(),
+            rollback_mirror: None,
+            mirror_lock: std::sync::Mutex::default(),
+        })
+    }
+
+    /// Reopens an existing redb control store backed by an injected
+    /// [`redb::StorageBackend`] (such as `SimBackend`) after a simulated crash
+    /// or restart (ADR-0423 decision 3). Test-fixtures only.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn open_with_backend(backend: Box<dyn redb::StorageBackend>) -> Result<Self, StorageError> {
+        let engine = Database::builder()
+            .create_with_backend(crate::media::DynStorageBackend(backend))
+            .map_err(database_error)?;
+        let format = get_meta(&engine, KEY_FORMAT, |bytes| Ok(bytes.to_vec()))?;
+        if format.as_deref() != Some(FORMAT_V1) {
+            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+        }
+        let identity = get_meta(&engine, KEY_IDENTITY, decode_control_identity)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        Ok(Self {
+            engine,
+            identity,
+            custody: Arc::new(RwLock::new(true)),
+            kill: std::sync::Mutex::default(),
+            rollback_mirror: None,
+            mirror_lock: std::sync::Mutex::default(),
+        })
+    }
+
     /// Bumps `KEY_ROLLBACK_COUNTER` atomically inside `write` and returns the
     /// new counter value.
     fn bump_rollback_counter(write: &redb::WriteTransaction) -> Result<u64, StorageError> {

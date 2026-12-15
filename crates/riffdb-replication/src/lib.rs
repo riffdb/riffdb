@@ -27,6 +27,9 @@ pub use control_plane::{
     ControlPromotionInitiator, ControlRollbackCheckOutcome, MAX_CLOCK_RATE_ERROR_PPM,
     MIN_CLOCK_RATE_ERROR_PPM,
 };
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use designation::seam_neg_controls as seam_replication_neg_controls;
 pub use designation::{
     ControlRanking, ControlRankingRefusal, ControlReportLineage, automatic_failover,
     automatic_fork_permitted, fork_discards_only_quorum_epochs, rank_reports, report_lineage,

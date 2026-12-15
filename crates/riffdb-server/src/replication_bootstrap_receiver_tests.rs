@@ -144,7 +144,7 @@ async fn receiver_cancellation_signals_worker_and_retains_capacity_through_resou
         value: ObservedResource(Arc::clone(&dropped)),
         permit: Arc::clone(&jobs.capacity).try_acquire_owned().unwrap(),
         cancellation: Arc::clone(&cancellation),
-        deadline: Instant::now() + LIFETIME,
+        deadline: riffdb_commit::seam_ports::now() + LIFETIME,
     };
     let (started, observing) = tokio::sync::oneshot::channel();
     let (release, blocked) = std::sync::mpsc::sync_channel(1);
@@ -175,7 +175,7 @@ async fn receiver_deadline_does_not_admit_overlapping_detached_storage_work() {
         value: ObservedResource(Arc::clone(&dropped)),
         permit: Arc::clone(&jobs.capacity).try_acquire_owned().unwrap(),
         cancellation: Arc::clone(&cancellation),
-        deadline: Instant::now() + LIFETIME,
+        deadline: riffdb_commit::seam_ports::now() + LIFETIME,
     };
     let (started, observing) = tokio::sync::oneshot::channel();
     let (release, blocked) = std::sync::mpsc::sync_channel(1);
@@ -205,7 +205,7 @@ async fn expired_receiver_step_never_enters_storage() {
         value: (),
         permit: Arc::clone(&jobs.capacity).try_acquire_owned().unwrap(),
         cancellation: Arc::new(AtomicBool::new(false)),
-        deadline: Instant::now(),
+        deadline: riffdb_commit::seam_ports::now(),
     };
     assert!(
         run_step(owner, |(), _| -> Result<(), StorageError> {

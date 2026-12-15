@@ -69,7 +69,7 @@ impl BootstrapReceiverJobs {
                 .try_acquire_owned()
                 .map_err(|_| busy())?,
             cancellation: Arc::new(AtomicBool::new(false)),
-            deadline: Instant::now() + LIFETIME,
+            deadline: seam_ports::now() + LIFETIME,
         };
         let deadline = owner.deadline;
         let recovery_path = path.clone();
@@ -114,10 +114,10 @@ impl BootstrapReceiverJobs {
             };
         }
         let opened = async {
-            let mut stream = tokio::time::timeout_at(deadline, peer.open(request.clone()))
+            let mut stream = seam_ports::timeout_at(deadline, peer.open(request.clone()))
                 .await
                 .map_err(|_| busy())??;
-            let first = tokio::time::timeout_at(deadline, stream.next_item())
+            let first = seam_ports::timeout_at(deadline, stream.next_item())
                 .await
                 .map_err(|_| busy())??;
             Ok::<_, Failure>((stream, first))
@@ -280,7 +280,7 @@ pub struct BootstrapReceiverConnection {
     stream: Option<Box<dyn ReplicationItemSource>>,
     /// The lineage this stream's sender stated (ADR-0410 Amendment 6).
     stated: riffdb_storage_api::ChangelogLineageV3,
-    deadline: Instant,
+    deadline: SeamInstant,
     eof: bool,
 }
 impl BootstrapReceiverConnection {
@@ -296,7 +296,7 @@ impl BootstrapReceiverConnection {
     /// buffered across a second receive. Failure or cancellation fuses custody.
     pub async fn receive_next(&mut self) -> Result<bool, Failure> {
         let mut transfer = self.transfer.take().ok_or_else(busy)?;
-        if Instant::now() >= self.deadline {
+        if seam_ports::now() >= self.deadline {
             return Err(busy());
         }
         if self.eof {
@@ -315,10 +315,10 @@ impl BootstrapReceiverConnection {
                 riffdb_errors::ReplicationStreamErrorV3::Unavailable,
             ));
         }
-        let next = tokio::time::timeout_at(self.deadline, stream.next_item())
+        let next = seam_ports::timeout_at(self.deadline, stream.next_item())
             .await
             .map_err(|_| busy())??;
-        if Instant::now() >= self.deadline {
+        if seam_ports::now() >= self.deadline {
             return Err(busy());
         }
         match next {
@@ -343,7 +343,7 @@ impl BootstrapReceiverConnection {
     /// Releases a complete transfer to the existing offline materializer. This
     /// provides neither follower readiness nor source attachment authority.
     pub fn finish(mut self) -> Result<BootstrapReceiverTransferJob, Failure> {
-        if !self.eof || Instant::now() >= self.deadline {
+        if !self.eof || seam_ports::now() >= self.deadline {
             return Err(busy());
         }
         self.transfer.take().ok_or_else(busy)

@@ -47,12 +47,18 @@ pub(super) fn prepare(
     // frame at its epoch past `S_handoff` (ADR-0387 Amendment 2 item 1), so
     // its activation and close leave the history ending at the hand-off.
     {
+        #[cfg(feature = "test-fixtures")]
+        let skip_handoff_defer = crate::seam_storage_neg_controls::write_past_handoff();
+        #[cfg(not(feature = "test-fixtures"))]
+        let skip_handoff_defer = false;
         let meta = transaction.open_table(META).map_err(table_error)?;
-        if crate::primary_admission_roots::read(&meta)?.is_some_and(|admission| {
-            admission
-                .handoff()
-                .is_some_and(|handoff| handoff.lineage() == history.lineage())
-        }) {
+        if !skip_handoff_defer
+            && crate::primary_admission_roots::read(&meta)?.is_some_and(|admission| {
+                admission
+                    .handoff()
+                    .is_some_and(|handoff| handoff.lineage() == history.lineage())
+            })
+        {
             return Ok(None);
         }
     }

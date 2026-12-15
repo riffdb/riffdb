@@ -958,7 +958,11 @@ async fn wait_for_routes_before_authentication(
     let until = connection
         .and_then(crate::connection_auth::ConnectionAuthState::pre_auth_answer_deadline)
         .map_or(request, |connection| connection.min(request));
-    route.wait_for_successor_routes(until).await
+    route
+        .wait_for_successor_routes(riffdb_commit::seam_ports::SeamInstant::from_std_deadline(
+            until.into_std(),
+        ))
+        .await
 }
 
 /// A failed authentication's answer: retryable storage unavailability when no

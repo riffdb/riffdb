@@ -40,6 +40,7 @@ impl fmt::Display for ControlCommand {
 
 openraft::declare_raft_types!(
     /// ADR-0387 decision 1: the standard leader id, one leader per term.
+    /// ADR-0423 decision 3: runs over [`super::seam_rt::SeamOpenRaftRuntime`].
     pub(crate) ControlConfig:
         D = ControlCommand,
         R = ControlApplyOutcomeV1,
@@ -47,6 +48,7 @@ openraft::declare_raft_types!(
         Node = ControlMemberV1,
         Term = u64,
         LeaderId = LeaderId<u64, ControlNodeIdV1>,
+        AsyncRuntime = super::seam_rt::SeamOpenRaftRuntime,
 );
 
 pub(crate) type Entry = EntryOf<ControlConfig>;

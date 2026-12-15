@@ -524,6 +524,12 @@ impl ControlAdmission {
     }
 
     fn check(&self) -> Result<LeadershipEpochV1, AdmissionRefusal> {
+        #[cfg(feature = "test-fixtures")]
+        if seam_neg_controls::bypass_vote_epoch_admission()
+            && let Some(epoch) = LeadershipEpochV1::new(self.data_epoch.load(Ordering::SeqCst))
+        {
+            return Ok(epoch);
+        }
         let epoch = self.authority.check(&self.vote, self.clock.now())?;
         if self.data_epoch.load(Ordering::SeqCst) != epoch.get() {
             return Err(AdmissionRefusal::Closed);
@@ -554,6 +560,25 @@ impl ControlAdmission {
         } else {
             Err(AdmissionRefusal::Closed)
         }
+    }
+}
+
+/// ADR-0423 decision 5 negative-control hook (`OneWriterPerEpoch`).
+/// Absent from release builds.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub mod seam_neg_controls {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static BYPASS_VOTE_EPOCH_ADMISSION: AtomicBool = AtomicBool::new(false);
+
+    /// Arms or disarms the `OneWriterPerEpoch` negative control.
+    pub fn set_bypass_vote_epoch_admission(armed: bool) {
+        BYPASS_VOTE_EPOCH_ADMISSION.store(armed, Ordering::SeqCst);
+    }
+
+    pub(super) fn bypass_vote_epoch_admission() -> bool {
+        BYPASS_VOTE_EPOCH_ADMISSION.load(Ordering::SeqCst)
     }
 }
 

@@ -193,7 +193,7 @@ pub(crate) mod apply_hold {
     pub(super) async fn wait() {
         while HELD.load(Ordering::SeqCst) {
             WAITING.store(true, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            riffdb_commit::seam_ports::sleep(Duration::from_millis(10)).await;
         }
         WAITING.store(false, Ordering::SeqCst);
     }
