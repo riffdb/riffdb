@@ -35,11 +35,15 @@ enum Phase {
 enum Mode {
     PublishedRows,
     CopyingProgress,
+    CollectingSubset,
+    AbortingSubset,
 }
 #[derive(Debug)]
 enum Completion {
     RowRoot(ContentDigest),
     Copying(SourceCopyProgressV1),
+    Collecting,
+    Aborting,
 }
 /// Fixed verified prefix observation, not Source publication or closure authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,7 +85,9 @@ impl<O: EvidenceScanReadOwnerV1> SourceCopyProgressVisitorV1<'_, O> {
         match self.kernel.step_completion(limit)? {
             None => Ok(None),
             Some(Completion::Copying(progress)) => Ok(Some(progress)),
-            Some(Completion::RowRoot(_)) => Err(invariant()),
+            Some(Completion::RowRoot(_) | Completion::Collecting | Completion::Aborting) => {
+                Err(invariant())
+            }
         }
     }
 }
@@ -291,14 +297,19 @@ impl SourceCommitmentKernelV1 {
             Mode::CopyingProgress => {
                 object.value().lifecycle() == ProjectionSourceLifecycleV1::Copying
             }
+            Mode::CollectingSubset => {
+                object.value().lifecycle() == ProjectionSourceLifecycleV1::Collecting
+            }
+            Mode::AbortingSubset => {
+                object.value().lifecycle() == ProjectionSourceLifecycleV1::Aborting
+            }
         };
-        // Actual bounded Abort/GC checkpoint semantics are not yet implemented.
         if !eligible {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         self.object_native_bytes = actual_native_bytes;
         self.object = Some(object);
-        if self.mode == Mode::CopyingProgress {
+        if matches!(self.mode, Mode::CopyingProgress | Mode::AbortingSubset) {
             self.phase = Phase::MaintenanceLoad;
         } else {
             self.range = self.open_prefix(scan)?;
@@ -414,28 +425,52 @@ impl SourceCommitmentKernelV1 {
         scan: &EvidenceScanCoreV1<O>,
     ) -> Result<(), StorageError> {
         let descriptor = self.descriptor()?;
-        let (rows, bytes) = match self.mode {
-            Mode::PublishedRows => (descriptor.row_count(), descriptor.canonical_row_bytes()),
+        match self.mode {
+            Mode::PublishedRows => {
+                if self.measured_rows != descriptor.row_count()
+                    || self.measured_native_bytes != descriptor.canonical_row_bytes()
+                {
+                    return Err(corrupt());
+                }
+            }
             Mode::CopyingProgress => {
                 let progress = self
                     .expected_progress
                     .as_ref()
                     .ok_or_else(invariant)?
                     .value();
-                (
-                    progress.copied_rows(),
-                    progress.copied_canonical_row_bytes(),
-                )
+                if self.measured_rows != progress.copied_rows()
+                    || self.measured_native_bytes != progress.copied_canonical_row_bytes()
+                {
+                    return Err(corrupt());
+                }
             }
-        };
-        if self.measured_rows != rows || self.measured_native_bytes != bytes {
-            return Err(corrupt());
+            Mode::CollectingSubset => {
+                if self.measured_rows > descriptor.row_count()
+                    || self.measured_native_bytes > descriptor.canonical_row_bytes()
+                {
+                    return Err(corrupt());
+                }
+            }
+            Mode::AbortingSubset => {
+                let progress = self
+                    .expected_progress
+                    .as_ref()
+                    .ok_or_else(invariant)?
+                    .value();
+                if self.measured_rows > progress.copied_rows()
+                    || self.measured_native_bytes > progress.copied_canonical_row_bytes()
+                {
+                    return Err(corrupt());
+                }
+            }
         }
         let complete = self.mode == Mode::PublishedRows
-            || self
-                .expected_progress
-                .as_ref()
-                .is_some_and(|p| p.value().copy_complete());
+            || (self.mode == Mode::CopyingProgress
+                && self
+                    .expected_progress
+                    .as_ref()
+                    .is_some_and(|p| p.value().copy_complete()));
         if !complete {
             self.range = self.open_prefix(scan)?;
             self.phase = Phase::Replay;
@@ -506,6 +541,19 @@ impl SourceCommitmentKernelV1 {
             root.append(&order.value, row.value(), &mut self.scratch)
                 .map_err(|_| corrupt())?;
         }
+        if self.mode == Mode::AbortingSubset {
+            let expected = self
+                .expected_progress
+                .as_ref()
+                .ok_or_else(invariant)?
+                .value();
+            if expected
+                .last_copied_key()
+                .is_none_or(|last| key.value() > last)
+            {
+                return Err(corrupt());
+            }
+        }
         if self.mode == Mode::CopyingProgress {
             let before = self.computed_progress.as_ref().ok_or_else(invariant)?;
             // The step's own work bound refuses an oversized copy step.
@@ -558,6 +606,8 @@ impl SourceCommitmentKernelV1 {
                     complete_row_root: root,
                 })
             }
+            Mode::CollectingSubset => Completion::Collecting,
+            Mode::AbortingSubset => Completion::Aborting,
         };
         self.phase = Phase::Done;
         if self.retain_metadata {
@@ -624,7 +674,9 @@ impl<O: EvidenceScanReadOwnerV1> SourceRowCommitmentVisitorV1<'_, O> {
         match self.step_completion(limit)? {
             None => Ok(None),
             Some(Completion::RowRoot(root)) => Ok(Some(root)),
-            Some(Completion::Copying(_)) => Err(invariant()),
+            Some(Completion::Copying(_) | Completion::Collecting | Completion::Aborting) => {
+                Err(invariant())
+            }
         }
     }
     fn step_completion(

@@ -169,7 +169,7 @@ fn every_client_vector_passes_its_strict_public_boundary() {
         }
         count += 1;
     }
-    assert_eq!(count, 187);
+    assert_eq!(count, 189);
     assert_eq!(rpcs.len(), 31);
     assert_eq!(request_rpcs, rpcs);
     assert_eq!(visible_rpcs, rpcs);
@@ -1892,6 +1892,12 @@ fn expected_enum_values() -> BTreeSet<String> {
         ),
         ("riffdb.v1.ValidationCode", 10, "VALIDATION_CODE_NOT_FOUND"),
         ("riffdb.v1.ValidationCode", 11, "VALIDATION_CODE_RETIRED"),
+        // ADR-0392 Decision 7.
+        (
+            "riffdb.v1.ProjectionFailureCode",
+            7,
+            "PROJECTION_FAILURE_CODE_SOURCE_UNAVAILABLE",
+        ),
     ]
     .into_iter()
     .map(|(enumeration, number, name)| format!("enum-value {enumeration} {number} {name}"))
@@ -2050,6 +2056,15 @@ fn expected_enum_values() -> BTreeSet<String> {
                 "LIVE_QUERY_TERMINAL_REASON_SERVICE_UNAVAILABLE",
                 "LIVE_QUERY_TERMINAL_REASON_INTEGRITY_FAILURE",
                 "LIVE_QUERY_TERMINAL_REASON_DEFINITION_CHANGED",
+            ][..],
+        ),
+        (
+            "riffdb.v1.ProjectionSourceFindingKind",
+            &[
+                "PROJECTION_SOURCE_FINDING_KIND_UNSPECIFIED",
+                "PROJECTION_SOURCE_FINDING_KIND_SELECTED_SOURCE_BUDGET_EXCEEDED",
+                "PROJECTION_SOURCE_FINDING_KIND_TOTAL_SOURCE_TABLE_BUDGET_EXCEEDED",
+                "PROJECTION_SOURCE_FINDING_KIND_SOURCE_UNAVAILABLE",
             ][..],
         ),
     ] {
@@ -2226,6 +2241,11 @@ fn expected_optional_registry() -> BTreeSet<String> {
             "riffdb.v1.CreateCapabilityRequest.rotates_capability_id",
             "AdminService.CreateCapability:request:normal",
             "AdminService.CreateCapability:request:normal-rotate",
+        ),
+        (
+            "riffdb.v1.QueryProjectionInvalid.retained_sequence",
+            "QueryService.QueryProjection:response:invalid",
+            "QueryService.QueryProjection:response:invalid-source-unavailable",
         ),
     ]
     .into_iter()
@@ -2539,6 +2559,18 @@ fn optional_field_present(field: &str, vector: &FixtureVector<'_>) -> bool {
                 .cursor
                 .is_some()
         }
+        "riffdb.v1.QueryProjectionInvalid.retained_sequence" => {
+            let response = strict_decode::<v1::QueryProjectionResponse>(
+                vector,
+                "riffdb.v1.QueryProjectionResponse",
+            );
+            match response.result {
+                Some(v1::query_projection_response::Result::Invalid(invalid)) => {
+                    invalid.retained_sequence.is_some()
+                }
+                other => panic!("unexpected QueryProjectionResponse result: {other:?}"),
+            }
+        }
         _ => panic!("unknown optional-field registry entry: {field}"),
     }
 }
@@ -2667,7 +2699,7 @@ fn assert_unspecified_enum_rejected(enumeration: &str, message_type: &str, bytes
 #[test]
 fn wp137_enum_optional_and_page_registry_is_complete() {
     let (vectors, registry) = fixture_sections();
-    assert_eq!(vectors.len(), 187);
+    assert_eq!(vectors.len(), 189);
 
     let expected_enums = expected_enum_values();
     let expected_optionals = expected_optional_registry();

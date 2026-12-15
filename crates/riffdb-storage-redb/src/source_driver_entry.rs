@@ -5,10 +5,11 @@ use std::ops::Deref as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use riffdb_catalog::ActiveCatalogSnapshot;
 use riffdb_projection::source_driver::{SourceDriverError, SourceDriverPlan};
 use riffdb_storage_api::{ProjectionSourceBudgetKind, StorageError, StorageErrorKind};
-use riffdb_types::{CommitSequence, FrontierPosition, ProjectionIdentity};
+use riffdb_types::{
+    CommitSequence, FrontierPosition, ProjectionIdentity, ProjectionSourceWorkingBudgetV1,
+};
 
 use crate::error::storage_error;
 use crate::source_checkpoint_adapter::NativeSourceCheckpointBackend;
@@ -54,6 +55,7 @@ pub struct ProjectionSourceScheduleSnapshot {
     pub selected_source_applied_through: Option<CommitSequence>,
     pub live_generation_tail: u64,
     pub retention_rollover_demand: u64,
+    pub retention_watermark: u64,
 }
 
 impl RedbOperationalPorts {
@@ -114,6 +116,19 @@ impl RedbOperationalPorts {
             }
             Err(_) => 0,
         };
+        let retention_watermark = match primary.read_value(
+            crate::journal::JournalTable::Meta,
+            crate::layout::META_RETENTION_WATERMARK.as_bytes(),
+        )? {
+            None => 0_u64,
+            Some(encoded) => {
+                riffdb_storage_api::proto_codec::decode_retention_watermark_v1(&encoded)
+                    .map_err(crate::error::codec_error)?
+                    .into_parts()
+                    .0
+                    .watermark_sequence()
+            }
+        };
         let retention_rollover_demand = self
             .shared
             .retention_rollover_demand
@@ -123,6 +138,7 @@ impl RedbOperationalPorts {
             selected_source_applied_through,
             live_generation_tail,
             retention_rollover_demand,
+            retention_watermark,
         })
     }
 
@@ -187,10 +203,13 @@ impl RedbOperationalPorts {
     #[doc(hidden)]
     pub fn run_projection_source_publication_v1(
         &self,
-        active: &ActiveCatalogSnapshot,
         identity: &ProjectionIdentity,
         private_staging_parent: &Path,
         worker_control: Arc<RedbJoinedMaintenanceWorkerControl>,
+        with_plan: impl FnOnce(
+            &ProjectionSourceWorkingBudgetV1,
+            &mut dyn FnMut(&SourceDriverPlan<'_>) -> Result<SourcePublicationOutcome, StorageError>,
+        ) -> Result<SourcePublicationOutcome, StorageError>,
         drive: impl FnOnce(&mut NativeSourceCheckpointBackend<'_>) -> Result<(), SourceDriverError>,
     ) -> Result<SourcePublicationOutcome, StorageError> {
         if !self.shared.is_source_mode()
@@ -246,24 +265,45 @@ impl RedbOperationalPorts {
             return Ok(SourcePublicationOutcome::AlreadyCurrent);
         }
         let budget = prefix.originating_budget().clone();
-        let captured_plan = match active.capture_projection_source_admitted_v1(identity, &budget) {
-            Ok(plan) => plan,
-            Err(riffdb_catalog::ProjectionSourcePlanCaptureErrorV1::Unavailable) => {
-                return Ok(SourcePublicationOutcome::BusyOrDeferred(
-                    "capture_plan_unavailable",
-                ));
-            }
-            Err(riffdb_catalog::ProjectionSourcePlanCaptureErrorV1::Integrity) => {
-                return Err(storage_error(StorageErrorKind::InvariantViolation));
-            }
-        };
-        let plan = SourceDriverPlan::new(&captured_plan);
+        let mut prefix_slot = Some(prefix);
+        let mut drive_slot = Some(drive);
+        let mut worker_slot = Some(worker_control);
+        with_plan(&budget, &mut |plan| {
+            let prefix = prefix_slot
+                .take()
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+            let drive = drive_slot
+                .take()
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+            let worker_control = worker_slot
+                .take()
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+            self.run_projection_source_publication_with_plan(
+                prefix,
+                captured_through,
+                plan,
+                private_staging_parent,
+                worker_control,
+                drive,
+            )
+        })
+    }
+
+    fn run_projection_source_publication_with_plan(
+        &self,
+        prefix: crate::store::OriginalPrefixRetentionLease,
+        captured_through: CommitSequence,
+        plan: &SourceDriverPlan<'_>,
+        private_staging_parent: &Path,
+        worker_control: Arc<RedbJoinedMaintenanceWorkerControl>,
+        drive: impl FnOnce(&mut NativeSourceCheckpointBackend<'_>) -> Result<(), SourceDriverError>,
+    ) -> Result<SourcePublicationOutcome, StorageError> {
         let cancellation = Arc::clone(worker_control.cancellation());
         let mut work = SourceEvaluationWorkOwner::new(prefix, cancellation);
         let mut backend = match NativeSourceCheckpointBackend::capture_production(
             self,
             &mut work,
-            &plan,
+            plan,
             private_staging_parent,
             worker_control,
         ) {
@@ -371,17 +411,20 @@ impl crate::RedbSharedPorts {
     #[doc(hidden)]
     pub fn run_projection_source_publication_v1(
         &self,
-        active: &ActiveCatalogSnapshot,
         identity: &ProjectionIdentity,
         private_staging_parent: &Path,
         worker_control: Arc<RedbJoinedMaintenanceWorkerControl>,
+        with_plan: impl FnOnce(
+            &ProjectionSourceWorkingBudgetV1,
+            &mut dyn FnMut(&SourceDriverPlan<'_>) -> Result<SourcePublicationOutcome, StorageError>,
+        ) -> Result<SourcePublicationOutcome, StorageError>,
         drive: impl FnOnce(&mut NativeSourceCheckpointBackend<'_>) -> Result<(), SourceDriverError>,
     ) -> Result<SourcePublicationOutcome, StorageError> {
         self.operational().run_projection_source_publication_v1(
-            active,
             identity,
             private_staging_parent,
             worker_control,
+            with_plan,
             drive,
         )
     }

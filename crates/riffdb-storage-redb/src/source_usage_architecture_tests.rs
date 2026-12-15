@@ -861,8 +861,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // changed.
         // Renewed for WP-1015 (ADR-0420 Amendment 5): names the
         // engine-derived `META` fold watermark key; no table recipe changed.
+        // Renewed for WP-992 (ADR-0392 decision 9): names the sidecar-only
+        // `META_SIDECAR_BINDING` key (not in primary `META_KEYS`); no source-table
+        // recipe changed.
         "layout.rs",
-        "c80d0d519a67990e514044b06ae453f0392e2d02c2ce71c02ca184fb65a807ac",
+        "32d34067036e83e3ae538a412ad16380c7ae71aa13a73b4af5dfb133b7263aff",
     ),
     (
         // Renewed for WP-998 (ADR-0399): the `cut` module declaration is
@@ -1033,8 +1036,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-991 (ADR-0392 decision 6): replaced in-memory
         // `projection_checkpoints` map and checkpoint flush with `source_pins`
         // and `retention_rollover_demand`; no source-table write recipe added.
+        // Renewed for WP-992 (ADR-0392 decision 9): added `derived_binding_written`
+        // and sidecar-only `META_SIDECAR_BINDING` write inside `<db>.derived` on
+        // first open/capture; no primary source-table write recipe changed.
         "store.rs",
-        "f006903b548259add8169bf83cccf90947e86af668be4feaf79f268d30b5712a",
+        "9ff1cccc38502ae844c2f3dc255385bcad6eda0d8c4dcd111b265b385a24ad1e",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's

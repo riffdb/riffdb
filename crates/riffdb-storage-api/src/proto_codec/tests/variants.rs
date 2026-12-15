@@ -965,6 +965,7 @@ fn every_projection_failure_code_round_trips() {
         ProjectionFailureCodeV1::PlanOrSchemaUnavailable,
         ProjectionFailureCodeV1::ProjectionStateIntegrity,
         ProjectionFailureCodeV1::HardLimitExceeded,
+        ProjectionFailureCodeV1::SourceUnavailable,
     ] {
         let control = StoredProjectionControlV1::new(
             schema.identity().clone(),

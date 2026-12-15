@@ -117,6 +117,8 @@ pub enum ProjectionFailureCodeV1 {
     ProjectionStateIntegrity,
     /// A fixed process hard limit was exceeded.
     HardLimitExceeded,
+    /// Required pruned authoritative history has no covering exact source (`ADR-0392` D7).
+    SourceUnavailable,
 }
 
 impl ProjectionFailureCodeV1 {
@@ -130,6 +132,7 @@ impl ProjectionFailureCodeV1 {
             Self::PlanOrSchemaUnavailable => 0x04,
             Self::ProjectionStateIntegrity => 0x05,
             Self::HardLimitExceeded => 0x06,
+            Self::SourceUnavailable => 0x07,
         }
     }
 
@@ -143,6 +146,7 @@ impl ProjectionFailureCodeV1 {
             0x04 => Some(Self::PlanOrSchemaUnavailable),
             0x05 => Some(Self::ProjectionStateIntegrity),
             0x06 => Some(Self::HardLimitExceeded),
+            0x07 => Some(Self::SourceUnavailable),
             _ => None,
         }
     }
@@ -331,9 +335,16 @@ impl StoredProjectionControlV1 {
     fn failure_matches_retained_position(&self, failure: &ProjectionFailureV1) -> bool {
         self.retained_position(failure.generation())
             .is_some_and(|position| {
-                failure
-                    .at_sequence()
-                    .is_none_or(|sequence| is_exact_successor(position.frontier(), sequence))
+                failure.at_sequence().is_none_or(|sequence| {
+                    if failure.code() == ProjectionFailureCodeV1::SourceUnavailable {
+                        // ADR-0392 D7: `at_sequence` carries the retained point
+                        // (`retention_watermark + 1`), which is strictly ahead of
+                        // the unsourced generation's frontier.
+                        FrontierPosition::AppliedThrough(sequence) > position.frontier()
+                    } else {
+                        is_exact_successor(position.frontier(), sequence)
+                    }
+                })
             })
     }
 
@@ -1733,6 +1744,8 @@ pub enum ProjectionQueryResult {
         current: FrontierPosition,
         /// Closed safe failure reason.
         reason: ProjectionFailureCodeV1,
+        /// First retained commit sequence when `reason == SourceUnavailable` (`ADR-0392` D7).
+        retained_sequence: Option<CommitSequence>,
     },
     /// Publication or frontier advancement invalidated the lower fence.
     ContinuationInvalidated,
@@ -2520,6 +2533,17 @@ pub trait ProjectionRecoveryRepository {
     /// needs generations to roll over onto newer published sources past this sequence).
     fn retention_rollover_demand(&self) -> u64 {
         0
+    }
+
+    /// Reads the current retention watermark and whether the pruned range
+    /// `(after_exclusive + 1)..=watermark` consists solely of zero-event
+    /// tombstones (`ADR-0392` D7). Returns `(0, false)` when no commits have
+    /// been pruned.
+    fn read_retention_watermark_and_event_free_prefix(
+        &self,
+        _after_exclusive: u64,
+    ) -> Result<(u64, bool), StorageError> {
+        Ok((0, false))
     }
 }
 
@@ -3485,8 +3509,9 @@ mod tests {
             assert_eq!(ProjectionLifecycleV1::from_tag(tag).unwrap().tag(), tag);
             assert_eq!(ProjectionFailureCodeV1::from_tag(tag).unwrap().tag(), tag);
         }
+        assert_eq!(ProjectionFailureCodeV1::from_tag(7).unwrap().tag(), 7);
         assert_eq!(ProjectionLifecycleV1::from_tag(0), None);
-        assert_eq!(ProjectionFailureCodeV1::from_tag(7), None);
+        assert_eq!(ProjectionFailureCodeV1::from_tag(8), None);
         assert_eq!(PublishedApplyModeV1::from_tag(0), None);
         assert_eq!(
             PublishedApplyModeV1::from_tag(1),

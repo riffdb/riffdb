@@ -29,6 +29,7 @@ use crate::writer_hold::WriterHold;
 
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const BUDGET_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+const PRUNED_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const STAGING_CHILD_DIR: &str = "source-staging-v1";
 
 /// Closed error returned when starting the source worker thread or staging parent fails.
@@ -57,6 +58,7 @@ fn identity_key(identity: &ProjectionIdentity) -> IdentityKey {
 #[derive(Clone, Default)]
 pub(crate) struct SourceWorkerStatus {
     budget_findings: Arc<Mutex<BTreeMap<IdentityKey, (ProjectionIdentity, SourceBudgetFinding)>>>,
+    source_unavailable: Arc<Mutex<BTreeMap<IdentityKey, ProjectionIdentity>>>,
 }
 
 impl SourceWorkerStatus {
@@ -89,16 +91,51 @@ impl SourceWorkerStatus {
         let _ = guard.remove(key);
     }
 
-    fn retain_active(&self, active: &std::collections::BTreeSet<IdentityKey>) {
+    fn record_source_unavailable(&self, identity: ProjectionIdentity) {
+        let key = identity_key(&identity);
         let mut guard = self
-            .budget_findings
+            .source_unavailable
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|key, _| active.contains(key));
+        guard.insert(key, identity);
+    }
+
+    fn clear_source_unavailable(&self, key: &IdentityKey) {
+        let mut guard = self
+            .source_unavailable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.remove(key);
+    }
+
+    fn retain_active(&self, active: &std::collections::BTreeSet<IdentityKey>) {
+        {
+            let mut guard = self
+                .budget_findings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|key, _| active.contains(key));
+        }
+        {
+            let mut guard = self
+                .source_unavailable
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|key, _| active.contains(key));
+        }
     }
 
     pub(crate) fn budget_findings(&self) -> Vec<(ProjectionIdentity, SourceBudgetFinding)> {
         self.budget_findings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn source_unavailable_identities(&self) -> Vec<ProjectionIdentity> {
+        self.source_unavailable
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
@@ -258,6 +295,7 @@ fn cleanup_staging_dir(staging_parent: &Path) {
 struct SourceWorkerLoopState {
     active: Option<ActiveCatalogSnapshot>,
     budget_backoff: BTreeMap<IdentityKey, (CommitSequence, Instant)>,
+    pruned_backoff: BTreeMap<IdentityKey, (CommitSequence, Instant)>,
     pruned_logged: std::collections::BTreeSet<IdentityKey>,
 }
 
@@ -345,6 +383,7 @@ fn run_source_worker_pass(
             Ok(active) => {
                 state.active = active.clone();
                 state.budget_backoff.clear();
+                state.pruned_backoff.clear();
                 state.pruned_logged.clear();
                 active
             }
@@ -355,6 +394,7 @@ fn run_source_worker_pass(
         },
     };
     let Some(active) = active else {
+        status.retain_active(&std::collections::BTreeSet::new());
         return did_work;
     };
 
@@ -382,6 +422,7 @@ fn run_source_worker_pass(
             None => true,
             Some(selected) if selected < head => {
                 snapshot.retention_rollover_demand > selected.get()
+                    || snapshot.retention_watermark > selected.get()
                     || snapshot.live_generation_tail >= PROJECTION_SOURCE_ROLLOVER_TAIL
             }
             Some(_) => false,
@@ -395,6 +436,12 @@ fn run_source_worker_pass(
         {
             continue;
         }
+        if let Some((failed_head, failed_at)) = state.pruned_backoff.get(&key)
+            && *failed_head == head
+            && failed_at.elapsed() < PRUNED_RETRY_BACKOFF
+        {
+            continue;
+        }
 
         // Remove any leftover staging child before starting a new publication job.
         let stale_child = staging_parent.join(STAGING_CHILD_DIR);
@@ -403,10 +450,24 @@ fn run_source_worker_pass(
         }
 
         match storage.run_projection_source_publication_v1(
-            &active,
             &identity,
             staging_parent,
             Arc::clone(&control.worker),
+            |budget, run| match active.capture_projection_source_admitted_v1(&identity, budget) {
+                Ok(captured) => {
+                    let plan = riffdb_projection::source_driver::SourceDriverPlan::new(&captured);
+                    run(&plan)
+                }
+                Err(riffdb_catalog::ProjectionSourcePlanCaptureErrorV1::Unavailable) => Ok(
+                    SourcePublicationOutcome::BusyOrDeferred("capture_plan_unavailable"),
+                ),
+                Err(riffdb_catalog::ProjectionSourcePlanCaptureErrorV1::Integrity) => {
+                    Err(riffdb_storage_api::StorageError::new(
+                        riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                        None,
+                    ))
+                }
+            },
             |backend| {
                 let mut coordinator = SourceCheckpointCoordinator::new();
                 drive_source_checkpoint(backend, &mut coordinator)
@@ -414,7 +475,9 @@ fn run_source_worker_pass(
         ) {
             Ok(SourcePublicationOutcome::Published { applied_through }) => {
                 status.clear_budget_finding(&key);
+                status.clear_source_unavailable(&key);
                 state.budget_backoff.remove(&key);
+                state.pruned_backoff.remove(&key);
                 state.pruned_logged.remove(&key);
                 tracing::debug!(
                     projection_id = %identity.projection_id(),
@@ -424,6 +487,7 @@ fn run_source_worker_pass(
                 did_work = true;
             }
             Ok(SourcePublicationOutcome::BudgetExceeded(kind)) => {
+                status.clear_source_unavailable(&key);
                 status.record_budget_finding(
                     identity,
                     SourceBudgetFinding {
@@ -434,6 +498,10 @@ fn run_source_worker_pass(
                 state.budget_backoff.insert(key, (head, Instant::now()));
             }
             Ok(SourcePublicationOutcome::HistoryPruned) => {
+                status.record_source_unavailable(identity.clone());
+                state
+                    .pruned_backoff
+                    .insert(key.clone(), (head, Instant::now()));
                 if state.pruned_logged.insert(key) {
                     tracing::warn!(
                         projection_id = %identity.projection_id(),
@@ -448,7 +516,11 @@ fn run_source_worker_pass(
                     "projection source publication deferred"
                 );
             }
-            Ok(SourcePublicationOutcome::AlreadyCurrent | SourcePublicationOutcome::NoCommits) => {}
+            Ok(SourcePublicationOutcome::AlreadyCurrent) => {
+                status.clear_source_unavailable(&key);
+                state.pruned_backoff.remove(&key);
+            }
+            Ok(SourcePublicationOutcome::NoCommits) => {}
             Err(error) => {
                 tracing::warn!(
                     projection_id = %identity.projection_id(),

@@ -681,6 +681,7 @@ impl RedbStore {
                 derived_open: std::sync::Mutex::new(()),
                 derived_in_memory: false,
                 derived_absent: AtomicBool::new(false),
+                derived_binding_written: AtomicBool::new(false),
                 source_pins: crate::source_pins::SourcePins::new(),
                 retention_rollover_demand: AtomicU64::new(0),
                 module_version_cache: Mutex::new(
@@ -761,6 +762,16 @@ impl RedbStore {
         store.cache_verified_retention_watermark()?;
         // ADR-0420 Amendments 5 and 6: rows past the fold watermark.
         store.shared.open_deferred_rows()?;
+        // ADR-0392 D9: validate or discard `<db>.derived` against `(database_id,
+        // history_incarnation)`, application head, and retention watermark before
+        // any operational reader or worker touches the sidecar.
+        if open_mode.is_source() && !store.shared.derived_in_memory {
+            crate::derived::binding::validate_or_discard_sidecar_on_open(
+                path,
+                &store.shared.database,
+                store.shared.retention_watermark.load(Ordering::Acquire),
+            )?;
+        }
         Ok(store)
     }
 }

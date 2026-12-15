@@ -524,9 +524,11 @@ fn map_query_outcome(
             generation,
             current,
             reason,
+            retained_sequence,
         } => Ok(ProjectionPortResult::Invalid {
             fence: ProjectionPageFence::new(request.identity().clone(), generation, current),
             reason: map_failure_code(reason),
+            retained_sequence,
         }),
         ProjectionReadOutcome::ContinuationInvalidated => {
             Ok(ProjectionPortResult::ContinuationInvalidated)
@@ -607,6 +609,7 @@ const fn map_failure_code(code: ProjectionFailureCodeV1) -> ProjectionFailureCod
             ProjectionFailureCode::StateIntegrityFailure
         }
         ProjectionFailureCodeV1::HardLimitExceeded => ProjectionFailureCode::HardLimitExceeded,
+        ProjectionFailureCodeV1::SourceUnavailable => ProjectionFailureCode::SourceUnavailable,
     }
 }
 

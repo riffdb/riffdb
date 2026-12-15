@@ -3068,6 +3068,16 @@ impl ProjectionRecoveryRepository for SharedRedbOperationalPorts {
     fn retention_rollover_demand(&self) -> u64 {
         ProjectionRecoveryRepository::retention_rollover_demand(&self.shared)
     }
+
+    fn read_retention_watermark_and_event_free_prefix(
+        &self,
+        after_exclusive: u64,
+    ) -> Result<(u64, bool), riffdb_storage_api::StorageError> {
+        ProjectionRecoveryRepository::read_retention_watermark_and_event_free_prefix(
+            &self.shared,
+            after_exclusive,
+        )
+    }
 }
 
 #[cfg(test)]

@@ -375,8 +375,9 @@ fn attach_promotion_receipt(
     OperationalHealthSnapshot::new(components).map_err(|_| OperationalStatusError::Integrity)
 }
 
-/// ADR-0392 Decision 3: attaches bounded typed projection source findings from
-/// the designated primary's source worker.
+/// ADR-0392 Decisions 3 and 7: attaches bounded typed projection source findings
+/// (budget exceeded and source unavailable) from the designated primary's source
+/// worker, at most one finding per projection identity.
 fn attach_projection_source_findings(
     snapshot: OperationalHealthSnapshot,
     source_worker: Option<&crate::source_worker::SourceWorkerStatus>,
@@ -384,19 +385,29 @@ fn attach_projection_source_findings(
     let Some(status) = source_worker else {
         return Ok(snapshot);
     };
-    let findings = status.budget_findings();
-    if findings.is_empty() {
+    let budget_findings = status.budget_findings();
+    let unavailable_identities = status.source_unavailable_identities();
+    if budget_findings.is_empty() && unavailable_identities.is_empty() {
         return Ok(snapshot);
     }
     let mut converted = Vec::with_capacity(
-        findings
-            .len()
+        (budget_findings.len() + unavailable_identities.len())
             .min(riffdb_service::MAX_PROJECTION_SOURCE_HEALTH_FINDINGS),
     );
-    for (identity, finding) in findings
-        .into_iter()
-        .take(riffdb_service::MAX_PROJECTION_SOURCE_HEALTH_FINDINGS)
-    {
+    let mut seen_identities: std::collections::BTreeSet<(String, u32, [u8; 32])> =
+        std::collections::BTreeSet::new();
+    let identity_key = |identity: &riffdb_types::ProjectionIdentity| {
+        (
+            identity.contract_lineage().as_str().to_owned(),
+            identity.projection_id().get(),
+            *identity.plan_hash().as_bytes(),
+        )
+    };
+    for (identity, finding) in budget_findings {
+        if converted.len() >= riffdb_service::MAX_PROJECTION_SOURCE_HEALTH_FINDINGS {
+            break;
+        }
+        seen_identities.insert(identity_key(&identity));
         let kind = match finding.kind {
             riffdb_storage_api::ProjectionSourceBudgetKind::SelectedSourceBytes => {
                 riffdb_service::ProjectionSourceFindingKind::SelectedSourceBudgetExceeded
@@ -409,6 +420,21 @@ fn attach_projection_source_findings(
             identity,
             kind,
             finding.kind.effective_limit_bytes(),
+        )
+        .map_err(|_| OperationalStatusError::Integrity)?;
+        converted.push(dto);
+    }
+    for identity in unavailable_identities {
+        if converted.len() >= riffdb_service::MAX_PROJECTION_SOURCE_HEALTH_FINDINGS {
+            break;
+        }
+        if !seen_identities.insert(identity_key(&identity)) {
+            continue;
+        }
+        let dto = riffdb_service::ProjectionSourceFinding::new(
+            identity,
+            riffdb_service::ProjectionSourceFindingKind::SourceUnavailable,
+            0,
         )
         .map_err(|_| OperationalStatusError::Integrity)?;
         converted.push(dto);

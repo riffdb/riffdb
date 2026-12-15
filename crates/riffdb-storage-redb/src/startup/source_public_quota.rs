@@ -163,7 +163,9 @@ impl SourceQuotaValidationV1 {
                     )
                     .ok_or_else(corrupt)?;
             }
-            ProjectionSourceLifecycleV1::Superseded => {
+            ProjectionSourceLifecycleV1::Superseded
+            | ProjectionSourceLifecycleV1::Collecting
+            | ProjectionSourceLifecycleV1::Aborting => {
                 if root.as_ref().is_some_and(|root| {
                     root.value().reference().locator() == descriptor.reference().locator()
                 }) {

@@ -2062,7 +2062,8 @@ fn validate_projection_failure_code(value: i32) -> Result<(), PublicWireError> {
             | v1::ProjectionFailureCode::MissingCommit
             | v1::ProjectionFailureCode::PlanOrSchemaUnavailable
             | v1::ProjectionFailureCode::ProjectionStateIntegrity
-            | v1::ProjectionFailureCode::HardLimitExceeded)
+            | v1::ProjectionFailureCode::HardLimitExceeded
+            | v1::ProjectionFailureCode::SourceUnavailable)
     ) {
         Ok(())
     } else {
@@ -2431,6 +2432,9 @@ fn validate_query_projection_response(
             validate_projection_unavailable_reason(result.reason.as_ref())
         }
         v1::query_projection_response::Result::Invalid(result) => {
+            if result.retained_sequence == Some(0) {
+                return Err(PublicWireError::InvalidIdentity);
+            }
             validate_projection_failure_code(result.reason)
         }
     }
@@ -2477,7 +2481,15 @@ fn validate_projection_status(message: &v1::ProjectionStatus) -> Result<(), Publ
             .unwrap_or(0)
             .checked_add(1)
             .ok_or(PublicWireError::InconsistentFields)?;
-            if at_sequence != expected {
+            let valid_sequence = if failure.code == v1::ProjectionFailureCode::SourceUnavailable as i32 {
+                // ADR-0392 Decision 7: SourceUnavailable carries the retained point
+                // (`retention_watermark + 1`), which lies past the projection's
+                // unseeded/retained frontier.
+                at_sequence >= expected
+            } else {
+                at_sequence == expected
+            };
+            if !valid_sequence {
                 return Err(PublicWireError::InconsistentFields);
             }
         }

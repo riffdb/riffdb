@@ -1,5 +1,5 @@
 riffdb-durable-registry-v1
-records 142
+records 143
 riffdb.storage.v1.StoredStorageFormatVersionV1 source=metadata.proto message=StoredStorageFormatVersionV1 descriptor-bytes=1498 max-payload-bytes=8192 max-envelope-bytes=8284 schema-hash=07371c0b9eba9bfcad3118b345064b3d33a20a13641c6bde017e5c99dc6020ab
 riffdb.storage.v1.StoredDatabaseIdentityV1 source=metadata.proto message=StoredDatabaseIdentityV1 descriptor-bytes=1498 max-payload-bytes=8192 max-envelope-bytes=8280 schema-hash=de6f4f35fa52ca7664a85d9ffaa0041c506f3c5eb22632ba0ecd757dc6df1dea
 riffdb.storage.v1.StoredApplicationSequenceAllocatorV1 source=metadata.proto message=StoredApplicationSequenceAllocatorV1 descriptor-bytes=1498 max-payload-bytes=8192 max-envelope-bytes=8292 schema-hash=ff01f9e77e1d0ae47de12badcd541131a58fc6926b27543c681f0151f49aa24a
@@ -142,3 +142,4 @@ riffdb.storage.v1.StoredExecutionFailedV4 source=capability_lineage_v9.proto mes
 riffdb.storage.v1.StoredOutcomeV4 source=capability_lineage_v9.proto message=StoredOutcomeV4 descriptor-bytes=53451 max-payload-bytes=2097152 max-envelope-bytes=2097233 schema-hash=27ed5dc756ec815d1d586d9979e8f389a7123560ddef4c6eefe461542e1b9e33
 riffdb.storage.v1.StoredCommandCapsuleV9 source=capability_lineage_v9.proto message=StoredCommandCapsuleV9 descriptor-bytes=53451 max-payload-bytes=16777128 max-envelope-bytes=16777216 schema-hash=e5d37e6be844453787e540aab07996278eff508116175dac1ea5212c80ade2be
 riffdb.storage.v1.StoredCommandSegmentV8 source=capability_lineage_v9.proto message=StoredCommandSegmentV8 descriptor-bytes=53451 max-payload-bytes=16777128 max-envelope-bytes=16777216 schema-hash=ce316257ad5b04ebb250484e66d1a3fa6a8347935649187f1cf94ea12accf057
+riffdb.storage.v1.StoredProjectionControlV2 source=projection_control_v2.proto message=StoredProjectionControlV2 descriptor-bytes=4812 max-payload-bytes=8192 max-envelope-bytes=8281 schema-hash=50da4b128ca5d4cb537ce207726d2a25b543ad876fd898d0b3430edb722267ba

@@ -507,6 +507,29 @@ impl RedbOfflineIntegrityScrub {
     }
 }
 
+/// Decodes an active contract bundle and returns the non-detached projection
+/// identities required for authoritative source closure (`ADR-0392` D6).
+pub(crate) fn non_detached_projection_identities_from_bundle_bytes(
+    canonical_bytes: &[u8],
+    detached: &std::collections::BTreeSet<String>,
+) -> Result<Vec<riffdb_types::ProjectionIdentity>, StorageError> {
+    let validated =
+        riffdb_catalog::ValidatedContractBundle::decode(canonical_bytes).map_err(|_| corrupt())?;
+    let bundle = validated.bundle();
+    let mut identities = Vec::with_capacity(bundle.projections().len());
+    for projection in bundle.projections() {
+        let id_key = projection.projection_id().get().to_string();
+        if detached.contains(&id_key) {
+            continue;
+        }
+        let schema = bundle
+            .bound_projection_group_schema(projection.projection_id())
+            .ok_or_else(corrupt)?;
+        identities.push(schema.identity().clone());
+    }
+    Ok(identities)
+}
+
 #[cfg(test)]
 #[path = "offline_logical_proof_tests.rs"]
 mod logical_proof_tests;

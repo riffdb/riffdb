@@ -133,7 +133,24 @@ pub(crate) fn stamp_history_incarnation_for_selection(
         return Err(storage_error(StorageErrorKind::InvariantViolation));
     }
     let database = Database::open(path).map_err(database_error)?;
-    stamp_incarnation(database, incarnation, None, selection, store_instance)
+    let previous_binding = crate::derived::binding::read_primary_binding(&database)?;
+    stamp_incarnation(database, incarnation, None, selection, store_instance)?;
+    // ADR-0392 D9: a restore incarnation stamp advances history_incarnation;
+    // rewrite an existing sidecar's binding if it matched the prior incarnation
+    // (or discard it if foreign/corrupt).
+    if let Some(prev) = previous_binding
+        && prev.history_incarnation() != incarnation
+    {
+        let next_binding =
+            riffdb_storage_api::StoredSidecarBindingV1::new(prev.database_id(), incarnation)
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        crate::derived::binding::rewrite_sidecar_binding_if_present(
+            path,
+            Some(prev),
+            next_binding,
+        )?;
+    }
+    Ok(())
 }
 
 /// The published-incarnation repair a maintenance driver applies when it

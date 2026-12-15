@@ -129,8 +129,15 @@ impl<'work> SourceCheckpointStagingBackend for NativeSourceCheckpointBackend<'wo
         let disk = job.disk.prepare(actual.private_parent)?;
         let owned = SourceOwnedStagingBackend::new(disk)?;
         let mut inner = SourceStageMap::new(owned, actual.plan.schema(), actual.prefix)?;
+        let mut preloaded_through = 0_u64;
         if let Some(prior) = actual.prefix.prior_source() {
             inner.preload_prior_source_rows(actual.ports, prior)?;
+            preloaded_through = prior.descriptor().applied_through().get();
+        }
+        if actual.prefix.base_through() > preloaded_through
+            && let Some(base_seq) = riffdb_types::CommitSequence::new(actual.prefix.base_through())
+        {
+            inner.advance_event_free_pruned_prefix(base_seq)?;
         }
         request.attach(
             actual,

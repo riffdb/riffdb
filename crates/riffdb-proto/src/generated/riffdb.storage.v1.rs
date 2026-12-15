@@ -4059,6 +4059,94 @@ impl ProjectionFailureCodeV1 {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ProjectionFailureV2 {
+    #[prost(uint64, tag = "1")]
+    pub generation: u64,
+    #[prost(enumeration = "ProjectionFailureCodeV2", tag = "2")]
+    pub code: i32,
+    #[prost(uint64, optional, tag = "3")]
+    pub at_sequence: ::core::option::Option<u64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StoredProjectionControlV2 {
+    #[prost(message, optional, tag = "1")]
+    pub identity: ::core::option::Option<ProjectionIdentityV1>,
+    #[prost(uint64, tag = "2")]
+    pub highest_allocated_generation: u64,
+    #[prost(message, optional, tag = "3")]
+    pub published: ::core::option::Option<ProjectionGenerationPositionV1>,
+    #[prost(message, optional, tag = "4")]
+    pub candidate: ::core::option::Option<ProjectionGenerationPositionV1>,
+    #[prost(enumeration = "PublishedApplyModeV1", optional, tag = "5")]
+    pub published_apply_mode: ::core::option::Option<i32>,
+    #[prost(enumeration = "ProjectionLifecycleV1", tag = "6")]
+    pub lifecycle: i32,
+    #[prost(message, optional, tag = "7")]
+    pub failure: ::core::option::Option<ProjectionFailureV2>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProjectionFailureCodeV2 {
+    Unspecified = 0,
+    ArithmeticOverflow = 1,
+    MalformedDurableEvent = 2,
+    MissingCommit = 3,
+    PlanOrSchemaUnavailable = 4,
+    ProjectionStateIntegrity = 5,
+    HardLimitExceeded = 6,
+    SourceUnavailable = 7,
+}
+impl ProjectionFailureCodeV2 {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PROJECTION_FAILURE_CODE_V2_UNSPECIFIED",
+            Self::ArithmeticOverflow => "PROJECTION_FAILURE_CODE_V2_ARITHMETIC_OVERFLOW",
+            Self::MalformedDurableEvent => {
+                "PROJECTION_FAILURE_CODE_V2_MALFORMED_DURABLE_EVENT"
+            }
+            Self::MissingCommit => "PROJECTION_FAILURE_CODE_V2_MISSING_COMMIT",
+            Self::PlanOrSchemaUnavailable => {
+                "PROJECTION_FAILURE_CODE_V2_PLAN_OR_SCHEMA_UNAVAILABLE"
+            }
+            Self::ProjectionStateIntegrity => {
+                "PROJECTION_FAILURE_CODE_V2_PROJECTION_STATE_INTEGRITY"
+            }
+            Self::HardLimitExceeded => "PROJECTION_FAILURE_CODE_V2_HARD_LIMIT_EXCEEDED",
+            Self::SourceUnavailable => "PROJECTION_FAILURE_CODE_V2_SOURCE_UNAVAILABLE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROJECTION_FAILURE_CODE_V2_UNSPECIFIED" => Some(Self::Unspecified),
+            "PROJECTION_FAILURE_CODE_V2_ARITHMETIC_OVERFLOW" => {
+                Some(Self::ArithmeticOverflow)
+            }
+            "PROJECTION_FAILURE_CODE_V2_MALFORMED_DURABLE_EVENT" => {
+                Some(Self::MalformedDurableEvent)
+            }
+            "PROJECTION_FAILURE_CODE_V2_MISSING_COMMIT" => Some(Self::MissingCommit),
+            "PROJECTION_FAILURE_CODE_V2_PLAN_OR_SCHEMA_UNAVAILABLE" => {
+                Some(Self::PlanOrSchemaUnavailable)
+            }
+            "PROJECTION_FAILURE_CODE_V2_PROJECTION_STATE_INTEGRITY" => {
+                Some(Self::ProjectionStateIntegrity)
+            }
+            "PROJECTION_FAILURE_CODE_V2_HARD_LIMIT_EXCEEDED" => {
+                Some(Self::HardLimitExceeded)
+            }
+            "PROJECTION_FAILURE_CODE_V2_SOURCE_UNAVAILABLE" => {
+                Some(Self::SourceUnavailable)
+            }
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ProjectionSourceLocatorV1 {
     #[prost(bytes = "vec", tag = "1")]

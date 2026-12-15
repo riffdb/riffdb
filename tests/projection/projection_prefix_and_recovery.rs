@@ -316,13 +316,17 @@ impl ProjectionQueryReader for SemanticRepository {
                 });
             }
             ProjectionLifecycleV1::Invalid => {
+                let failure = control.failure().ok_or_else(integrity)?;
                 return Ok(ProjectionQueryResult::Invalid {
-                    generation: control.failure().ok_or_else(integrity)?.generation(),
+                    generation: failure.generation(),
                     current: control
-                        .failure()
-                        .and_then(|failure| control.frontier_for(failure.generation()))
+                        .frontier_for(failure.generation())
                         .ok_or_else(integrity)?,
-                    reason: control.failure().ok_or_else(integrity)?.code(),
+                    reason: failure.code(),
+                    retained_sequence: (failure.code()
+                        == ProjectionFailureCodeV1::SourceUnavailable)
+                        .then(|| failure.at_sequence())
+                        .flatten(),
                 });
             }
             ProjectionLifecycleV1::Ready => {}

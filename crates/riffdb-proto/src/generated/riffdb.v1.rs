@@ -6556,6 +6556,8 @@ pub struct QueryProjectionDegraded {
 pub struct QueryProjectionInvalid {
     #[prost(enumeration = "ProjectionFailureCode", tag = "1")]
     pub reason: i32,
+    #[prost(uint64, optional, tag = "2")]
+    pub retained_sequence: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct QueryProjectionRequest {
@@ -6714,6 +6716,7 @@ pub enum ProjectionFailureCode {
     PlanOrSchemaUnavailable = 4,
     ProjectionStateIntegrity = 5,
     HardLimitExceeded = 6,
+    SourceUnavailable = 7,
 }
 impl ProjectionFailureCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -6735,6 +6738,7 @@ impl ProjectionFailureCode {
                 "PROJECTION_FAILURE_CODE_PROJECTION_STATE_INTEGRITY"
             }
             Self::HardLimitExceeded => "PROJECTION_FAILURE_CODE_HARD_LIMIT_EXCEEDED",
+            Self::SourceUnavailable => "PROJECTION_FAILURE_CODE_SOURCE_UNAVAILABLE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -6757,6 +6761,7 @@ impl ProjectionFailureCode {
             "PROJECTION_FAILURE_CODE_HARD_LIMIT_EXCEEDED" => {
                 Some(Self::HardLimitExceeded)
             }
+            "PROJECTION_FAILURE_CODE_SOURCE_UNAVAILABLE" => Some(Self::SourceUnavailable),
             _ => None,
         }
     }

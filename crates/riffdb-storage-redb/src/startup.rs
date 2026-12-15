@@ -18,6 +18,7 @@ pub(crate) use restore_readiness::{
 };
 mod offline_parallel;
 pub use offline_integrity::RedbOfflineIntegrityScrub;
+pub(crate) use offline_integrity::non_detached_projection_identities_from_bundle_bytes;
 pub(crate) use offline_integrity::{CompleteLogicalValidation, ValidatedAuthorizationParts};
 
 mod archive_private;

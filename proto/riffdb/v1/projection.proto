@@ -29,6 +29,7 @@ enum ProjectionFailureCode {
   PROJECTION_FAILURE_CODE_PLAN_OR_SCHEMA_UNAVAILABLE = 4;
   PROJECTION_FAILURE_CODE_PROJECTION_STATE_INTEGRITY = 5;
   PROJECTION_FAILURE_CODE_HARD_LIMIT_EXCEEDED = 6;
+  PROJECTION_FAILURE_CODE_SOURCE_UNAVAILABLE = 7;
 }
 
 message ProjectionIdentity {
@@ -90,6 +91,7 @@ message QueryProjectionDegraded {
 
 message QueryProjectionInvalid {
   ProjectionFailureCode reason = 1;
+  optional uint64 retained_sequence = 2;
 }
 
 message QueryProjectionRequest {

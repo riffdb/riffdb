@@ -170,9 +170,6 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             self.verify_checkpoint_prefix_counts()?;
             if !self.bounded_dirty_startup {
                 self.verify_source_commitment_work_end()?;
-                source_validation::finish(
-                    &self.additive_structural_counts[EXISTING_ADDITIVE_STRUCTURAL_TABLE_COUNT..],
-                )?;
             }
             self.structural_finished = true;
             self.source_components = None;

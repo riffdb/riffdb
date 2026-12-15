@@ -358,11 +358,18 @@ scan changes the recovery fence. Validation returns `FenceChanged` and leaves
 projection rows and control unchanged. Corrupt storage evidence and a changed
 continuation fence still fail validation.
 
-History-dependent row projections need their complete authoritative input for
-recovery. The current implementation can fail generation validation
-after legitimate history pruning, and an empty restored sidecar cannot recreate
-the missing prefix. Authoritative readiness and a successful write do not prove
-projection recovery.
+History-dependent row projections recover from coordinator-published
+authoritative projection sources (`ADR-0324`, `ADR-0392`) plus the retained
+commit tail across retention pruning. On open, a `<db>.derived` sidecar that is
+missing, unbound, bound to another `(database_id, history_incarnation)`, ahead
+of the store's application head, or lacking base-plus-tail closure against the
+retention watermark is discarded (whole or per identity) and rebuilt from the
+authoritative source. If an active history projection has pruned event-bearing
+commits with no covering authoritative source, it transitions to `Invalid` with
+`SourceUnavailable` and the retained sequence in status and queries, surfaces a
+typed `SourceUnavailable` health finding, and holds further retention until a
+contract removes or replaces it. Authoritative readiness and a successful write
+do not by themselves prove projection recovery.
 
 The first semantic projected read requests activation from the single
 server-owned columnar worker and immediately receives the existing typed

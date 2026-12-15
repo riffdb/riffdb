@@ -230,6 +230,10 @@ pub(crate) const META_CLEAN_CLOSE_LIFECYCLE: &str = "clean_close_certificate/v1"
 /// no direct commit has deferred a row.
 pub(crate) const META_COMMAND_ROW_FOLD_WATERMARK: &str = "command_row_fold_watermark/v1";
 
+/// Sidecar-only `META` key binding `<db>.derived` to `(database_id, history_incarnation)` (`ADR-0392` D9).
+/// Never stored in the primary authoritative database's `META` table.
+pub(crate) const META_SIDECAR_BINDING: &str = "sidecar_binding/v1";
+
 /// Whether `key` is an engine-derived `META` key outside the catalog.
 pub(crate) fn is_engine_derived_meta_key(key: &str) -> bool {
     key == META_COMMAND_ROW_FOLD_WATERMARK

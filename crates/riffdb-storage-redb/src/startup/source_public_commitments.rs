@@ -198,7 +198,7 @@ impl SourceValidationStateV1 {
                 .checked_add(u64::from(kernel.measured_rows))
                 .ok_or_else(corrupt)?;
             self.completed_objects = self.completed_objects.checked_add(1).ok_or_else(corrupt)?;
-            if matches!(completed, Completion::Copying(_)) {
+            if matches!(completed, Completion::Copying(_) | Completion::Aborting) {
                 self.maintenance_loads =
                     self.maintenance_loads.checked_add(1).ok_or_else(corrupt)?;
             }
@@ -254,7 +254,8 @@ impl SourceValidationStateV1 {
                 Mode::PublishedRows
             }
             ProjectionSourceLifecycleV1::Copying => Mode::CopyingProgress,
-            // No inferred deleted subset or synthetic abort/recovery completion.
+            ProjectionSourceLifecycleV1::Collecting => Mode::CollectingSubset,
+            ProjectionSourceLifecycleV1::Aborting => Mode::AbortingSubset,
             _ => return Err(storage_error(StorageErrorKind::Unavailable)),
         };
         let object_bytes = add_native(0, key.value(), value.value())?;

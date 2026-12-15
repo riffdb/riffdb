@@ -1999,11 +1999,13 @@ pub fn query_projection_result_to_proto(
                 }),
             })
         }
-        QueryProjectionResult::Invalid { reason } => {
-            v1::query_projection_response::Result::Invalid(v1::QueryProjectionInvalid {
-                reason: projection_failure_code(*reason) as i32,
-            })
-        }
+        QueryProjectionResult::Invalid {
+            reason,
+            retained_sequence,
+        } => v1::query_projection_response::Result::Invalid(v1::QueryProjectionInvalid {
+            reason: projection_failure_code(*reason) as i32,
+            retained_sequence: retained_sequence.map(CommitSequence::get),
+        }),
     };
     Ok(v1::QueryProjectionResponse {
         result: Some(result),
@@ -3090,6 +3092,7 @@ pub const fn projection_failure_code(code: ProjectionFailureCode) -> v1::Project
             v1::ProjectionFailureCode::ProjectionStateIntegrity
         }
         ProjectionFailureCode::HardLimitExceeded => v1::ProjectionFailureCode::HardLimitExceeded,
+        ProjectionFailureCode::SourceUnavailable => v1::ProjectionFailureCode::SourceUnavailable,
     }
 }
 

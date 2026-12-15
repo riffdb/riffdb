@@ -1296,31 +1296,21 @@ pub(crate) fn min_projection_source_closure(
     if !pointer.matches_bundle(&stored_bundle) {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
-    let validated =
-        riffdb_catalog::ValidatedContractBundle::decode(stored_bundle.canonical_bytes())
-            .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
-    let bundle = validated.bundle();
-    if bundle.projections().is_empty() {
+    let identities = crate::startup::non_detached_projection_identities_from_bundle_bytes(
+        stored_bundle.canonical_bytes(),
+        detached,
+    )?;
+    if identities.is_empty() {
         return Ok(None);
     }
     let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
     let mut min_closure: Option<u64> = None;
-    for projection in bundle.projections() {
-        let id_key = projection.projection_id().get().to_string();
-        if detached.contains(&id_key) {
-            continue;
-        }
-        let schema = bundle
-            .bound_projection_group_schema(projection.projection_id())
-            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-        let closure = match crate::source_reader::read_selected_source(
-            transaction,
-            schema.identity(),
-            &budget,
-        )? {
-            Some((_root, object)) => object.descriptor().applied_through().get(),
-            None => 0,
-        };
+    for identity in &identities {
+        let closure =
+            match crate::source_reader::read_selected_source(transaction, identity, &budget)? {
+                Some((_root, object)) => object.descriptor().applied_through().get(),
+                None => 0,
+            };
         min_closure = Some(min_closure.map_or(closure, |existing| existing.min(closure)));
     }
     Ok(min_closure)

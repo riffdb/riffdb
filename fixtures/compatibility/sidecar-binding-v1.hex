@@ -1,0 +1,5 @@
+# ADR-0392 decision 9: frozen `<db>.derived` sidecar binding record v1.
+# Layout: b"RDBSCB01" | version=1 (u16 BE) | reserved=0 (u16 BE)
+#         | database_id (16B UUIDv7) | history_incarnation=1 (u64 BE) | sha256 (32B).
+# Frozen; hex bytes.
+524442534342303100010000018f6a000000701180223344556677880000000000000001e5671476ccd48b4fc8f7a5fae5d81c867291227ec4f7f592a1cb30855fa9fbc2

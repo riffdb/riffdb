@@ -1,10 +1,12 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![forbid(unsafe_code)]
-//! Public-boundary proofs for ADR-0392 / WP-991:
+//! Public-boundary proofs for ADR-0392 / WP-991 & WP-992:
 //! - `retention_is_held_without_authoritative_source_closure` (`prune-needs-source-closure`)
 //! - `a_removed_sidecar_is_rebuilt_from_the_authoritative_source_after_a_prune` (`rebuild-after-prune-is-seeded`)
 //! - `a_source_republished_after_a_prune_equals_a_full_evaluation_on_an_unpruned_twin` (`incremental-source-after-a-prune`)
 //! - `a_source_above_one_seed_publishes_and_seeds_in_bounded_steps` (`large-source-in-bounded-steps`)
+//! - `a_hand_copied_stale_sidecar_is_discarded_and_rebuilt` (`foreign-sidecar-is-discarded`)
+//! - `a_pruned_store_reports_each_projection_and_holds_retention_for_the_unsourced` (`pruned-store-reports-each-projection`)
 
 #[allow(dead_code)]
 #[path = "replication_follower/support.rs"]
@@ -117,11 +119,21 @@ fn start_daemon_with_env(
 }
 
 async fn deploy_contract(client: &mut RiffDbClient, admin: &CallMetadata, source: &str) {
+    deploy_contract_version(client, admin, source, None).await;
+}
+
+async fn deploy_contract_version(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    source: &str,
+    expected_active_version: Option<u64>,
+) {
     let deployed = client
         .deploy_contract(
             v1::DeployContractRequest {
                 request_id: request_id(),
                 source: source.into(),
+                expected_active_version,
                 ..Default::default()
             },
             admin,
@@ -166,7 +178,9 @@ async fn create_budget_writer(client: &mut RiffDbClient, admin: &CallMetadata) -
                         Permission::InvokeCommand(scoped(1)),
                         Permission::InvokeCommand(scoped(2)),
                         Permission::QueryProjection(scoped(1)),
+                        Permission::QueryProjection(scoped(2)),
                         Permission::ReadProjectionStatus(scoped(1)),
+                        Permission::ReadProjectionStatus(scoped(2)),
                         Permission::ReadCommit(v1::Unit {}),
                         Permission::ScanCommits(v1::Unit {}),
                     ]
@@ -1005,6 +1019,760 @@ async fn a_source_above_one_seed_publishes_and_seeds_in_bounded_steps() {
         budget_status.fence_binding,
         RetentionFenceBinding::ProjectionSourceClosure
     );
+}
+
+/// ADR-0392 Decision 9 (`foreign-sidecar-is-discarded`, WP-992):
+/// A sidecar `<db>.derived` hand-copied from another database (different
+/// `database_id`) or from an older/stale incarnation (`history_incarnation`
+/// mismatch or controls ahead of the store) is discarded on open and rebuilt
+/// cleanly from the authoritative source plus retained tail.
+// req: PRJ-004, REC-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_copied_stale_sidecar_is_discarded_and_rebuilt() {
+    // 1. Primary A: deploy contract, commit 1000 minor units across 2027,
+    //    let authoritative source publish and online retention prune commit 1.
+    let fixture_a = Fixture::new();
+    let mut init_a = start_daemon(&fixture_a, "primary", Profile::Hardened);
+    stop(&mut init_a);
+    let (_, admin_a, _) = seed_primary(&fixture_a.database("primary"));
+    configure_retention(&fixture_a, "primary", 4, 256);
+
+    let mut primary_a = start_daemon(&fixture_a, "primary", Profile::Hardened);
+    let mut client_a = fixture_a.client("primary").await;
+    deploy_contract(&mut client_a, &admin_a, BUDGET_CONTRACT).await;
+    let writer_a = create_budget_writer(&mut client_a, &admin_a).await;
+
+    let _ = create_budget(&mut client_a, &writer_a, "a-b1", 2027).await;
+    let mut head_a = 0_u64;
+    for i in 0..8_u128 {
+        head_a = allocate_budget(
+            &mut client_a,
+            &writer_a,
+            &format!("a-alloc-{i}"),
+            2027,
+            i + 1,
+            100,
+        )
+        .await;
+    }
+    let expected_a = query_projection_ready(&mut client_a, &writer_a, 1, head_a).await;
+    assert_eq!(expected_a.len(), 1);
+    wait_for_watermark_above(&fixture_a.database("primary"), 1, &mut client_a, &writer_a).await;
+    drop(client_a);
+    stop(&mut primary_a);
+
+    // 2. Primary B (distinct database_id): deploy same contract, commit a
+    //    DIFFERENT total (9999 minor units) for the exact same group (ORG, 2027)
+    //    at a HIGHER commit sequence so a naive sidecar check sees controls
+    //    both foreign and ahead of Primary A!
+    let fixture_b = Fixture::new();
+    let mut init_b = start_daemon(&fixture_b, "primary", Profile::Hardened);
+    stop(&mut init_b);
+    let (_, admin_b, _) = seed_primary(&fixture_b.database("primary"));
+
+    let mut primary_b = start_daemon(&fixture_b, "primary", Profile::Hardened);
+    let mut client_b = fixture_b.client("primary").await;
+    deploy_contract(&mut client_b, &admin_b, BUDGET_CONTRACT).await;
+    let writer_b = create_budget_writer(&mut client_b, &admin_b).await;
+    let _ = create_budget(&mut client_b, &writer_b, "b-b1", 2027).await;
+    let mut head_b = 0_u64;
+    for i in 0..12_u128 {
+        head_b = allocate_budget(
+            &mut client_b,
+            &writer_b,
+            &format!("b-alloc-{i}"),
+            2027,
+            i + 1,
+            999,
+        )
+        .await;
+    }
+    let rows_b = query_projection_ready(&mut client_b, &writer_b, 1, head_b).await;
+    assert_ne!(
+        rows_b, expected_a,
+        "Primary B projection rows must differ from Primary A"
+    );
+    drop(client_b);
+    stop(&mut primary_b);
+
+    // Hand-copy Primary B's sidecar over Primary A's sidecar!
+    let sidecar_a = sidecar_path(&fixture_a.database("primary"));
+    let sidecar_b = sidecar_path(&fixture_b.database("primary"));
+    assert!(sidecar_a.exists() && sidecar_b.exists());
+    // Also copy a backup of Primary A's valid sidecar at `head_a` for part 2.
+    let saved_sidecar_a = fixture_a
+        .database("primary")
+        .with_extension("saved-derived");
+    fs::copy(&sidecar_a, &saved_sidecar_a).unwrap();
+    fs::copy(&sidecar_b, &sidecar_a).unwrap();
+
+    // Restart Primary A: it MUST discard Primary B's foreign sidecar on open,
+    // rebuild from Primary A's authoritative source + tail, and serve Primary A's
+    // exact values (never Primary B's!).
+    let mut primary_a = start_daemon(&fixture_a, "primary", Profile::Hardened);
+    let mut client_a = fixture_a.client("primary").await;
+    let rebuilt_a = query_projection_ready(&mut client_a, &writer_a, 1, head_a).await;
+    assert_eq!(
+        rebuilt_a, expected_a,
+        "foreign sidecar must be discarded and rebuilt from Primary A's authoritative source"
+    );
+
+    // 3. Now advance Primary A with more commits, stop, and hand-copy Primary A's
+    //    OLD stale sidecar (saved from `head_a`, whose generation lacks base+tail
+    //    closure after a further prune OR whose incarnation mismatches) back over
+    //    `<db>.derived`.
+    for i in 8..16_u128 {
+        head_a = allocate_budget(
+            &mut client_a,
+            &writer_a,
+            &format!("a-alloc-{i}"),
+            2027,
+            i + 1,
+            100,
+        )
+        .await;
+    }
+    let expected_a2 = query_projection_ready(&mut client_a, &writer_a, 1, head_a).await;
+    assert_ne!(expected_a2, expected_a);
+    wait_for_watermark_above(&fixture_a.database("primary"), 9, &mut client_a, &writer_a).await;
+    drop(client_a);
+    stop(&mut primary_a);
+
+    // Copy the stale older sidecar back over `<db>.derived`! Its generation base
+    // is behind the new watermark (closure broken) and it carries stale rows.
+    fs::copy(&saved_sidecar_a, &sidecar_a).unwrap();
+
+    let mut primary_a = start_daemon(&fixture_a, "primary", Profile::Hardened);
+    let mut client_a = fixture_a.client("primary").await;
+    let rebuilt_a2 = query_projection_ready(&mut client_a, &writer_a, 1, head_a).await;
+    assert_eq!(
+        rebuilt_a2, expected_a2,
+        "stale hand-copied sidecar behind the retention watermark must be discarded and rebuilt"
+    );
+    drop(client_a);
+    stop(&mut primary_a);
+
+    // 4. Verify `<db>.derived` persists the sidecar binding record (`sidecar_binding/v1`)
+    //    and that a sidecar whose binding carries a different `history_incarnation`
+    //    is also discarded and rebuilt cleanly on open.
+    let original_binding = {
+        use redb::{ReadableDatabase as _, ReadableTable as _};
+        let db = redb::Database::open(&sidecar_a).unwrap();
+        let read = db.begin_read().unwrap();
+        let meta = read
+            .open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+            .expect("sidecar must persist meta table with sidecar_binding/v1");
+        let binding_bytes = meta
+            .get("sidecar_binding/v1")
+            .unwrap()
+            .expect("sidecar must persist sidecar_binding/v1 record");
+        riffdb_storage_api::decode_sidecar_binding_v1(binding_bytes.value())
+            .expect("sidecar_binding/v1 must decode cleanly")
+    };
+    {
+        // Rewrite the sidecar's binding to a mismatched history_incarnation and
+        // confirm the next open discards and rebuilds `<db>.derived`.
+        let mismatched = riffdb_storage_api::StoredSidecarBindingV1::new(
+            original_binding.database_id(),
+            original_binding.history_incarnation() + 1,
+        )
+        .unwrap();
+        let encoded = riffdb_storage_api::encode_sidecar_binding_v1(mismatched);
+        let db = redb::Database::open(&sidecar_a).unwrap();
+        let write = db.begin_write().unwrap();
+        write
+            .open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+            .unwrap()
+            .insert("sidecar_binding/v1", encoded.as_slice())
+            .unwrap();
+        write.commit().unwrap();
+    }
+    let mut primary_a = start_daemon(&fixture_a, "primary", Profile::Hardened);
+    let mut client_a = fixture_a.client("primary").await;
+    let rebuilt_after_incarnation =
+        query_projection_ready(&mut client_a, &writer_a, 1, head_a).await;
+    assert_eq!(
+        rebuilt_after_incarnation, expected_a2,
+        "incarnation-mismatched sidecar must be discarded and rebuilt from authoritative source"
+    );
+    drop(client_a);
+    stop(&mut primary_a);
+    {
+        use redb::{ReadableDatabase as _, ReadableTable as _};
+        let db = redb::Database::open(&sidecar_a).unwrap();
+        let read = db.begin_read().unwrap();
+        let meta = read
+            .open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+            .unwrap();
+        let binding_bytes = meta.get("sidecar_binding/v1").unwrap().unwrap();
+        let decoded = riffdb_storage_api::decode_sidecar_binding_v1(binding_bytes.value()).unwrap();
+        assert_eq!(
+            decoded, original_binding,
+            "rebuilt sidecar must carry Primary A's exact (database_id, history_incarnation)"
+        );
+    }
+
+    // 5. Same (database_id, history_incarnation) but a projection frontier AHEAD
+    //    of Primary A's application head must also discard `<db>.derived` on open
+    //    and rebuild cleanly from the authoritative source.
+    {
+        use redb::{ReadableDatabase as _, ReadableTable as _};
+        let db = redb::Database::open(&sidecar_a).unwrap();
+        let updated: Vec<(Vec<u8>, Vec<u8>)> = {
+            let read = db.begin_read().unwrap();
+            let controls = read
+                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                    "projection_frontier",
+                ))
+                .unwrap();
+            controls
+                .iter()
+                .unwrap()
+                .map(|entry| {
+                    let (k, v) = entry.unwrap();
+                    let control =
+                        riffdb_storage_api::proto_codec::decode_projection_control_v1(v.value())
+                            .unwrap()
+                            .into_parts()
+                            .0;
+                    let published = control.published().expect("published generation required");
+                    let ahead = riffdb_storage_api::ProjectionGenerationPosition::new(
+                        published.generation(),
+                        riffdb_types::FrontierPosition::AppliedThrough(
+                            riffdb_types::CommitSequence::new(head_a + 100).unwrap(),
+                        ),
+                    );
+                    let forged = riffdb_storage_api::StoredProjectionControlV1::new(
+                        control.identity().clone(),
+                        control.highest_allocated_generation(),
+                        Some(ahead),
+                        None,
+                        control.published_apply_mode(),
+                        control.lifecycle(),
+                        control.failure().cloned(),
+                    )
+                    .unwrap();
+                    let encoded =
+                        riffdb_storage_api::proto_codec::encode_projection_control_v1(&forged)
+                            .unwrap();
+                    (k.value().to_vec(), encoded.as_bytes().to_vec())
+                })
+                .collect()
+        };
+        assert!(!updated.is_empty());
+        let write = db.begin_write().unwrap();
+        {
+            let mut controls = write
+                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                    "projection_frontier",
+                ))
+                .unwrap();
+            for (k, v) in updated {
+                controls.insert(k.as_slice(), v.as_slice()).unwrap();
+            }
+        }
+        write.commit().unwrap();
+    }
+    let mut primary_a = start_daemon(&fixture_a, "primary", Profile::Hardened);
+    let mut client_a = fixture_a.client("primary").await;
+    let rebuilt_after_ahead = query_projection_ready(&mut client_a, &writer_a, 1, head_a).await;
+    assert_eq!(
+        rebuilt_after_ahead, expected_a2,
+        "ahead-of-head sidecar with matching binding must be discarded and rebuilt"
+    );
+    drop(client_a);
+    stop(&mut primary_a);
+}
+
+/// ADR-0392 Decision 7 (`pruned-store-reports-each-projection`, WP-992):
+/// 1. On a pruned store where every pruned tombstone records `events_count == 0`,
+///    a projection over that range gets an exact source, serves `Ready`, emits no
+///    `SourceUnavailable` health finding, and lets retention advance.
+/// 2. On a pruned store where pruned commits carried events and a projection has
+///    no covering source, that projection is `Invalid` with `SourceUnavailable`
+///    and the retained point (`watermark + 1`) in both status and queries, health
+///    reports `Degraded` with one `SourceUnavailable` finding for that identity
+///    (and none for a sourced sibling), and retention stays held at
+///    `ProjectionSourceClosure` until a contract removes that projection.
+// req: PRJ-003, PRJ-004, REC-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pruned_store_reports_each_projection_and_holds_retention_for_the_unsourced() {
+    let event_budget_note = "  event BudgetNoteRecorded {\n    organization_id: uuid\n    fiscal_year: i64\n  }\n\n  aggregate AnnualBudget {";
+    let budget_v2_two_projections = BUDGET_CONTRACT
+        .replace(
+            "contract LegalSpend version 1",
+            "contract LegalSpend version 2",
+        )
+        .replace("  aggregate AnnualBudget {", event_budget_note)
+        .trim_end()
+        .trim_end_matches('}')
+        .to_owned()
+        + "\n  projection BudgetNoteCount {\n    source event BudgetNoteRecorded\n    key (organization_id, fiscal_year)\n    measure notes = count()\n    frontier transactionally_ordered\n  }\n}\n";
+    let budget_v3_retire_p2 = BUDGET_CONTRACT
+        .replace(
+            "contract LegalSpend version 1",
+            "contract LegalSpend version 3",
+        )
+        .replace("  aggregate AnnualBudget {", event_budget_note);
+    let migration_v2_to_v3 =
+        "migration LegalSpend from 2 to 3 {\n  retire projection BudgetNoteCount\n}\n";
+
+    // ── Part 1: Zero-event tombstone rule (ADR-0392 D7) ───────────────────────
+    {
+        let fixture = Fixture::new();
+        let mut init = start_daemon(&fixture, "primary", Profile::Hardened);
+        stop(&mut init);
+        let (_, admin, _) = seed_primary(&fixture.database("primary"));
+
+        // Commit 6 event-free CreateBudget commands with source worker disabled
+        // so NO source exists when we prune commits 1..=4 (events_count == 0).
+        let mut primary = start_daemon_with_env(
+            &fixture,
+            "primary",
+            Profile::Hardened,
+            &[("RIFFDB_TEST_DISABLE_SOURCE_WORKER", "1")],
+        );
+        let mut client = fixture.client("primary").await;
+        deploy_contract(&mut client, &admin, BUDGET_CONTRACT).await;
+        let writer = create_budget_writer(&mut client, &admin).await;
+        for year in 2020..2026_i64 {
+            let _ = create_budget(&mut client, &writer, &format!("zf-{year}"), year).await;
+        }
+        drop(client);
+        stop(&mut primary);
+
+        // Detach projection 1, prune commits 1..=4 (all zero-event tombstones),
+        // then remove the detach hold and delete `<db>.derived`.
+        let retention = RedbOfflineRetention::bind(fixture.database("primary"));
+        retention
+            .detach_projection(
+                riffdb_types::ProjectionId::new(1).unwrap(),
+                "zero-event-prune-setup",
+                riffdb_types::Timestamp::new(1_780_000_000, 0).unwrap(),
+            )
+            .unwrap();
+        let pruned = retention.prune_to(4).unwrap();
+        assert_eq!(pruned.watermark_sequence, 4);
+        retention
+            .reattach_projection(
+                riffdb_types::ProjectionId::new(1).unwrap(),
+                "zero-event-prune-reattach",
+                riffdb_types::Timestamp::new(1_780_000_001, 0).unwrap(),
+            )
+            .unwrap();
+        let sidecar = sidecar_path(&fixture.database("primary"));
+        if sidecar.exists() {
+            fs::remove_file(&sidecar).unwrap();
+        }
+
+        // Now enable online retention and restart with the source worker active:
+        // every pruned tombstone in 1..=4 recorded `events_count == 0`, so the
+        // source worker accepts the pruned prefix as read and publishes an exact source.
+        configure_retention(&fixture, "primary", 2, 256);
+        let mut primary = start_daemon(&fixture, "primary", Profile::Hardened);
+        let mut client = fixture.client("primary").await;
+        let head = allocate_budget(&mut client, &writer, "zf-alloc-1", 2025, 1, 250).await;
+        let rows = query_projection_ready(&mut client, &writer, 1, head).await;
+        assert_eq!(
+            rows.len(),
+            1,
+            "exact source over zero-event pruned range must serve Ready"
+        );
+
+        // Health must report Ready with zero projection source findings.
+        let health = authenticated_health(&mut client, &admin).await;
+        assert_eq!(health.status, v1::HealthStatus::Ready as i32);
+        assert!(
+            health.projection_source_findings.is_empty(),
+            "zero-event pruned range must not produce SourceUnavailable health findings: {:?}",
+            health.projection_source_findings
+        );
+
+        // Retention must continue advancing past the new event-bearing commits once
+        // the exact source covers them.
+        for i in 2..=6_u128 {
+            let _ =
+                allocate_budget(&mut client, &writer, &format!("zf-alloc-{i}"), 2025, i, 100).await;
+        }
+        let wm_after =
+            wait_for_watermark_above(&fixture.database("primary"), 7, &mut client, &writer).await;
+        assert!(wm_after >= 7);
+
+        drop(client);
+        stop(&mut primary);
+    }
+
+    // ── Part 2: Unsourced projection over pruned event-bearing history ────────
+    {
+        let fixture = Fixture::new();
+        let mut init = start_daemon(&fixture, "primary", Profile::Hardened);
+        stop(&mut init);
+        let (_, admin, _) = seed_primary(&fixture.database("primary"));
+        configure_retention(&fixture, "primary", 3, 256);
+
+        let mut primary = start_daemon(&fixture, "primary", Profile::Hardened);
+        let mut client = fixture.client("primary").await;
+        deploy_contract(&mut client, &admin, BUDGET_CONTRACT).await;
+        let writer = create_budget_writer(&mut client, &admin).await;
+
+        let _ = create_budget(&mut client, &writer, "su-b1", 2028).await;
+        let mut head = 0_u64;
+        for i in 1..=8_u128 {
+            head =
+                allocate_budget(&mut client, &writer, &format!("su-alloc-{i}"), 2028, i, 100).await;
+        }
+        let expected_p1 = query_projection_ready(&mut client, &writer, 1, head).await;
+        assert_eq!(expected_p1.len(), 1);
+        let pruned_wm =
+            wait_for_watermark_above(&fixture.database("primary"), 4, &mut client, &writer).await;
+        assert!(pruned_wm >= 4);
+
+        // Deploy v2 adding Projection 2 (`BudgetNoteCount`, id=2) after
+        // event-bearing commits 2..=pruned_wm have already been pruned.
+        // Projection 1 keeps its covering authoritative source; Projection 2 has none.
+        deploy_contract_version(&mut client, &admin, &budget_v2_two_projections, Some(1)).await;
+
+        // Wait for Projection 2 status to settle as Invalid(SourceUnavailable, at_sequence = retained_point).
+        // Online retention may advance between `pruned_wm` and v2 deployment; once v2
+        // activates, Projection 2 holds retention at `held_wm` (`retained_point - 1`).
+        let started = Instant::now();
+        let expected_retained_point = loop {
+            let status_resp = client
+                .get_projection_status(
+                    v1::GetProjectionStatusRequest {
+                        request_id: request_id(),
+                        contract: active_contract(),
+                        projection_id: 2,
+                    },
+                    &writer,
+                )
+                .await
+                .unwrap();
+            if let Some(v1::get_projection_status_response::Result::Found(found)) =
+                status_resp.result
+                && found.lifecycle == v1::ProjectionLifecycle::Invalid as i32
+            {
+                let failure = found.failure.expect("Invalid status must carry failure");
+                assert_eq!(
+                    failure.code,
+                    v1::ProjectionFailureCode::SourceUnavailable as i32,
+                    "unsourced projection status must report SourceUnavailable"
+                );
+                let retained_point = failure.at_sequence.expect(
+                    "unsourced projection status must report retained point (watermark + 1)",
+                );
+                assert!(
+                    retained_point > pruned_wm,
+                    "retained point {retained_point} must be past pruned_wm ({pruned_wm})",
+                );
+                break retained_point;
+            }
+            assert!(
+                started.elapsed() < TIMEOUT,
+                "timed out waiting for Projection 2 to report Invalid(SourceUnavailable)"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        };
+        let held_wm = expected_retained_point - 1;
+
+        // QueryProjection for Projection 2 must return Invalid(SourceUnavailable, retained_sequence).
+        let query_p2 = client
+            .query_projection(
+                v1::QueryProjectionRequest {
+                    request_id: request_id(),
+                    contract: active_contract(),
+                    projection_id: 2,
+                    page: Some(v1::PageRequest {
+                        limit: Some(16),
+                        cursor: None,
+                    }),
+                    ..Default::default()
+                },
+                &writer,
+            )
+            .await
+            .unwrap();
+        match query_p2.result {
+            Some(v1::query_projection_response::Result::Invalid(invalid)) => {
+                assert_eq!(
+                    invalid.reason,
+                    v1::ProjectionFailureCode::SourceUnavailable as i32
+                );
+                assert_eq!(invalid.retained_sequence, Some(expected_retained_point));
+            }
+            other => panic!("expected QueryProjection Invalid(SourceUnavailable), got {other:?}"),
+        }
+
+        // Projection 1 must continue serving Ready unaffected.
+        let p1_rows = query_projection_ready(&mut client, &writer, 1, head).await;
+        assert_eq!(p1_rows, expected_p1);
+
+        // Authenticated health must be Degraded with exactly one SourceUnavailable
+        // finding for Projection 2 (and none for Projection 1).
+        let started = Instant::now();
+        loop {
+            let health = authenticated_health(&mut client, &admin).await;
+            if health.status == v1::HealthStatus::Degraded as i32
+                && !health.projection_source_findings.is_empty()
+            {
+                assert_eq!(
+                    health.projection_source_findings.len(),
+                    1,
+                    "health must carry exactly one finding for Projection 2: {:?}",
+                    health.projection_source_findings
+                );
+                let finding = &health.projection_source_findings[0];
+                assert_eq!(
+                    finding.kind,
+                    v1::ProjectionSourceFindingKind::SourceUnavailable as i32
+                );
+                assert_eq!(finding.budget_limit_bytes, 0);
+                assert_eq!(finding.projection_id, 2);
+                break;
+            }
+            assert!(
+                started.elapsed() < TIMEOUT,
+                "timed out waiting for SourceUnavailable health finding"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+
+        // Commit more allocations; retention MUST stay held at `pruned_wm`
+        // because Projection 2 lacks source closure.
+        for i in 9..=16_u128 {
+            head =
+                allocate_budget(&mut client, &writer, &format!("su-alloc-{i}"), 2028, i, 100).await;
+        }
+        let p1_rows_after = query_projection_ready(&mut client, &writer, 1, head).await;
+        assert_eq!(p1_rows_after.len(), 1);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(client);
+        stop(&mut primary);
+
+        let offline_status = RedbOfflineRetention::bind(fixture.database("primary"))
+            .status()
+            .unwrap();
+        assert_eq!(
+            offline_status.watermark_sequence, held_wm,
+            "retention must stay held while unsourced Projection 2 is active"
+        );
+        assert_eq!(
+            offline_status.fence_binding,
+            RetentionFenceBinding::ProjectionSourceClosure,
+            "held retention must cite ProjectionSourceClosure"
+        );
+        assert!(
+            RedbOfflineRetention::bind(fixture.database("primary"))
+                .prune_to(held_wm + 1)
+                .is_err(),
+            "offline prune past held watermark must be refused while unsourced Projection 2 is active"
+        );
+
+        // Restart daemon: Projection 1 stays Ready, Projection 2 stays
+        // Invalid(SourceUnavailable, retained_point), and health still carries
+        // exactly one SourceUnavailable finding for Projection 2.
+        let mut primary = start_daemon(&fixture, "primary", Profile::Hardened);
+        let mut client = fixture.client("primary").await;
+        assert_eq!(
+            query_projection_ready(&mut client, &writer, 1, head).await,
+            p1_rows_after
+        );
+        let started = Instant::now();
+        loop {
+            let query_p2 = client
+                .query_projection(
+                    v1::QueryProjectionRequest {
+                        request_id: request_id(),
+                        contract: active_contract(),
+                        projection_id: 2,
+                        page: Some(v1::PageRequest {
+                            limit: Some(16),
+                            cursor: None,
+                        }),
+                        ..Default::default()
+                    },
+                    &writer,
+                )
+                .await
+                .unwrap();
+            if let Some(v1::query_projection_response::Result::Invalid(invalid)) = query_p2.result {
+                assert_eq!(
+                    invalid.reason,
+                    v1::ProjectionFailureCode::SourceUnavailable as i32
+                );
+                assert_eq!(invalid.retained_sequence, Some(expected_retained_point));
+                break;
+            }
+            assert!(
+                started.elapsed() < TIMEOUT,
+                "timed out waiting for Projection 2 Invalid(SourceUnavailable) after restart"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+
+        // Apply the ADR-0392 D7 remedy: retire Projection 2 via contract migration v2 -> v3.
+        // Health must recover to Ready with zero findings, and retention must advance!
+        let v1_bundle = riffdb_contract_compiler::compile_contract_source(BUDGET_CONTRACT).unwrap();
+        let v2_bundle = riffdb_contract_compiler::compile_contract_successor(
+            &budget_v2_two_projections,
+            &v1_bundle,
+        )
+        .unwrap();
+        let v3_bundle =
+            riffdb_contract_compiler::compile_contract_successor(&budget_v3_retire_p2, &v2_bundle)
+                .unwrap();
+        let migration = riffdb_contract_compiler::compile_migration_source(
+            migration_v2_to_v3,
+            &v2_bundle,
+            &v3_bundle,
+        )
+        .unwrap();
+        let plan = riffdb_catalog::ValidatedMigrationPlan::from_artifacts(
+            riffdb_catalog::ValidatedContractBundle::from_compiler_bundle(v2_bundle).unwrap(),
+            riffdb_catalog::ValidatedContractBundle::from_compiler_bundle(v3_bundle.clone())
+                .unwrap(),
+            migration,
+        )
+        .unwrap();
+        let mig_op = riffdb_types::ContractMigrationOperationId::from_unix_milliseconds_and_random(
+            1_786_000_000_000,
+            [0x92; 10],
+        )
+        .unwrap();
+        let migrator_response = client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    rotates_capability_id: None,
+                    request_id: request_id(),
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: support::capability_id(12).as_bytes().to_vec(),
+                    principal_id: "source-v3-migrator".into(),
+                    actor_kind: v1::ActorKind::Human as i32,
+                    requested_lifetime_seconds: 3600,
+                    audiences: vec!["replication-process-test".into()],
+                    grant: Some(v1::CapabilityGrant {
+                        tenant_scope: Some(v1::TenantScope {
+                            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                        }),
+                        partition_scope: Some(v1::PartitionScope {
+                            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                        }),
+                        permissions: vec![v1::CapabilityPermission {
+                            permission: Some(
+                                v1::capability_permission::Permission::MigrateContract(
+                                    CONTRACT_LINEAGE.into(),
+                                ),
+                            ),
+                        }],
+                        max_scan_rows: 100,
+                        ..Default::default()
+                    }),
+                },
+                &admin,
+            )
+            .await
+            .unwrap();
+        let Some(v1::create_capability_response::Result::Normal(normal)) = migrator_response.result
+        else {
+            panic!("normal capability required");
+        };
+        let Some(v1::normal_create_capability_result::Result::Created(created)) = normal.result
+        else {
+            panic!("created capability required");
+        };
+        let migrator = CallMetadata::authenticated(BearerCredential::new(&created.token).unwrap());
+
+        client
+            .apply_contract_migration(
+                v1::ApplyContractMigrationRequest {
+                    request_id: request_id(),
+                    operation_id: mig_op.as_bytes().to_vec(),
+                    candidate_bundle: v3_bundle.canonical_bytes().to_vec(),
+                    migration_bundle: plan.canonical_migration_bundle().to_vec(),
+                    confirmation:
+                        v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration as i32,
+                    confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                    offline: false,
+                },
+                &migrator,
+            )
+            .await
+            .unwrap();
+        let started = Instant::now();
+        loop {
+            let op_status = client
+                .get_contract_migration_operation(
+                    v1::GetContractMigrationOperationRequest {
+                        request_id: request_id(),
+                        operation_id: mig_op.as_bytes().to_vec(),
+                    },
+                    &migrator,
+                )
+                .await
+                .unwrap();
+            if let Some(v1::get_contract_migration_operation_response::Result::Found(found)) =
+                op_status.result
+            {
+                match v1::ContractMigrationPhase::try_from(found.phase) {
+                    Ok(v1::ContractMigrationPhase::Succeeded) => break,
+                    Ok(
+                        v1::ContractMigrationPhase::FailedClosed
+                        | v1::ContractMigrationPhase::FailedRolledBack,
+                    ) => panic!("v2 -> v3 projection-retirement migration failed: {found:?}"),
+                    _ => {}
+                }
+            }
+            assert!(
+                started.elapsed() < TIMEOUT,
+                "timed out waiting for v2 -> v3 projection-retirement migration"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        let started = Instant::now();
+        loop {
+            let health = authenticated_health(&mut client, &admin).await;
+            if health.status == v1::HealthStatus::Ready as i32
+                && health.projection_source_findings.is_empty()
+            {
+                break;
+            }
+            assert!(
+                started.elapsed() < TIMEOUT,
+                "timed out waiting for HealthStatus::Ready after removing unsourced projection; last={health:?}"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        let unblocked_wm = wait_for_watermark_above(
+            &fixture.database("primary"),
+            held_wm + 4,
+            &mut client,
+            &writer,
+        )
+        .await;
+        assert!(unblocked_wm >= held_wm + 4);
+
+        drop(client);
+        stop(&mut primary);
+    }
+}
+
+async fn authenticated_health(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+) -> v1::AuthenticatedHealth {
+    let response = client
+        .health(
+            v1::HealthRequest {
+                request_id: Some(request_id()),
+            },
+            admin,
+        )
+        .await
+        .unwrap();
+    match response.result {
+        Some(v1::health_response::Result::Authenticated(health)) => health,
+        other => panic!("expected AuthenticatedHealth, got {other:?}"),
+    }
 }
 
 /// Measurement harness invoked by `scripts/check-source-publication-interference --measure`

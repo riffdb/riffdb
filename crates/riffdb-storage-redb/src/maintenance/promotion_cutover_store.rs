@@ -269,6 +269,25 @@ impl RedbMaintenanceStorage {
             &self.database_file,
             after,
         )?;
+        // ADR-0392 D9: a Fork promotion changes history_incarnation; rewrite an
+        // existing sidecar's binding after the commit (Continue keeps both).
+        if after.lineage().history_incarnation() != inspected.lineage().history_incarnation() {
+            let prev_binding = riffdb_storage_api::StoredSidecarBindingV1::new(
+                inspected.lineage().database_id(),
+                inspected.lineage().history_incarnation(),
+            )
+            .map_err(|_| corrupt())?;
+            let next_binding = riffdb_storage_api::StoredSidecarBindingV1::new(
+                after.lineage().database_id(),
+                after.lineage().history_incarnation(),
+            )
+            .map_err(|_| corrupt())?;
+            crate::derived::binding::rewrite_sidecar_binding_if_present(
+                &self.database_file,
+                Some(prev_binding),
+                next_binding,
+            )?;
+        }
         edge("committed");
         self.verify_path_custody()?;
         if !self

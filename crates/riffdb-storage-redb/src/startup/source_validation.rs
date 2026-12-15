@@ -1,7 +1,7 @@
 //! Bounded Source namespace visitation and local structural cross-links.
-//! This first component cannot complete a nonempty Source graph: publication,
-//! partial-copy/collection progress, exact row roots and inherited closure are
-//! independent required integrations before Source activation.
+//! Complete Source graph closure (row commitments, copy progress, reciprocal
+//! roots, native quotas, and origin matching) is finalized by
+//! `AdmittedSourceValidationV1` (`verify_source_commitment_work_end`).
 use super::*;
 use riffdb_storage_api::proto_codec::*;
 use riffdb_storage_api::{AuthoritativeNamespaceV3 as Source, ProjectionSourceLifecycleV1};
@@ -51,14 +51,6 @@ pub(super) fn counts(read: &ReadTransaction) -> Result<[u64; SOURCE_PHASES], Sto
         };
     }
     Ok(result)
-}
-/// A canonical population cannot yet establish complete Source authority.
-/// Retain typed refusal until all required graph finalizers are implemented.
-pub(super) fn finish(counts: &[u64]) -> Result<(), StorageError> {
-    if counts.iter().any(|count| *count != 0) {
-        return Err(storage_error(StorageErrorKind::Unavailable));
-    }
-    Ok(())
 }
 
 pub(super) fn inspect<O: EvidenceScanReadOwnerV1>(

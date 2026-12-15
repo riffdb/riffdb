@@ -261,6 +261,8 @@ fn render_fixture_inventory(
         "fixtures/compatibility/history-stub-v1.hex",
         // `ADR-0414` decision 4(d): the control-plane join marker.
         "fixtures/compatibility/control-join-marker-v1.hex",
+        // `ADR-0392` decision 9: the `<db>.derived` sidecar binding record.
+        "fixtures/compatibility/sidecar-binding-v1.hex",
     ] {
         entries.push((
             path.to_owned(),

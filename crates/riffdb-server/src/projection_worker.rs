@@ -445,10 +445,10 @@ where
                     }
                 }
                 let generation = candidate.generation();
-                if apply_generation(&mut controller, resolved, &schema, generation)?
-                    == ApplyProgress::StateChanged
-                {
-                    continue;
+                match apply_generation(&mut controller, resolved, &schema, generation)? {
+                    ApplyProgress::StateChanged => continue,
+                    ApplyProgress::WaitingForSource => return Ok(()),
+                    ApplyProgress::CaughtUp => {}
                 }
                 let _ = controller
                     .publish_candidate(&identity)
@@ -492,7 +492,7 @@ where
                     }
                 }
                 match apply_generation(&mut controller, resolved, &schema, generation) {
-                    Ok(ApplyProgress::CaughtUp) => return Ok(()),
+                    Ok(ApplyProgress::CaughtUp | ApplyProgress::WaitingForSource) => return Ok(()),
                     Ok(ApplyProgress::StateChanged) => continue,
                     Err(ProjectionWorkerError::Storage(error))
                         if error.kind() == riffdb_storage_api::StorageErrorKind::LimitExceeded =>
@@ -541,7 +541,7 @@ where
                 } else {
                     match apply_generation(&mut controller, resolved, &schema, published) {
                         Ok(ApplyProgress::StateChanged) => true,
-                        Ok(ApplyProgress::CaughtUp) => false,
+                        Ok(ApplyProgress::CaughtUp | ApplyProgress::WaitingForSource) => false,
                         Err(ProjectionWorkerError::Storage(error))
                             if error.kind()
                                 == riffdb_storage_api::StorageErrorKind::LimitExceeded =>
@@ -553,11 +553,13 @@ where
                         Err(error) => return Err(error),
                     }
                 };
-                if published_progressed
-                    || apply_generation(&mut controller, resolved, &schema, candidate)?
-                        == ApplyProgress::StateChanged
-                {
+                if published_progressed {
                     continue;
+                }
+                match apply_generation(&mut controller, resolved, &schema, candidate)? {
+                    ApplyProgress::StateChanged => continue,
+                    ApplyProgress::WaitingForSource => return Ok(()),
+                    ApplyProgress::CaughtUp => {}
                 }
                 let _ = controller
                     .publish_candidate(&identity)
@@ -565,10 +567,13 @@ where
             }
             ProjectionLifecycleV1::Degraded => {
                 state.validated.remove(&identity);
-                if status
-                    .failure()
-                    .is_some_and(|failure| failure.code() == ProjectionFailureCodeV1::MissingCommit)
-                    && rebuild_blocked_by_pruned_history(controller.repository(), &status)?
+                if status.failure().is_some_and(|failure| {
+                    matches!(
+                        failure.code(),
+                        ProjectionFailureCodeV1::MissingCommit
+                            | ProjectionFailureCodeV1::SourceUnavailable
+                    )
+                }) && rebuild_blocked_by_pruned_history(controller.repository(), &status)?
                 {
                     tracing::warn!(
                         projection_id = %identity.projection_id(),
@@ -607,10 +612,12 @@ where
         + riffdb_storage_api::ProjectionRecoveryRepository,
 {
     if status.lifecycle() == ProjectionLifecycleV1::Degraded {
-        if status
-            .failure()
-            .is_some_and(|failure| failure.code() == ProjectionFailureCodeV1::MissingCommit)
-            && rebuild_blocked_by_pruned_history(controller.repository(), status)?
+        if status.failure().is_some_and(|failure| {
+            matches!(
+                failure.code(),
+                ProjectionFailureCodeV1::MissingCommit | ProjectionFailureCodeV1::SourceUnavailable
+            )
+        }) && rebuild_blocked_by_pruned_history(controller.repository(), status)?
         {
             tracing::warn!(
                 projection_id = %status.identity().projection_id(),
@@ -663,9 +670,10 @@ where
             ) => {
                 return Ok(ValidationProgress::StateChanged);
             }
-            // D20: any generation whose base+tail closure was broken by pruning
-            // records MissingCommit so recover_degraded rebuilds it from the
-            // authoritative source (or marks Invalid if no covering source exists).
+            // D20 / D7: any generation whose base+tail closure was broken by pruning
+            // records SourceUnavailable (with the retained point) when no covering
+            // source exists and pruned tombstones are non-empty, or MissingCommit so
+            // recover_degraded rebuilds it from the authoritative source.
             Err(error)
                 if matches!(
                     error.kind(),
@@ -675,13 +683,33 @@ where
                         )
                 ) =>
             {
-                let _ = controller
-                    .record_failure(
-                        schema.identity(),
-                        generation,
-                        ProjectionFailureCodeV1::MissingCommit,
-                        None,
+                let selected = controller
+                    .repository()
+                    .read_selected_source_applied_through(schema.identity())
+                    .map_err(ProjectionWorkerError::Storage)?;
+                let after_exclusive = selected.map_or(0, CommitSequence::get);
+                let (watermark, event_free_gap) = controller
+                    .repository()
+                    .read_retention_watermark_and_event_free_prefix(after_exclusive)
+                    .map_err(ProjectionWorkerError::Storage)?;
+                let covered_by_source = selected.is_some_and(|seq| seq.get() >= watermark);
+                let (code, at_sequence) = if watermark > 0
+                    && !event_free_gap
+                    && !covered_by_source
+                    && position.frontier()
+                        < FrontierPosition::AppliedThrough(
+                            CommitSequence::new(watermark.saturating_add(1))
+                                .unwrap_or(CommitSequence::first()),
+                        ) {
+                    (
+                        ProjectionFailureCodeV1::SourceUnavailable,
+                        CommitSequence::new(watermark.saturating_add(1)),
                     )
+                } else {
+                    (ProjectionFailureCodeV1::MissingCommit, None)
+                };
+                let _ = controller
+                    .record_failure(schema.identity(), generation, code, at_sequence)
                     .map_err(ProjectionWorkerError::Projection)?;
                 return Ok(ValidationProgress::StateChanged);
             }
@@ -716,6 +744,7 @@ fn control_from_status(
 enum ApplyProgress {
     CaughtUp,
     StateChanged,
+    WaitingForSource,
 }
 
 fn rebuild_migration_projection(
@@ -941,7 +970,8 @@ where
     R: AuthoritativeScanReader
         + ProjectionQueryReader
         + ProjectionMutationRepository
-        + riffdb_storage_api::ProjectionApplySnapshotReader,
+        + riffdb_storage_api::ProjectionApplySnapshotReader
+        + riffdb_storage_api::ProjectionRecoveryRepository,
 {
     let status = controller
         .repository()
@@ -968,6 +998,36 @@ where
         let page = match controller.repository().scan_commits(scan) {
             Ok(page) => page,
             Err(error) if error.kind() == riffdb_storage_api::StorageErrorKind::HistoryPruned => {
+                let selected = controller
+                    .repository()
+                    .read_selected_source_applied_through(schema.identity())
+                    .map_err(ProjectionWorkerError::Storage)?;
+                let after_exclusive = selected.map_or(0, CommitSequence::get);
+                let (watermark, event_free_gap) = controller
+                    .repository()
+                    .read_retention_watermark_and_event_free_prefix(after_exclusive)
+                    .map_err(ProjectionWorkerError::Storage)?;
+                let covered_by_source = selected.is_some_and(|seq| seq.get() >= watermark);
+                if frontier == FrontierPosition::BeforeFirst
+                    && watermark > 0
+                    && (event_free_gap || covered_by_source)
+                {
+                    // ADR-0392 D7: zero-event pruned range (source_worker will
+                    // publish an exact source) or covering source just appeared;
+                    // yield so the next pass seeds from the authoritative source.
+                    return Ok(ApplyProgress::WaitingForSource);
+                }
+                if watermark > 0 && !event_free_gap && !covered_by_source {
+                    let retained_point = CommitSequence::new(watermark.saturating_add(1))
+                        .unwrap_or(CommitSequence::first());
+                    return record_generation_failure(
+                        controller,
+                        schema.identity(),
+                        generation,
+                        ProjectionFailureCodeV1::SourceUnavailable,
+                        retained_point,
+                    );
+                }
                 let missing_seq = match frontier {
                     FrontierPosition::BeforeFirst => CommitSequence::first(),
                     FrontierPosition::AppliedThrough(seq) => seq.checked_next().unwrap_or(seq),
@@ -1089,11 +1149,20 @@ fn rebuild_blocked_by_pruned_history<R>(
 where
     R: AuthoritativeScanReader + riffdb_storage_api::ProjectionRecoveryRepository,
 {
-    if repository
+    let selected = repository
         .read_selected_source_applied_through(status.identity())
-        .map_err(ProjectionWorkerError::Storage)?
-        .is_some()
-    {
+        .map_err(ProjectionWorkerError::Storage)?;
+    let after_exclusive = selected.map_or(0, CommitSequence::get);
+    let (watermark, event_free_gap) = repository
+        .read_retention_watermark_and_event_free_prefix(after_exclusive)
+        .map_err(ProjectionWorkerError::Storage)?;
+    if watermark > 0 && event_free_gap {
+        // ADR-0392 D7: every pruned tombstone after the selected source
+        // recorded zero events, so the source worker will publish an exact
+        // source covering the watermark.
+        return Ok(false);
+    }
+    if selected.is_some_and(|seq| seq.get() >= watermark) {
         return Ok(false);
     }
     let one = StorageScanLimit::new(1).ok_or(ProjectionWorkerError::Integrity)?;
@@ -1711,6 +1780,14 @@ mod tests {
                         .frontier_for(request.generation())
                         .expect("frontier"),
                 );
+                if position.frontier() == FrontierPosition::BeforeFirst {
+                    let clean = riffdb_storage_api::CleanProjectionGenerationV1::new(
+                        control.identity().clone(),
+                        position,
+                        0,
+                    );
+                    return Ok(ProjectionRecoveryValidationResultV1::ExactEnd(clean));
+                }
                 match request.continuation() {
                     None | Some(ProjectionRecoveryContinuationV1::Markers { .. }) => {
                         Ok(ProjectionRecoveryValidationResultV1::Page {

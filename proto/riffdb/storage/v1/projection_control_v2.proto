@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package riffdb.storage.v1;
+
+import "riffdb/storage/v1/projection.proto";
+
+enum ProjectionFailureCodeV2 {
+  PROJECTION_FAILURE_CODE_V2_UNSPECIFIED = 0;
+  PROJECTION_FAILURE_CODE_V2_ARITHMETIC_OVERFLOW = 1;
+  PROJECTION_FAILURE_CODE_V2_MALFORMED_DURABLE_EVENT = 2;
+  PROJECTION_FAILURE_CODE_V2_MISSING_COMMIT = 3;
+  PROJECTION_FAILURE_CODE_V2_PLAN_OR_SCHEMA_UNAVAILABLE = 4;
+  PROJECTION_FAILURE_CODE_V2_PROJECTION_STATE_INTEGRITY = 5;
+  PROJECTION_FAILURE_CODE_V2_HARD_LIMIT_EXCEEDED = 6;
+  PROJECTION_FAILURE_CODE_V2_SOURCE_UNAVAILABLE = 7;
+}
+
+message ProjectionFailureV2 {
+  uint64 generation = 1;
+  ProjectionFailureCodeV2 code = 2;
+  optional uint64 at_sequence = 3;
+}
+
+message StoredProjectionControlV2 {
+  ProjectionIdentityV1 identity = 1;
+  uint64 highest_allocated_generation = 2;
+  ProjectionGenerationPositionV1 published = 3;
+  ProjectionGenerationPositionV1 candidate = 4;
+  optional PublishedApplyModeV1 published_apply_mode = 5;
+  ProjectionLifecycleV1 lifecycle = 6;
+  ProjectionFailureV2 failure = 7;
+}

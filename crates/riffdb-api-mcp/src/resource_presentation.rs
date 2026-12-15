@@ -699,6 +699,8 @@ pub enum McpProjectionFailureCode {
     ProjectionStateIntegrity,
     /// A hard bound was exceeded.
     HardLimitExceeded,
+    /// Required pruned authoritative history has no covering exact source.
+    SourceUnavailable,
 }
 
 /// One safe retained projection-generation failure.

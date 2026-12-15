@@ -623,9 +623,16 @@ pub fn strip_validated_prefix_checkpoint_fixture(path: &Path) -> Result<(), Stor
 /// Absent from default builds; call only after the owning process stopped.
 #[doc(hidden)]
 pub fn plant_unreadable_projection_frontier_fixture(path: &Path) -> Result<(), StorageError> {
+    let binding = {
+        let primary = Database::open(path).map_err(database_error)?;
+        crate::derived::binding::read_primary_binding(&primary)?
+    };
     let database =
         Database::create(crate::store::derived_store_path(path)).map_err(database_error)?;
     let transaction = database.begin_write().map_err(transaction_error)?;
+    if let Some(binding) = binding {
+        crate::derived::binding::write_sidecar_binding(&transaction, binding)?;
+    }
     transaction
         .open_table(crate::layout::PROJECTION_FRONTIER)
         .map_err(table_error)?

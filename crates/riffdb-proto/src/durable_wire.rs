@@ -1078,6 +1078,13 @@ shape!(PROJECTION_CONTROL [
     message(4, &GENERATION_POSITION),
     message(7, &PROJECTION_FAILURE),
 ]);
+shape!(PROJECTION_FAILURE_V2 []);
+shape!(PROJECTION_CONTROL_V2 [
+    message(1, &PROJECTION_IDENTITY),
+    message(3, &GENERATION_POSITION),
+    message(4, &GENERATION_POSITION),
+    message(7, &PROJECTION_FAILURE_V2),
+]);
 shape!(ROOT_EMPTY []);
 shape!(ROOT_DATABASE_ID[fixed_bytes(1, 16)]);
 shape!(ROOT_OPTIONAL_UNIT_FIELD_TWO[message(2, &UNIT)]);
@@ -1267,7 +1274,7 @@ shape!(EPOCH_STEP_ADMINISTRATION_V1 [
     fixed_bytes(7, 32),
 ]);
 
-const ROOTS: [&Shape; 137] = [
+const ROOTS: [&Shape; 138] = [
     &ROOT_EMPTY,
     &ROOT_DATABASE_ID,
     &ROOT_OPTIONAL_UNIT_FIELD_TWO,
@@ -1416,6 +1423,7 @@ const ROOTS: [&Shape; 137] = [
     &OUTCOME_V4,
     &COMMAND_CAPSULE_V9,
     &COMMAND_SEGMENT_V8,
+    &PROJECTION_CONTROL_V2,
 ];
 
 pub(crate) fn payload(record_index: usize, input: &[u8]) -> Result<(), DurablePreflightError> {

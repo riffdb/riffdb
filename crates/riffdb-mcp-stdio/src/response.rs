@@ -865,8 +865,12 @@ pub(crate) fn query_projection(
             )
         }
         ProtoResult::Invalid(invalid) => {
+            if invalid.retained_sequence == Some(0) {
+                return Err(ResponseConversionError);
+            }
             let payload = ProjectionInvalid {
                 reason: projection_failure(invalid.reason)?,
+                retained_sequence: invalid.retained_sequence.map(McpPresentedU64::new),
             };
             compose(
                 11,
@@ -1946,6 +1950,9 @@ fn projection_failure_code_presentation(
         Some(v1::ProjectionFailureCode::HardLimitExceeded) => {
             Ok(McpProjectionFailureCode::HardLimitExceeded)
         }
+        Some(v1::ProjectionFailureCode::SourceUnavailable) => {
+            Ok(McpProjectionFailureCode::SourceUnavailable)
+        }
         Some(v1::ProjectionFailureCode::Unspecified) | None => Err(ResponseConversionError),
     }
 }
@@ -2634,6 +2641,8 @@ fn projection_unavailable_reason(
 #[derive(Serialize)]
 struct ProjectionInvalid {
     reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained_sequence: Option<McpPresentedU64>,
 }
 
 #[derive(Serialize)]
@@ -3120,6 +3129,7 @@ fn projection_failure(value: i32) -> Result<&'static str, ResponseConversionErro
             Ok("projection_state_integrity")
         }
         Some(v1::ProjectionFailureCode::HardLimitExceeded) => Ok("hard_limit_exceeded"),
+        Some(v1::ProjectionFailureCode::SourceUnavailable) => Ok("source_unavailable"),
         Some(v1::ProjectionFailureCode::Unspecified) | None => Err(ResponseConversionError),
     }
 }

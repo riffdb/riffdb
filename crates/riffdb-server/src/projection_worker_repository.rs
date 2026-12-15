@@ -247,4 +247,12 @@ impl<R: api::ProjectionRecoveryRepository> api::ProjectionRecoveryRepository
     fn retention_rollover_demand(&self) -> u64 {
         self.inner.retention_rollover_demand()
     }
+    fn read_retention_watermark_and_event_free_prefix(
+        &self,
+        after_exclusive: u64,
+    ) -> Result<(u64, bool), api::StorageError> {
+        self.before_call()?;
+        self.inner
+            .read_retention_watermark_and_event_free_prefix(after_exclusive)
+    }
 }

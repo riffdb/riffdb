@@ -792,6 +792,25 @@ impl RedbMaintenanceStorage {
             after,
             None,
         )?;
+        // ADR-0392 D9: a follower applying a Fork anchor changes history_incarnation;
+        // rewrite an existing sidecar's binding after that commit.
+        if new_lineage.history_incarnation() != before.lineage().history_incarnation() {
+            let prev_binding = riffdb_storage_api::StoredSidecarBindingV1::new(
+                before.lineage().database_id(),
+                before.lineage().history_incarnation(),
+            )
+            .map_err(|_| corrupt())?;
+            let next_binding = riffdb_storage_api::StoredSidecarBindingV1::new(
+                new_lineage.database_id(),
+                new_lineage.history_incarnation(),
+            )
+            .map_err(|_| corrupt())?;
+            crate::derived::binding::rewrite_sidecar_binding_if_present(
+                &self.database_file,
+                Some(prev_binding),
+                next_binding,
+            )?;
+        }
         let post_profile = if crate::journal::journal_path(&self.database_file).exists() {
             crate::RedbCommitProfile::Standard
         } else {

@@ -408,6 +408,7 @@ enum ProjectionQueryResult {
     Invalid {
         status: Const<"invalid">,
         reason: ProjectionFailureCodeDto,
+        retained_sequence?: U64String,
     },
 }
 
@@ -424,6 +425,7 @@ enum ProjectionUnavailableReasonDto {
 enum ProjectionFailureCodeDto {
     ArithmeticOverflow, MalformedDurableEvent, MissingCommit,
     PlanOrSchemaUnavailable, ProjectionStateIntegrity, HardLimitExceeded,
+    SourceUnavailable,
 }
 
 enum CapabilityBootstrapResult {

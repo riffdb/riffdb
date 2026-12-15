@@ -538,9 +538,7 @@ impl<'work> SourceCheckpointDriverBackend for NativeSourceCheckpointBackend<'wor
                 state: &mut self.maintenance,
             },
             metadata,
-            prefix
-                .prior_source()
-                .map(|prior| prior.descriptor().applied_through()),
+            riffdb_types::CommitSequence::new(prefix.base_through()),
         )
     }
 }

@@ -13,9 +13,9 @@ use crate::envelope::{PayloadValidationError, RecordRegistry, RecordSchema};
 use crate::storage::v1;
 
 /// Number of durable semantic payload tuples accepted while opening or migrating storage.
-pub const READABLE_RECORD_SCHEMA_COUNT: usize = 142;
+pub const READABLE_RECORD_SCHEMA_COUNT: usize = 143;
 /// Number of durable semantic roles accepted for current writes.
-pub const WRITABLE_RECORD_SCHEMA_COUNT: usize = 119;
+pub const WRITABLE_RECORD_SCHEMA_COUNT: usize = 120;
 /// Number of durable semantic roles accepted for current writes.
 pub const CURRENT_RECORD_SCHEMA_COUNT: usize = WRITABLE_RECORD_SCHEMA_COUNT;
 
@@ -2902,6 +2902,7 @@ pub static READABLE_RECORD_SCHEMAS: [RecordSchema<'static>; READABLE_RECORD_SCHE
     native_transition::OUTCOME_V4_RECORD_SCHEMA,
     native_transition::COMMAND_CAPSULE_V9_RECORD_SCHEMA,
     native_transition::COMMAND_SEGMENT_V8_RECORD_SCHEMA,
+    native_transition::PROJECTION_CONTROL_V2_RECORD_SCHEMA,
 ];
 
 /// Writable durable schemas in immutable role order.
@@ -3025,6 +3026,7 @@ pub static WRITABLE_RECORD_SCHEMAS: [RecordSchema<'static>; WRITABLE_RECORD_SCHE
     native_transition::OUTCOME_V4_RECORD_SCHEMA,
     native_transition::COMMAND_CAPSULE_V9_RECORD_SCHEMA,
     native_transition::COMMAND_SEGMENT_V8_RECORD_SCHEMA,
+    native_transition::PROJECTION_CONTROL_V2_RECORD_SCHEMA,
 ];
 
 /// Current durable schemas. `current` is exactly synonymous with writable roles.

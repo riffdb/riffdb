@@ -420,6 +420,127 @@ impl OriginalLogicalRead<'_, '_, '_> {
             .accept_event_canonical(row.value())
             .map_err(source_error)
     }
+
+    /// Returns `true` when authoritative `HISTORY_TOMBSTONES` contiguously cover
+    /// `(after_exclusive + 1)..=through_inclusive` and every covering tombstone
+    /// records `events_count == 0` (`ADR-0392` D7).
+    #[cfg(any(test, feature = "projection-source-driver"))]
+    pub(in crate::store) fn pruned_range_is_event_free(
+        &mut self,
+        after_exclusive: u64,
+        through_inclusive: u64,
+    ) -> Result<bool, StorageError> {
+        if through_inclusive <= after_exclusive {
+            return Ok(true);
+        }
+        let owned_access;
+        let access = match self.base.read_access() {
+            Some(access) => access,
+            None => {
+                owned_access = self.context().ports().begin_composite_read()?;
+                &owned_access
+            }
+        };
+        pruned_range_is_event_free_access(access, after_exclusive, through_inclusive)
+    }
+}
+
+/// Returns `true` when authoritative `HISTORY_TOMBSTONES` in `access` contiguously
+/// cover `(after_exclusive + 1)..=through_inclusive` and every covering tombstone
+/// records `events_count == 0` (`ADR-0392` D7).
+pub(crate) fn pruned_range_is_event_free_access(
+    access: &crate::store::RedbReadAccess,
+    after_exclusive: u64,
+    through_inclusive: u64,
+) -> Result<bool, StorageError> {
+    const PAGE_ROWS: usize = 64;
+    if through_inclusive <= after_exclusive {
+        return Ok(true);
+    }
+    let Some(first_needed) = after_exclusive.checked_add(1) else {
+        return Ok(false);
+    };
+    let mut covered = after_exclusive;
+    let mut lower_bound = first_needed;
+
+    if after_exclusive > 0 {
+        let Some(reverse_upper) = first_needed.checked_add(1) else {
+            return Ok(false);
+        };
+        let rows = access.read_range_reverse(
+            crate::journal::JournalTable::HistoryTombstones,
+            &[],
+            &reverse_upper.to_be_bytes(),
+            1,
+        )?;
+        if let Some((row_key, row_value)) = rows.first() {
+            let tombstone =
+                riffdb_storage_api::proto_codec::decode_history_tombstone_v1(row_value.as_ref())
+                    .map_err(crate::error::codec_error)?
+                    .into_parts()
+                    .0;
+            if row_key.as_ref() != tombstone.first_sequence().to_be_bytes() {
+                return Err(corrupt());
+            }
+            if tombstone.last_sequence() >= first_needed {
+                if tombstone.events_count() != 0 {
+                    return Ok(false);
+                }
+                covered = tombstone.last_sequence();
+                if covered >= through_inclusive {
+                    return Ok(true);
+                }
+                let Some(next) = covered.checked_add(1) else {
+                    return Ok(false);
+                };
+                lower_bound = next;
+            }
+        }
+    }
+
+    let Some(end_exclusive) = through_inclusive.checked_add(1) else {
+        return Ok(false);
+    };
+    let end_bytes = end_exclusive.to_be_bytes();
+    while covered < through_inclusive {
+        let rows = access.read_range(
+            crate::journal::JournalTable::HistoryTombstones,
+            &lower_bound.to_be_bytes(),
+            &end_bytes,
+            PAGE_ROWS,
+        )?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        for (row_key, row_value) in rows {
+            let tombstone =
+                riffdb_storage_api::proto_codec::decode_history_tombstone_v1(row_value.as_ref())
+                    .map_err(crate::error::codec_error)?
+                    .into_parts()
+                    .0;
+            if row_key.as_ref() != tombstone.first_sequence().to_be_bytes() {
+                return Err(corrupt());
+            }
+            let Some(expected_first) = covered.checked_add(1) else {
+                return Ok(false);
+            };
+            if tombstone.first_sequence() != expected_first {
+                return Ok(false);
+            }
+            if tombstone.events_count() != 0 {
+                return Ok(false);
+            }
+            covered = tombstone.last_sequence();
+            if covered >= through_inclusive {
+                return Ok(true);
+            }
+        }
+        let Some(next) = covered.checked_add(1) else {
+            return Ok(false);
+        };
+        lower_bound = next;
+    }
+    Ok(true)
 }
 fn corrupt() -> StorageError {
     storage_error(StorageErrorKind::CorruptData)

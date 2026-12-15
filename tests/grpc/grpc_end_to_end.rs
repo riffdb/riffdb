@@ -772,6 +772,7 @@ impl QueryApplication for ProjectionService {
             }),
             4 => Ok(QueryProjectionResult::Invalid {
                 reason: ProjectionFailureCode::HardLimitExceeded,
+                retained_sequence: None,
             }),
             _ => Err(ServiceFailure::from(PublicError::authorization_denied())),
         };

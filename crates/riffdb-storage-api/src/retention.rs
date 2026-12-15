@@ -716,14 +716,14 @@ pub fn compute_max_permissible_watermark(
     consider(
         &mut min_value,
         &mut binding,
-        inputs.min_projection_durable_frontier,
-        RetentionFenceBinding::ProjectionDurableFrontier,
+        inputs.min_projection_source_closure,
+        RetentionFenceBinding::ProjectionSourceClosure,
     );
     consider(
         &mut min_value,
         &mut binding,
-        inputs.min_projection_source_closure,
-        RetentionFenceBinding::ProjectionSourceClosure,
+        inputs.min_projection_durable_frontier,
+        RetentionFenceBinding::ProjectionDurableFrontier,
     );
     consider(
         &mut min_value,

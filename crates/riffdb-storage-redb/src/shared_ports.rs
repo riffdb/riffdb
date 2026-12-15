@@ -1997,6 +1997,16 @@ impl ProjectionRecoveryRepository for RedbSharedPorts {
     fn retention_rollover_demand(&self) -> u64 {
         ProjectionRecoveryRepository::retention_rollover_demand(&self.operational())
     }
+
+    fn read_retention_watermark_and_event_free_prefix(
+        &self,
+        after_exclusive: u64,
+    ) -> Result<(u64, bool), StorageError> {
+        ProjectionRecoveryRepository::read_retention_watermark_and_event_free_prefix(
+            &self.operational(),
+            after_exclusive,
+        )
+    }
 }
 
 impl OutboxRepository for RedbSharedPorts {

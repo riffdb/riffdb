@@ -58,6 +58,7 @@ pub(crate) use source_original_cursor::OriginalSourceCursor;
 pub(crate) use source_original_retention::RetainedOriginalSourceInputs;
 pub(crate) use source_original_retention::{
     OriginalLogicalRead, OriginalPrefixRetentionLease, OriginalSourceReadContext, SourceReadWork,
+    pruned_range_is_event_free_access,
 };
 #[cfg(test)]
 pub(crate) use source_original_retention::{
@@ -544,6 +545,9 @@ pub(crate) struct SharedRedb {
     /// creator requires the stopped database. The absence therefore stays true
     /// until `derived` is set, and a read need not stat the file again.
     derived_absent: AtomicBool,
+    /// Set once `META_SIDECAR_BINDING` has been persisted into the on-disk
+    /// `<db>.derived` sidecar for this handle (`ADR-0392` D9).
+    derived_binding_written: AtomicBool,
     pub(crate) source_pins: crate::source_pins::SourcePins,
     pub(crate) retention_rollover_demand: AtomicU64,
     pub(crate) module_version_cache: Mutex<crate::administration::ModuleVersionCache>,
@@ -775,6 +779,22 @@ impl SharedRedb {
 
     pub(crate) fn derived_database(&self) -> Result<&Database, StorageError> {
         if let Some(database) = self.derived.get() {
+            if self.is_source_mode()
+                && !self.derived_in_memory
+                && !self.derived_binding_written.load(Ordering::Acquire)
+            {
+                let _open = self
+                    .derived_open
+                    .lock()
+                    .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+                if !self.derived_binding_written.load(Ordering::Acquire)
+                    && let Some(binding) =
+                        crate::derived::binding::read_primary_binding(&self.database)?
+                {
+                    crate::derived::binding::ensure_sidecar_binding_written(database, binding)?;
+                    self.derived_binding_written.store(true, Ordering::Release);
+                }
+            }
             return Ok(database);
         }
         // Serialise the open. Retrying on `Unavailable` while the winner has
@@ -788,10 +808,26 @@ impl SharedRedb {
             .lock()
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         if let Some(database) = self.derived.get() {
+            if self.is_source_mode()
+                && !self.derived_in_memory
+                && !self.derived_binding_written.load(Ordering::Acquire)
+                && let Some(binding) =
+                    crate::derived::binding::read_primary_binding(&self.database)?
+            {
+                crate::derived::binding::ensure_sidecar_binding_written(database, binding)?;
+                self.derived_binding_written.store(true, Ordering::Release);
+            }
             return Ok(database);
         }
         let mut pairing = self.database.begin_ordinary_derived_construction()?;
         let opened = RedbStore::open_derived_database(&self.path, self.derived_in_memory)?;
+        if self.is_source_mode()
+            && !self.derived_in_memory
+            && let Some(binding) = crate::derived::binding::read_primary_binding(&self.database)?
+        {
+            crate::derived::binding::ensure_sidecar_binding_written(&opened, binding)?;
+            self.derived_binding_written.store(true, Ordering::Release);
+        }
         let _ = self
             .derived
             .set(pairing.bind(opened, REDB_CACHE_SIZE_BYTES)?);
@@ -845,6 +881,15 @@ impl SharedRedb {
         } else {
             let mut pairing = self.database.begin_ordinary_derived_construction()?;
             let database = RedbStore::open_derived_database(&self.path, self.derived_in_memory)?;
+            if self.is_source_mode()
+                && !self.derived_in_memory
+                && !self.derived_binding_written.load(Ordering::Acquire)
+                && let Some(binding) =
+                    crate::derived::binding::read_primary_binding(&self.database)?
+            {
+                crate::derived::binding::ensure_sidecar_binding_written(&database, binding)?;
+                self.derived_binding_written.store(true, Ordering::Release);
+            }
             let owner = pairing.bind(database, REDB_CACHE_SIZE_BYTES)?;
             let _ = self.derived.set(owner.clone());
             owner
@@ -2784,6 +2829,7 @@ impl RedbStore {
         }
         .map_err(database_error)?;
         let sidecar = database.begin_write().map_err(transaction_error)?;
+        drop(sidecar.open_table(META).map_err(table_error)?);
         drop(sidecar.open_table(PROJECTION_STATE).map_err(table_error)?);
         drop(
             sidecar

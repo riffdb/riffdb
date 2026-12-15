@@ -185,32 +185,59 @@ impl<'stage, 'work, 'schema> SourceStageMap<'stage, 'work, 'schema> {
                 let budget = self.budget.clone();
                 let mut update = self.begin_update()?;
                 for entry in &page.rows {
-                    let key_val = schema
+                    let raw_key = schema
                         .group_key(ProjectionGeneration::first(), entry.row.group_values())
+                        .map_err(|_| integrity())?;
+                    // Reparse group keys into fresh Source-owned storage so no
+                    // foreign catalog Arc backing is settled into the working budget.
+                    let key_for_row = ProjectionGroupKey::from_bytes(raw_key.as_bytes().to_vec())
+                        .map_err(|_| integrity())?;
+                    let key_for_put = ProjectionGroupKey::from_bytes(raw_key.as_bytes().to_vec())
                         .map_err(|_| integrity())?;
                     let restamped = ProjectionSourceRowV1::new(
                         schema,
                         tentative_locator,
                         descriptor.applied_through(),
-                        key_val.clone(),
+                        key_for_row,
                         entry.row.measures().clone(),
                         entry.row.last_changed_sequence(),
                     )
                     .map_err(|_| integrity())?;
+                    let key_bytes_bound = riffdb_types::owned_allocation_capacity_bound_v1(
+                        raw_key.as_bytes().len(),
+                        std::mem::align_of::<u8>(),
+                    )
+                    .map_err(|_| unavailable())?;
                     let row_bound = ProjectionSourceRowV1::stored_parts_work_bound_v1(
                         restamped.group_values(),
                         restamped.measures(),
                     )
-                    .map_err(|_| limit())?;
+                    .map_err(|_| unavailable())?
+                    .checked_add(riffdb_types::OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)
+                    .and_then(|n| {
+                        n.checked_add(std::mem::size_of::<ProjectionSourceRowV1>() as u64)
+                    })
+                    .and_then(|n| n.checked_add(key_bytes_bound))
+                    .and_then(|n| n.checked_add(4096))
+                    .ok_or_else(unavailable)?;
                     let work = budget.reserve(row_bound).map_err(|_| unavailable())?;
-                    let allocated = work.settle_shared_value(restamped).map_err(|_| limit())?;
+                    let allocated = work
+                        .settle_shared_value(restamped)
+                        .map_err(|_| unavailable())?;
                     let key_work = ProjectionSourceRowV1::stored_parts_work_bound_v1(
                         allocated.group_values(),
                         allocated.measures(),
                     )
-                    .map_err(|_| limit())?;
+                    .map_err(|_| unavailable())?
+                    .checked_add(riffdb_types::OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)
+                    .and_then(|n| n.checked_add(std::mem::size_of::<ProjectionGroupKey>() as u64))
+                    .and_then(|n| n.checked_add(key_bytes_bound))
+                    .and_then(|n| n.checked_add(4096))
+                    .ok_or_else(unavailable)?;
                     let key_res = budget.reserve(key_work).map_err(|_| unavailable())?;
-                    let key_alloc = key_res.settle_shared_value(key_val).map_err(|_| limit())?;
+                    let key_alloc = key_res
+                        .settle_shared_value(key_for_put)
+                        .map_err(|_| unavailable())?;
                     if !update.can_fit_put(&key_alloc, &allocated)? {
                         update.finish(None)?;
                         update = self.begin_update()?;
@@ -246,6 +273,39 @@ impl<'stage, 'work, 'schema> SourceStageMap<'stage, 'work, 'schema> {
             write.commit().map_err(|_| unavailable())?;
         }
         self.applied = Some(applied);
+        Ok(())
+    }
+
+    /// Advances the staging map's applied frontier across a verified zero-event
+    /// pruned prefix (`ADR-0392` D7) whose authoritative tombstones record
+    /// `events_count == 0`, so no projection group changes occurred in that range.
+    pub(crate) fn advance_event_free_pruned_prefix(
+        &mut self,
+        base_through: CommitSequence,
+    ) -> Result<(), StorageError> {
+        if base_through > self.prefix.captured_through()
+            || self.applied.is_some_and(|current| current >= base_through)
+        {
+            return Err(integrity());
+        }
+        let mut write = self.active()?.begin_write().map_err(|_| unavailable())?;
+        write
+            .set_durability(Durability::None)
+            .map_err(|_| unavailable())?;
+        {
+            let mut progress = write.open_table(PROGRESS).map_err(|_| unavailable())?;
+            progress
+                .insert(0, base_through.get())
+                .map_err(|_| unavailable())?;
+            progress
+                .insert(1, u64::from(self.rows))
+                .map_err(|_| unavailable())?;
+            progress
+                .insert(2, self.encoded_bytes)
+                .map_err(|_| unavailable())?;
+        }
+        write.commit().map_err(|_| unavailable())?;
+        self.applied = Some(base_through);
         Ok(())
     }
 

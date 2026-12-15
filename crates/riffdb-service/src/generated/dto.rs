@@ -2707,6 +2707,8 @@ pub enum ProjectionFailureCode {
     StateIntegrityFailure,
     /// A fixed projection resource limit was exceeded.
     HardLimitExceeded,
+    /// Required pruned authoritative history has no covering exact source (`ADR-0392` D7).
+    SourceUnavailable,
 }
 
 /// Closed reason a projection query cannot return rows.
@@ -2775,6 +2777,8 @@ pub enum QueryProjectionResult {
     Invalid {
         /// Closed safe failure code.
         reason: ProjectionFailureCode,
+        /// First retained commit sequence when `reason == SourceUnavailable` (`ADR-0392` D7).
+        retained_sequence: Option<CommitSequence>,
     },
 }
 
@@ -2984,7 +2988,11 @@ impl ProjectionStatusSnapshot {
         let failure_matches_position = match (failure, failed_position) {
             (None, None) => true,
             (Some(failure), Some(position)) => failure.at_sequence().is_none_or(|sequence| {
-                projection_sequence_is_exact_successor(position.frontier(), sequence)
+                if failure.code() == ProjectionFailureCode::SourceUnavailable {
+                    FrontierPosition::AppliedThrough(sequence) > position.frontier()
+                } else {
+                    projection_sequence_is_exact_successor(position.frontier(), sequence)
+                }
             }),
             _ => false,
         };
@@ -8762,6 +8770,8 @@ pub enum ProjectionPortResult {
         fence: ProjectionPageFence,
         /// Closed safe failure code.
         reason: ProjectionFailureCode,
+        /// First retained commit sequence when `reason == SourceUnavailable` (`ADR-0392` D7).
+        retained_sequence: Option<CommitSequence>,
     },
     /// A stored lower continuation no longer matches generation/frontier state.
     ContinuationInvalidated,

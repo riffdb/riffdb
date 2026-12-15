@@ -41838,6 +41838,47 @@ work_packages:
   - Any path weakens ADR-0399's pre-1.0 format refusal or opens a non-FreshV3 store.
   - A cached row, frontier or marker hash seeds, validates or certifies a source.
   - Any verify-first item in ADR-0392 Consequences proves false.
+  status: done
+  closure:
+    completed_at: '2026-12-15'
+    outcome: >-
+      Implemented ADR-0392 decisions 7, 8, and 9 aligned with ADR-0399: advanced
+      durable format writer and minimum-reader identity from 9 to 10 across
+      storage-api, compatibility fixtures, manifests, and operational docs;
+      added StoredSidecarBindingV1 (`sidecar_binding/v1`) in `<db>.derived` with
+      fail-closed source-mode binding writes, open-time validation/discard for
+      foreign, incarnation-mismatched, ahead-of-head, or closure-broken
+      sidecars, and immediate-durable binding rewrites across Fork promotion,
+      restore, and demotion/re-attachment cutovers; implemented the zero-event
+      tombstone rule for pruned prefixes and post-source gaps; added
+      StoredProjectionControlV2 (ADR-0022 additive durable role, compact tag 26
+      rev 2) plus public ProjectionFailureCode::SourceUnavailable,
+      QueryProjectionInvalid.retained_sequence, and ProjectionSourceFindingKind::SourceUnavailable
+      across proto, storage-api, projection, service, gRPC, MCP, CLI, and server
+      workers; fixed pre-ADR-0392 source scrub refusal, source reclamation
+      tombstone deletion, and preload_prior_source_rows staging reservation.
+    verification: >-
+      Public-boundary proofs `a_hand_copied_stale_sidecar_is_discarded_and_rebuilt`
+      and `a_pruned_store_reports_each_projection_and_holds_retention_for_the_unsourced`
+      plus WP-991 proofs in `tests/projection_sources_v3.rs` passed. Full
+      `riffdb-storage-api`, `riffdb-projection`, `riffdb-mcp-stdio`, `riffdb-cli`
+      (`architecture`, `provisioning_lifecycle`), `riffdb-proto` (`durable_schema`,
+      `public_client_vectors`, `projection_source_registration_v1`, `public_messages`,
+      `schema` excluding 2 pre-existing WP-1041 StreamQuery assertions on main),
+      `riffdb-storage-redb` (`architecture` excluding 1 pre-existing WP-1019
+      `store_follower_journal.rs` assertion on main, `derived_sink_boundary`,
+      `archive_receipt`, `catalog_v3_store`, `retention`,
+      `source_usage_architecture_tests`, `native_source_*`), `riffdb-server`
+      (`projection_worker`, `retention_worker`, `architecture`, `storage_scrub`),
+      `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+      --all-features -- -D warnings`, `cargo check -p riffdb-storage-redb
+      --no-default-features`, `cargo deny check licenses bans sources`, and
+      governance/generation checks passed.
+    decisions_taken:
+    - Added additive `StoredProjectionControlV2` (compact identity `(26, 2)`) in `proto/riffdb/storage/v1/projection_control_v2.proto` instead of mutating frozen `StoredProjectionControlV1` so all ADR-0022 predecessor registry digests remain unchanged.
+    - Gated `<db>.derived` binding writes strictly to `OpenMode::Source` and failed closed on any mismatched or corrupt existing binding in `ensure_sidecar_binding_written` so non-source opens never rewrite a foreign sidecar.
+    - Generalized `read_retention_watermark_and_event_free_prefix(after_exclusive)` and included `retention_watermark > selected` in `source_worker` `needs_publish` so zero-event pruned gaps after a prior source publish and seed cleanly.
+    - Extracted active-bundle projection identity decoding for retention into `startup::offline_integrity` and passed plan capture via closure from `riffdb-server` so `riffdb-storage-redb` preserves its strict catalog-adapter architecture boundary.
 
 - id: WP-993
   name: Follower generations in a sidecar, rollover before prune apply, validation and acknowledgement

@@ -386,7 +386,7 @@ fn no_derived_state_path_acquires_the_primary_mutation_gate() {
         &[
             "apply_projection",
             "apply_projection_batch",
-            "apply",
+            "apply_derived_batch",
             "resolve",
             "transition_projection_control",
         ],
@@ -405,7 +405,7 @@ fn no_derived_state_path_acquires_the_primary_mutation_gate() {
         .find(|body| body.contains("begin_derived_write"))
         .expect("operational apply_projection body");
     let batch = functions
-        .get("apply")
+        .get("apply_derived_batch")
         .expect("batch apply owner")
         .iter()
         .find(|body| body.contains("begin_derived_write"))
@@ -445,7 +445,7 @@ fn only_an_unpublished_store_may_apply_derived_state_under_the_gate() {
         &[
             "apply_projection",
             "apply_projection_batch",
-            "apply",
+            "apply_derived_batch",
             "resolve",
             "transition_projection_control",
         ],

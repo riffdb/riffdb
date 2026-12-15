@@ -1715,7 +1715,11 @@ async fn query_projection(
             let current = fence.frontier();
             QueryProjectionResult::Degraded { current, reason }
         }
-        ProjectionPortResult::Invalid { fence, reason } => {
+        ProjectionPortResult::Invalid {
+            fence,
+            reason,
+            retained_sequence,
+        } => {
             match validate_projection_page_observation(
                 &fence,
                 schema.identity(),
@@ -1738,7 +1742,10 @@ async fn query_projection(
                     .await);
                 }
             }
-            QueryProjectionResult::Invalid { reason }
+            QueryProjectionResult::Invalid {
+                reason,
+                retained_sequence,
+            }
         }
         ProjectionPortResult::ContinuationInvalidated => {
             let failure = if cursor_state.is_some() {

@@ -10,7 +10,7 @@ use riffdb_storage_api::proto_codec::ProjectionSourceActiveCatalogDecodeAdmissio
 pub(super) use source_original_metadata::OriginalCapturedRead;
 #[path = "source_original_retention/source_logical_read.rs"]
 mod source_logical_read;
-pub(crate) use source_logical_read::OriginalLogicalRead;
+pub(crate) use source_logical_read::{OriginalLogicalRead, pruned_range_is_event_free_access};
 
 pub(crate) struct OriginalPrefixRetentionLease {
     // Preserve the actual originating engine and its one source-work ledger.
@@ -25,7 +25,12 @@ pub(crate) struct OriginalPrefixRetentionLease {
     native_origin: Option<riffdb_storage_api::NativeCatalogOriginReferenceV1>,
     #[cfg(any(test, feature = "projection-source-driver"))]
     tentative_source_locator: Option<riffdb_types::ProjectionSourceLocatorV1>,
+    #[cfg(any(test, feature = "projection-source-driver"))]
     prior_source: Option<riffdb_storage_api::ProjectionSourceObjectV1>,
+    /// Effective covered prefix sequence: either `prior_source.applied_through`,
+    /// or `watermark` when zero-event tombstones covered `(prior..=watermark)`
+    /// (`ADR-0392` D7).
+    base_through: u64,
     _prior_object_pin: Option<crate::source_pins::SourceObjectPin>,
     _worker: riffdb_types::exact_provider_budget_v1::ProjectionSourceWorkerOwnershipV1,
     // Header allowance outlives every graph, pin, engine and worker destructor.
@@ -66,15 +71,12 @@ impl OriginalPrefixRetentionLease {
         self.prior_source.as_ref()
     }
     pub(crate) fn base_through(&self) -> u64 {
-        self.prior_source
-            .as_ref()
-            .map_or(0, |object| object.descriptor().applied_through().get())
+        self.base_through
     }
     pub(crate) fn start_commit(&self) -> Option<CommitSequence> {
-        match self.prior_source.as_ref() {
-            None => Some(CommitSequence::first()),
-            Some(object) => object.descriptor().applied_through().checked_next(),
-        }
+        self.base_through
+            .checked_add(1)
+            .and_then(CommitSequence::new)
     }
     pub(crate) fn belongs_to_ports(&self, ports: &RedbOperationalPorts) -> bool {
         self._engine.same_allocation(&ports.shared.database)
@@ -274,22 +276,37 @@ impl RedbOperationalPorts {
         let history = read.history_position()?;
         let (prior_source, prior_object_pin, base_through) = if watermark == 0 {
             (None, None, 0_u64)
-        } else {
-            let Some(identity) = incremental_identity else {
-                return Err(storage_error(StorageErrorKind::HistoryPruned));
-            };
-            let Some((_, prior_object)) = read.selected_source_object(identity)? else {
-                return Err(storage_error(StorageErrorKind::HistoryPruned));
-            };
-            let covered = prior_object.descriptor().applied_through().get();
-            if covered < watermark {
+        } else if let Some(identity) = incremental_identity {
+            if let Some((_, prior_object)) = read.selected_source_object(identity)? {
+                let covered = prior_object.descriptor().applied_through().get();
+                if covered >= watermark {
+                    let object_pin = self
+                        .shared
+                        .source_pins
+                        .pin_source_object(prior_object.descriptor().reference().locator());
+                    (Some(prior_object), Some(object_pin), covered)
+                } else if read.pruned_range_is_event_free(covered, watermark)? {
+                    // ADR-0392 D7: pruned range between prior source and watermark
+                    // has zero events and counts as read.
+                    let object_pin = self
+                        .shared
+                        .source_pins
+                        .pin_source_object(prior_object.descriptor().reference().locator());
+                    (Some(prior_object), Some(object_pin), watermark)
+                } else {
+                    return Err(storage_error(StorageErrorKind::HistoryPruned));
+                }
+            } else if read.pruned_range_is_event_free(0, watermark)? {
+                // ADR-0392 D7: no prior source, and every pruned tombstone in
+                // `1..=watermark` records zero events; pruned prefix counts as read.
+                (None, None, watermark)
+            } else {
                 return Err(storage_error(StorageErrorKind::HistoryPruned));
             }
-            let object_pin = self
-                .shared
-                .source_pins
-                .pin_source_object(prior_object.descriptor().reference().locator());
-            (Some(prior_object), Some(object_pin), covered)
+        } else if read.pruned_range_is_event_free(0, watermark)? {
+            (None, None, watermark)
+        } else {
+            return Err(storage_error(StorageErrorKind::HistoryPruned));
         };
 
         let catalog = history.lineage().catalog_digest();
@@ -337,7 +354,9 @@ impl RedbOperationalPorts {
             tentative_source_locator,
             active_catalog,
             native_origin,
+            #[cfg(any(test, feature = "projection-source-driver"))]
             prior_source,
+            base_through,
             _prior_object_pin: prior_object_pin,
             _worker: worker,
             _control: control,

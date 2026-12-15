@@ -633,6 +633,14 @@ impl<R: ProjectionRecoveryRepository> ProjectionRecoveryRepository for Cancellab
     fn retention_rollover_demand(&self) -> u64 {
         self.candidate.retention_rollover_demand()
     }
+    fn read_retention_watermark_and_event_free_prefix(
+        &self,
+        after_exclusive: u64,
+    ) -> Result<(u64, bool), StorageError> {
+        check_cancel(self.cancellation)?;
+        self.candidate
+            .read_retention_watermark_and_event_free_prefix(after_exclusive)
+    }
 }
 
 #[cfg(test)]

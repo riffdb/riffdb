@@ -1,6 +1,7 @@
 //! Durable outbox and projection ports over the frozen redb layout.
 
 mod batch;
+pub(crate) mod binding;
 mod outbox_claim_group;
 mod outbox_success_and_claim;
 mod outbox_success_group;
@@ -804,7 +805,7 @@ impl ProjectionMutationRepository for RedbOperationalPorts {
         &mut self,
         request: &riffdb_storage_api::ProjectionApplyBatchV1,
     ) -> Result<riffdb_storage_api::ProjectionApplyBatchResult, StorageError> {
-        batch::apply(self, request)
+        batch::apply_derived_batch(self, request)
     }
     fn apply_projection(
         &mut self,
@@ -1363,10 +1364,15 @@ fn query_projection_with_control(
             let current = control
                 .frontier_for(failure.generation())
                 .ok_or_else(corrupt)?;
+            let retained_sequence = (failure.code()
+                == riffdb_storage_api::ProjectionFailureCodeV1::SourceUnavailable)
+                .then(|| failure.at_sequence())
+                .flatten();
             Ok(ProjectionQueryResult::Invalid {
                 generation: failure.generation(),
                 current,
                 reason: failure.code(),
+                retained_sequence,
             })
         }
         ProjectionLifecycleV1::Ready => query_ready_projection(&rows, request, control),
@@ -1469,6 +1475,31 @@ impl ProjectionRecoveryRepository for RedbOperationalPorts {
         self.shared
             .retention_rollover_demand
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn read_retention_watermark_and_event_free_prefix(
+        &self,
+        after_exclusive: u64,
+    ) -> Result<(u64, bool), StorageError> {
+        let access = self.begin_composite_read()?;
+        let watermark = match access.read_value(
+            JournalTable::Meta,
+            crate::layout::META_RETENTION_WATERMARK.as_bytes(),
+        )? {
+            None => 0_u64,
+            Some(encoded) => {
+                riffdb_storage_api::proto_codec::decode_retention_watermark_v1(&encoded)
+                    .map_err(crate::error::codec_error)?
+                    .into_parts()
+                    .0
+                    .watermark_sequence()
+            }
+        };
+        if watermark == 0 {
+            return Ok((0, false));
+        }
+        let event_free =
+            crate::store::pruned_range_is_event_free_access(&access, after_exclusive, watermark)?;
+        Ok((watermark, event_free))
     }
 }
 pub(crate) fn scan_projection_controls_at(

@@ -240,6 +240,10 @@ fn storage_source_import_and_type_inventory_is_exact() {
                 vec!["riffdb/storage/v1/projection.proto"],
             ),
             (
+                "riffdb/storage/v1/projection_control_v2.proto".to_owned(),
+                vec!["riffdb/storage/v1/projection.proto"],
+            ),
+            (
                 "riffdb/storage/v1/service_audit_v4.proto".to_owned(),
                 vec![
                     "riffdb/storage/v1/audit.proto",
@@ -709,7 +713,7 @@ fn storage_source_import_and_type_inventory_is_exact() {
             .iter()
             .map(|file| file.message_type.len())
             .sum::<usize>(),
-        253,
+        255,
         "exact top-level semantic messages, StoredEnvelope and registry support"
     );
     assert_eq!(
@@ -718,7 +722,7 @@ fn storage_source_import_and_type_inventory_is_exact() {
             .iter()
             .map(|file| file.enum_type.len())
             .sum::<usize>(),
-        33
+        34
     );
     assert!(
         descriptors
@@ -738,9 +742,9 @@ fn storage_source_import_and_type_inventory_is_exact() {
 
 #[test]
 fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
-    assert_eq!(CURRENT_RECORD_SCHEMA_COUNT, 119);
-    assert_eq!(READABLE_RECORD_SCHEMA_COUNT, 142);
-    assert_eq!(WRITABLE_RECORD_SCHEMA_COUNT, 119);
+    assert_eq!(CURRENT_RECORD_SCHEMA_COUNT, 120);
+    assert_eq!(READABLE_RECORD_SCHEMA_COUNT, 143);
+    assert_eq!(WRITABLE_RECORD_SCHEMA_COUNT, 120);
     assert_eq!(
         CURRENT_RECORD_SCHEMAS
             .iter()
@@ -877,6 +881,7 @@ fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
     readable_names.push("riffdb.storage.v1.StoredOutcomeV4".to_owned());
     readable_names.push("riffdb.storage.v1.StoredCommandCapsuleV9".to_owned());
     readable_names.push("riffdb.storage.v1.StoredCommandSegmentV8".to_owned());
+    readable_names.push("riffdb.storage.v1.StoredProjectionControlV2".to_owned());
     let mut writable_names = legacy_names.clone();
     writable_names[8] = format!("riffdb.storage.v1.{}", INDEX_V2_RECORD.0);
     writable_names[9] = "riffdb.storage.v1.StoredIndexGenerationV2".to_owned();
@@ -984,6 +989,7 @@ fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
     writable_names.push("riffdb.storage.v1.StoredOutcomeV4".to_owned());
     writable_names.push("riffdb.storage.v1.StoredCommandCapsuleV9".to_owned());
     writable_names.push("riffdb.storage.v1.StoredCommandSegmentV8".to_owned());
+    writable_names.push("riffdb.storage.v1.StoredProjectionControlV2".to_owned());
 
     assert_eq!(
         READABLE_RECORD_SCHEMAS
@@ -1348,8 +1354,8 @@ fn columnar_control_v1_freezes_numeric_registry_and_bounds() {
 #[test]
 fn generated_registry_fixtures_freeze_exact_membership_and_hashes() {
     let legacy = registry_fixture_entries(LEGACY_REGISTRY_FIXTURE, 26);
-    let readable = registry_fixture_entries(READABLE_REGISTRY_FIXTURE, 142);
-    let writable = registry_fixture_entries(WRITABLE_REGISTRY_FIXTURE, 119);
+    let readable = registry_fixture_entries(READABLE_REGISTRY_FIXTURE, 143);
+    let writable = registry_fixture_entries(WRITABLE_REGISTRY_FIXTURE, 120);
 
     assert_eq!(legacy, readable[..legacy.len()]);
     assert_eq!(
@@ -1581,6 +1587,7 @@ fn tag_67_successor_registry_digest_is_frozen() {
             schema.compact_tag() <= 67
                 && !(schema.compact_tag() == 22 && schema.schema_revision() >= 3)
                 && !(schema.compact_tag() == 24 && schema.schema_revision() >= 2)
+                && !(schema.compact_tag() == 26 && schema.schema_revision() >= 2)
                 && !(schema.compact_tag() == 45 && schema.schema_revision() >= 2)
                 && !(matches!(schema.compact_tag(), 54 | 55) && schema.schema_revision() >= 6)
                 && !(schema.compact_tag() == 60 && schema.schema_revision() >= 2)
@@ -1704,6 +1711,7 @@ fn semantic_optional_wire_presence_is_exact() {
         "OutboxDeadLetterV1.last_safe_error",
         "OutboxRetryMetadataV1.last_safe_error",
         "ProjectionFailureV1.at_sequence",
+        "ProjectionFailureV2.at_sequence",
         "ProjectionMeanAccumulatorV1.currency",
         "ProjectionSourceDualFrontierV1.application_sequence",
         "ProjectionSourceDualFrontierV1.administration_sequence",
@@ -1747,6 +1755,7 @@ fn semantic_optional_wire_presence_is_exact() {
         "StoredOutcomeV4.released_causing_event_rank",
         "StoredPendingAdmissionV4.released_causing_event_rank",
         "StoredProjectionControlV1.published_apply_mode",
+        "StoredProjectionControlV2.published_apply_mode",
         "StoredQueryModuleAdministrationV1.approval_id",
         "StoredPrimaryFenceAdministrationV1.approval_id",
         "StoredPrimaryFenceAdministrationV2.approval_id",
@@ -2054,6 +2063,7 @@ fn closed_oneof_and_enum_registries_are_exact() {
             ("EntityChainStateKindV1", "ENTITY_CHAIN_STATE_KIND_UNSPECIFIED=0,ENTITY_CHAIN_STATE_KIND_NEVER_EXISTED=1,ENTITY_CHAIN_STATE_KIND_LIVE=2,ENTITY_CHAIN_STATE_KIND_DELETED=3"),
             ("ExecutionFailureCodeV1", "EXECUTION_FAILURE_CODE_UNSPECIFIED=0,EXECUTION_FAILURE_CODE_ARITHMETIC_FAULT=1,EXECUTION_FAILURE_CODE_RESOURCE_LIMIT=2,EXECUTION_FAILURE_CODE_UNIQUE_CONFLICT=3"),
             ("ProjectionFailureCodeV1", "PROJECTION_FAILURE_CODE_UNSPECIFIED=0,PROJECTION_FAILURE_CODE_ARITHMETIC_OVERFLOW=1,PROJECTION_FAILURE_CODE_MALFORMED_DURABLE_EVENT=2,PROJECTION_FAILURE_CODE_MISSING_COMMIT=3,PROJECTION_FAILURE_CODE_PLAN_OR_SCHEMA_UNAVAILABLE=4,PROJECTION_FAILURE_CODE_PROJECTION_STATE_INTEGRITY=5,PROJECTION_FAILURE_CODE_HARD_LIMIT_EXCEEDED=6"),
+            ("ProjectionFailureCodeV2", "PROJECTION_FAILURE_CODE_V2_UNSPECIFIED=0,PROJECTION_FAILURE_CODE_V2_ARITHMETIC_OVERFLOW=1,PROJECTION_FAILURE_CODE_V2_MALFORMED_DURABLE_EVENT=2,PROJECTION_FAILURE_CODE_V2_MISSING_COMMIT=3,PROJECTION_FAILURE_CODE_V2_PLAN_OR_SCHEMA_UNAVAILABLE=4,PROJECTION_FAILURE_CODE_V2_PROJECTION_STATE_INTEGRITY=5,PROJECTION_FAILURE_CODE_V2_HARD_LIMIT_EXCEEDED=6,PROJECTION_FAILURE_CODE_V2_SOURCE_UNAVAILABLE=7"),
             ("ProjectionLifecycleV1", "PROJECTION_LIFECYCLE_UNSPECIFIED=0,PROJECTION_LIFECYCLE_BUILDING=1,PROJECTION_LIFECYCLE_CATCHING_UP=2,PROJECTION_LIFECYCLE_READY=3,PROJECTION_LIFECYCLE_DEGRADED=4,PROJECTION_LIFECYCLE_REBUILDING=5,PROJECTION_LIFECYCLE_INVALID=6"),
             ("ProjectionMeanDomainV1", "PROJECTION_MEAN_DOMAIN_UNSPECIFIED=0,PROJECTION_MEAN_DOMAIN_I64=1,PROJECTION_MEAN_DOMAIN_U64=2,PROJECTION_MEAN_DOMAIN_I32=3,PROJECTION_MEAN_DOMAIN_U32=4,PROJECTION_MEAN_DOMAIN_DECIMAL=5,PROJECTION_MEAN_DOMAIN_MONEY=6"),
             ("PublishedApplyModeV1", "PUBLISHED_APPLY_MODE_UNSPECIFIED=0,PUBLISHED_APPLY_MODE_ENABLED=1,PUBLISHED_APPLY_MODE_SUSPENDED=2"),

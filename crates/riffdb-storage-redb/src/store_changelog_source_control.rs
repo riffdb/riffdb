@@ -879,7 +879,17 @@ impl ReplicationSourceControl {
                 .map_err(value_error)?,
             );
         }
-        if next_obj_bytes.as_bytes() != old_obj_bytes.as_slice() {
+        let delete_object = next_lifecycle == Life::Removed;
+        if delete_object {
+            mutations.push(
+                AuthoritativeMutationV3::delete_matching(
+                    N3::ProjectionSourceObjects,
+                    obj_key.as_slice(),
+                    old_obj_bytes.as_slice(),
+                )
+                .map_err(value_error)?,
+            );
+        } else if next_obj_bytes.as_bytes() != old_obj_bytes.as_slice() {
             mutations.push(
                 AuthoritativeMutationV3::replace(
                     N3::ProjectionSourceObjects,
@@ -935,9 +945,15 @@ impl ReplicationSourceControl {
         }
         {
             let mut objects = tx.open_table(objects_def).map_err(table_error)?;
-            let _ = objects
-                .insert(obj_key.as_slice(), next_obj_bytes.as_bytes())
-                .map_err(precommit_storage_error)?;
+            if delete_object {
+                let _ = objects
+                    .remove(obj_key.as_slice())
+                    .map_err(precommit_storage_error)?;
+            } else {
+                let _ = objects
+                    .insert(obj_key.as_slice(), next_obj_bytes.as_bytes())
+                    .map_err(precommit_storage_error)?;
+            }
         }
         if remove_maint {
             let mut maint = tx.open_table(maint_def).map_err(table_error)?;

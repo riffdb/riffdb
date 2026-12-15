@@ -4014,11 +4014,15 @@ fn render_projection_result(
                 reason: projection_unavailable_reason_payload(reason),
             })?),
         ),
-        riffdb_service::QueryProjectionResult::Invalid { reason } => compose(
+        riffdb_service::QueryProjectionResult::Invalid {
+            reason,
+            retained_sequence,
+        } => compose(
             11,
             McpFixedResultBranch::ProjectionInvalid,
             Some(payload_from(&ProjectionInvalidPayload {
                 reason: projection_failure_name(reason),
+                retained_sequence: retained_sequence.map(|seq| McpPresentedU64::new(seq.get())),
             })?),
         ),
     }
@@ -5673,6 +5677,7 @@ fn projection_failure_name(code: riffdb_service::ProjectionFailureCode) -> &'sta
             "projection_state_integrity"
         }
         riffdb_service::ProjectionFailureCode::HardLimitExceeded => "hard_limit_exceeded",
+        riffdb_service::ProjectionFailureCode::SourceUnavailable => "source_unavailable",
     }
 }
 
@@ -6026,6 +6031,9 @@ fn mcp_projection_failure_code(
         }
         riffdb_service::ProjectionFailureCode::HardLimitExceeded => {
             McpProjectionFailureCode::HardLimitExceeded
+        }
+        riffdb_service::ProjectionFailureCode::SourceUnavailable => {
+            McpProjectionFailureCode::SourceUnavailable
         }
     }
 }
@@ -6622,6 +6630,8 @@ enum ProjectionUnavailableReasonPayload {
 #[derive(Serialize)]
 struct ProjectionInvalidPayload {
     reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained_sequence: Option<McpPresentedU64>,
 }
 
 #[derive(Serialize)]

@@ -28,3 +28,5 @@ main-writer-6 .riffdb-format-v2 524442464d54303200020000000200010000000600000006
 main-writer-7 .riffdb-format-v2 524442464d54303200020000000200010000000700000007275587b808e09aef0058d4f4f531d795f8d844ba6c57b190dded4b8a6a736b19
 # Appended by ADR-0422 decision 11: main-writer-8 .riffdb-format-v2, epoch 2, layout 1, min reader 8, writer 8 (the identity before Standard follower journals and ReceivedReceipts frames).
 main-writer-8 .riffdb-format-v2 524442464d54303200020000000200010000000800000008f8cd48bb6ead7d7da6702d58a5e1865d59e7d73f768dd3b9d5701cb9d1cf5757
+# Appended by ADR-0392 decision 8: main-writer-9 .riffdb-format-v2, epoch 2, layout 1, min reader 9, writer 9 (the identity before sidecar binding and follower sidecar projection generations).
+main-writer-9 .riffdb-format-v2 524442464d543032000200000002000100000009000000094f9237663b49b6f2c11e49448449b3ef7314fa16782f360e3898cbfbd2bb478b

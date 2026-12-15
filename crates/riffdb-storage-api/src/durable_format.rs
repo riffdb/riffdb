@@ -618,17 +618,17 @@ impl DurableFormatReleaseEdge {
     }
 }
 
-// ADR-0399 decision 5 (ADR-0384 decision 13), as ADR-0422 decision 11 advances
-// it: the identity is the v2 marker at epoch 2, layout 1, writer 9, minimum
-// reader 9, beside the permanent v1 fence marker at epoch 2, writer 9 with
-// zero digests. The `ReceivedReceipts` (kind 8, version 8) journal frame and
-// Standard follower journal advance the writer identity above ADR-0429's
-// writer 8, so every writer-8 or earlier store is refused. A release opens only
-// this exact pair (ADR-0399 decision 2).
+// ADR-0399 decision 5 (ADR-0384 decision 13), as ADR-0392 decision 8 advances
+// it: the identity is the v2 marker at epoch 2, layout 1, writer 10, minimum
+// reader 10, beside the permanent v1 fence marker at epoch 2, writer 10 with
+// zero digests. The `<db>.derived` sidecar binding record (decision 9) and
+// follower sidecar projection generations (decision 10) advance the writer
+// identity above ADR-0422's writer 9, so every writer-9 or earlier store is
+// refused. A release opens only this exact pair (ADR-0399 decision 2).
 const CURRENT_EPOCH: AlphaFormatEpoch = AlphaFormatEpoch(NonZeroU32::MIN.saturating_add(1));
-const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(9);
+const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(10);
 const CURRENT_MIN_READER: DurableFormatReaderVersion =
-    DurableFormatReaderVersion(NonZeroU32::MIN.saturating_add(8));
+    DurableFormatReaderVersion(NonZeroU32::MIN.saturating_add(9));
 const CURRENT_BINARY_READER: DurableFormatReaderVersion = CURRENT_MIN_READER;
 // A store records its instance identity from creation (ADR-0398 decision 2),
 // so the current minimum reader already covers that floor.
@@ -1079,17 +1079,147 @@ fn preflight_for_manifest(
     Err(DurableFormatPreflightError::refusal(current, binary))
 }
 
+/// Fixed canonical byte length of one `<db>.derived` sidecar binding record (`ADR-0392` Decision 9).
+///
+/// Layout: `b"RDBSCB01"` (8B) | `version: u16 BE = 1` (2B) | `reserved: u16 BE = 0` (2B)
+/// | `database_id: [u8; 16]` (16B) | `history_incarnation: u64 BE` (8B) | `sha256` (32B) = 68 bytes.
+pub const SIDECAR_BINDING_V1_BYTES: usize = 68;
+const SIDECAR_BINDING_V1_MAGIC: [u8; 8] = *b"RDBSCB01";
+const SIDECAR_BINDING_V1_VERSION: u16 = 1;
+
+/// Durable binding stored inside `<db>.derived` linking the sidecar to one
+/// primary database identity and allocation-history incarnation (`ADR-0392` Decision 9).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct StoredSidecarBindingV1 {
+    database_id: riffdb_types::DatabaseId,
+    history_incarnation: u64,
+}
+
+impl StoredSidecarBindingV1 {
+    /// Constructs a validated sidecar binding (`history_incarnation >= 1`).
+    pub fn new(
+        database_id: riffdb_types::DatabaseId,
+        history_incarnation: u64,
+    ) -> Result<Self, DurableFormatMarkerError> {
+        if history_incarnation < crate::HISTORY_INCARNATION_INITIAL {
+            return Err(DurableFormatMarkerError::Malformed);
+        }
+        Ok(Self {
+            database_id,
+            history_incarnation,
+        })
+    }
+
+    /// Returns the bound primary database identifier.
+    #[must_use]
+    pub const fn database_id(self) -> riffdb_types::DatabaseId {
+        self.database_id
+    }
+
+    /// Returns the bound allocation-history incarnation.
+    #[must_use]
+    pub const fn history_incarnation(self) -> u64 {
+        self.history_incarnation
+    }
+}
+
+/// Encodes one `<db>.derived` sidecar binding record (`ADR-0392` Decision 9).
+#[must_use]
+pub fn encode_sidecar_binding_v1(
+    binding: StoredSidecarBindingV1,
+) -> [u8; SIDECAR_BINDING_V1_BYTES] {
+    let mut encoded = [0_u8; SIDECAR_BINDING_V1_BYTES];
+    encoded[..8].copy_from_slice(&SIDECAR_BINDING_V1_MAGIC);
+    encoded[8..10].copy_from_slice(&SIDECAR_BINDING_V1_VERSION.to_be_bytes());
+    encoded[10..12].copy_from_slice(&0_u16.to_be_bytes());
+    encoded[12..28].copy_from_slice(binding.database_id.as_bytes());
+    encoded[28..36].copy_from_slice(&binding.history_incarnation.to_be_bytes());
+    let checksum: [u8; 32] = Sha256::digest(&encoded[..36]).into();
+    encoded[36..].copy_from_slice(&checksum);
+    encoded
+}
+
+/// Decodes and authenticates one `<db>.derived` sidecar binding record (`ADR-0392` Decision 9).
+pub fn decode_sidecar_binding_v1(
+    encoded: &[u8],
+) -> Result<StoredSidecarBindingV1, DurableFormatMarkerError> {
+    if encoded.len() != SIDECAR_BINDING_V1_BYTES || encoded[..8] != SIDECAR_BINDING_V1_MAGIC {
+        return Err(DurableFormatMarkerError::Malformed);
+    }
+    if u16::from_be_bytes([encoded[8], encoded[9]]) != SIDECAR_BINDING_V1_VERSION {
+        return Err(DurableFormatMarkerError::UnknownVersion);
+    }
+    if u16::from_be_bytes([encoded[10], encoded[11]]) != 0 {
+        return Err(DurableFormatMarkerError::Malformed);
+    }
+    let checksum: [u8; 32] = Sha256::digest(&encoded[..36]).into();
+    if encoded[36..] != checksum {
+        return Err(DurableFormatMarkerError::ChecksumMismatch);
+    }
+    let raw_id: [u8; 16] = encoded[12..28]
+        .try_into()
+        .map_err(|_| DurableFormatMarkerError::Malformed)?;
+    let database_id = riffdb_types::DatabaseId::from_bytes(raw_id)
+        .map_err(|_| DurableFormatMarkerError::Malformed)?;
+    let history_incarnation = u64::from_be_bytes(
+        encoded[28..36]
+            .try_into()
+            .map_err(|_| DurableFormatMarkerError::Malformed)?,
+    );
+    StoredSidecarBindingV1::new(database_id, history_incarnation)
+}
+
 #[cfg(test)]
 mod format_v2_tests {
     use super::*;
+
+    // req: PRJ-004, REC-003
+    #[test]
+    fn sidecar_binding_v1_round_trips_matches_frozen_fixture_and_refuses_tampering() {
+        let frozen = include_str!("../../../fixtures/compatibility/sidecar-binding-v1.hex");
+        let line = frozen
+            .lines()
+            .find(|line| !line.starts_with('#') && !line.is_empty())
+            .expect("frozen sidecar binding line");
+        let db_id = riffdb_types::DatabaseId::from_bytes([
+            0x01, 0x8f, 0x6a, 0x00, 0x00, 0x00, 0x70, 0x11, 0x80, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ])
+        .unwrap();
+        let binding = StoredSidecarBindingV1::new(db_id, 1).unwrap();
+        let encoded = encode_sidecar_binding_v1(binding);
+        assert_eq!(hex(&encoded), line);
+        assert_eq!(decode_sidecar_binding_v1(&encoded), Ok(binding));
+
+        let mut tampered = encoded;
+        tampered[35] ^= 0x01;
+        assert_eq!(
+            decode_sidecar_binding_v1(&tampered),
+            Err(DurableFormatMarkerError::ChecksumMismatch)
+        );
+        assert_eq!(
+            StoredSidecarBindingV1::new(db_id, 0),
+            Err(DurableFormatMarkerError::Malformed)
+        );
+        let mut unknown_ver = encoded;
+        unknown_ver[9] = 2;
+        assert_eq!(
+            decode_sidecar_binding_v1(&unknown_ver),
+            Err(DurableFormatMarkerError::UnknownVersion)
+        );
+        assert_eq!(
+            decode_sidecar_binding_v1(&encoded[..67]),
+            Err(DurableFormatMarkerError::Malformed)
+        );
+    }
 
     // req: AFC-001, AFC-002, AFC-013, CVT-013, REC-005, REC-006, REC-007, STO-030, STO-032
     #[test]
     fn marker_v2_is_semver_decoupled_and_opens_only_the_exact_release_pair() {
         let manifest = current_durable_format_manifest();
         assert_eq!(manifest.epoch(), StorageFormatEpoch::new(2).unwrap());
-        assert_eq!(manifest.writer(), FormatWriter::new(9));
-        assert_eq!(manifest.min_reader_version().get(), 9);
+        assert_eq!(manifest.writer(), FormatWriter::new(10));
+        assert_eq!(manifest.min_reader_version().get(), 10);
         assert!(manifest.release_edges().is_empty());
 
         // The frozen release pair (ADR-0399 decision 5, CVT-013).
@@ -1121,15 +1251,16 @@ mod format_v2_tests {
             (2, REDB_LAYOUT_VERSION, 2, 3),
             (2, REDB_LAYOUT_VERSION, 4, 4),
             (2, REDB_LAYOUT_VERSION, 5, 5),
-            // Earlier identities (ADR-0039 Amendment 2 decision 7, ADR-0420, ADR-0422).
+            // Earlier identities (ADR-0039 Amendment 2 decision 7, ADR-0420, ADR-0422, ADR-0392).
             (2, REDB_LAYOUT_VERSION, 6, 6),
             (2, REDB_LAYOUT_VERSION, 7, 7),
             (2, REDB_LAYOUT_VERSION, 8, 8),
-            (2, REDB_LAYOUT_VERSION, 8, 9),
-            (2, REDB_LAYOUT_VERSION, 10, 9),
+            (2, REDB_LAYOUT_VERSION, 9, 9),
             (2, REDB_LAYOUT_VERSION, 9, 10),
-            (2, REDB_LAYOUT_VERSION + 1, 9, 9),
-            (3, REDB_LAYOUT_VERSION, 9, 9),
+            (2, REDB_LAYOUT_VERSION, 11, 10),
+            (2, REDB_LAYOUT_VERSION, 10, 11),
+            (2, REDB_LAYOUT_VERSION + 1, 10, 10),
+            (3, REDB_LAYOUT_VERSION, 10, 10),
         ] {
             let other = DurableFormatMarker::new(
                 StorageFormatEpoch::new(epoch).unwrap(),
@@ -1145,8 +1276,8 @@ mod format_v2_tests {
                 let error = preflight_durable_format(other.identity()).unwrap_err();
                 let text = error.to_string();
                 assert!(text.contains("unsupported_format"), "{text}");
-                // ADR-0401: (2, 9, 10) and (3, 9, 9) are newer than the binary.
-                let newer = (epoch, writer) == (2, 10) || epoch == 3;
+                // ADR-0401: (2, 10, 11) and (3, 10, 10) are newer than the binary.
+                let newer = (epoch, writer) == (2, 11) || epoch == 3;
                 if newer {
                     assert_eq!(error.next_command(), SafeFormatCommand::UseNewerRelease);
                     assert_eq!(error.remedy(), FormatRemedy::UseNewerRelease);

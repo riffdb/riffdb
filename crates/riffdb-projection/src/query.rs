@@ -64,6 +64,8 @@ pub enum ProjectionReadOutcome {
         current: FrontierPosition,
         /// Closed safe failure reason.
         reason: riffdb_storage_api::ProjectionFailureCodeV1,
+        /// First retained commit sequence when `reason == SourceUnavailable` (`ADR-0392` D7).
+        retained_sequence: Option<CommitSequence>,
     },
     /// Publication or frontier advancement invalidated the lower fence.
     ContinuationInvalidated,
@@ -439,10 +441,12 @@ fn map_complete_observation(observed: ProjectionQueryResult) -> ProjectionReadOu
             generation,
             current,
             reason,
+            retained_sequence,
         } => ProjectionReadOutcome::Invalid {
             generation,
             current,
             reason,
+            retained_sequence,
         },
         ProjectionQueryResult::ContinuationInvalidated => {
             ProjectionReadOutcome::ContinuationInvalidated

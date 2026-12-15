@@ -1092,17 +1092,23 @@ pub(crate) fn render_projection(response: &v1::QueryProjectionResponse) -> Termi
                 },
             )
         }
-        Some(Result::Invalid(invalid)) => match projection_failure(invalid.reason) {
-            Some(reason) => domain_failure(
+        Some(Result::Invalid(invalid)) => {
+            let Some(reason) = projection_failure(invalid.reason) else {
+                return rendering_failure(CommandIdentity::ProjectionQuery);
+            };
+            if invalid.retained_sequence == Some(0) {
+                return rendering_failure(CommandIdentity::ProjectionQuery);
+            }
+            domain_failure(
                 CommandIdentity::ProjectionQuery,
                 "invalid",
                 &ProjectionInvalid {
                     status: "invalid",
                     reason,
+                    retained_sequence: invalid.retained_sequence.map(|seq| seq.to_string()),
                 },
-            ),
-            None => rendering_failure(CommandIdentity::ProjectionQuery),
-        },
+            )
+        }
         None => rendering_failure(CommandIdentity::ProjectionQuery),
     }
 }
@@ -3347,6 +3353,8 @@ impl Serialize for ProjectionReason<'_> {
 struct ProjectionInvalid<'a> {
     status: &'a str,
     reason: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained_sequence: Option<String>,
 }
 
 fn projection_failure(value: i32) -> Option<&'static str> {
@@ -3357,6 +3365,7 @@ fn projection_failure(value: i32) -> Option<&'static str> {
         v1::ProjectionFailureCode::PlanOrSchemaUnavailable => Some("plan_or_schema_unavailable"),
         v1::ProjectionFailureCode::ProjectionStateIntegrity => Some("projection_state_integrity"),
         v1::ProjectionFailureCode::HardLimitExceeded => Some("hard_limit_exceeded"),
+        v1::ProjectionFailureCode::SourceUnavailable => Some("source_unavailable"),
         v1::ProjectionFailureCode::Unspecified => None,
     }
 }
@@ -5814,6 +5823,9 @@ mod tests {
             "invalid" => Result::Invalid(v1::QueryProjectionInvalid {
                 reason: projection_failure(value["reason"].as_str().expect("projection failure"))
                     as i32,
+                retained_sequence: value
+                    .get("retained_sequence")
+                    .map(|_| u64_string(value, "retained_sequence")),
             }),
             unknown => panic!("unknown projection status {unknown}"),
         };
@@ -5870,6 +5882,7 @@ mod tests {
             "plan_or_schema_unavailable" => v1::ProjectionFailureCode::PlanOrSchemaUnavailable,
             "projection_state_integrity" => v1::ProjectionFailureCode::ProjectionStateIntegrity,
             "hard_limit_exceeded" => v1::ProjectionFailureCode::HardLimitExceeded,
+            "source_unavailable" => v1::ProjectionFailureCode::SourceUnavailable,
             unknown => panic!("unknown projection failure {unknown}"),
         }
     }
@@ -6133,6 +6146,7 @@ mod tests {
             result: Some(v1::query_projection_response::Result::Invalid(
                 v1::QueryProjectionInvalid {
                     reason: v1::ProjectionFailureCode::ProjectionStateIntegrity as i32,
+                    retained_sequence: None,
                 },
             )),
         };

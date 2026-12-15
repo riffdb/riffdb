@@ -110,7 +110,7 @@ crates/riffdb-cli/interface/v1/client-ipv6-json.toml	74	958542c00f82540ed4f3e8cd
 crates/riffdb-cli/interface/v1/client-minimal.toml	9	cb9f32ed2e7005500c36c8dce91f5b7baaa43ca0bd735eb20c259de23ee1b4c9
 crates/riffdb-cli/interface/v1/command-grammar.rs.txt	9514	eaa34ae37e67153a34f7e502626397c850c35e069c6a8abc389595a3c9a12414
 crates/riffdb-cli/interface/v1/configuration.md	2243	0d880c516bb4cdd63f6d926d913742b88fa76402c29c4d748baf3892bf480bfa
-crates/riffdb-cli/interface/v1/dto-declarations.rs.txt	24454	ccf592f28e4f87dd42231b0e1af6119529d95985767b8c73028015150aef848e
+crates/riffdb-cli/interface/v1/dto-declarations.rs.txt	24516	f5f0135856c324149bbc9ed912dd4f9d185e453c9dbfa7149796d95be822270a
 crates/riffdb-cli/interface/v1/exit-codes.md	3132	f573ef6d0992e787c84b1c96968f471b86935eba29ab0103ee180997e2ef83c3
 crates/riffdb-cli/interface/v1/human-output.md	1843	2d3f10e5fc51a0224ed95cc7ed2a6c666cb3d61f2b8cf184e7b4f366d81bd734
 crates/riffdb-cli/interface/verify-checkpoint	10416	97e11a52c4c87d2195c5aab74299ae7b6d9ac72b23f490e70e2c87c2868ae930

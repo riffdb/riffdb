@@ -85,6 +85,7 @@ const STORAGE_SOURCES: &[&str] = &[
     "riffdb/storage/v1/local_outbox_archive_v1.proto",
     "riffdb/storage/v1/projection.proto",
     "riffdb/storage/v1/projection_state_v2.proto",
+    "riffdb/storage/v1/projection_control_v2.proto",
     "riffdb/storage/v1/reactive_module_v1.proto",
     "riffdb/storage/v1/registry_v2.proto",
     "riffdb/storage/v1/registry_v3.proto",
@@ -167,6 +168,7 @@ const PRODUCTION_SOURCES: &[&str] = &[
     "riffdb/storage/v1/local_outbox_archive_v1.proto",
     "riffdb/storage/v1/projection.proto",
     "riffdb/storage/v1/projection_state_v2.proto",
+    "riffdb/storage/v1/projection_control_v2.proto",
     "riffdb/storage/v1/reactive_module_v1.proto",
     "riffdb/storage/v1/registry_v2.proto",
     "riffdb/storage/v1/registry_v3.proto",
@@ -953,6 +955,11 @@ const DURABLE_RECORDS: &[DurableRecord] = &[
         "StoredCommandSegmentV8",
         PayloadBound::EnvelopeMaximum,
     ),
+    durable(
+        "projection_control_v2.proto",
+        "StoredProjectionControlV2",
+        PayloadBound::Tiny,
+    ),
 ];
 
 const LEGACY_DURABLE_RECORD_COUNT: usize = 26;
@@ -1076,7 +1083,7 @@ const DISCOVERY_PAGE_BOUNDARIES: [(&str, usize, bool, &str); 4] = [
     ("limit-500-exact-end", 500, false, "exact_end"),
 ];
 
-const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 33] = [
+const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 34] = [
     (
         "riffdb.v1.AuthenticatedHealth.storage_scrub",
         "AdminService.Health:response:authenticated",
@@ -1241,6 +1248,11 @@ const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 33] = [
         "riffdb.v1.CreateCapabilityRequest.rotates_capability_id",
         "AdminService.CreateCapability:request:normal",
         "AdminService.CreateCapability:request:normal-rotate",
+    ),
+    (
+        "riffdb.v1.QueryProjectionInvalid.retained_sequence",
+        "QueryService.QueryProjection:response:invalid",
+        "QueryService.QueryProjection:response:invalid-source-unavailable",
     ),
 ];
 
@@ -1721,7 +1733,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let transition_records = durable_registry
-        .get(121..137)
+        .get(121..138)
         .ok_or_else(|| io::Error::other("durable catalog transition registry is incomplete"))?;
     let transition_roles = [
         (
@@ -1752,6 +1764,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("StoredOutcomeV4", "durable-outcome-v4"),
         ("StoredCommandCapsuleV9", "durable-command-capsule-v9"),
         ("StoredCommandSegmentV8", "durable-command-segment-v8"),
+        ("StoredProjectionControlV2", "durable-projection-control-v2"),
     ];
     for (record, (expected_name, stem)) in transition_records.iter().zip(transition_roles) {
         if record.name != expected_name {
@@ -2548,9 +2561,9 @@ struct BuiltDurableRecord {
 fn build_durable_registry(
     storage: &FileDescriptorSet,
 ) -> Result<Vec<BuiltDurableRecord>, Box<dyn Error>> {
-    if DURABLE_RECORDS.len() != 137 {
+    if DURABLE_RECORDS.len() != 138 {
         return Err(
-            io::Error::other("readable durable registry must contain exactly 137 records").into(),
+            io::Error::other("readable durable registry must contain exactly 138 records").into(),
         );
     }
     if storage.file.len() != STORAGE_SOURCES.len()
@@ -2574,9 +2587,9 @@ fn build_durable_registry(
         .iter()
         .map(|file| file.enum_type.len())
         .sum::<usize>();
-    if message_count != 253 || enum_count != 33 {
+    if message_count != 255 || enum_count != 34 {
         return Err(io::Error::other(format!(
-            "storage schema must contain exactly 253 messages and 33 enums; found {message_count} messages and {enum_count} enums"
+            "storage schema must contain exactly 255 messages and 34 enums; found {message_count} messages and {enum_count} enums"
         ))
         .into());
     }
@@ -2758,6 +2771,7 @@ fn durable_readable_registry_fixture(
         "StoredOutcomeV4",
         "StoredCommandCapsuleV9",
         "StoredCommandSegmentV8",
+        "StoredProjectionControlV2",
     ];
     if completion.name != "StoredRecordRegistryV3"
         || source_records.len() != expected_tail.len()
@@ -6886,6 +6900,14 @@ fn public_projection_results() -> Vec<(&'static str, v1::query_projection_respon
             "invalid",
             v1::query_projection_response::Result::Invalid(v1::QueryProjectionInvalid {
                 reason: v1::ProjectionFailureCode::ProjectionStateIntegrity as i32,
+                retained_sequence: None,
+            }),
+        ),
+        (
+            "invalid-source-unavailable",
+            v1::query_projection_response::Result::Invalid(v1::QueryProjectionInvalid {
+                reason: v1::ProjectionFailureCode::SourceUnavailable as i32,
+                retained_sequence: Some(5),
             }),
         ),
     ]

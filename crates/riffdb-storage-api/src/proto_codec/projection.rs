@@ -23,6 +23,7 @@ const STATE: &str = "riffdb.storage.v1.StoredProjectionStateV1";
 const STATE_V2: &str = "riffdb.storage.v1.StoredProjectionStateV2";
 const APPLY: &str = "riffdb.storage.v1.StoredProjectionApplyV1";
 const CONTROL: &str = "riffdb.storage.v1.StoredProjectionControlV1";
+const CONTROL_V2: &str = "riffdb.storage.v1.StoredProjectionControlV2";
 
 pub(super) fn projection_identity_to_proto(
     value: &ProjectionIdentity,
@@ -93,6 +94,32 @@ fn failure_to_proto(value: &ProjectionFailureV1) -> wire::ProjectionFailureV1 {
 
 fn failure_from_proto(
     value: wire::ProjectionFailureV1,
+) -> Result<ProjectionFailureV1, DurableCodecError> {
+    let code = u8::try_from(value.code)
+        .ok()
+        .and_then(ProjectionFailureCodeV1::from_tag)
+        .filter(|code| *code != ProjectionFailureCodeV1::SourceUnavailable)
+        .ok_or_else(DurableCodecError::corrupt)?;
+    Ok(ProjectionFailureV1::new(
+        ProjectionGeneration::new(value.generation).ok_or_else(DurableCodecError::corrupt)?,
+        code,
+        value
+            .at_sequence
+            .map(|value| CommitSequence::new(value).ok_or_else(DurableCodecError::corrupt))
+            .transpose()?,
+    ))
+}
+
+fn failure_v2_to_proto(value: &ProjectionFailureV1) -> wire::ProjectionFailureV2 {
+    wire::ProjectionFailureV2 {
+        generation: value.generation().get(),
+        code: i32::from(value.code().tag()),
+        at_sequence: value.at_sequence().map(CommitSequence::get),
+    }
+}
+
+fn failure_v2_from_proto(
+    value: wire::ProjectionFailureV2,
 ) -> Result<ProjectionFailureV1, DurableCodecError> {
     Ok(ProjectionFailureV1::new(
         ProjectionGeneration::new(value.generation).ok_or_else(DurableCodecError::corrupt)?,
@@ -369,50 +396,114 @@ pub fn decode_projection_apply_v1(
 }
 
 /// Encodes one projection lifecycle and frontier control record.
+///
+/// Failures other than `SourceUnavailable` keep the exact frozen
+/// `StoredProjectionControlV1` wire record; `SourceUnavailable` controls
+/// (`ADR-0392` D7) encode as `StoredProjectionControlV2`.
 pub fn encode_projection_control_v1(
     value: &StoredProjectionControlV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
-    encode_message(
-        CONTROL,
-        &wire::StoredProjectionControlV1 {
-            identity: Some(projection_identity_to_proto(value.identity())),
-            highest_allocated_generation: value.highest_allocated_generation().get(),
-            published: value.published().map(position_to_proto),
-            candidate: value.candidate().map(position_to_proto),
-            published_apply_mode: value
-                .published_apply_mode()
-                .map(|value| i32::from(value.tag())),
-            lifecycle: i32::from(value.lifecycle().tag()),
-            failure: value.failure().map(failure_to_proto),
-        },
-    )
+    let uses_v2 = value
+        .failure()
+        .is_some_and(|failure| failure.code() == ProjectionFailureCodeV1::SourceUnavailable);
+    if uses_v2 {
+        encode_message(
+            CONTROL_V2,
+            &wire::StoredProjectionControlV2 {
+                identity: Some(projection_identity_to_proto(value.identity())),
+                highest_allocated_generation: value.highest_allocated_generation().get(),
+                published: value.published().map(position_to_proto),
+                candidate: value.candidate().map(position_to_proto),
+                published_apply_mode: value
+                    .published_apply_mode()
+                    .map(|value| i32::from(value.tag())),
+                lifecycle: i32::from(value.lifecycle().tag()),
+                failure: value.failure().map(failure_v2_to_proto),
+            },
+        )
+    } else {
+        encode_message(
+            CONTROL,
+            &wire::StoredProjectionControlV1 {
+                identity: Some(projection_identity_to_proto(value.identity())),
+                highest_allocated_generation: value.highest_allocated_generation().get(),
+                published: value.published().map(position_to_proto),
+                candidate: value.candidate().map(position_to_proto),
+                published_apply_mode: value
+                    .published_apply_mode()
+                    .map(|value| i32::from(value.tag())),
+                lifecycle: i32::from(value.lifecycle().tag()),
+                failure: value.failure().map(failure_to_proto),
+            },
+        )
+    }
 }
 
-/// Decodes one projection lifecycle and frontier control record.
+/// Decodes one V1 or V2 projection lifecycle and frontier control record.
 pub fn decode_projection_control_v1(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<StoredProjectionControlV1>, DurableCodecError> {
-    decode_message::<wire::StoredProjectionControlV1, _, _>(CONTROL, encoded, |value| {
-        storage_result(StoredProjectionControlV1::new(
-            projection_identity_from_proto(require(value.identity)?)?,
-            ProjectionGeneration::new(value.highest_allocated_generation)
-                .ok_or_else(DurableCodecError::corrupt)?,
-            value.published.map(position_from_proto).transpose()?,
-            value.candidate.map(position_from_proto).transpose()?,
-            value
-                .published_apply_mode
-                .map(|value| {
-                    u8::try_from(value)
+    let decoded = riffdb_proto::durable::readable_record_registry()
+        .decode(encoded)
+        .map_err(DurableCodecError::from_decode_envelope)?;
+    match decoded.record_type() {
+        CONTROL => {
+            decode_message::<wire::StoredProjectionControlV1, _, _>(CONTROL, encoded, |value| {
+                storage_result(StoredProjectionControlV1::new(
+                    projection_identity_from_proto(require(value.identity)?)?,
+                    ProjectionGeneration::new(value.highest_allocated_generation)
+                        .ok_or_else(DurableCodecError::corrupt)?,
+                    value.published.map(position_from_proto).transpose()?,
+                    value.candidate.map(position_from_proto).transpose()?,
+                    value
+                        .published_apply_mode
+                        .map(|value| {
+                            u8::try_from(value)
+                                .ok()
+                                .and_then(PublishedApplyModeV1::from_tag)
+                                .ok_or_else(DurableCodecError::corrupt)
+                        })
+                        .transpose()?,
+                    u8::try_from(value.lifecycle)
                         .ok()
-                        .and_then(PublishedApplyModeV1::from_tag)
-                        .ok_or_else(DurableCodecError::corrupt)
-                })
-                .transpose()?,
-            u8::try_from(value.lifecycle)
-                .ok()
-                .and_then(ProjectionLifecycleV1::from_tag)
-                .ok_or_else(DurableCodecError::corrupt)?,
-            value.failure.map(failure_from_proto).transpose()?,
-        ))
-    })
+                        .and_then(ProjectionLifecycleV1::from_tag)
+                        .ok_or_else(DurableCodecError::corrupt)?,
+                    value.failure.map(failure_from_proto).transpose()?,
+                ))
+            })
+        }
+        CONTROL_V2 => {
+            decode_message::<wire::StoredProjectionControlV2, _, _>(CONTROL_V2, encoded, |value| {
+                let failure = value.failure.map(failure_v2_from_proto).transpose()?;
+                if failure
+                    .as_ref()
+                    .is_none_or(|f| f.code() != ProjectionFailureCodeV1::SourceUnavailable)
+                {
+                    return Err(DurableCodecError::corrupt());
+                }
+                storage_result(StoredProjectionControlV1::new(
+                    projection_identity_from_proto(require(value.identity)?)?,
+                    ProjectionGeneration::new(value.highest_allocated_generation)
+                        .ok_or_else(DurableCodecError::corrupt)?,
+                    value.published.map(position_from_proto).transpose()?,
+                    value.candidate.map(position_from_proto).transpose()?,
+                    value
+                        .published_apply_mode
+                        .map(|value| {
+                            u8::try_from(value)
+                                .ok()
+                                .and_then(PublishedApplyModeV1::from_tag)
+                                .ok_or_else(DurableCodecError::corrupt)
+                        })
+                        .transpose()?,
+                    u8::try_from(value.lifecycle)
+                        .ok()
+                        .and_then(ProjectionLifecycleV1::from_tag)
+                        .ok_or_else(DurableCodecError::corrupt)?,
+                    failure,
+                ))
+            })
+        }
+        _ => Err(DurableCodecError::corrupt()),
+    }
 }

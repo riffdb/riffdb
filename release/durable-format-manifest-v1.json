@@ -2,7 +2,7 @@
   "schema": "riffdb.durable-format-manifest/v1",
   "release": "0.2.5",
   "alpha_epoch": 2,
-  "writer": 9,
+  "writer": 10,
   "minimum_supported_source_release": "0.2.5",
   "maximum_supported_source_release": "0.2.5",
   "readable_storage_versions": [1, 2],
@@ -27,7 +27,7 @@
   "writable_format_upgrade_receipt_versions": [1],
   "readable_format_marker_versions": [1, 2],
   "writable_format_marker_versions": [2],
-  "record_registry_digest": "9097964233ababef556a494a1e05a41287d41c5fd228c5ab7f865d58dfb9b7f1",
+  "record_registry_digest": "45c8a9f3d44c3dcac6f45cdbf2d462b99f0310f0933e00aa1f4b77975e7be2ad",
   "readable_records": [
     {"record_type":"riffdb.storage.v1.StoredStorageFormatVersionV1","tag":1,"revision":1,"schema_hash":"07371c0b9eba9bfcad3118b345064b3d33a20a13641c6bde017e5c99dc6020ab"},
     {"record_type":"riffdb.storage.v1.StoredDatabaseIdentityV1","tag":2,"revision":1,"schema_hash":"de6f4f35fa52ca7664a85d9ffaa0041c506f3c5eb22632ba0ecd757dc6df1dea"},
@@ -170,7 +170,8 @@
     {"record_type":"riffdb.storage.v1.StoredExecutionFailedV4","tag":12,"revision":4,"schema_hash":"fef37d299e15794eec5af7c13dbd274749efe613690d1e31843927e094392891"},
     {"record_type":"riffdb.storage.v1.StoredOutcomeV4","tag":13,"revision":4,"schema_hash":"27ed5dc756ec815d1d586d9979e8f389a7123560ddef4c6eefe461542e1b9e33"},
     {"record_type":"riffdb.storage.v1.StoredCommandCapsuleV9","tag":54,"revision":8,"schema_hash":"e5d37e6be844453787e540aab07996278eff508116175dac1ea5212c80ade2be"},
-    {"record_type":"riffdb.storage.v1.StoredCommandSegmentV8","tag":55,"revision":8,"schema_hash":"ce316257ad5b04ebb250484e66d1a3fa6a8347935649187f1cf94ea12accf057"}
+    {"record_type":"riffdb.storage.v1.StoredCommandSegmentV8","tag":55,"revision":8,"schema_hash":"ce316257ad5b04ebb250484e66d1a3fa6a8347935649187f1cf94ea12accf057"},
+    {"record_type":"riffdb.storage.v1.StoredProjectionControlV2","tag":26,"revision":2,"schema_hash":"50da4b128ca5d4cb537ce207726d2a25b543ad876fd898d0b3430edb722267ba"}
   ],
   "writable_records": [
     {"record_type":"riffdb.storage.v1.StoredStorageFormatVersionV1","tag":1,"revision":1,"schema_hash":"07371c0b9eba9bfcad3118b345064b3d33a20a13641c6bde017e5c99dc6020ab"},
@@ -291,9 +292,10 @@
     {"record_type":"riffdb.storage.v1.StoredExecutionFailedV4","tag":12,"revision":4,"schema_hash":"fef37d299e15794eec5af7c13dbd274749efe613690d1e31843927e094392891"},
     {"record_type":"riffdb.storage.v1.StoredOutcomeV4","tag":13,"revision":4,"schema_hash":"27ed5dc756ec815d1d586d9979e8f389a7123560ddef4c6eefe461542e1b9e33"},
     {"record_type":"riffdb.storage.v1.StoredCommandCapsuleV9","tag":54,"revision":8,"schema_hash":"e5d37e6be844453787e540aab07996278eff508116175dac1ea5212c80ade2be"},
-    {"record_type":"riffdb.storage.v1.StoredCommandSegmentV8","tag":55,"revision":8,"schema_hash":"ce316257ad5b04ebb250484e66d1a3fa6a8347935649187f1cf94ea12accf057"}
+    {"record_type":"riffdb.storage.v1.StoredCommandSegmentV8","tag":55,"revision":8,"schema_hash":"ce316257ad5b04ebb250484e66d1a3fa6a8347935649187f1cf94ea12accf057"},
+    {"record_type":"riffdb.storage.v1.StoredProjectionControlV2","tag":26,"revision":2,"schema_hash":"50da4b128ca5d4cb537ce207726d2a25b543ad876fd898d0b3430edb722267ba"}
   ],
-  "compatibility_fixture_digest": "315b5703dfbf5534e88b176d3eefe47b6f891e83203c5822c95a03291c4ab4e8",
+  "compatibility_fixture_digest": "90583f659b25d6212248b54894b694c919f8f5e118762e647c2dcd66c5d0d184",
   "upgrade_table": "compatibility/release-pairs-v1.json",
   "physical_format_inventory": "compatibility/physical-formats-v1.json",
   "backup_required_before_upgrade": true,

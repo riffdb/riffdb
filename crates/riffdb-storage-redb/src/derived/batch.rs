@@ -62,7 +62,7 @@ pub(super) fn capture(
     Ok(Box::new(CapturedBase { access, control }))
 }
 
-pub(super) fn apply(
+pub(super) fn apply_derived_batch(
     ports: &RedbOperationalPorts,
     batch: &ProjectionApplyBatchV1,
 ) -> Result<ProjectionApplyBatchResult, StorageError> {
