@@ -165,9 +165,14 @@ riffdb --config ./operator.toml --output json follower status
 `journal_administration_lag_sequences`).
 
 Under the default `standard` commit profile (`redb_commit_profile = "standard"`),
-a follower acknowledges a batch once every validation check passes and the batch
-is synced (`fdatasync`) in its own durability journal, then materializes it into
-redb lazily through continuous in-place checkpoints:
+a follower validates a received batch, syncs (`fdatasync`) it in its own
+durability journal, and immediately sends its `ReplicationAcknowledgement` on
+the open stream without waiting for a quiet window or redb materialization. It
+then materializes the synced journal suffix into redb lazily through paced
+in-place checkpoints (running immediately after at least 50 ms of idle time, on
+explicit drain/promotion/shutdown, or once 4,096 transitions / 16 MiB of frames
+accumulate, and otherwise spacing consecutive checkpoints by at most 50 ms
+under sustained load):
 
 - `acknowledged_frontier` reports the follower's synced journal tail;
   `journal_application_lag_sequences` and `journal_administration_lag_sequences`
@@ -230,7 +235,7 @@ authoritative V3 projection sources plus the retained commit tail, without
 requiring pruned history.
 
 Under the default `standard` commit profile, received frames synced in the
-follower's journal are materialized by continuous in-place checkpoints into
+follower's journal are materialized by paced in-place checkpoints into
 redb before projections replay and before those commits are published to
 readers, so follower reads never observe an unmaterialized frame. Derived
 projection replay runs asynchronously behind commit materialization, and

@@ -26,6 +26,7 @@ pub mod disclosure;
 pub mod evidence;
 pub mod fault;
 pub mod gate;
+mod gate_scenarios;
 pub mod host;
 pub mod inflate;
 pub mod ledger;

@@ -32,7 +32,7 @@ impl ServerAuthoritativeReadPort {
                 )
             },
         );
-        let source = reads;
+        let source = reads.clone();
         let index = driver.executor(
             move |((request, _authority), _probe): ProbedRequest<(
                 AuthoritativeIndexRequest,
@@ -44,6 +44,20 @@ impl ServerAuthoritativeReadPort {
                 )
             },
         );
+        // Non-payload commit metadata (sequence, logical timestamp, partition,
+        // affected keys) for internal bounded-lag freshness checks on follower
+        // projected/vector queries. Public `ReadCommit` (`self.commit`) stays
+        // closed on followers.
+        let metadata_source = reads;
+        let commit_metadata = driver.executor(move |sequence| {
+            read_commit_metadata(
+                metadata_source
+                    .latest()
+                    .map_err(map_storage_error)?
+                    .snapshot(),
+                sequence,
+            )
+        });
         // These families require durable audit or primary admission and are
         // refused by the shared follower service before any provider reservation.
         // Keeping their lower ports closed prevents accidental future bypasses.
@@ -57,7 +71,7 @@ impl ServerAuthoritativeReadPort {
                 .executor(|_| Err(AuthoritativeReadError::Unavailable)),
             outcome: driver.executor(|_| Err(AuthoritativeReadError::Unavailable)),
             commit: driver.executor(|_| Err(AuthoritativeReadError::Unavailable)),
-            commit_metadata: driver.executor(|_| Err(AuthoritativeReadError::Unavailable)),
+            commit_metadata,
             commit_scan: driver.executor(|_| Err(AuthoritativeReadError::Unavailable)),
             subscription: driver.executor(|_| Err(AuthoritativeReadError::Unavailable)),
             provenance: driver.executor(|_| Err(AuthoritativeReadError::Unavailable)),

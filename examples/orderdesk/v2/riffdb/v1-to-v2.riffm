@@ -1,0 +1,5 @@
+migration OrderDesk from 1 to 2 {
+  transform Order {
+    set note = ""
+  }
+}

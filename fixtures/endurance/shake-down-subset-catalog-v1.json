@@ -1,0 +1,193 @@
+{
+  "schema": "riffdb.multi-node-endurance-catalog/v1",
+  "scenarios": [
+    {
+      "id": "U1",
+      "family": "history",
+      "profile": "a",
+      "timing": "pre-measurement history phase, once",
+      "prerequisites": [
+        "WP-956",
+        "WP-965",
+        "WP-966",
+        "WP-967",
+        "WP-968",
+        "WP-969",
+        "WP-970",
+        "WP-976",
+        "WP-978",
+        "WP-979",
+        "WP-983",
+        "WP-984",
+        "WP-998",
+        "WP-991",
+        "WP-992",
+        "WP-993",
+        "WP-994"
+      ],
+      "witness": "the history pre-phase completed and acknowledged a quorum write within its outage bound",
+      "once_only": true
+    },
+    {
+      "id": "R4",
+      "family": "retention",
+      "profile": "a",
+      "timing": "profile A, retention family, lap minutes 0 to 60",
+      "prerequisites": [],
+      "witness": "primary hold health degraded typed while retention held behind the follower acknowledged frontier",
+      "once_only": false
+    },
+    {
+      "id": "M6",
+      "family": "contract_migration",
+      "profile": "a",
+      "timing": "profile A, contract migration family, lap minutes 60 to 150",
+      "prerequisites": [
+        "WP-950"
+      ],
+      "witness": "role and row-policy narrowing refused typed without acknowledgement and activated with acknowledgement",
+      "once_only": false
+    },
+    {
+      "id": "P2",
+      "family": "promotion",
+      "profile": "b",
+      "timing": "profile B, once",
+      "prerequisites": [],
+      "witness": "pre-fence follower frontier and accepted-loss promotion receipt with matching non-zero RPO",
+      "once_only": true
+    },
+    {
+      "id": "S6",
+      "family": "saga",
+      "profile": "a",
+      "timing": "profile A, retention family, minute 10",
+      "prerequisites": [
+        "WP-951"
+      ],
+      "witness": "capability naming the reserved saga namespace refused typed",
+      "once_only": false
+    },
+    {
+      "id": "C2",
+      "family": "client",
+      "profile": "a",
+      "timing": "profile A, retention family, minute 30",
+      "prerequisites": [],
+      "witness": "same idempotency key with different input refused typed with no second effect",
+      "once_only": false
+    },
+    {
+      "id": "H1",
+      "family": "hosted_mcp",
+      "profile": "a",
+      "timing": "profile A, network family, minute 250",
+      "prerequisites": [],
+      "witness": "hosted MCP session exceeded rate bucket and received typed limit while peers stayed healthy",
+      "once_only": false
+    },
+    {
+      "id": "H3",
+      "family": "hosted_mcp",
+      "profile": "a",
+      "timing": "profile A, whole lap, lifetime-driven",
+      "prerequisites": [],
+      "witness": "idle expiry, lifetime expiry, and explicit deletion each ended a hosted MCP session",
+      "once_only": false
+    },
+    {
+      "id": "B1",
+      "family": "backup",
+      "profile": "a",
+      "timing": "profile A, backup family, lap minutes 195 to 240",
+      "prerequisites": [],
+      "witness": "online backup restored into empty replacement with restore frontier equal to backup frontier",
+      "once_only": false
+    },
+    {
+      "id": "B4",
+      "family": "backup",
+      "profile": "a",
+      "timing": "profile A, backup family, lap minutes 195 to 240",
+      "prerequisites": [],
+      "witness": "corrupt, incomplete, and foreign backups refused typed before target replacement",
+      "once_only": false
+    },
+    {
+      "id": "B5",
+      "family": "backup",
+      "profile": "a",
+      "timing": "profile A, backup family, lap minutes 195 to 240",
+      "prerequisites": [],
+      "witness": "backup retirement held retained-artifact bound through its receipted operation",
+      "once_only": false
+    },
+    {
+      "id": "T1",
+      "family": "certificate",
+      "profile": "a",
+      "timing": "profile A, lap 3, minutes 300 to 330, once",
+      "prerequisites": [],
+      "witness": "clients observed a new leaf serial under the same CA without daemon restart",
+      "once_only": true
+    },
+    {
+      "id": "T2",
+      "family": "certificate",
+      "profile": "a",
+      "timing": "profile A, lap 3, minutes 300 to 330, once",
+      "prerequisites": [],
+      "witness": "restarted node served the renewed leaf serial under the same CA",
+      "once_only": true
+    },
+    {
+      "id": "N4",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [],
+      "witness": "primary data device stall observed and primary answered health and writes after resuming",
+      "once_only": false
+    },
+    {
+      "id": "N5",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [],
+      "witness": "voter data device stall paused applied frontier and voter caught up after resuming",
+      "once_only": false
+    },
+    {
+      "id": "N6",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [],
+      "witness": "wall clock step left monotonic leases intact and expired capability answered typed expiry",
+      "once_only": false
+    },
+    {
+      "id": "N7",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [],
+      "witness": "added replication link delay caused follower lag to rise and drain back to primary head",
+      "once_only": false
+    },
+    {
+      "id": "K1",
+      "family": "process",
+      "profile": "a",
+      "timing": "profile A, seeded random kill about every 30 minutes outside final 90 minutes",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "killed daemon exited with SIGKILL status and restarted node reported ready at primary head",
+      "once_only": false
+    }
+  ]
+}

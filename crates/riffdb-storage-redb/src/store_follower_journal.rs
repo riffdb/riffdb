@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use redb::{Durability, ReadableDatabase, ReadableTable};
 use riffdb_storage_api::{
@@ -26,7 +26,7 @@ use crate::error::{precommit_storage_error, storage_error, table_error, transact
 use crate::follower_validation_view::{
     AuthoritativeReadView, FollowerOverlayView, OverlayKey, OverlayMap, check_predecessor_on_view,
     mutation_to_overlay_entry, overlay_entry_bytes, table_inventory_read,
-    validate_derived_index_mutation_on_view,
+    validate_derived_index_mutation_on_view_with_segments,
 };
 use crate::journal::{
     COMPACT_EXTENT_DATA_BYTES, EXTENT_DATA_OFFSET, EncodedJournalFrame, FramePlacement,
@@ -122,6 +122,7 @@ struct FollowerJournalInner {
     pending_frame_bytes: usize,
     checkpoint_in_flight: bool,
     checkpoint_error: Option<StorageErrorKind>,
+    drain_waiters: usize,
     stopping: bool,
     next_frame_id: u64,
     spare_preparing: bool,
@@ -151,6 +152,7 @@ pub(super) struct FollowerJournalRuntime {
     extent_next_position: usize,
     extent_frame_count: usize,
     checkpoint_worker: Option<thread::JoinHandle<()>>,
+    bundle_memo: crate::command_prefix::BundleMemo,
 }
 
 /// Primary's live scheduled checkpoint overlay trigger (ADR-0435 decision 4),
@@ -245,6 +247,7 @@ impl FollowerJournalRuntime {
                 pending_frame_bytes: 0,
                 checkpoint_in_flight: false,
                 checkpoint_error: None,
+                drain_waiters: 0,
                 stopping: false,
                 next_frame_id: 1,
                 spare_preparing: false,
@@ -272,6 +275,7 @@ impl FollowerJournalRuntime {
             extent_next_position,
             extent_frame_count,
             checkpoint_worker: Some(checkpoint_worker),
+            bundle_memo: crate::command_prefix::BundleMemo::default(),
         })
     }
 
@@ -341,9 +345,11 @@ impl FollowerJournalRuntime {
             .inner
             .lock()
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        guard.drain_waiters = guard.drain_waiters.saturating_add(1);
         self.state.changed.notify_all();
         while !guard.pending_frames.is_empty() || guard.checkpoint_in_flight {
             if let Some(kind) = guard.checkpoint_error {
+                guard.drain_waiters = guard.drain_waiters.saturating_sub(1);
                 return Err(storage_error(kind));
             }
             guard = self
@@ -352,6 +358,7 @@ impl FollowerJournalRuntime {
                 .wait(guard)
                 .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
         }
+        guard.drain_waiters = guard.drain_waiters.saturating_sub(1);
         if let Some(kind) = guard.checkpoint_error {
             return Err(storage_error(kind));
         }
@@ -610,11 +617,15 @@ impl FollowerJournalRuntime {
                 } else {
                     successor.advance(receipt).map_err(value_error)?
                 };
-                {
+                let decoded_segments = {
                     let view = FollowerOverlayView::new(&read_tx, &suffix_guard.map, &staged);
-                    crate::command_prefix::validate_received_prefixes_on_view(
-                        &view, &tables, receipt,
-                    )?;
+                    let decoded_segments =
+                        crate::command_prefix::validate_received_prefixes_on_view_with_memo(
+                            &view,
+                            &tables,
+                            receipt,
+                            Some(&self.bundle_memo),
+                        )?;
                     crate::application_export_ledger::validate_received_on_view(
                         &view, &tables, receipt,
                     )?;
@@ -624,15 +635,17 @@ impl FollowerJournalRuntime {
                         }
                         check_predecessor_on_view(&view, mutation)?;
                     }
-                }
+                    decoded_segments
+                };
                 let mut receipt_delta = Vec::with_capacity(receipt.mutations().len());
                 for mutation in receipt.mutations() {
                     {
                         let view = FollowerOverlayView::new(&read_tx, &suffix_guard.map, &staged);
-                        validate_derived_index_mutation_on_view(
+                        validate_derived_index_mutation_on_view_with_segments(
                             &view,
                             mutation,
                             &mut staged_segment_events,
+                            &decoded_segments,
                         )?;
                     }
                     let (ok, ov) = mutation_to_overlay_entry(mutation);
@@ -1081,10 +1094,20 @@ impl Drop for FollowerJournalRuntime {
     }
 }
 
-/// Dedicated background worker implementing ADR-0422 decision 5: starts an
-/// in-place checkpoint covering the whole published suffix whenever the suffix
-/// is non-empty and none is in flight, using ADR-0417 decisions 4 to 7.
+/// Minimum inter-checkpoint spacing under sustained load (ADR-0422 Amendment 1
+/// decision 2). After at least this interval without a checkpoint, the next
+/// arriving batch starts materializing immediately; explicit drains, shutdown,
+/// and the immediate-trigger thresholds below bypass the spacing immediately.
+const FOLLOWER_CHECKPOINT_MIN_INTERVAL: Duration = Duration::from_millis(50);
+const FOLLOWER_CHECKPOINT_IMMEDIATE_TRANSITIONS: usize = 4_096;
+const FOLLOWER_CHECKPOINT_IMMEDIATE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Dedicated background worker implementing ADR-0422 decision 5 and Amendment 1
+/// decision 2: materializes the whole published suffix in-place using ADR-0417
+/// decisions 4 to 7, pacing consecutive checkpoints under sustained load while
+/// waking immediately after idle, at the immediate suffix triggers, or on drain.
 fn follower_checkpoint_loop(shared: Arc<SharedRedb>, state: Arc<FollowerJournalShared>) {
+    let mut last_finished: Option<Instant> = None;
     loop {
         let batch_snapshot: Vec<(
             u64,
@@ -1096,17 +1119,38 @@ fn follower_checkpoint_loop(shared: Arc<SharedRedb>, state: Arc<FollowerJournalS
             let Ok(mut guard) = state.inner.lock() else {
                 return;
             };
-            while guard.pending_frames.is_empty() && !guard.stopping {
-                let Ok(next) = state.changed.wait(guard) else {
+            loop {
+                while guard.pending_frames.is_empty() && !guard.stopping {
+                    let Ok(next) = state.changed.wait(guard) else {
+                        return;
+                    };
+                    guard = next;
+                }
+                if guard.pending_frames.is_empty() && guard.stopping {
                     return;
-                };
-                guard = next;
-            }
-            if guard.pending_frames.is_empty() && guard.stopping {
-                return;
-            }
-            if guard.checkpoint_error.is_some() {
-                return;
+                }
+                if guard.checkpoint_error.is_some() {
+                    return;
+                }
+                let urgent = guard.stopping
+                    || guard.drain_waiters > 0
+                    || guard.pending_transitions >= FOLLOWER_CHECKPOINT_IMMEDIATE_TRANSITIONS
+                    || guard.pending_frame_bytes >= FOLLOWER_CHECKPOINT_IMMEDIATE_BYTES;
+                if urgent {
+                    break;
+                }
+                if let Some(finished) = last_finished {
+                    let elapsed = finished.elapsed();
+                    if elapsed < FOLLOWER_CHECKPOINT_MIN_INTERVAL {
+                        let remaining = FOLLOWER_CHECKPOINT_MIN_INTERVAL - elapsed;
+                        let Ok((next, _)) = state.changed.wait_timeout(guard, remaining) else {
+                            return;
+                        };
+                        guard = next;
+                        continue;
+                    }
+                }
+                break;
             }
             guard.checkpoint_in_flight = true;
             guard
@@ -1133,6 +1177,7 @@ fn follower_checkpoint_loop(shared: Arc<SharedRedb>, state: Arc<FollowerJournalS
         }
         let count = batch_snapshot.len();
         let result = materialize_follower_checkpoint_batch(&shared, &batch_snapshot);
+        last_finished = Some(Instant::now());
 
         match result {
             Ok((cut_history, last_frame_id)) => {
@@ -1716,17 +1761,29 @@ fn infer_follower_extent_profile(path: &Path) -> crate::journal::JournalExtentPr
 
 pub(crate) fn materialize_follower_journal_if_present(path: &Path) -> Result<(), StorageError> {
     let media = crate::media::RealJournalMedia;
-    let has_any = media
-        .try_exists(&journal_path(path))
+    let active = journal_path(path);
+    let has_active = media
+        .try_exists(&active)
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    let has_pending_sidecar = media
+        .try_exists(&checkpoint_journal_path(path))
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
-        || media
-            .try_exists(&checkpoint_journal_path(path))
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
         || media
             .try_exists(&sealing_journal_path(path))
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    if !has_any {
+    if !has_active && !has_pending_sidecar {
         return Ok(());
+    }
+    // When only an active extent exists, inspect it read-only first: an empty
+    // cleanly-anchored extent has nothing to materialize, so refused cutovers
+    // or anchor checks never open redb writable or rewrite a byte of `.redb`.
+    if has_active && !has_pending_sidecar {
+        let db_id = crate::journal::read_extent_database_id_with_media(&media, &active)?;
+        let (_, tail) = scan_extent_journal_with_media(&media, &active, db_id, |_, _| Ok(()))
+            .map_err(journal_io_error)?;
+        if tail.transition_count == 0 && !tail.incomplete_tail {
+            return Ok(());
+        }
     }
     let extent_profile = infer_follower_extent_profile(path);
     let _recovered = super::RedbFollowerStore::open_with_profile_and_extent_profile(

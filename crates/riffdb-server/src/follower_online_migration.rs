@@ -228,6 +228,10 @@ fn is_transient_or_resource_finding(code: &'static str) -> bool {
 #[derive(Default)]
 pub(crate) struct FollowerOnlineMigrationTracker {
     active: Option<ActiveFollowerMigrationStage>,
+    /// True once persisted migration-prepare records have been checked and
+    /// none were active, avoiding a per-batch `CONTRACT_MIGRATION_JOURNAL`
+    /// scan on steady-state frames when no migration event was observed.
+    checked_persisted_prepares: bool,
     /// Operation whose proposed cutover failed trial apply (`ADR-0380`
     /// decision 8, `CQA-010`): the follower stays out of readiness for this
     /// operation (never silently re-staging into a repeated-withdrawal loop)
@@ -721,17 +725,23 @@ impl FollowerOnlineMigrationTracker {
             self.refused_operation = None;
         }
         if self.active.is_none()
+            && !self.checked_persisted_prepares
             && let Ok(active_prepares) = applier.read_active_online_migration_prepares_sync()
-            && let Some(prepare) = active_prepares.into_iter().next()
-            && abort_in_frame != Some(prepare.operation_id())
-            && self.refused_operation != Some(prepare.operation_id())
-            && let Ok((stage, already_covers_applied)) =
-                open_or_create_follower_stage(&applier, prepare, pre_frame_point, applied)
         {
-            // Proactively resume bounded incremental backfill after a
-            // follower restart instead of deferring all work to cutover (F-48).
-            resumed_already_covers_frame = already_covers_applied;
-            self.active = Some(stage);
+            if let Some(prepare) = active_prepares.into_iter().next() {
+                if abort_in_frame != Some(prepare.operation_id())
+                    && self.refused_operation != Some(prepare.operation_id())
+                    && let Ok((stage, already_covers_applied)) =
+                        open_or_create_follower_stage(&applier, prepare, pre_frame_point, applied)
+                {
+                    // Proactively resume bounded incremental backfill after a
+                    // follower restart instead of deferring all work to cutover (F-48).
+                    resumed_already_covers_frame = already_covers_applied;
+                    self.active = Some(stage);
+                }
+            } else {
+                self.checked_persisted_prepares = true;
+            }
         }
 
         if resumed_already_covers_frame {
@@ -845,6 +855,7 @@ impl FollowerOnlineMigrationTracker {
 
         for (idx, receipt) in frame.receipts().iter().enumerate() {
             for event in extract_online_migration_sync_events(receipt)? {
+                self.checked_persisted_prepares = false;
                 match event {
                     // A withdrawn Prepare (sync event format 2) records that
                     // attempt n was withdrawn (`ADR-0380` decision 12). It is

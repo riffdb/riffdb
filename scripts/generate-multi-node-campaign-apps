@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# req: END-005, END-006
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+apps_v1=(
+    examples/ticketdesk/campaign
+    examples/ticketdesk/wide
+    examples/orderdesk
+)
+apps_all=(
+    examples/ticketdesk/campaign
+    examples/ticketdesk/campaign-v2
+    examples/ticketdesk/campaign-v3
+    examples/ticketdesk/wide
+    examples/orderdesk
+    examples/orderdesk/v2
+)
+
+if [[ "${1:-}" == --check && $# == 1 ]]; then
+    riffdb_bin="$(cargo metadata --no-deps --format-version 1 | python3 -c \
+        'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/riffdb"
+    if [[ ! -x "$riffdb_bin" ]]; then
+        cargo build --locked --quiet -p riffdb-cli --bin riffdb
+    fi
+    for app in "${apps_all[@]}"; do
+        "$riffdb_bin" application lock --check \
+            "$app/riffdb.application.json" \
+            --lock riffdb.application.lock.json \
+            --output json >/dev/null
+    done
+    exit 0
+fi
+
+if [[ $# != 0 ]]; then
+    echo 'usage: generate-multi-node-campaign-apps [--check]' >&2
+    exit 2
+fi
+
+cargo build --locked --quiet -p riffdb-cli --bin riffdb -p riffdb-server --bin riffdbd
+target_dir="$(cargo metadata --no-deps --format-version 1 | python3 -c \
+    'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+riffdb_bin="$target_dir/debug/riffdb"
+riffdbd_bin="$target_dir/debug/riffdbd"
+
+for app in "${apps_v1[@]}"; do
+    "$riffdb_bin" application lock --write \
+        "$app/riffdb.application.json" \
+        --lock riffdb.application.lock.json \
+        --output json
+done
+
+cp examples/ticketdesk/campaign/generated/riffdb.contract.bundle \
+   examples/ticketdesk/campaign-v2/riffdb/parent.contract.bundle
+cp examples/orderdesk/generated/riffdb.contract.bundle \
+   examples/orderdesk/v2/riffdb/parent.contract.bundle
+
+tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/riffdb-campaign-gen.XXXXXX")"
+server_pid=""
+cleanup() {
+    if [[ -n "$server_pid" ]]; then
+        kill "$server_pid" 2>&1 || true
+        wait "$server_pid" 2>&1 || true
+    fi
+    rm -rf -- "$tmp_root"
+}
+trap cleanup EXIT
+
+mkdir -p "$tmp_root/data/desk" "$tmp_root/data/orders" \
+         "$tmp_root/backups/desk" "$tmp_root/backups/orders" \
+         "$tmp_root/projections/desk" "$tmp_root/projections/orders" \
+         "$tmp_root/outbox/desk" "$tmp_root/outbox/orders" \
+         "$tmp_root/secrets" "$tmp_root/deployments"
+chmod 0700 "$tmp_root/secrets" "$tmp_root/deployments"
+
+python3 - "$tmp_root/secrets" <<'PY'
+import json, os, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+for name, header in (
+    ("capability.keys", "riffdb-capability-digest-keys-v1"),
+    ("idempotency.keys", "riffdb-idempotency-digest-keys-v1"),
+):
+    p = root / name
+    p.write_text(f"{header}\n1:{os.urandom(32).hex()}\n")
+    os.chmod(p, 0o600)
+
+for db, lineage in (("desk", "TicketDeskCampaign"), ("orders", "OrderDesk")):
+    req = {
+        "principal_id": f"migrator-{db}",
+        "actor_kind": "service",
+        "requested_lifetime_seconds": 3600,
+        "audiences": ["riffdb-campaign-gen"],
+        "grant": {
+            "tenant_scope": {"type": "global"},
+            "partition_scope": {"type": "all"},
+            "permissions": [
+                {"type": "read_contract"},
+                {"type": "migrate_contract", "contract_lineage": lineage},
+            ],
+            "field_visibility": [],
+            "max_scan_rows": 1000,
+            "approval_required": [],
+        },
+    }
+    p = root / f"migrate-{db}.json"
+    p.write_text(json.dumps(req))
+    os.chmod(p, 0o600)
+PY
+
+"$riffdb_bin" tls issue \
+    --out-dir "$tmp_root/secrets/tls" \
+    --san-ip 127.0.0.1 \
+    --san-dns localhost
+cp "$tmp_root/secrets/tls/ca.pem" "$tmp_root/secrets/client-ca.pem"
+chmod 0600 "$tmp_root/secrets/client-ca.pem"
+
+port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+
+cat >"$tmp_root/riffdb.toml" <<EOF
+[server]
+audience = "riffdb-campaign-gen"
+capability_keys = "$tmp_root/secrets/capability.keys"
+idempotency_keys = "$tmp_root/secrets/idempotency.keys"
+
+[server.application_listener]
+mode = "direct_tls"
+listen = "127.0.0.1:$port"
+public_endpoint = "https://127.0.0.1:$port"
+certificate_chain = "$tmp_root/secrets/tls/server.pem"
+private_key = "$tmp_root/secrets/tls/server.key"
+
+[databases.desk]
+path = "$tmp_root/data/desk/riffdb.redb"
+backup_root = "$tmp_root/backups/desk"
+projections_root = "$tmp_root/projections/desk"
+environment = "development"
+
+[databases.desk.outbox]
+kind = "durable_local"
+directory = "$tmp_root/outbox/desk"
+quota_encoded_bytes = 67108864
+
+[databases.orders]
+path = "$tmp_root/data/orders/riffdb.redb"
+backup_root = "$tmp_root/backups/orders"
+projections_root = "$tmp_root/projections/orders"
+environment = "development"
+
+[databases.orders.outbox]
+kind = "durable_local"
+directory = "$tmp_root/outbox/orders"
+quota_encoded_bytes = 67108864
+EOF
+
+"$riffdbd_bin" --config "$tmp_root/riffdb.toml" >"$tmp_root/riffdbd.log" 2>&1 &
+server_pid="$!"
+
+ca_pem="$tmp_root/secrets/client-ca.pem"
+for _ in $(seq 1 120); do
+    if grep -q "riffdbd-ready-v1" "$tmp_root/riffdbd.log" 2>/dev/null; then
+        break
+    fi
+    if ! kill -0 "$server_pid" 2>/dev/null; then
+        cat "$tmp_root/riffdbd.log" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+
+endpoint="https://127.0.0.1:$port"
+cred_desk="$tmp_root/secrets/operator-desk.credential"
+cred_orders="$tmp_root/secrets/operator-orders.credential"
+mig_desk="$tmp_root/secrets/migrate-desk.credential"
+mig_orders="$tmp_root/secrets/migrate-orders.credential"
+
+"$riffdb_bin" --endpoint "$endpoint" --database desk --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 \
+    capability bootstrap --operator --audience "riffdb-campaign-gen" --lifetime-seconds 3600 \
+    --bearer-output "$cred_desk" --output json
+
+"$riffdb_bin" --endpoint "$endpoint" --database orders --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 \
+    capability bootstrap --operator --audience "riffdb-campaign-gen" --lifetime-seconds 3600 \
+    --bearer-output "$cred_orders" --output json
+
+"$riffdb_bin" --endpoint "$endpoint" --database desk --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 \
+    --credential-file "$cred_desk" capability create \
+    --request "$tmp_root/secrets/migrate-desk.json" --credential-output "$mig_desk" --output json
+
+"$riffdb_bin" --endpoint "$endpoint" --database orders --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 \
+    --credential-file "$cred_orders" capability create \
+    --request "$tmp_root/secrets/migrate-orders.json" --credential-output "$mig_orders" --output json
+
+# Deploy desk v1 -> lock & migrate v2 -> lock & migrate v3
+"$riffdb_bin" application deploy examples/ticketdesk/campaign/riffdb.application.json \
+    --endpoint "$endpoint" --database desk --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 \
+    --credential-file "$cred_desk" --deployment-dir "$tmp_root/deployments/desk-v1" --output json
+
+"$riffdb_bin" application lock --write examples/ticketdesk/campaign-v2/riffdb.application.json \
+    --lock riffdb.application.lock.json --endpoint "$endpoint" --database desk \
+    --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 --credential-file "$cred_desk" --output json
+
+"$riffdb_bin" application deploy examples/ticketdesk/campaign-v2/riffdb.application.json \
+    --migrate --migration-credential-file "$mig_desk" \
+    --endpoint "$endpoint" --database desk --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 \
+    --credential-file "$cred_desk" --deployment-dir "$tmp_root/deployments/desk-v2" --output json
+
+cp examples/ticketdesk/campaign-v2/generated/riffdb.contract.bundle \
+   examples/ticketdesk/campaign-v3/riffdb/parent.contract.bundle
+
+"$riffdb_bin" application lock --write examples/ticketdesk/campaign-v3/riffdb.application.json \
+    --lock riffdb.application.lock.json --endpoint "$endpoint" --database desk \
+    --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 --credential-file "$cred_desk" --output json
+
+"$riffdb_bin" application deploy examples/ticketdesk/campaign-v3/riffdb.application.json \
+    --migrate --migration-credential-file "$mig_desk" \
+    --endpoint "$endpoint" --database desk --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 \
+    --credential-file "$cred_desk" --deployment-dir "$tmp_root/deployments/desk-v3" --output json
+
+# Deploy orders v1 -> lock & migrate v2
+"$riffdb_bin" application deploy examples/orderdesk/riffdb.application.json \
+    --endpoint "$endpoint" --database orders --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 \
+    --credential-file "$cred_orders" --deployment-dir "$tmp_root/deployments/orders-v1" --output json
+
+"$riffdb_bin" application lock --write examples/orderdesk/v2/riffdb.application.json \
+    --lock riffdb.application.lock.json --endpoint "$endpoint" --database orders \
+    --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 --credential-file "$cred_orders" --output json
+
+"$riffdb_bin" application deploy examples/orderdesk/v2/riffdb.application.json \
+    --migrate --migration-credential-file "$mig_orders" \
+    --endpoint "$endpoint" --database orders --tls-trust-root "$ca_pem" --tls-server-name 127.0.0.1 \
+    --credential-file "$cred_orders" --deployment-dir "$tmp_root/deployments/orders-v2" --output json
+
+echo "Generated and verified all 6 multi-node campaign application locks and live migrations."

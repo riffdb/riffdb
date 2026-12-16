@@ -472,16 +472,15 @@ pub(super) fn reserve_fixture_provider_work()
             }
         }
     ));
-    // The free window must also hold the worker's snapshot and source-pin
-    // ownership of recent uncheckpointed writes, 60-80 MB here. It stays too
-    // small for a full page of 64 KiB hidden records: owning that page before
-    // policy admission leaves the rebuild unable to settle. Each protected
-    // policy read is still squeezed to its own margin above. The window
-    // depends on that ownership, an open question recorded in WP-1026's
-    // hazards and WP-1035; a read that loses its squeeze fails this proof by name.
+    // ADR-0437 (OBL-0437-2): snapshot and source-pin ownership of uncheckpointed
+    // writes is isolated from `ProviderBudget`, so the free window is sized only
+    // for daemon provider metadata (8 MiB) + one 500-key protected rebuild with
+    // relationship-policy index scan scratch (~40.3 MiB peak -> 48 MiB free
+    // window, strictly below the ~80-100 MiB uncheckpointed overlay/suffix +
+    // ~120 MiB combined peak that previously forced a 128 MiB window).
     Ok(Some(
         riffdb_server::test_fixtures::reserve_exact_provider_fixture_work(
-            EXACT_PROVIDER_BUDGET_BYTES - 128 * 1024 * 1024,
+            EXACT_PROVIDER_BUDGET_BYTES - 48 * 1024 * 1024,
         )
         .map_err(|_| "could not hold unrelated provider work")?,
     ))

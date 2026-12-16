@@ -63,19 +63,26 @@ async fn an_empty_joiner_whose_named_designee_is_restarting_joins_after_it_retur
     let mut voters = Voters::prepare_with_learner(72).await;
     let election = voters.fixture.root().join("election.hold");
     let election_path = election.to_str().unwrap().to_owned();
+    let round = voters.fixture.root().join("round.hold");
+    std::fs::write(&round, b"").unwrap();
+    let round_path = round.to_str().unwrap().to_owned();
+    let first = first_bootstrap(&voters, 1);
+    // Start the learner genuinely empty before the control plane forms so it
+    // never acknowledges an epoch-1 write before its join round opens.
+    empty_store(&voters, LEARNER);
+    voters.learner_environment = vec![
+        ("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP".into(), first.clone()),
+        ("RIFFDB_TEST_JOIN_ROUND_HOLD".into(), round_path.clone()),
+    ];
     let survivors = [("RIFFDB_TEST_ELECTION_HOLD", election_path.as_str())];
     voters
         .form_each(&[], [&survivors, &survivors], deadline)
         .await;
     released_on(&voters, 1, 0x72, deadline).await;
 
-    // The joiner's store is lost; it waits before its first round.
-    voters.stop(LEARNER);
-    empty_store(&voters, LEARNER);
-    let round = voters.fixture.root().join("round.hold");
-    std::fs::write(&round, b"").unwrap();
-    let round_path = round.to_str().unwrap().to_owned();
-    let first = first_bootstrap(&voters, 1);
+    // Stop the held empty learner (join round is held, so kill instead of
+    // waiting on graceful shutdown) and restart it logged.
+    voters.kill(LEARNER);
     voters.start_logged(
         LEARNER,
         &[
@@ -119,6 +126,8 @@ async fn an_empty_joiner_whose_named_designee_is_restarting_joins_after_it_retur
     expect_line(voters.node(LEARNER), "riffdbd-ready-v1\t", deadline);
     let fresh = released_on(&voters, designee, 0x73, deadline).await;
     assert!(!fresh.replayed);
+    super::failover::applied_through(&voters, LEARNER, fresh.commit_sequence.unwrap(), deadline)
+        .await;
     voters.stop(LEARNER);
     for id in [1, 2, 3] {
         voters.stop(id);

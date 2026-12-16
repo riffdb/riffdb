@@ -94,6 +94,11 @@ pub struct ProfilePolicy {
     pub control_plane: bool,
     /// The measured duration, in minutes.
     pub measured_minutes: u32,
+    /// Optional shake-down override for the measured duration, in seconds.
+    /// Permitted only on `shake_down` manifests so the CI subset finishes
+    /// inside a bounded battery window; campaigns require exact minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_seconds: Option<u32>,
     /// The longest a database of the profile may go without an `ok`
     /// command returning, and without an `ok` read returning, each
     /// separately, outside a recorded fault window and its grace, seconds.
@@ -113,6 +118,14 @@ pub const MAX_OPERATION_GAP_SECONDS: u32 = 600;
 pub const MAX_OPERATIONS_PER_HOUR: u32 = 100_000_000;
 
 impl ProfilePolicy {
+    /// Required measured duration in seconds: `measured_seconds` when declared
+    /// on a shake-down manifest, otherwise `measured_minutes * 60`.
+    #[must_use]
+    pub fn required_measured_seconds(&self) -> u64 {
+        self.measured_seconds
+            .map_or_else(|| u64::from(self.measured_minutes) * 60, u64::from)
+    }
+
     /// Every slot of the profile, primary first.
     #[must_use]
     pub fn slots(&self) -> Vec<&str> {
@@ -328,6 +341,9 @@ impl Manifest {
             let members = policy.voters.len() + policy.followers.len();
             if members > 16
                 || policy.measured_minutes == 0
+                || policy
+                    .measured_seconds
+                    .is_some_and(|s| s == 0 || self.kind != AttemptKind::ShakeDown)
                 || policy.max_operation_gap_seconds == 0
                 || policy.max_operation_gap_seconds > MAX_OPERATION_GAP_SECONDS
                 || policy.min_commands_per_hour == 0
@@ -446,6 +462,7 @@ impl Manifest {
             auto_failover: true,
             control_plane: true,
             measured_minutes: 24 * 60,
+            measured_seconds: None,
             max_operation_gap_seconds: 0,
             min_commands_per_hour: 0,
             min_reads_per_hour: 0,
@@ -461,6 +478,7 @@ impl Manifest {
             auto_failover: false,
             control_plane: false,
             measured_minutes: 3 * 60,
+            measured_seconds: None,
             max_operation_gap_seconds: 0,
             min_commands_per_hour: 0,
             min_reads_per_hour: 0,

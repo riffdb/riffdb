@@ -67,14 +67,30 @@ async fn an_empty_joiner_retries_while_members_have_not_applied_the_new_designat
     let mut voters = Voters::prepare_with_learner(64).await;
     let apply = voters.fixture.root().join("apply.hold");
     let apply_path = apply.to_str().unwrap().to_owned();
+    let round = voters.fixture.root().join("round.hold");
+    std::fs::write(&round, b"").unwrap();
+    let round_path = round.to_str().unwrap().to_owned();
+    let first = format!(
+        "1:{}:{}",
+        hex(voters.lineage.database_id().as_bytes()),
+        voters.lineage.history_incarnation()
+    );
+    // Start the learner genuinely empty before the control plane forms so it
+    // never acknowledges an epoch-1 write before bootstrapping after the fork.
+    empty_store(&voters, LEARNER);
+    voters.learner_environment = vec![
+        ("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP".into(), first.clone()),
+        ("RIFFDB_TEST_JOIN_ROUND_HOLD".into(), round_path),
+    ];
     let held = [("RIFFDB_TEST_APPLY_HOLD", apply_path.as_str())];
     voters.form(&held, deadline).await;
     let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
     assert!(!acknowledged.replayed);
 
-    // The learner's store is lost; its control store survives.
-    voters.stop(LEARNER);
-    empty_store(&voters, LEARNER);
+    // Kill the held empty learner before killing the primary; its control
+    // store survives with zero acknowledged epoch-1 progress.
+    voters.kill(LEARNER);
+    std::fs::remove_file(&round).unwrap();
     // The survivors hold apply, and the primary dies.
     std::fs::write(&apply, b"").unwrap();
     voters.kill(1);
@@ -87,11 +103,6 @@ async fn an_empty_joiner_retries_while_members_have_not_applied_the_new_designat
     }
 
     // The joiner names the dead primary first, then each survivor.
-    let first = format!(
-        "1:{}:{}",
-        hex(voters.lineage.database_id().as_bytes()),
-        voters.lineage.history_incarnation()
-    );
     voters.start_logged(
         LEARNER,
         &[
@@ -129,6 +140,8 @@ async fn an_empty_joiner_retries_while_members_have_not_applied_the_new_designat
     expect_line(voters.node(LEARNER), "riffdbd-ready-v1\t", deadline);
     let fresh = released_on(&voters, designee, 0x73, deadline).await;
     assert!(!fresh.replayed);
+    super::failover::applied_through(&voters, LEARNER, fresh.commit_sequence.unwrap(), deadline)
+        .await;
     voters.stop(LEARNER);
     voters.stop(5 - designee);
     voters.stop(designee);
@@ -164,7 +177,10 @@ async fn a_restarted_member_answers_unavailable_until_a_leader_reaches_it() {
     let cut = voters.fixture.root().join("control.cut");
     let cut_path = cut.to_str().unwrap().to_owned();
     voters.stop(3);
-    std::fs::write(&cut, b"").unwrap();
+    // Let pre-participation RollbackCheck (ADR-0387 Amendment 10) complete
+    // cleanly while cutting all Raft control RPCs so no leader Append reaches
+    // node 3 after restart (ADR-0414 Amendment 4 decision 3).
+    std::fs::write(&cut, b"after-rollback-check").unwrap();
     voters.start(3, &[("RIFFDB_TEST_CONTROL_CUT", cut_path.as_str())]);
     // Its follower generation serves from the designee its plane applies;
     // the data plane is not cut.

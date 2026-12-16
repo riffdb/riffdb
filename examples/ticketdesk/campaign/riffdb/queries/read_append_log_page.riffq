@@ -1,0 +1,15 @@
+query ReadAppendLogPage(
+    $organization_id: AppendElement.organization_id,
+    $log_id: AppendElement.log_id,
+    $after: Cursor?,
+) {
+    many elements from AppendElement
+        where organization_id == $organization_id && log_id == $log_id
+        order by position asc
+        take 256 after $after
+
+    return Found {
+        elements: elements { element_id position payload }
+    }
+    outcomes Found
+}

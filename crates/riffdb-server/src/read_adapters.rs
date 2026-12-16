@@ -2272,6 +2272,25 @@ fn read_entity(
     entity_snapshot(record, &target, &request)
 }
 
+fn read_commit_metadata(
+    storage: &impl AuthoritativePointReader,
+    sequence: CommitSequence,
+) -> Result<Option<riffdb_service::AuthoritativeCommitMetadata>, AuthoritativeReadError> {
+    let Some(record) = storage.read_commit(sequence).map_err(map_storage_error)? else {
+        return Ok(None);
+    };
+    Ok(Some(riffdb_service::AuthoritativeCommitMetadata::new(
+        record.commit_sequence(),
+        record.logical_time(),
+        record.partition_hash(),
+        record
+            .entity_references()
+            .iter()
+            .map(|reference| reference.target().key().clone())
+            .collect(),
+    )))
+}
+
 fn entity_snapshot(
     record: Option<StoredEntityRecordV1>,
     target: &EntityTarget,

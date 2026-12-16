@@ -845,8 +845,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-991 (ADR-0392 decision 6): deleted the obsolete
         // cache-copy projection checkpoint flush helpers; no source-table
         // recipe changed.
+        // Renewed for WP-994 (ADR-0392 decision 14 / ADR-0387 decision 6(a)):
+        // threads `drained_journal: bool` into `vote_fence::require_permitted_for_origin`
+        // so already-durable journaled maintenance frames drain cleanly while
+        // direct writes remain strictly vote-fenced; no source-table recipe changed.
         "changelog_v3_write.rs",
-        "5b54dd7ddc47c5f650eb1e80c07487e32ae9978de235dbc097a97bf79d9ba4fd",
+        "b81e2b9aa4f844154645fa4aafd9503198f4b27160a6bbe3f40fe860605a551b",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only

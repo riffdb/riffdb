@@ -17,6 +17,7 @@ async fn catch_up(
     let target = fixture.peer.history().tail().sequence();
     for _ in 0..16 {
         receiver.advance(&fixture.peer).await.unwrap();
+        receiver.drain_and_publish_for_test().await.unwrap();
         if readers.latest().unwrap().history().tail().sequence() >= target {
             return;
         }

@@ -1,0 +1,49 @@
+contract WideProjection version 1 {
+  entity WideItem {
+    key (organization_id: uuid, item_id: u64)
+    field bucket_id: u64
+    field weight: i64
+    index by_organization (organization_id, item_id)
+  }
+
+  aggregate WideItems {
+    root WideItem
+    partition_by organization_id
+    conflict_key (organization_id, item_id)
+  }
+
+  event WideItemRecorded {
+    partition_by (organization_id)
+    organization_id: uuid
+    bucket_id: u64
+    weight: i64
+  }
+
+  // Over-bound projection: designed to cross the per-source bound under retention
+  // pruning (ADR-0385 decision 5, scenario R5).
+  projection WideBucketSummary {
+    source event WideItemRecorded
+    key (organization_id, bucket_id)
+    measure item_count = count()
+    measure total_weight = sum(weight)
+    frontier transactionally_ordered
+  }
+
+  bulk command RecordWideBatch {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input items: list<WideItem, 1..256> aggregate_bytes <= 262144
+    idempotency_key idempotency_key
+    for item in items {
+      create WideItem(organization_id, item.item_id) as stored else Exists {}
+      set stored.bucket_id = item.bucket_id
+      set stored.weight = item.weight
+      emit WideItemRecorded {
+        organization_id: organization_id,
+        bucket_id: item.bucket_id,
+        weight: item.weight
+      }
+    }
+    return Recorded {}
+  }
+}

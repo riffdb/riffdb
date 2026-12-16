@@ -1,0 +1,21 @@
+query SimilarTicketsAvailable(
+    $organization_id: Ticket.organization_id,
+    $query_vector: Ticket.embedding,
+    $k: Limit<32>,
+) {
+    source projected Ticket.embedding
+    freshness available
+
+    many tickets from Ticket
+        where organization_id == $organization_id
+        nearest(embedding, $query_vector, $k)
+
+    return Found {
+        tickets: tickets {
+            organization_id
+            ticket_id
+            title
+        }
+    }
+    outcomes Found
+}

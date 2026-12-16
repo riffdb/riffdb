@@ -20,6 +20,9 @@ mod review;
 #[path = "endurance_history/memory.rs"]
 mod memory;
 
+#[path = "endurance_history/campaign_workload.rs"]
+mod campaign_workload;
+
 use riffdb_testkit::scratch::ScratchDir;
 use riffdb_testkit_server::history::histogram::{LatencyHistogram, MAX_NS, MIN_NS};
 use riffdb_testkit_server::history::record::*;

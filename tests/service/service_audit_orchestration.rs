@@ -2239,6 +2239,126 @@ fn event_projection_pages_continue_past_the_declared_page_maximum() {
     }
 }
 
+/// A named symbolic query over an event projection whose parameters reference
+/// fields on the event projection itself (`BudgetUtilizationDaily.organization_id`,
+/// `BudgetUtilizationDaily.fiscal_year`) compiles and executes cleanly rather
+/// than failing parameter materialization with `RDB-INTERNAL-0001`.
+#[test]
+fn event_projection_qualified_parameter_types_execute() {
+    use std::sync::Arc;
+
+    use riffdb_query_module::{
+        NamedQuerySource, QueryModuleCandidate, QueryModuleName, QueryModuleVersion,
+    };
+    use riffdb_service::{
+        NamedSymbolicQueryRequest, NoopServiceTelemetry, ProjectionRow, QueryModuleReadPort,
+        ServiceTelemetry, SubmittedValue, SymbolicContractSelector, SymbolicQueryApplication,
+        SymbolicQueryParameters, SymbolicResultField,
+    };
+    use riffdb_types::{
+        CanonicalRecord, CanonicalValue, CapabilityPermissionV1, Date, QueryOperationName,
+    };
+    use support::{EmptyQueryExecutor, FixedQueryModulePort};
+
+    const PROJECTION_TYPED_QUERY: &str = r#"
+query DailyAllocationsByProjectionType(
+    $organization_id: BudgetUtilizationDaily.organization_id,
+    $fiscal_year: BudgetUtilizationDaily.fiscal_year,
+) {
+    source projected BudgetUtilizationDaily
+    freshness available
+
+    many days from BudgetUtilizationDaily
+        where organization_id == $organization_id
+          && fiscal_year == $fiscal_year
+        order by organization_id asc
+        take 16
+
+    return Found { days: days { organization_id fiscal_year tx_date } }
+    outcomes Found
+}
+"#;
+
+    const ORGANIZATION: [u8; 16] = [0x44; 16];
+    run_async(async move {
+        let seed = ServiceHarness::operations();
+        let validated = seed.active_validated_bundle();
+        let candidate = QueryModuleCandidate::new(
+            QueryModuleName::new("budget_projection_typed_params").expect("module name"),
+            QueryModuleVersion::new(1).expect("module version"),
+            vec![
+                NamedQuerySource::new("DailyAllocationsByProjectionType", PROJECTION_TYPED_QUERY)
+                    .expect("query source"),
+            ],
+        )
+        .expect("module candidate");
+        let module = riffdb_catalog::ValidatedQueryModule::compile(candidate, &validated)
+            .expect("projection-typed query module compiles");
+        let module_hash = module.identity();
+        let permission = CapabilityPermissionV1::ExecuteNamedQuery(
+            validated.lineage().clone(),
+            module_hash,
+            QueryOperationName::new("DailyAllocationsByProjectionType").expect("query name"),
+        );
+        let mut harness = ServiceHarness::operations_with_read_stage_telemetry(
+            Arc::new(NoopServiceTelemetry) as Arc<dyn ServiceTelemetry>,
+            Arc::new(EmptyQueryExecutor),
+            Arc::new(FixedQueryModulePort::new(module)) as Arc<dyn QueryModuleReadPort>,
+            vec![permission],
+        );
+        let day = CanonicalValue::Date(Date::from_days_since_unix_epoch(20_100));
+        let rows = vec![
+            ProjectionRow::new(
+                vec![
+                    CanonicalValue::Uuid(ORGANIZATION),
+                    CanonicalValue::I64(2026),
+                    day.clone(),
+                ],
+                CanonicalRecord::new(Vec::new()).expect("empty measures"),
+            )
+            .expect("projection row"),
+        ];
+        harness.set_projection_observations(vec![ProjectionObservation::ReadyRows(
+            harness.projection_fence(
+                ProjectionGeneration::first(),
+                FrontierPosition::AppliedThrough(sequence(4)),
+            ),
+            rows,
+        )]);
+        let request = NamedSymbolicQueryRequest::new(
+            SymbolicContractSelector::active(),
+            "DailyAllocationsByProjectionType".to_owned(),
+            Some(module_hash),
+            SymbolicQueryParameters::new(std::collections::BTreeMap::from([
+                (
+                    "organization_id".to_owned(),
+                    SubmittedValue::Uuid(ORGANIZATION),
+                ),
+                ("fiscal_year".to_owned(), SubmittedValue::I64(2026)),
+            ]))
+            .expect("parameters"),
+        )
+        .expect("named request");
+        let (context, _cancellation) = harness.context(0x45);
+        let response = harness
+            .service
+            .execute_named_symbolic_query(context, request)
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "projection-qualified parameter types must execute: {:?}",
+                    failure.public_error()
+                )
+            });
+        let Some(SymbolicResultField::Many(days)) = response.fields().get("days") else {
+            panic!("expected many days result");
+        };
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].fields()["tx_date"], day);
+        harness.stop_coordinator();
+    });
+}
+
 fn application_code(failure: &ServiceFailure) -> Option<riffdb_errors::ApplicationErrorCode> {
     failure
         .public_error()

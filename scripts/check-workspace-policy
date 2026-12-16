@@ -95,6 +95,7 @@ EXPECTED_PACKAGES = %w[
 ].freeze
 EXPECTED_BINS = {
   "benchmark" => "riffdb-ticketdesk",
+  "campaign_workload" => "riffdb-ticketdesk",
   "endurance" => "riffdb-ticketdesk",
   "lifecycle" => "riffdb-ticketdesk",
   "multi-node-endurance" => "riffdb-testkit-server",

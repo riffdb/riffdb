@@ -908,10 +908,12 @@ impl FollowerReceiver {
                 publication_attempt.complete();
                 return Ok(None);
             }
-            // ADR-0413 decision 1: at most 32 durable frames wait for one
-            // acknowledgement, sent on this open stream (checked before
-            // projection replay so due acknowledgements are never delayed).
-            if stream.frames >= REPORT_FRAMES {
+            // ADR-0413 decision 1 & ADR-0422 Amendment 1 decision 1: an
+            // acknowledging open stream sends its `ReplicationAcknowledgement`
+            // immediately once a durable batch is owed, before projection
+            // replay and without waiting for `ACKNOWLEDGEMENT_QUIET` or further
+            // transport frames.
+            if stream.frames >= REPORT_FRAMES || self.acknowledgement_sendable(&stream) {
                 if let Err(error) = self.acknowledge_on_stream(&mut stream, stop).await {
                     return self.acknowledgement_failed(owner, error, publication_attempt);
                 }
@@ -930,8 +932,10 @@ impl FollowerReceiver {
             if let Some(item) = stream.lookahead.pop_front() {
                 break Some(item);
             }
-            // An owed acknowledgement waits only for the quiet window; the
-            // frames that arrive within it share it.
+            // A stream that cannot carry the owed acknowledgement (tail-only or
+            // opened before an epoch step) waits only for the quiet window
+            // before reopening; an acknowledging stream only falls through here
+            // if a concurrent vote temporarily held back the immediate send.
             let acknowledgement_owed = self.acknowledgement_sendable(&stream);
             let reopen_owed = self.stream_cannot_acknowledge(&stream);
             if acknowledgement_owed || reopen_owed {
@@ -1023,7 +1027,7 @@ impl FollowerReceiver {
                     }
                 }
                 #[cfg(feature = "test-fixtures")]
-                Some(WaitOutcome::GenerationRestart) => {}
+                Some(WaitOutcome::GenerationRestart) => break None,
                 Some(WaitOutcome::TimedOut) => {}
             }
             if self.under_control_plane()
@@ -1492,8 +1496,14 @@ impl FollowerReceiver {
                         false
                     };
                     let current_version = applier.materialized_version();
+                    let standard_follower = applier.journal_max_frame_bytes().is_some();
+                    // On Standard followers, defer projection replay and read-view
+                    // publication out of the apply step so the open stream sends
+                    // its acknowledgement immediately before catching up reads
+                    // (`ADR-0422` Amendment 1 decision 1).
                     let materialized_advanced = swapped_generation
-                        || current_version != published_materialized_version;
+                        || (!standard_follower
+                            && current_version != published_materialized_version);
                     let any_cleared_silent = cleared_silent_marker || prior_cleared_silent;
                     let (
                         published_view,

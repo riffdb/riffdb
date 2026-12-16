@@ -45,8 +45,10 @@ use riffdb_types::{DigestKeyId, ServiceAuditPhaseV1, ServiceOperationV1, Timesta
 use support::*;
 
 const EXTENT_DATA_OFFSET: u64 = 8 * 1024;
-const EXTENT_FRAME_HEADER_BYTES: usize = 68;
+const EXTENT_FRAME_HEADER_BYTES: usize = 128;
 const EXTENT_FRAME_MAGIC: &[u8; 8] = b"RDBJPF03";
+const EXTENT_FRAME_VERSION_V4: u16 = 4;
+const EXTENT_FRAME_CODEC_LZ4_BLOCK_V1: u8 = 1;
 const SEALED_FOOTER_MAGIC: &[u8; 8] = b"RDBJSF04";
 const LOGICAL_FRAME_MAGIC: &[u8; 8] = b"RDBFRM01";
 const KIND_SERVICE_AUDIT: u8 = 2;
@@ -93,6 +95,70 @@ fn read_u64_be(bytes: &[u8], offset: usize) -> TestResult<u64> {
     Ok(u64::from_be_bytes(arr))
 }
 
+fn decompress_lz4_block(input: &[u8], expected_len: usize) -> TestResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(expected_len);
+    let mut pos = 0_usize;
+    while pos < input.len() {
+        let token = input[pos];
+        pos += 1;
+        let mut lit_len = usize::from(token >> 4);
+        if lit_len == 15 {
+            loop {
+                let extra = *input
+                    .get(pos)
+                    .ok_or_else(|| failure("truncated lz4 literal length"))?;
+                pos += 1;
+                lit_len += usize::from(extra);
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        let lit_end = pos + lit_len;
+        let lit = input
+            .get(pos..lit_end)
+            .ok_or_else(|| failure("truncated lz4 literals"))?;
+        out.extend_from_slice(lit);
+        pos = lit_end;
+        if pos == input.len() {
+            break;
+        }
+        let offset_bytes = input
+            .get(pos..pos + 2)
+            .ok_or_else(|| failure("truncated lz4 offset"))?;
+        let offset = usize::from(u16::from_le_bytes([offset_bytes[0], offset_bytes[1]]));
+        pos += 2;
+        if offset == 0 || offset > out.len() {
+            return Err(failure("invalid lz4 match offset"));
+        }
+        let mut match_len = usize::from(token & 0x0f) + 4;
+        if (token & 0x0f) == 15 {
+            loop {
+                let extra = *input
+                    .get(pos)
+                    .ok_or_else(|| failure("truncated lz4 match length"))?;
+                pos += 1;
+                match_len += usize::from(extra);
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        let start = out.len() - offset;
+        for src in start..start + match_len {
+            let byte = out[src];
+            out.push(byte);
+        }
+    }
+    if out.len() != expected_len {
+        return Err(failure(format!(
+            "lz4 decompressed length {} != expected {expected_len}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
 /// Scans the active `<database>.riffjournal` extent's physical frames in disk
 /// order, returning each logical frame's header fields.
 fn active_extent_frames(database_path: &Path) -> TestResult<Vec<ObservedJournalFrame>> {
@@ -116,6 +182,7 @@ fn active_extent_frames(database_path: &Path) -> TestResult<Vec<ObservedJournalF
         if &phys[..8] != EXTENT_FRAME_MAGIC {
             break;
         }
+        let phys_version = read_u16_be(&phys, 8)?;
         let generation = read_u64_be(&phys, 12)?;
         if let Some(expected) = active_generation {
             if generation != expected {
@@ -127,22 +194,35 @@ fn active_extent_frames(database_path: &Path) -> TestResult<Vec<ObservedJournalF
         let header_bytes = usize::from(read_u16_be(&phys, 10)?);
         let encoded_len = usize::try_from(read_u32_be(&phys, 28)?)?;
         let padded_len = u64::from(read_u32_be(&phys, 32)?);
-        if padded_len == 0 || encoded_len < 76 {
+        if padded_len == 0 || encoded_len == 0 {
             return Err(failure("invalid physical journal frame lengths"));
         }
-        let mut logical_head = [0_u8; 76];
-        file.read_exact_at(&mut logical_head, position + u64::try_from(header_bytes)?)?;
-        if &logical_head[..8] != LOGICAL_FRAME_MAGIC {
+        let logical_bytes = if phys_version == EXTENT_FRAME_VERSION_V4
+            && phys[100] == EXTENT_FRAME_CODEC_LZ4_BLOCK_V1
+        {
+            let uncompressed_len = usize::try_from(read_u32_be(&phys, 101)?)?;
+            let mut compressed = vec![0_u8; encoded_len];
+            file.read_exact_at(&mut compressed, position + u64::try_from(header_bytes)?)?;
+            decompress_lz4_block(&compressed, uncompressed_len)?
+        } else {
+            if encoded_len < 76 {
+                return Err(failure("invalid physical journal frame lengths"));
+            }
+            let mut logical_head = vec![0_u8; 76];
+            file.read_exact_at(&mut logical_head, position + u64::try_from(header_bytes)?)?;
+            logical_head
+        };
+        if logical_bytes.len() < 76 || &logical_bytes[..8] != LOGICAL_FRAME_MAGIC {
             return Err(failure("unexpected logical journal frame magic"));
         }
         frames.push(ObservedJournalFrame {
-            format_version: read_u16_be(&logical_head, 8)?,
-            kind: logical_head[26],
-            predecessor_admin: read_u64_be(&logical_head, 44)?,
-            covered_admin: read_u64_be(&logical_head, 52)?,
-            transition_count: read_u16_be(&logical_head, 60)?,
-            command_count: read_u16_be(&logical_head, 62)?,
-            audit_count: read_u16_be(&logical_head, 64)?,
+            format_version: read_u16_be(&logical_bytes, 8)?,
+            kind: logical_bytes[26],
+            predecessor_admin: read_u64_be(&logical_bytes, 44)?,
+            covered_admin: read_u64_be(&logical_bytes, 52)?,
+            transition_count: read_u16_be(&logical_bytes, 60)?,
+            command_count: read_u16_be(&logical_bytes, 62)?,
+            audit_count: read_u16_be(&logical_bytes, 64)?,
         });
         position += padded_len;
     }

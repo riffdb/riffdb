@@ -60,7 +60,6 @@ async fn fresh_database_first_deploy_prepares_no_spare_extent() -> TestResult<()
             "the journal rotated before the spare was published",
         ));
     }
-    database.verify_recovered(address, &acknowledged).await?;
     let (_, stderr) = daemon.shutdown()?;
     let census = SpareCensus::parse(&stderr)?;
     if census.get("started")? != 1
@@ -73,8 +72,14 @@ async fn fresh_database_first_deploy_prepares_no_spare_extent() -> TestResult<()
         )));
     }
     if census.rotations()? != 0 {
-        return Err(failure("the journal rotated before the spare was used"));
+        return Err(failure(format!(
+            "the journal rotated before the spare was used: {census:?}"
+        )));
     }
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.verify_recovered(address, &acknowledged).await?;
+    daemon.shutdown()?;
     Ok(())
 }
 

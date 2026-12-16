@@ -95,6 +95,52 @@ pub(super) fn store_row_format() -> riffdb_types::SagaRowFormatV1 {
     riffdb_types::SagaRowFormatV1::V2
 }
 
+fn decompress_lz4_block(input: &[u8], expected_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(expected_len);
+    let mut pos = 0_usize;
+    loop {
+        let token = input[pos];
+        pos += 1;
+        let mut lit_len = usize::from(token >> 4);
+        if lit_len == 15 {
+            loop {
+                let extra = input[pos];
+                pos += 1;
+                lit_len += usize::from(extra);
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        out.extend_from_slice(&input[pos..pos + lit_len]);
+        pos += lit_len;
+        if pos == input.len() {
+            assert_eq!(token & 0x0f, 0);
+            break;
+        }
+        let offset = usize::from(u16::from_le_bytes([input[pos], input[pos + 1]]));
+        pos += 2;
+        let mut match_len = usize::from(token & 0x0f) + 4;
+        if (token & 0x0f) == 15 {
+            loop {
+                let extra = input[pos];
+                pos += 1;
+                match_len += usize::from(extra);
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        let start = out.len() - offset;
+        for i in 0..match_len {
+            let b = out[start + i];
+            out.push(b);
+        }
+    }
+    assert_eq!(out.len(), expected_len);
+    out
+}
+
 fn first_journal_frame(database: &Path) -> Vec<u8> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -104,14 +150,20 @@ fn first_journal_frame(database: &Path) -> Vec<u8> {
     let mut header = [0; 128];
     file.read_exact(&mut header).unwrap();
     assert_eq!(&header[..8], b"RDBJPF03");
+    let version = u16::from_be_bytes(header[8..10].try_into().unwrap());
     let length = u32::from_be_bytes(header[28..32].try_into().unwrap()) as usize;
     assert!(
         length < 4096,
         "the golden saga admission fits one physical block"
     );
-    let mut logical = vec![0; length];
-    file.read_exact(&mut logical).unwrap();
-    logical
+    let mut payload = vec![0; length];
+    file.read_exact(&mut payload).unwrap();
+    if version == 4 && header[100] == 1 {
+        let uncompressed_len = u32::from_be_bytes(header[101..105].try_into().unwrap()) as usize;
+        decompress_lz4_block(&payload, uncompressed_len)
+    } else {
+        payload
+    }
 }
 
 // req: WF-002, WF-005
@@ -466,6 +518,7 @@ fn saga_journal_state_replicates_and_survives_physical_backup_restore() {
     .encode()
     .unwrap();
     assert_eq!(applier.apply_frame(&frame).unwrap(), expected);
+    applier.drain_journal().unwrap();
     assert_eq!(saga_rows(applier.authoritative_state_v3().unwrap()), rows);
     drop(cursor);
     drop(snapshot);

@@ -482,7 +482,7 @@ impl Barrier {
         drop(before);
         drop(validated);
         crash_edge("hold-receipted");
-        let (_, root, qualification) = write.commit_published(None)?;
+        let (_, root, qualification) = write.commit_published(None, None)?;
         crash_edge("hold-committed");
         #[cfg(feature = "test-fixtures")]
         hold_evidence::record(
@@ -638,7 +638,7 @@ impl ControlWrite {
         to_epoch: riffdb_types::LeadershipEpochV1,
         encoded_leadership: &[u8],
     ) -> Result<(), StorageError> {
-        self.commit_published_with_epoch_step(None, Some((to_epoch, encoded_leadership)))?;
+        self.commit_published(None, Some((to_epoch, encoded_leadership)))?;
         Ok(())
     }
     pub(super) fn commit_reclamation(
@@ -651,32 +651,18 @@ impl ControlWrite {
         ),
         StorageError,
     > {
-        self.commit_published(None)
+        self.commit_published(None, None)
     }
 
     fn commit_with_test_operation(
         self,
         operation: Option<RedbTestOperation>,
     ) -> Result<Observation, StorageError> {
-        self.commit_published(operation)
+        self.commit_published(operation, None)
             .map(|(observation, _, _)| observation)
     }
 
     fn commit_published(
-        self,
-        operation: Option<RedbTestOperation>,
-    ) -> Result<
-        (
-            Observation,
-            crate::checkpoint_root::CheckpointRootOwner,
-            u64,
-        ),
-        StorageError,
-    > {
-        self.commit_published_with_epoch_step(operation, None)
-    }
-
-    fn commit_published_with_epoch_step(
         mut self,
         operation: Option<RedbTestOperation>,
         epoch_step: Option<(riffdb_types::LeadershipEpochV1, &[u8])>,

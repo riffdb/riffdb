@@ -1,0 +1,305 @@
+{
+  "schema": "riffdb.multi-node-endurance-schedule/v1",
+  "manifest_sha256": "6753eb5d0a02b176c44e9a2143be5982540309c27ae303c895b405feb034e058",
+  "catalog_sha256": "98d58a8c5cdb3776ea2c2aee01896d4f718122bba33cb255fecbbb39cc4000c2",
+  "seed": 97401,
+  "actions": [
+    {
+      "id": "sub01-u1",
+      "phase": "pre_measurement",
+      "at_second": 1,
+      "scenario": "U1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "history_pre_phase"
+      }
+    },
+    {
+      "id": "sub02-s6",
+      "phase": "profile_a",
+      "at_second": 2,
+      "scenario": "S6",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "saga_reserved_namespace_refusal"
+      }
+    },
+    {
+      "id": "sub03-c2",
+      "phase": "profile_a",
+      "at_second": 3,
+      "scenario": "C2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_idempotency_conflict"
+      }
+    },
+    {
+      "id": "sub04-m6",
+      "phase": "profile_a",
+      "at_second": 4,
+      "scenario": "M6",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "migrate_with_policy_ack"
+      }
+    },
+    {
+      "id": "sub05-r4",
+      "phase": "profile_a",
+      "at_second": 5,
+      "scenario": "R4",
+      "run": 1,
+      "action": {
+        "kind": "sever",
+        "link": "a4-a1"
+      }
+    },
+    {
+      "id": "sub06-r4",
+      "phase": "profile_a",
+      "at_second": 7,
+      "scenario": "R4",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "hold_budget_degrade"
+      }
+    },
+    {
+      "id": "sub07-r4",
+      "phase": "profile_a",
+      "at_second": 8,
+      "scenario": "R4",
+      "run": 1,
+      "action": {
+        "kind": "heal",
+        "link": "a4-a1"
+      }
+    },
+    {
+      "id": "sub08-h1",
+      "phase": "profile_a",
+      "at_second": 10,
+      "scenario": "H1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_rate_limit"
+      }
+    },
+    {
+      "id": "sub09-h3",
+      "phase": "profile_a",
+      "at_second": 11,
+      "scenario": "H3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_session_lifecycles"
+      }
+    },
+    {
+      "id": "sub10-b1",
+      "phase": "profile_a",
+      "at_second": 12,
+      "scenario": "B1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_backup_restore"
+      }
+    },
+    {
+      "id": "sub11-b4",
+      "phase": "profile_a",
+      "at_second": 13,
+      "scenario": "B4",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "refuse_invalid_backups"
+      }
+    },
+    {
+      "id": "sub12-b5",
+      "phase": "profile_a",
+      "at_second": 14,
+      "scenario": "B5",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "retire_backup_bound"
+      }
+    },
+    {
+      "id": "sub13-t1",
+      "phase": "profile_a",
+      "at_second": 15,
+      "scenario": "T1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "cert_auto_renew"
+      }
+    },
+    {
+      "id": "sub14-t2",
+      "phase": "profile_a",
+      "at_second": 16,
+      "scenario": "T2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a4",
+        "database": "desk",
+        "op": "cert_renewed_after_restart"
+      }
+    },
+    {
+      "id": "sub15-n4",
+      "phase": "profile_a",
+      "at_second": 17,
+      "scenario": "N4",
+      "run": 1,
+      "action": {
+        "kind": "storage_stall",
+        "slot": "a1",
+        "seconds": 2
+      }
+    },
+    {
+      "id": "sub16-n5",
+      "phase": "profile_a",
+      "at_second": 20,
+      "scenario": "N5",
+      "run": 1,
+      "action": {
+        "kind": "storage_stall",
+        "slot": "a2",
+        "seconds": 2
+      }
+    },
+    {
+      "id": "sub17-n6",
+      "phase": "profile_a",
+      "at_second": 23,
+      "scenario": "N6",
+      "run": 1,
+      "action": {
+        "kind": "clock_step",
+        "slot": "a2",
+        "seconds": 600
+      }
+    },
+    {
+      "id": "sub18-n7",
+      "phase": "profile_a",
+      "at_second": 24,
+      "scenario": "N7",
+      "run": 1,
+      "action": {
+        "kind": "delay",
+        "link": "a3-a1",
+        "millis": 200
+      }
+    },
+    {
+      "id": "sub19-n7",
+      "phase": "profile_a",
+      "at_second": 27,
+      "scenario": "N7",
+      "run": 1,
+      "action": {
+        "kind": "delay",
+        "link": "a3-a1",
+        "millis": 0
+      }
+    },
+    {
+      "id": "sub20-k1",
+      "phase": "profile_a",
+      "at_second": 29,
+      "scenario": "K1",
+      "run": 1,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "sub21-k1",
+      "phase": "profile_a",
+      "at_second": 31,
+      "scenario": "K1",
+      "run": 1,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "sub22-p2",
+      "phase": "profile_b",
+      "at_second": 4,
+      "scenario": "P2",
+      "run": 1,
+      "action": {
+        "kind": "delay",
+        "link": "b2-b1",
+        "millis": 1500
+      }
+    },
+    {
+      "id": "sub23-p2",
+      "phase": "profile_b",
+      "at_second": 7,
+      "scenario": "P2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "b1",
+        "database": "desk_b",
+        "op": "profile_b_fence_promote"
+      }
+    },
+    {
+      "id": "sub24-p2",
+      "phase": "profile_b",
+      "at_second": 12,
+      "scenario": "P2",
+      "run": 1,
+      "action": {
+        "kind": "delay",
+        "link": "b2-b1",
+        "millis": 0
+      }
+    }
+  ]
+}

@@ -15,7 +15,7 @@
 //! resource names (`test1`) and embeds no address, hostname, or credential.
 
 use super::action::SkipReason;
-use super::schedule::{Action, Schedule};
+use super::schedule::{Action, OperatorOp, Schedule};
 use super::topology::{Topology, TopologyKind};
 use std::io;
 
@@ -36,6 +36,20 @@ pub enum LocalMechanism {
     StallAsStop(String, u32),
     /// Start the slot's daemon again and wait for readiness.
     Restart(String),
+    /// Execute a closed operator or public-surface scenario probe.
+    Operator {
+        /// The target slot.
+        slot: String,
+        /// The target database.
+        database: String,
+        /// The operation.
+        op: OperatorOp,
+    },
+    /// Pause writers, drain consumers, and verify replica convergence.
+    QuiescentCheckpoint {
+        /// The target database.
+        database: String,
+    },
     /// Not supported on this placement; listed in the receipt.
     Skip(SkipReason),
 }
@@ -56,6 +70,14 @@ pub fn local_mechanism(action: &Action) -> LocalMechanism {
             LocalMechanism::StallAsStop(slot.clone(), *seconds)
         }
         Action::Restart { slot } => LocalMechanism::Restart(slot.clone()),
+        Action::Operator { slot, database, op } => LocalMechanism::Operator {
+            slot: slot.clone(),
+            database: database.clone(),
+            op: *op,
+        },
+        Action::QuiescentCheckpoint { database } => LocalMechanism::QuiescentCheckpoint {
+            database: database.clone(),
+        },
         Action::ClockStep { .. } => LocalMechanism::Skip(SkipReason::UnsupportedPlacement),
     }
 }
@@ -139,7 +161,9 @@ pub fn cloud_plan(topology: &Topology, schedule: &Schedule) -> io::Result<Vec<Pl
             | Action::Heal { .. }
             | Action::Delay { .. }
             | Action::Partition { .. }
-            | Action::HealAll {} => Vec::new(),
+            | Action::HealAll {}
+            | Action::Operator { .. }
+            | Action::QuiescentCheckpoint { .. } => Vec::new(),
             Action::StorageStall { slot, seconds } => {
                 let (_, cloud) = slot_machine(slot)?;
                 vec![

@@ -1,0 +1,24 @@
+query TicketQueue(
+    $organization_id: Ticket.organization_id,
+    $project_id: Ticket.project_id,
+) {
+    many tickets from Ticket
+        where organization_id == $organization_id && project_id == $project_id
+        order by status asc, ticket_id asc
+        take 50
+
+    return Found {
+        tickets: tickets {
+            organization_id
+            ticket_id
+            project_id
+            assignee_id
+            status
+            title
+            day_bucket
+            points
+            revision
+        }
+    }
+    outcomes Found
+}

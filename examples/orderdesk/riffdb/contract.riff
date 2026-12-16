@@ -1,0 +1,272 @@
+contract OrderDesk version 1 {
+  entity Inventory {
+    key (organization_id: uuid, sku: u64)
+    field available: u64
+    field frozen: bool
+    index by_organization (organization_id, sku)
+  }
+
+  aggregate Inventories {
+    root Inventory
+    partition_by organization_id
+    conflict_key (organization_id, sku)
+  }
+
+  entity Wallet {
+    key (organization_id: uuid, account_id: u64)
+    field balance: u64
+    index by_organization (organization_id, account_id)
+  }
+
+  aggregate Wallets {
+    root Wallet
+    partition_by organization_id
+    conflict_key (organization_id, account_id)
+  }
+
+  entity Order {
+    key (organization_id: uuid, order_id: u64)
+    field sku: u64
+    field account_id: u64
+    field quantity: u64
+    field amount: u64
+    field status: string<32>
+    index by_organization (organization_id, order_id)
+  }
+
+  aggregate Orders {
+    root Order
+    partition_by organization_id
+    conflict_key (organization_id, order_id)
+  }
+
+  command SeedInventory {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input sku: u64
+    input available: u64
+    idempotency_key idempotency_key
+    create Inventory(organization_id, sku) as inv
+      else DuplicateInventory { sku: sku }
+    set inv.available = available
+    set inv.frozen = false
+    return Seeded { sku: inv.sku, available: inv.available }
+  }
+
+  command SetInventoryFrozen {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input sku: u64
+    input frozen: bool
+    idempotency_key idempotency_key
+    mutate Inventory(organization_id, sku) as inv
+      else MissingInventory { sku: sku }
+    overwrite inv.frozen = frozen
+    return Updated { sku: inv.sku, frozen: inv.frozen }
+  }
+
+  command SeedWallet {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input account_id: u64
+    input balance: u64
+    idempotency_key idempotency_key
+    create Wallet(organization_id, account_id) as wallet
+      else DuplicateWallet { account_id: account_id }
+    set wallet.balance = balance
+    return Seeded { account_id: wallet.account_id, balance: wallet.balance }
+  }
+
+  command ReserveInventory {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input sku: u64
+    input quantity: u64
+    idempotency_key idempotency_key
+    mutate Inventory(organization_id, sku) as inv
+      else MissingInventory { sku: sku }
+    require has_stock: inv.available >= quantity
+      else OutOfStock { sku: inv.sku }
+    set inv.available = inv.available - quantity
+    return Reserved {
+      sku: inv.sku,
+      reserved_qty: quantity
+    }
+  }
+
+  command ReleaseInventory {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input sku: u64
+    input quantity: u64
+    idempotency_key idempotency_key
+    mutate Inventory(organization_id, sku) as inv
+      else MissingInventory { sku: sku }
+    require not_frozen: !inv.frozen
+      else ReleaseFrozen { sku: inv.sku }
+    set inv.available = inv.available + quantity
+    return Released {
+      sku: inv.sku
+    }
+  }
+
+  command ChargeWallet {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input account_id: u64
+    input amount: u64
+    idempotency_key idempotency_key
+    mutate Wallet(organization_id, account_id) as wallet
+      else MissingWallet { account_id: account_id }
+    require enough_balance: wallet.balance >= amount
+      else InsufficientFunds { account_id: wallet.account_id }
+    set wallet.balance = wallet.balance - amount
+    return Charged {
+      account_id: wallet.account_id,
+      charged_amount: amount
+    }
+  }
+
+  command RefundWallet {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input account_id: u64
+    input amount: u64
+    idempotency_key idempotency_key
+    mutate Wallet(organization_id, account_id) as wallet
+      else MissingWallet { account_id: account_id }
+    set wallet.balance = wallet.balance + amount
+    return Refunded {
+      account_id: wallet.account_id
+    }
+  }
+
+  command ConfirmOrder {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input order_id: u64
+    input sku: u64
+    input account_id: u64
+    input quantity: u64
+    input amount: u64
+    input reject_order: bool
+    idempotency_key idempotency_key
+    create Order(organization_id, order_id) as ord
+      else OrderAlreadyExists { order_id: order_id }
+    require order_allowed: !reject_order
+      else OrderRejected { order_id: order_id }
+    set ord.sku = sku
+    set ord.account_id = account_id
+    set ord.quantity = quantity
+    set ord.amount = amount
+    set ord.status = "CONFIRMED"
+    return Confirmed {
+      order_id: ord.order_id
+    }
+  }
+
+  role OrderDeskOrchestrator {
+    commands (
+      SeedInventory,
+      SetInventoryFrozen,
+      SeedWallet,
+      ReserveInventory,
+      ReleaseInventory,
+      ChargeWallet,
+      RefundWallet,
+      ConfirmOrder
+    )
+  }
+
+  saga PlaceOrder {
+    partition_by organization_id
+    input idempotency_key: string<128>
+    input saga_id: uuid
+    input organization_id: uuid
+    input order_id: u64
+    input sku: u64
+    input account_id: u64
+    input quantity: u64
+    input amount: u64
+    input reject_order: bool
+    idempotency_key idempotency_key
+    execution_role OrderDeskOrchestrator
+
+    step reserve {
+      command ReserveInventory(idempotency_key, organization_id, sku, quantity)
+      compensate ReleaseInventory(idempotency_key, organization_id, sku, reserve.reserved_qty)
+      on Reserved (effectful) => next charge
+      on OutOfStock (no_effect) => abort OrderOutOfStock { order_id: order_id }
+      on MissingInventory (no_effect) => abort OrderOutOfStock { order_id: order_id }
+    }
+
+    step charge {
+      command ChargeWallet(idempotency_key, organization_id, account_id, amount)
+      compensate RefundWallet(idempotency_key, organization_id, account_id, charge.charged_amount)
+      on Charged (effectful) => next confirm
+      on InsufficientFunds (no_effect) => compensate OrderRolledBack { order_id: order_id }
+      on MissingWallet (no_effect) => compensate OrderRolledBack { order_id: order_id }
+    }
+
+    step confirm {
+      command ConfirmOrder(
+        idempotency_key,
+        organization_id,
+        order_id,
+        sku,
+        account_id,
+        quantity,
+        amount,
+        reject_order
+      )
+      on Confirmed (effectful) => complete OrderCompleted {
+        order_id: confirm.order_id,
+        charged_amount: charge.charged_amount
+      }
+      on OrderRejected (no_effect) => compensate OrderRolledBack {
+        order_id: order_id
+      }
+      on OrderAlreadyExists (no_effect) => compensate OrderRolledBack {
+        order_id: order_id
+      }
+    }
+  }
+
+  saga AuditPlaceOrder {
+    partition_by organization_id
+    input idempotency_key: string<128>
+    input saga_id: uuid
+    input organization_id: uuid
+    input order_id: u64
+    input sku: u64
+    input account_id: u64
+    input quantity: u64
+    input amount: u64
+    idempotency_key idempotency_key
+    execution_role OrderDeskOrchestrator
+
+    step reserve {
+      command ReserveInventory(idempotency_key, organization_id, sku, quantity)
+      compensate ReleaseInventory(idempotency_key, organization_id, sku, reserve.reserved_qty)
+      on Reserved (effectful) => next charge
+      on OutOfStock (no_effect) => abort OrderAborted { order_id: order_id }
+      on MissingInventory (no_effect) => abort OrderAborted { order_id: order_id }
+    }
+
+    step charge {
+      command ChargeWallet(idempotency_key, organization_id, account_id, amount)
+      on Charged (effectful) => complete AuditOrderCompleted {
+        order_id: order_id,
+        charged_amount: charge.charged_amount
+      }
+      on InsufficientFunds (no_effect) => abort_uncompensated OrderLeftReserved {
+        order_id: order_id,
+        reserved_qty: reserve.reserved_qty
+      }
+      on MissingWallet (no_effect) => abort_uncompensated OrderLeftReserved {
+        order_id: order_id,
+        reserved_qty: reserve.reserved_qty
+      }
+    }
+  }
+}

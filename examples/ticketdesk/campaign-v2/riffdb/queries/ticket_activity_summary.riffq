@@ -1,0 +1,23 @@
+query TicketActivityByOrg(
+    $organization_id: TicketActivitySummary.organization_id,
+    $after: Cursor?,
+) {
+    source projected TicketActivitySummary
+    freshness available
+
+    many groups from TicketActivitySummary
+        where organization_id == $organization_id
+        order by day_bucket asc, assignee_id asc
+        take 256 after $after
+
+    return Found {
+        groups: groups {
+            organization_id
+            day_bucket
+            assignee_id
+            ticket_count
+            total_points
+        }
+    }
+    outcomes Found
+}

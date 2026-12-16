@@ -63,6 +63,128 @@ pub mod witness {
     pub const STALL_RESUMED: &str = "the stalled daemon answered health after resuming";
     /// A restart of the primary: it acknowledged a write.
     pub const PRIMARY_WRITES: &str = "the restarted primary acknowledged a write";
+    /// History pre-phase completed within its bound.
+    pub const HISTORY_PRE_PHASE_COMPLETE: &str =
+        "the history pre-phase completed and acknowledged a quorum write";
+    /// Older peer protocol rejected fail-closed.
+    pub const OLDER_PEER_REFUSED: &str = "the candidate refused the older peer fail-closed";
+    /// History oracle verified pre-phase rows and outcomes.
+    pub const HISTORY_ORACLE_VERIFIED: &str =
+        "the history oracle verified authoritative state and stored outcomes";
+    /// Online retention prune advanced the watermark across replicas.
+    pub const RETENTION_WATERMARK_ADVANCED: &str =
+        "the retention watermark advanced without pruning held followers";
+    /// Fresh follower bootstrapped from a pruned primary and served reads.
+    pub const PRUNED_FOLLOWER_BOOTSTRAPPED: &str =
+        "the replacement follower bootstrapped from the pruned primary and served reads";
+    /// Follower held behind its hold budget degraded primary hold health typed.
+    pub const HOLD_BUDGET_DEGRADED: &str =
+        "primary hold health degraded typed while retention held behind the follower frontier";
+    /// Over-bound projection held prune with a typed reason naming the projection.
+    pub const PROJECTION_PRUNE_HELD: &str =
+        "retention held with a typed reason naming the over-bound projection";
+    /// Two-phase contract migration observed prepared quorum before activation.
+    pub const MIGRATION_PREPARED_ACTIVATED: &str =
+        "migration status reported prepared members before activation";
+    /// Contract migration phase was observed before a kill or restart.
+    pub const MIGRATION_PHASE_OBSERVED: &str =
+        "migration status reported the active phase before fault injection";
+    /// Partitioned migration proposal withdrew at its deadline and retried cleanly.
+    pub const MIGRATION_WITHDRAWN_RETRIED: &str =
+        "the partitioned proposal withdrew at its deadline and the retry activated";
+    /// Role and row-policy narrowing refused without acknowledgement and applied with it.
+    pub const POLICY_ACK_REFUSED_THEN_APPLIED: &str =
+        "unacknowledged policy narrowing was refused typed and acknowledged narrowing activated";
+    /// Pause, resume, and abort of a migration observed across restarts.
+    pub const MIGRATION_PAUSE_ABORT_OBSERVED: &str =
+        "migration pause, resume, and abort states persisted across restarts";
+    /// Offline contract apply refused requests until quorum held the cutover.
+    pub const OFFLINE_APPLY_QUORUM_ADMITTED: &str =
+        "requests stayed refused until quorum held the offline cutover";
+    /// Lossless switchover completed and former primary reattached by delta.
+    pub const SWITCHOVER_REATTACHED: &str =
+        "lossless switchover completed and the former primary reattached by delta";
+    /// Profile B fence and accepted-loss promotion matched the oracle's non-zero RPO.
+    pub const PROFILE_B_PROMOTION_RPO_MATCHED: &str =
+        "profile B fence and accepted-loss promotion matched the non-zero follower-frontier RPO";
+    /// Joint membership change and retirement receipt completed under load.
+    pub const MEMBERSHIP_CHANGED_AND_RETIRED: &str =
+        "membership replaced the voter with the learner and retired the removed registration";
+    /// Promoted node restarted without a promotion validation walk.
+    pub const RESTART_WITHOUT_VALIDATION_WALK: &str =
+        "the promoted node restarted without a promotion validation walk";
+    /// Deposed primary refused as diverged and rejoined via rebootstrap.
+    pub const DIVERGED_REFUSED_AND_REBOOTSTRAPPED: &str =
+        "the diverged former primary was refused typed and rejoined via rebootstrap";
+    /// Saga parked on revoked capability and cancelled cleanly.
+    pub const SAGA_PARKED_THEN_CANCELLED: &str =
+        "the parked saga cancelled cleanly with compensation verified";
+    /// Saga resume succeeded with narrowed capability and denied wider scope.
+    pub const SAGA_SCOPE_ENFORCED: &str =
+        "saga resume accepted narrowed scope and denied widened scope";
+    /// Saga compensation ran under pinned capability after starting capability expiry.
+    pub const SAGA_EXPIRED_COMPENSATED: &str =
+        "saga compensation completed after the starting capability expired";
+    /// Uncompensable saga parked and operator abandon recorded uncompensated steps.
+    pub const SAGA_ABANDON_RECORDED: &str =
+        "operator abandon recorded the parked saga's uncompensated steps";
+    /// Superseded saga step committed once across failover incarnations.
+    pub const SAGA_STEP_COMMITTED_ONCE: &str =
+        "the superseded saga step committed once across failover incarnations";
+    /// Capability naming the reserved saga namespace was refused typed.
+    pub const SAGA_RESERVED_NAMESPACE_REFUSED: &str =
+        "the reserved saga capability namespace was refused typed";
+    /// Client recovered the stored outcome by same-key lookup.
+    pub const CLIENT_OUTCOME_RECOVERED: &str =
+        "same-key lookup recovered the committed stored outcome";
+    /// Reused idempotency key with different input was refused typed.
+    pub const IDEMPOTENCY_CONFLICT_REFUSED: &str =
+        "same idempotency key with different input was refused typed with no second effect";
+    /// Causal token from prior incarnation refused after failover and honoured after switchover.
+    pub const INCARNATION_TOKEN_ENFORCED: &str =
+        "prior-incarnation token was refused after failover and honoured after switchover";
+    /// Redelivered consumer command replayed the stored outcome across failover.
+    pub const CONSUMER_REDELIVERED_REPLAY: &str =
+        "consumer redelivery replayed the stored outcome across failover";
+    /// Hosted MCP session exceeded its rate bucket while peer sessions stayed unaffected.
+    pub const MCP_RATE_LIMITED: &str =
+        "hosted MCP returned typed rate limit while peer sessions stayed healthy";
+    /// Hosted MCP terminated a session after five rejected authentication attempts.
+    pub const MCP_SESSION_TERMINATED: &str =
+        "hosted MCP terminated the session after five failed authentication attempts";
+    /// Hosted MCP session lifecycle endings were observed.
+    pub const MCP_SESSION_LIFECYCLES_OBSERVED: &str =
+        "hosted MCP session expiry and explicit deletion were observed";
+    /// Hosted MCP sessions failed typed on killed primary and re-established on promoted node.
+    pub const MCP_SESSIONS_REESTABLISHED: &str =
+        "hosted MCP sessions re-established on the promoted primary";
+    /// Online backup restored into an empty target at the exact backup frontier.
+    pub const BACKUP_RESTORED_AT_FRONTIER: &str =
+        "online backup verified and restored at the exact backup frontier";
+    /// Fresh follower bootstrapped from a restored node.
+    pub const RESTORED_FOLLOWER_BOOTSTRAPPED: &str =
+        "a fresh follower bootstrapped from the restored node";
+    /// Corrupt, incomplete, and foreign backups were refused before target replacement.
+    pub const INVALID_BACKUPS_REFUSED: &str =
+        "corrupt, incomplete, and foreign backups were refused before target replacement";
+    /// Backup retirement held the retained-artifact bound through a receipted operation.
+    pub const BACKUP_RETIREMENT_RECEIPTED: &str =
+        "backup retirement issued its receipt within the retained-artifact bound";
+    /// Leaf certificate renewed without restart and clients observed the new serial.
+    pub const CERT_LEAF_RENEWED: &str =
+        "clients observed a renewed leaf serial under the same CA without restart";
+    /// Node restarted after certificate renewal and served the renewed leaf serial.
+    pub const CERT_RENEWED_AFTER_RESTART: &str =
+        "the restarted node served the renewed leaf serial under the same CA";
+    /// Node with missing CA file failed closed at start.
+    pub const CERT_MISSING_CA_REFUSED: &str =
+        "a node with a missing CA file failed closed at start";
+    /// Graceful rolling restart brought every node back ready.
+    pub const ROLLING_RESTART_READY: &str =
+        "every node completed graceful rolling restart and reported ready";
+    /// Quiescent checkpoint converged every live replica to one common digest.
+    pub const QUIESCENT_CHECKPOINT_MATCHED: &str =
+        "every live replica converged to one common sequence and content digest";
     /// Every observation.
     pub const VOCABULARY: &[&str] = &[
         SEVER_STALLED,
@@ -74,6 +196,47 @@ pub mod witness {
         RESUMED,
         STALL_RESUMED,
         PRIMARY_WRITES,
+        HISTORY_PRE_PHASE_COMPLETE,
+        OLDER_PEER_REFUSED,
+        HISTORY_ORACLE_VERIFIED,
+        RETENTION_WATERMARK_ADVANCED,
+        PRUNED_FOLLOWER_BOOTSTRAPPED,
+        HOLD_BUDGET_DEGRADED,
+        PROJECTION_PRUNE_HELD,
+        MIGRATION_PREPARED_ACTIVATED,
+        MIGRATION_PHASE_OBSERVED,
+        MIGRATION_WITHDRAWN_RETRIED,
+        POLICY_ACK_REFUSED_THEN_APPLIED,
+        MIGRATION_PAUSE_ABORT_OBSERVED,
+        OFFLINE_APPLY_QUORUM_ADMITTED,
+        SWITCHOVER_REATTACHED,
+        PROFILE_B_PROMOTION_RPO_MATCHED,
+        MEMBERSHIP_CHANGED_AND_RETIRED,
+        RESTART_WITHOUT_VALIDATION_WALK,
+        DIVERGED_REFUSED_AND_REBOOTSTRAPPED,
+        SAGA_PARKED_THEN_CANCELLED,
+        SAGA_SCOPE_ENFORCED,
+        SAGA_EXPIRED_COMPENSATED,
+        SAGA_ABANDON_RECORDED,
+        SAGA_STEP_COMMITTED_ONCE,
+        SAGA_RESERVED_NAMESPACE_REFUSED,
+        CLIENT_OUTCOME_RECOVERED,
+        IDEMPOTENCY_CONFLICT_REFUSED,
+        INCARNATION_TOKEN_ENFORCED,
+        CONSUMER_REDELIVERED_REPLAY,
+        MCP_RATE_LIMITED,
+        MCP_SESSION_TERMINATED,
+        MCP_SESSION_LIFECYCLES_OBSERVED,
+        MCP_SESSIONS_REESTABLISHED,
+        BACKUP_RESTORED_AT_FRONTIER,
+        RESTORED_FOLLOWER_BOOTSTRAPPED,
+        INVALID_BACKUPS_REFUSED,
+        BACKUP_RETIREMENT_RECEIPTED,
+        CERT_LEAF_RENEWED,
+        CERT_RENEWED_AFTER_RESTART,
+        CERT_MISSING_CA_REFUSED,
+        ROLLING_RESTART_READY,
+        QUIESCENT_CHECKPOINT_MATCHED,
     ];
 }
 

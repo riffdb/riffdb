@@ -1,0 +1,14 @@
+query ListInventory(
+    $organization_id: Inventory.organization_id,
+    $after: Cursor?,
+) {
+    many items from Inventory
+        where organization_id == $organization_id
+        order by sku asc
+        take 256 after $after
+
+    return Found {
+        items: items { sku available frozen }
+    }
+    outcomes Found
+}

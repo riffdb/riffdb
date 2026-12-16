@@ -290,9 +290,23 @@ impl RedbValidatedBootstrapCandidate {
     }
 }
 
+enum OldTargetEngine {
+    ReadOnly(redb::ReadOnlyDatabase),
+    Repairing(Database),
+}
+
+impl OldTargetEngine {
+    fn begin_read(&self) -> Result<redb::ReadTransaction, StorageError> {
+        match self {
+            Self::ReadOnly(database) => database.begin_read().map_err(unavailable),
+            Self::Repairing(database) => database.begin_read().map_err(unavailable),
+        }
+    }
+}
+
 struct OldTarget {
-    // Hold any old follower engine (or the empty-file lock) through publication.
-    _database: Option<redb::ReadOnlyDatabase>,
+    // Hold any old follower/primary engine (or the empty-file lock) through publication.
+    _database: Option<OldTargetEngine>,
     _legacy_custody: Option<crate::native_file_custody::LegacyFileCustody>,
     file: File,
 }
@@ -367,7 +381,7 @@ fn lock_target(
         return Err(corrupt());
     }
     Ok(Some(OldTarget {
-        _database: Some(database),
+        _database: Some(OldTargetEngine::ReadOnly(database)),
         _legacy_custody: None,
         file,
     }))
@@ -375,7 +389,10 @@ fn lock_target(
 
 /// Locks a deposed primary's closed store as the target a rebuild replaces
 /// (ADR-0410 Amendment 9 decision 4): a store of this database that is not an
-/// attached follower, whose history roots are exactly `primary`.
+/// attached follower, whose history roots are exactly `primary`. Uses
+/// [`super::inspection_engine::InspectionEngine`] so a deposed primary crashed
+/// mid-transaction (`RepairAborted` on read-only open) can still be verified
+/// and replaced cleanly.
 fn lock_primary_target(
     parent: &PinnedDirectory,
     path: &Path,
@@ -383,8 +400,11 @@ fn lock_primary_target(
 ) -> Result<OldTarget, StorageError> {
     let name = path.file_name().ok_or_else(corrupt)?;
     let file = parent.open_file_read_write(name)?.into_std();
-    let database = read_only_target(&file)?;
-    let read = database.begin_read().map_err(unavailable)?;
+    let database = open_primary_target_engine(&file)?;
+    let read = database.begin_read()?;
+    // A deposed primary's checkpointed tail may be a history stub over its
+    // active or sealed journal extents (matching `recover_primary_history_state`).
+    let _resolver = crate::history_stub::HistoryResolver::register_beside(path, &read);
     if crate::follower_lifecycle::is_attached(&read)?
         || crate::changelog_v3_roots::read_checkpoint_roots(&read)? != Some(primary)
     {
@@ -517,8 +537,36 @@ fn read_only_target(file: &File) -> Result<redb::ReadOnlyDatabase, StorageError>
         .map_err(unavailable)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_primary_target_engine(file: &File) -> Result<OldTargetEngine, StorageError> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    #[cfg(target_os = "macos")]
+    let fd_path = format!("/dev/fd/{}", file.as_raw_fd());
+    match Database::builder()
+        .set_cache_size(CACHE_BYTES)
+        .open_read_only(fd_path)
+    {
+        Ok(database) => Ok(OldTargetEngine::ReadOnly(database)),
+        Err(redb::DatabaseError::RepairAborted) => Database::builder()
+            .set_cache_size(CACHE_BYTES)
+            .create_with_backend(redb::backends::FileBackend::new(
+                file.try_clone().map_err(unavailable)?,
+            ))
+            .map(OldTargetEngine::Repairing)
+            .map_err(unavailable),
+        Err(error) => Err(unavailable(error)),
+    }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn read_only_target(_: &File) -> Result<redb::ReadOnlyDatabase, StorageError> {
+    Err(storage_error(StorageErrorKind::IncompatibleFormat))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn open_primary_target_engine(_: &File) -> Result<OldTargetEngine, StorageError> {
     Err(storage_error(StorageErrorKind::IncompatibleFormat))
 }
 

@@ -1142,5 +1142,52 @@ profile A runs without voters or automatic failover, its followers are
 registered followers, and the kill targets a follower in profile A and the
 primary in profile B (a restart, not a failover).
 
-Still to build: the history phase driver; the `orderdesk` application and the
-TicketDesk additions; the scenario set.
+Built by WP-973 (`examples/ticketdesk/{campaign,campaign-v2,campaign-v3,wide}`,
+`examples/orderdesk`, `examples/orderdesk/v2`,
+`fixtures/endurance/campaign-workload-v1.json`,
+`scripts/generate-multi-node-campaign-apps`,
+`examples/ticketdesk/src/campaign_workload/`, and
+`tests/endurance_history/campaign_workload.rs`): the TicketDesk campaign
+application (append-log entity `TicketLogEntry`, grouped event projection
+`TicketActivitySummary`, columnar projection `ticket_board`, 384-dimension
+vector field `Ticket.embedding`, successor chain `campaign` → `campaign-v2` →
+`campaign-v3` including `AuditNoteAccess` role and `Note` row-policy
+narrowing), the isolated over-bound projection application `wide`, and the
+`orderdesk` saga application (v1 and v2 additive successor with five saga
+execution paths, inventory/ledger conservation law, and independent
+conservation verifier), all with locked four-language bindings verified by
+`scripts/check-generated`. Open-loop workers in Rust, Go, TypeScript, and
+Python drive both databases through `riffdb-driverd` (`standby_endpoints` and
+`read_replica_endpoints`) under fixed seeds, bounded in-flight ceilings, hourly
+bursts, and per-language progress frontiers, alongside the hosted MCP session
+driver, durable event consumer and contextual subscription probes, columnar and
+ANN (`causal`, `available`, `bounded`) primary/follower reads, quiescent
+checkpoint + sampled exact-cosine ANN recall and org-scope verification, and
+the WP-972 continuous and complete history oracle. Per ADR-0399, pre-1.0
+campaigns start from a fresh candidate store with no v0.2.5 upgrade driver.
+
+Built by WP-974 (`scripts/generate-multi-node-endurance-fixtures`,
+`fixtures/endurance/campaign-{catalog,manifest,schedule}-v1.json`,
+`fixtures/endurance/shake-down-{manifest,hardened-manifest,schedule}-v1.json`,
+`fixtures/endurance/shake-down-subset-{catalog,manifest,hardened-manifest,schedule}-v1.json`,
+`crates/riffdb-testkit-server/src/endurance/{catalog,schedule,action,manifest,fault,validate,gate,gate_scenarios,container}.rs`,
+`crates/riffdb-testkit-server/src/bin/multi-node-endurance.rs`, and
+`tests/multi_node_endurance_harness.rs`): the frozen 57-scenario catalog across
+all 11 families (14 marked `"now"` and 43 gated on registered prerequisite work
+packages), the four-lap 24-hour campaign manifest and schedule (rotating
+targets across two runs per non-once-only scenario, continuous saga/client/MCP
+slots, seeded random `SIGKILL`s, ADR-0399 five-step history pre-phase, and the
+fault-free final 90 minutes of lap 4), the 45-minute single-machine shake-down
+manifests (`Standard` and `Hardened` Profile A plus `Hardened` Profile B) and
+schedule, schedule validation rejecting overlapping faults on any target and
+unhealed faults within a phase, the `multi-node-endurance shake-down`
+subcommand, and the local container shake-down subset proof
+(`multi_node_shake_down_subset_passes_on_local_containers`) wired into the full
+battery covering all 11 scenario families under `Standard` and `Hardened`
+profiles with prerequisite-gated partial accounting (`Partial(PrerequisiteOpen)`
+while the projection-successor packages `WP-991`–`WP-994` remain open) and clean
+WP-972 history oracle verification.
+
+Still to build: the remote campaign executor, calibration, full-catalog
+shake-down with zero skipped scenarios once `WP-991`–`WP-994` close, and the
+24-hour qualification run (WP-975).

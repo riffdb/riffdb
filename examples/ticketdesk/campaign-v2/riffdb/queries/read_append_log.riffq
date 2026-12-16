@@ -1,0 +1,20 @@
+query ReadAppendLog(
+    $organization_id: AppendLog.organization_id,
+    $log_id: AppendLog.log_id,
+    $window: Limit<256>,
+) {
+    one log from AppendLog
+        where organization_id == $organization_id && log_id == $log_id
+        else Empty
+
+    many tail from AppendElement
+        where organization_id == $organization_id && log_id == $log_id
+        order by position desc
+        take $window
+
+    return Found {
+        log: log { length }
+        tail: tail { element_id position payload }
+    }
+    outcomes Found | Empty
+}

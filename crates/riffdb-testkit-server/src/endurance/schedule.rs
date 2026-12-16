@@ -25,6 +25,99 @@ pub const MAX_CLOCK_STEP_SECONDS: i32 = 3_600;
 /// The most links one partition severs.
 pub const MAX_PARTITION_LINKS: usize = 64;
 
+/// Closed set of public operator and probe operations scheduled across the
+/// 57-scenario catalog (ADR-0385 decision 9).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorOp {
+    /// Execute the candidate history pre-phase (U1).
+    HistoryPrePhase,
+    /// Point an older peer at the candidate and verify typed refusal (U2).
+    RejectOlderPeer,
+    /// Run the history-phase public-surface comparison oracle (U3).
+    VerifyHistoryOracle,
+    /// Advance online retention prune across replicas (R1, R2, R3).
+    OnlinePrune,
+    /// Bootstrap an empty replacement follower from a pruned primary (R3).
+    BootstrapPrunedFollower,
+    /// Hold a follower behind its hold budget and verify typed hold health (R4).
+    HoldBudgetDegrade,
+    /// Verify `wide` over-bound projection holds prune with a typed reason (R5).
+    OverBoundPruneHold,
+    /// Run two-phase contract migration verifying quorum prepare before activation (M1).
+    MigrateTwoPhase,
+    /// Start and observe a contract migration prepare phase before fault injection (M2, M3, M5, M7).
+    PrepareCutover,
+    /// Verify partitioned proposal withdraws at deadline and retries cleanly (M4).
+    WithdrawAndRetryMigration,
+    /// Verify role/row-policy narrowing refuses without acknowledgement and applies with it (M6).
+    MigrateWithPolicyAck,
+    /// Verify migration pause, resume, and abort states across restarts (M8).
+    PauseResumeAbortMigration,
+    /// Verify offline contract apply refuses requests until quorum holds cutover (M9).
+    OfflineContractApply,
+    /// Perform lossless switchover and verify former primary delta reattachment (P1).
+    LosslessSwitchover,
+    /// Induce lag, fence primary, promote follower with accepted loss, verify non-zero RPO (P2).
+    ProfileBFencePromote,
+    /// Replace live voter with learner by joint membership change and retire registration (P3).
+    ReplaceLiveVoter,
+    /// Replace dead voter with learner by joint membership change and retire registration (P4).
+    ReplaceDeadVoter,
+    /// Restart promoted node and verify no promotion validation walk occurs (P5).
+    VerifyNoValidationWalk,
+    /// Verify diverged deposed primary is refused typed and rejoins by rebootstrap (P6).
+    RebootstrapDivergedFormerPrimary,
+    /// Cancel a saga parked on a revoked capability and verify compensation (S1).
+    SagaCancelRevoked,
+    /// Verify saga resume succeeds with narrowed scope and denies wider scope (S2).
+    SagaResumeCapabilityScope,
+    /// Verify saga compensation runs after starting capability expiry (S3).
+    SagaCompensateExpired,
+    /// Verify uncompensable saga parks and operator abandon records uncompensated steps (S4).
+    SagaAbandonParked,
+    /// Verify superseded saga step commits once across failover (S5).
+    SagaFailoverSingleCommit,
+    /// Verify capability naming reserved saga namespace is refused typed (S6).
+    SagaReservedNamespaceRefusal,
+    /// Sever dedicated client link and recover stored outcome by same-key lookup (C1).
+    ClientSameKeyRecovery,
+    /// Submit reused idempotency key with different input and verify typed refusal (C2).
+    ClientIdempotencyConflict,
+    /// Verify same-key outcome recovery across primary failover (C3).
+    ClientFailoverOutcomeLookup,
+    /// Verify causal token/cursor refused after failover and honoured after switchover (C4).
+    ClientIncarnationTokenCheck,
+    /// Verify consumer redelivery replays stored outcome across failover (C5).
+    ConsumerRedeliveryFailover,
+    /// Exceed hosted MCP rate bucket while peer session stays healthy (H1).
+    McpRateLimit,
+    /// Terminate hosted MCP session after five wrong authentication attempts (H2).
+    McpWrongCredentials,
+    /// Observe hosted MCP idle expiry, lifetime expiry, and explicit deletion (H3).
+    McpSessionLifecycles,
+    /// Verify hosted MCP sessions fail typed on killed primary and re-establish on new primary (H4).
+    McpFailoverReestablish,
+    /// Take online backup, restore into empty replacement, and verify frontier (B1).
+    OnlineBackupRestore,
+    /// Take online backup after prune and restore verifying watermark (B2).
+    OnlineBackupRestorePruned,
+    /// Bootstrap a fresh follower from a restored node (B3).
+    BootstrapFromRestored,
+    /// Verify corrupt, incomplete, and foreign backups are refused before replacement (B4).
+    RefuseInvalidBackups,
+    /// Verify backup retirement holds retained-artifact bound via receipt (B5).
+    RetireBackupBound,
+    /// Rotate/renew TLS leaf certificate without restart and observe new serial (T1).
+    CertAutoRenew,
+    /// Restart node after renewal and observe renewed leaf serial (T2).
+    CertRenewedAfterRestart,
+    /// Verify node with missing CA file fails closed at start (T3).
+    CertMissingCaRefusal,
+    /// Gracefully rolling-restart every node and verify readiness (K3).
+    GracefulRollingRestart,
+}
+
 /// One closed fault or control action.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -88,6 +181,22 @@ pub enum Action {
         /// The slot.
         slot: String,
     },
+    /// Execute a closed operator or public-surface scenario probe on `slot`
+    /// and `database`.
+    Operator {
+        /// The target slot.
+        slot: String,
+        /// The target database.
+        database: String,
+        /// The closed operator/probe operation.
+        op: OperatorOp,
+    },
+    /// Pause writers, drain consumers, and verify replica convergence and
+    /// digests at a lap boundary.
+    QuiescentCheckpoint {
+        /// The target database.
+        database: String,
+    },
 }
 
 impl Action {
@@ -106,6 +215,8 @@ impl Action {
             Self::Stop { .. } => "stop",
             Self::Resume { .. } => "resume",
             Self::Restart { .. } => "restart",
+            Self::Operator { .. } => "operator",
+            Self::QuiescentCheckpoint { .. } => "quiescent_checkpoint",
         }
     }
 
@@ -201,7 +312,19 @@ impl Action {
             | Self::Kill { slot }
             | Self::Stop { slot }
             | Self::Resume { slot }
-            | Self::Restart { slot } => Some(slot),
+            | Self::Restart { slot }
+            | Self::Operator { slot, .. } => Some(slot),
+            _ => None,
+        }
+    }
+
+    /// The database the action names, if any.
+    #[must_use]
+    pub fn database(&self) -> Option<&str> {
+        match self {
+            Self::Operator { database, .. } | Self::QuiescentCheckpoint { database } => {
+                Some(database)
+            }
             _ => None,
         }
     }
@@ -373,6 +496,70 @@ impl Schedule {
                     drift(format!("action {id:.64} steps the clock outside the bound"));
                 }
                 _ => {}
+            }
+            if let Some(database) = scheduled.action.database()
+                && !manifest.databases.iter().any(|d| d.database == database)
+            {
+                drift(format!("action {id:.64} names an undeclared database"));
+            }
+            // ADR-0385 decision 11: the final 90 minutes of Profile A in a
+            // 24-hour campaign are fault-free (kill track included).
+            if manifest.kind == super::manifest::AttemptKind::Campaign
+                && scheduled.phase == Phase::ProfileA
+                && scheduled.action.injects()
+                && let Some(budget) = manifest.phase(Phase::ProfileA)
+            {
+                let quiet_start = budget.minutes.saturating_sub(90) * 60;
+                if scheduled.at_second >= quiet_start {
+                    drift(format!(
+                        "action {id:.64} injects a fault inside the fault-free final 90 minutes"
+                    ));
+                }
+            }
+        }
+        // Reject overlapping faults on the same target (slot or link) within a
+        // phase so concurrent faults cannot mask a failure (WP-974 scale test).
+        struct ActiveFault<'a> {
+            id: &'a str,
+            action: &'a Action,
+            remaining: BTreeSet<&'a str>,
+        }
+        let mut active_by_phase: BTreeMap<Phase, Vec<ActiveFault<'_>>> = BTreeMap::new();
+        for scheduled in &self.actions {
+            let open = active_by_phase.entry(scheduled.phase).or_default();
+            if scheduled.action.injects() {
+                let targets: BTreeSet<&str> =
+                    scheduled.action.fault_targets().into_iter().collect();
+                for target in &targets {
+                    if let Some(holder) = open.iter().find(|f| f.remaining.contains(target)) {
+                        drift(format!(
+                            "action {:.64} overlaps fault {:.64} on target {:.64}",
+                            scheduled.id, holder.id, target
+                        ));
+                    }
+                }
+                if !scheduled.action.heals(&scheduled.action) {
+                    open.push(ActiveFault {
+                        id: scheduled.id.as_str(),
+                        action: &scheduled.action,
+                        remaining: targets,
+                    });
+                }
+            } else {
+                open.retain_mut(|fault| {
+                    for healed in scheduled.action.healed_targets(fault.action) {
+                        fault.remaining.remove(healed);
+                    }
+                    !fault.remaining.is_empty()
+                });
+            }
+        }
+        for open in active_by_phase.into_values() {
+            for fault in open {
+                drift(format!(
+                    "fault action {:.64} is never healed before its phase ends",
+                    fault.id
+                ));
             }
         }
         out

@@ -257,18 +257,19 @@ impl Binaries {
             .parent()
             .ok_or_else(|| test_err("CARGO_BIN_EXE_riffdbd has no parent"))?;
         let isolated = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wp1029-bins");
-        let mut build_args: Vec<&'static str> = Vec::new();
+        let mut bin_build_args: Vec<&'static str> = Vec::new();
+        let mut build_python_native = false;
 
         let riffdb = if profile_dir.join("riffdb").is_file() {
             profile_dir.join("riffdb")
         } else {
-            build_args.extend(["-p", "riffdb-cli", "--bin", "riffdb"]);
+            bin_build_args.extend(["-p", "riffdb-cli", "--bin", "riffdb"]);
             isolated.join("debug/riffdb")
         };
         let driverd = if profile_dir.join("riffdb-driverd").is_file() {
             profile_dir.join("riffdb-driverd")
         } else {
-            build_args.extend(["-p", "riffdb-driver-host", "--bin", "riffdb-driverd"]);
+            bin_build_args.extend(["-p", "riffdb-driver-host", "--bin", "riffdb-driverd"]);
             isolated.join("debug/riffdb-driverd")
         };
         let native_name = if cfg!(target_os = "macos") {
@@ -279,20 +280,40 @@ impl Binaries {
         let python_native = if profile_dir.join(native_name).is_file() {
             profile_dir.join(native_name)
         } else {
-            build_args.extend(["-p", "riffdb-client-python-native"]);
+            build_python_native = true;
             isolated.join("debug").join(native_name)
         };
 
-        if !build_args.is_empty() {
+        if !bin_build_args.is_empty() {
             let status = Command::new(env!("CARGO"))
                 .current_dir(workspace_root())
                 .args(["build", "--locked", "--quiet"])
-                .args(&build_args)
+                .args(&bin_build_args)
                 .arg("--target-dir")
                 .arg(&isolated)
                 .status()?;
             if !status.success() {
                 return Err(test_err("failed to build supporting binaries for WP-1029"));
+            }
+        }
+        if build_python_native {
+            let status = Command::new(env!("CARGO"))
+                .current_dir(workspace_root())
+                .args([
+                    "build",
+                    "--locked",
+                    "--quiet",
+                    "-p",
+                    "riffdb-client-python-native",
+                    "--lib",
+                ])
+                .arg("--target-dir")
+                .arg(&isolated)
+                .status()?;
+            if !status.success() {
+                return Err(test_err(
+                    "failed to build riffdb-client-python-native for WP-1029",
+                ));
             }
         }
         Ok(Self {

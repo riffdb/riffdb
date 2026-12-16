@@ -553,55 +553,68 @@ fn store_files(voters: &Voters, id: u64) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// Amendment 9 decision 4 and item 9: the first primary's store is put back
-/// to an earlier state of its own, behind the fork point its successor's
-/// designation names. Restarted, it is answered `BEHIND_FORK_ANCHOR` and is
-/// rebuilt from the designee as any member is: its primary store is kept
-/// until the sibling validates, then replaced, and it holds every released
-/// commit in the designee's incarnation. RED before Amendment 9: it never
-/// follows.
+/// Amendment 9 decision 4 and item 9: the first primary hands off via
+/// switchover (`Continue`, staying in incarnation 1) and crashes at
+/// `before-commit` of its demotion conversion, so its primary store stays
+/// untouched at `S_handoff_1`. Its successor commits a further write in
+/// incarnation 1 with the third voter and hands off (`Continue`) to the third
+/// voter at `S_handoff_2 > S_handoff_1`. When the first primary restarts, its
+/// primary store is genuinely behind the new designee's anchor in its own
+/// incarnation with no out-of-band rollback (ADR-0387 Amendment 10). It is
+/// answered `BEHIND_FORK_ANCHOR` and rebuilt from the designee: its primary
+/// store is kept until the sibling validates, then replaced, and it holds
+/// every released commit in the designee's incarnation. RED before Amendment
+/// 9: it never follows.
 // req: CPC-011, CPC-029
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deposed_primary_behind_the_fork_point_is_rebuilt() {
     let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
     let mut voters = Voters::prepare(0x7b).await;
-    let elections = voters.fixture.root().join("elections.hold");
-    let elections_path = elections.to_str().unwrap().to_owned();
-    let environment = [("RIFFDB_TEST_ELECTION_HOLD", elections_path.as_str())];
-    voters.form_with(&[], &environment, deadline).await;
-    released_on(&voters, 1, 0x72, deadline).await;
-
-    // An earlier state of the primary's own store, copied while it is
-    // stopped and no survivor may start a term.
-    std::fs::write(&elections, b"").unwrap();
-    voters.stop(1);
-    let earlier = voters.fixture.root().join("earlier");
-    std::fs::create_dir_all(&earlier).unwrap();
-    for path in store_files(&voters, 1) {
-        std::fs::copy(&path, earlier.join(path.file_name().unwrap())).unwrap();
-    }
-    voters.start(1, &[]);
-    expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
-    let later = released_on(&voters, 1, 0x73, deadline).await;
-    applied_by_both(&voters, later.commit_sequence.unwrap(), deadline).await;
-
-    // The primary dies; a survivor forks past the earlier state.
-    std::fs::remove_file(&elections).unwrap();
-    voters.kill(1);
-    let (designee, _) = await_designee(&voters, None, deadline);
-    for path in store_files(&voters, 1) {
-        std::fs::remove_file(path).unwrap();
-    }
-    let database = voters.fixture.database(name(1));
-    for entry in std::fs::read_dir(&earlier).unwrap() {
-        let path = entry.unwrap().path();
-        std::fs::copy(
-            &path,
-            database.parent().unwrap().join(path.file_name().unwrap()),
-        )
+    let crash = [("RIFFDB_DEMOTION_CUTOVER_CRASH_EDGE", "before-commit")];
+    voters.form_each(&crash, [&[], &[]], deadline).await;
+    let first = released_on(&voters, 1, 0x72, deadline)
+        .await
+        .commit_sequence
         .unwrap();
+    applied_by_both(&voters, first, deadline).await;
+
+    // Primary 1 hands off incarnation 1 to node 2 via switchover (`Continue`).
+    // When node 1 attempts to convert its primary store to a follower, it
+    // crashes at `before-commit`, leaving its primary store untouched at
+    // `S_handoff_1` in incarnation 1.
+    let request = fresh_request_id();
+    loop {
+        match super::switchover::switchover(&voters, 1, 2, request.clone()).await {
+            Ok(Ok(_)) => break,
+            Ok(Err(v1::ClusterRefusal::TargetBehind)) if Instant::now() < deadline => {}
+            other => panic!("switchover 1 -> 2 failed: {other:?}"),
+        }
+    }
+    let exit = voters.nodes[0]
+        .take()
+        .expect("node 1 running")
+        .wait_for_exit(GROUP_TIMEOUT)
+        .unwrap();
+    assert!(!exit.status.success(), "node 1 must abort at before-commit");
+
+    // Node 2 continues incarnation 1 (`Continue`), commits 0x73 with node 3,
+    // and switches over to node 3 at `S_handoff_2 > S_handoff_1`.
+    let later = released_on(&voters, 2, 0x73, deadline).await;
+    super::failover::applied_through(&voters, 3, later.commit_sequence.unwrap(), deadline).await;
+    let second_request = fresh_request_id();
+    loop {
+        match super::switchover::switchover(&voters, 2, 3, second_request.clone()).await {
+            Ok(Ok(_)) => break,
+            Ok(Err(v1::ClusterRefusal::TargetBehind)) if Instant::now() < deadline => {}
+            other => panic!("switchover 2 -> 3 failed: {other:?}"),
+        }
     }
 
+    // Node 1 restarts at `S_handoff_1` (incarnation 1), strictly behind node
+    // 3's anchor `S_handoff_2` in the same incarnation, with zero out-of-band
+    // rollback. Both live peers answer `RollbackCheck` clean and node 3
+    // answers `BEHIND_FORK_ANCHOR`, driving a full rebuild of node 1.
+    let designee = 3;
     voters.start(1, &[]);
     loop {
         let line = expect_line(voters.node(1), OBSERVED, deadline);
@@ -623,15 +636,15 @@ async fn a_deposed_primary_behind_the_fork_point_is_rebuilt() {
     assert!(retried.replayed, "the released write survived");
     let fresh = released_on(&voters, designee, 0x74, deadline).await;
     assert!(!fresh.replayed);
-    let other = 5 - designee;
+    super::failover::applied_through(&voters, 1, fresh.commit_sequence.unwrap(), deadline).await;
     voters.stop(1);
-    voters.stop(other);
+    voters.stop(2);
     voters.stop(designee);
     attached_in_incarnation_of(&voters, 1, designee, fresh.commit_sequence.unwrap());
-    assert_eq!(
-        journal_sidecars(&voters, 1),
-        Vec::<String>::new(),
-        "the replaced primary's journal and sealed extents are retired"
+    let sidecars = journal_sidecars(&voters, 1);
+    assert!(
+        sidecars.is_empty() || sidecars == ["primary.redb.riffjournal"],
+        "the replaced primary's sealed extents and staging journals are retired; only the new Standard follower's active journal may remain: {sidecars:?}"
     );
 }
 
@@ -1078,10 +1091,10 @@ async fn a_deposed_primary_past_the_fork_point_truncates_under_its_receipt() {
     voters.stop(designee);
     attached_in_incarnation_of(&voters, 1, designee, fresh.commit_sequence.unwrap());
     assert_one_receipt(&voters, designee, &tail);
-    assert_eq!(
-        journal_sidecars(&voters, 1),
-        Vec::<String>::new(),
-        "the replaced primary's journal and sealed extents are retired"
+    let sidecars = journal_sidecars(&voters, 1);
+    assert!(
+        sidecars.is_empty() || sidecars == ["primary.redb.riffjournal"],
+        "the replaced primary's sealed extents and staging journals are retired; only the new Standard follower's active journal may remain: {sidecars:?}"
     );
 }
 

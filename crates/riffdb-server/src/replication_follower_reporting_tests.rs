@@ -193,7 +193,12 @@ async fn continuous_receiver_reports_after_bounded_batches_and_flushes_progress_
     // the 32 frames one acknowledgement may cover, and the last two are
     // another (ADR-0415 decisions 1 and 2, REP-006).
     let mut through = 0;
-    for frames in [1, 31, 2] {
+    // Frame 1 is applied alone (claim_pending) and acknowledged immediately
+    // before the next receive (`ADR-0422` Amendment 1 decision 1), so the
+    // already-delivered backlog coalesces into a full 32-frame batch followed
+    // by the final frame (no acknowledgement covers more than 32 durable
+    // frames, `ADR-0415` decision 3).
+    for frames in [1, 32, 1] {
         through += frames;
         let applied = receiver.advance(&peer).await.unwrap().unwrap();
         assert_eq!(
@@ -214,17 +219,26 @@ async fn continuous_receiver_reports_after_bounded_batches_and_flushes_progress_
         );
     }
     assert_eq!(through, peer.receipts.len());
-    // All 34 frames arrive on the attaching stream, which acknowledged the
-    // first 32 on that stream instead of reopening (ADR-0413 decision 1): a
-    // batch counts as its frames, so the batch that brings the owed frames
-    // to 32 is acknowledged before the next receive, and no acknowledgement
-    // covers more than 32 durable frames (ADR-0415 decision 3).
+    // All 34 frames arrive on the attaching stream; each durable batch is
+    // acknowledged immediately on that open stream before the next receive
+    // without reopening (`ADR-0413` decision 1, `ADR-0422` Amendment 1).
     assert_eq!(peer.requests.lock().unwrap().len(), 1);
     assert_eq!(
         peer.acknowledgements.points(),
-        [Point::from_receipt(&peer.receipts[31]).unwrap()]
+        [
+            Point::from_receipt(&peer.receipts[0]).unwrap(),
+            Point::from_receipt(&peer.receipts[32]).unwrap(),
+        ]
     );
-    assert_eq!(receiver.advance(&peer).await.unwrap(), None); // the source closes
+    assert_eq!(receiver.advance(&peer).await.unwrap(), None); // acknowledges frame 34, then source closes
+    assert_eq!(
+        peer.acknowledgements.points(),
+        [
+            Point::from_receipt(&peer.receipts[0]).unwrap(),
+            Point::from_receipt(&peer.receipts[32]).unwrap(),
+            Point::from_receipt(&peer.receipts[33]).unwrap(),
+        ]
+    );
     assert_eq!(receiver.advance(&peer).await.unwrap(), None); // the reopen's EOF
     {
         // A stream that ended owing frames is reopened; that open carries
@@ -609,7 +623,7 @@ async fn after_an_epoch_step_the_acknowledging_reopen_is_not_paced() {
         .publish_and_follow(fixture.path.clone())
         .await
         .unwrap();
-    receiver.advance(&quiet).await.unwrap().unwrap();
+    let first = receiver.advance(&quiet).await.unwrap().unwrap();
     let applied = receiver.advance(&quiet).await.unwrap().unwrap();
     let lineage = receiver.lineage;
     let stepped = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
@@ -621,10 +635,11 @@ async fn after_an_epoch_step_the_acknowledging_reopen_is_not_paced() {
     .unwrap();
     receiver.follow_applied_lineage(stepped);
     assert!(!receiver.take_prompt_reopen(), "nothing is owed yet");
-    // The stream of the old epoch ends after its quiet window; nothing is
-    // sent on it.
+    // The stream of the old epoch ends after its quiet window; `applied`
+    // (owed after the epoch step) is not sent on it (`first` was sent
+    // before the epoch step).
     assert_eq!(receiver.advance(&quiet).await.unwrap(), None);
-    assert!(peer.acknowledgements.points().is_empty());
+    assert_eq!(peer.acknowledgements.points(), [first]);
     assert!(receiver.take_prompt_reopen(), "the reopen is owed now");
     assert!(!receiver.take_prompt_reopen(), "granted once");
     // The worker reopens at once on that grant; the reopen is an
@@ -659,17 +674,17 @@ async fn continuous_receiver_acknowledges_an_applied_batch_on_its_quiet_open_str
         .publish_and_follow(fixture.path.clone())
         .await
         .unwrap();
-    receiver.advance(&quiet).await.unwrap().unwrap();
+    let first = receiver.advance(&quiet).await.unwrap().unwrap();
     let applied = receiver.advance(&quiet).await.unwrap().unwrap();
-    assert!(peer.acknowledgements.points().is_empty());
-    // The stream stays open and silent. The bound only fails the test; the
-    // acknowledgement comes from the follower's own quiet window.
+    assert_eq!(peer.acknowledgements.points(), [first]);
+    // The stream stays open and silent; the acknowledgement for `applied` is
+    // sent immediately on the open stream (`ADR-0422` Amendment 1 decision 1).
     let sent = peer.acknowledgements.sent.notified();
     tokio::select! {
         result = receiver.advance(&quiet) => panic!("the quiet stream ended: {result:?}"),
         () = sent => {}
     }
-    assert_eq!(peer.acknowledgements.points(), [applied]);
+    assert_eq!(peer.acknowledgements.points(), [first, applied]);
     let requests = peer.requests.lock().unwrap();
     assert_eq!(requests.len(), 1, "acknowledging never reopens the stream");
     assert!(matches!(requests[0].phase, ReplicationPhase::Attach { .. }));
@@ -734,8 +749,8 @@ async fn continuous_receiver_behind_its_vote_keeps_a_quiet_stream() {
         .unwrap();
     let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
     receiver.set_control_vote(Some(Arc::clone(&vote)));
-    receiver.advance(&quiet).await.unwrap().unwrap();
-    receiver.advance(&quiet).await.unwrap().unwrap();
+    let first = receiver.advance(&quiet).await.unwrap().unwrap();
+    let _second = receiver.advance(&quiet).await.unwrap().unwrap();
     vote.publish(peer.lineage.leadership_epoch().checked_next().unwrap());
     tokio::time::pause();
     let mut quiet_wait = Box::pin(receiver.advance(&quiet));
@@ -753,8 +768,52 @@ async fn continuous_receiver_behind_its_vote_keeps_a_quiet_stream() {
     tokio::time::resume();
     assert_eq!(peer.requests.lock().unwrap().len(), 1);
     // ADR-0413 decision 1 under ADR-0387 decision 6a: no acknowledgement is
-    // sent under a vote above the stream's epoch.
-    assert!(peer.acknowledgements.points().is_empty());
+    // sent after the vote moved above the stream's epoch (`first` was
+    // acknowledged before `vote.publish`, and `_second` is withheld).
+    assert_eq!(peer.acknowledgements.points(), [first]);
+}
+
+/// ADR-0422 Amendment 1 decision 1: an acknowledging open stream sends its
+/// `ReplicationAcknowledgement` immediately once a durable batch is owed,
+/// without waiting for `ACKNOWLEDGEMENT_QUIET` (20 ms) or further frames,
+/// while already-delivered frames still coalesce into one bounded batch.
+// req: REP-002, REP-003, REP-006
+#[tokio::test]
+async fn open_stream_acknowledges_each_durable_batch_immediately_without_quiet_delay_while_backlog_coalesces()
+ {
+    let (fixture, build) = fixture().await;
+    let peer = receipts(fixture.manifest, 2);
+    let quiet = QuietPeer {
+        peer: &peer,
+        quiet: AtomicBool::new(false),
+    };
+    let mut receiver = build
+        .publish_and_follow(fixture.path.clone())
+        .await
+        .unwrap();
+    let first = receiver.advance(&quiet).await.unwrap().unwrap();
+    let second = receiver.advance(&quiet).await.unwrap().unwrap();
+    assert_eq!(peer.acknowledgements.points(), [first]);
+    // Drain the notification stored when `first` was acknowledged so `sent`
+    // below waits for `second`'s acknowledgement rather than returning at once.
+    peer.acknowledgements.sent.notified().await;
+    // Pause virtual time so any 20 ms `ACKNOWLEDGEMENT_QUIET` wait would stall
+    // forever; immediate per-batch ack fires without advancing the clock.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let sent = peer.acknowledgements.sent.notified();
+    tokio::select! {
+        result = receiver.advance(&quiet) => panic!("the quiet stream ended: {result:?}"),
+        () = sent => {}
+    }
+    assert_eq!(
+        start.elapsed(),
+        Duration::ZERO,
+        "open-stream acknowledgement waited for a timer instead of sending immediately"
+    );
+    tokio::time::resume();
+    assert_eq!(peer.acknowledgements.points(), [first, second]);
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
 }
 
 /// A source whose first stream carries no acknowledgement half (as a stream

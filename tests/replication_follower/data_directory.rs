@@ -151,6 +151,7 @@ async fn foreign_role_state_beside_a_crashed_follower_is_refused_without_repair(
     let (lineage, replication) = stopped_populated_primary(&fixture).await;
     let mut primary = fixture.start("primary", None);
     fixture.configure_follower(lineage, &replication);
+    super::live_promotion::set_profile(&fixture, "follower", "hardened");
     let mut follower = fixture.start("follower", Some("follower"));
     let deadline = Duration::from_secs(30);
     assert!(!follower.kill(deadline).unwrap().status.success());
@@ -158,7 +159,7 @@ async fn foreign_role_state_beside_a_crashed_follower_is_refused_without_repair(
     let directory = fixture.data_directory("follower");
     assert!(
         entries_named(&directory, "follower.redb.riffjournal").is_empty(),
-        "a follower store keeps no journal"
+        "a Hardened follower store keeps no journal"
     );
     let store = fixture.database("follower");
     let needs_repair = || {

@@ -1,0 +1,24 @@
+query GetTicket(
+    $organization_id: Ticket.organization_id,
+    $ticket_id: Ticket.ticket_id,
+) {
+    one ticket from Ticket
+        where organization_id == $organization_id && ticket_id == $ticket_id
+        else NotFound
+
+    return Found {
+        ticket: ticket {
+            organization_id
+            ticket_id
+            project_id
+            reporter_id
+            assignee_id
+            status
+            title
+            day_bucket
+            points
+            revision
+        }
+    }
+    outcomes Found | NotFound
+}

@@ -513,6 +513,17 @@ async fn request_hold_advance(
     permit: &Arc<OwnedSemaphorePermit>,
 ) {
     if let Some(offers) = jobs.hold_advance_offers() {
+        // Once this hold's slot already caches its persisted prior, offering a
+        // newer point does only in-memory mutex work with zero redb I/O; avoid
+        // a blocking-pool hop on every steady-state acknowledgement.
+        if offers.knows_prior(hold) {
+            let _ = offers.offer(hold, lineage, point, || {
+                hold_rows
+                    .admit_acknowledgement()
+                    .map(|admission| Some(Box::new(admission) as Box<dyn Send + Sync>))
+            });
+            return;
+        }
         let offers = offers.clone();
         let hold_rows = Arc::clone(hold_rows);
         // A failed offer only leaves the hold behind; the next
@@ -1574,33 +1585,64 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
             // The open's handshake and exact cursor open on the current
             // publication prove the point is on the published history; the
             // lineage it is counted under is the source's, at its epoch.
-            let received_under = bounded_read(Arc::clone(&permit), move || {
-                ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
-                match cached {
-                    Some(lineage) => Ok(lineage),
-                    None => pin
-                        .changelog_receipts_v3(lineage, point)
-                        .map(|cursor| cursor.history().lineage())
-                        .map_err(riffdb_errors::ReplicationStreamErrorV3::from),
-                }
-            })
-            .await
-            .map_err(|_| ReplicationFailure::Unavailable)?
-            .map_err(ReplicationFailure::Source)?;
-            #[cfg(test)]
-            if let Some(gate) = gate {
-                gate.reached.notify_one();
-                gate.release.notified().await;
-            }
             // `ADR-0413` Amendment 1 decision 1: an attached hold's point is
             // counted after these read-only checks alone. No writer turn,
             // checkpoint or hold write is in this path.
-            let attached = bounded_read(
-                Arc::clone(&permit),
-                jobs.follower_open_check(hold, lineage, point),
-            )
-            .await
-            .map_err(|_| ReplicationFailure::Unavailable)?;
+            // Fuse both read-only storage checks into one blocking-pool hop
+            // unless a test gate explicitly pauses between them.
+            let (received_under, attached) = {
+                #[cfg(test)]
+                let has_gate = gate.is_some();
+                #[cfg(not(test))]
+                let has_gate = false;
+                if has_gate {
+                    let received_under = bounded_read(Arc::clone(&permit), move || {
+                        ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
+                        match cached {
+                            Some(lineage) => Ok(lineage),
+                            None => pin
+                                .changelog_receipts_v3(lineage, point)
+                                .map(|cursor| cursor.history().lineage())
+                                .map_err(riffdb_errors::ReplicationStreamErrorV3::from),
+                        }
+                    })
+                    .await
+                    .map_err(|_| ReplicationFailure::Unavailable)?
+                    .map_err(ReplicationFailure::Source)?;
+                    #[cfg(test)]
+                    if let Some(gate) = gate {
+                        gate.reached.notify_one();
+                        gate.release.notified().await;
+                    }
+                    let attached = bounded_read(
+                        Arc::clone(&permit),
+                        jobs.follower_open_check(hold, lineage, point),
+                    )
+                    .await
+                    .map_err(|_| ReplicationFailure::Unavailable)?;
+                    (received_under, attached)
+                } else {
+                    let check_open = jobs.follower_open_check(hold, lineage, point);
+                    let (received_under, attached) = bounded_read(Arc::clone(&permit), move || {
+                        ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
+                        let received_under = match cached {
+                            Some(lineage) => lineage,
+                            None => pin
+                                .changelog_receipts_v3(lineage, point)
+                                .map(|cursor| cursor.history().lineage())
+                                .map_err(riffdb_errors::ReplicationStreamErrorV3::from)?,
+                        };
+                        Ok::<_, riffdb_errors::ReplicationStreamErrorV3>((
+                            received_under,
+                            check_open(),
+                        ))
+                    })
+                    .await
+                    .map_err(|_| ReplicationFailure::Unavailable)?
+                    .map_err(ReplicationFailure::Source)?;
+                    (received_under, attached)
+                }
+            };
             let frozen = hold_rows.frozen();
             match attached {
                 Ok(true) => {
@@ -1726,6 +1768,36 @@ impl PublishedFrames {
     ) -> Result<(), ReplicationFailure> {
         self.start_read(move |cursor| CursorRead::Advanced(cursor.advance_snapshot(pin.as_ref())))
     }
+
+    /// Advances the cursor to `pin` and reads the next coalesced batch in one
+    /// bounded blocking read, avoiding a second blocking-pool round-trip on
+    /// every new primary commit.
+    fn advance_and_read(
+        &mut self,
+        pin: Arc<dyn riffdb_storage_api::PublishedDurableSnapshot>,
+    ) -> Result<(), ReplicationFailure> {
+        self.start_read(move |cursor| {
+            CursorRead::Frames((|| {
+                cursor.advance_snapshot(pin.as_ref())?;
+                let head = cursor.published_head()?;
+                let observation = riffdb_service::ReplicationSourceHead::new(
+                    head.sequence().get(),
+                    head.frontier(),
+                )
+                .ok_or(riffdb_errors::ReplicationStreamErrorV3::CorruptHistory)?;
+                Ok(read_frame_batch(|| {
+                    cursor.next_coalesced_frame().map(|frame| {
+                        frame.map(|frame| {
+                            riffdb_service::ReplicationFrame::new(
+                                frame.into_bytes(),
+                                Some(observation),
+                            )
+                        })
+                    })
+                }))
+            })())
+        })
+    }
 }
 
 impl ReplicationItemSource for PublishedFrames {
@@ -1824,7 +1896,7 @@ impl ReplicationItemSource for PublishedFrames {
                             }
                             Err(_) => return Ok(None),
                         };
-                        self.advance(pin)?;
+                        self.advance_and_read(pin)?;
                         continue;
                     }
                     None => {}
@@ -1839,8 +1911,13 @@ impl ReplicationItemSource for PublishedFrames {
                 if let Some(pin) = newer {
                     // Revalidate changed publication authority before releasing
                     // buffered bytes; an unavailable/changed lineage cannot be
-                    // hidden behind the prefetch queue.
-                    self.advance(pin)?;
+                    // hidden behind the prefetch queue. When no frames are
+                    // buffered, advance and read the next batch in one hop.
+                    if self.pending.frames.is_empty() && self.pending.failure.is_none() {
+                        self.advance_and_read(pin)?;
+                    } else {
+                        self.advance(pin)?;
+                    }
                     continue;
                 }
                 if let Some(frame) = self.pending.frames.pop_front() {

@@ -39,6 +39,7 @@ pub(super) use provider::{prepare_predicate, prepare_text};
 pub(super) struct CapturedSource {
     pub(super) storage: ProjectionReadSource,
     pub(super) budget: riffdb_types::exact_provider_budget_v1::ProviderBudget,
+    pub(super) snapshot_budget: riffdb_types::exact_provider_budget_v1::ProviderBudget,
     catalog: ActiveCatalogSnapshot,
     history_incarnation: u64,
     pin: Option<RedbDerivedSourcePin>,
@@ -63,7 +64,7 @@ impl CapturedSource {
         let _metadata = self.budget.reserve(32 * 1024).map_err(|_| {
             riffdb_storage_api::StorageError::new(StorageErrorKind::Unavailable, None)
         })?;
-        let snapshot = self.storage.pin_admitted_v1(&self.budget)?;
+        let snapshot = self.storage.pin_admitted_v1(&self.snapshot_budget)?;
         super::authorize_provider_projected_candidates(
             &snapshot,
             &self.work,
@@ -110,7 +111,7 @@ impl CapturedSource {
             .map_err(|_| RebuildFailure::Transient)?;
         let snapshot = runtime
             .storage
-            .pin_admitted_v1(&runtime.ownership_graph.budget)
+            .pin_admitted_v1(&runtime.ownership_graph.snapshot_budget)
             .map_err(|_| RebuildFailure::Transient)?;
         if snapshot
             .application_frontier()
@@ -119,7 +120,10 @@ impl CapturedSource {
         {
             return Err(RebuildFailure::Transient);
         }
-        let pin = match snapshot.pin_derived_source_admitted_v1(&runtime.ownership_graph.budget) {
+        let pin = match snapshot.pin_derived_source_admitted_v1(
+            &runtime.ownership_graph.snapshot_budget,
+            &runtime.ownership_graph.budget,
+        ) {
             Ok(pin) => {
                 if pin.history().lineage().history_incarnation() != runtime.history_incarnation
                     || pin.position().frontier().application() != Some(head)
@@ -169,6 +173,7 @@ impl CapturedSource {
         Ok(Some(Self {
             storage: ProjectionReadSource::from_snapshot(snapshot),
             budget: runtime.ownership_graph.budget.clone(),
+            snapshot_budget: runtime.ownership_graph.snapshot_budget.clone(),
             catalog,
             history_incarnation: runtime.history_incarnation,
             pin,
@@ -253,7 +258,7 @@ impl<T> Selected<T> {
         Ok(Self {
             provider,
             source: SelectedSource {
-                pin: captured.pin,
+                pin: captured.pin.map(RedbDerivedSourcePin::into_detached),
                 head: captured.head,
                 candidates,
                 _metadata: captured._metadata,
@@ -457,7 +462,7 @@ query Ticket($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
         let target = riffdb_storage_api::EntityTarget::new(entity, key.finish().unwrap()).unwrap();
         let record = captured
             .storage
-            .read_provider_entity_v1(&target, &budget)
+            .read_provider_entity_v1(&target, &captured.snapshot_budget, &budget)
             .unwrap()
             .unwrap();
         let before = budget.observation().unwrap();
@@ -580,7 +585,9 @@ query Ticket($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
             )
             .unwrap();
         assert!(matches!(
-            captured.storage.read_provider_entity_v1(&target, &captured.budget),
+            captured
+                .storage
+                .read_provider_entity_v1(&target, &captured.snapshot_budget, &captured.budget),
             Err(error) if error.kind() == StorageErrorKind::Unavailable
         ));
         assert_eq!(
@@ -595,7 +602,7 @@ query Ticket($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
         drop(occupied);
         let record = captured
             .storage
-            .read_provider_entity_v1(&target, &captured.budget)
+            .read_provider_entity_v1(&target, &captured.snapshot_budget, &captured.budget)
             .unwrap()
             .unwrap();
         assert!(*record == expected);
@@ -786,13 +793,23 @@ query Ticket($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
         // Explicitly ordered writes, with no sleeps or timing assumptions: the
         // captured row/policy source cannot observe the later commit.
         assert_eq!(
-            read_application_head(&captured.storage, &runtime.ownership_graph.budget).unwrap(),
+            read_application_head(
+                &captured.storage,
+                &runtime.ownership_graph.snapshot_budget,
+                &runtime.ownership_graph.budget,
+            )
+            .unwrap(),
             FrontierPosition::AppliedThrough(first)
         );
         assert!(captured.storage.read_commit(first).unwrap().is_some());
         assert!(captured.storage.read_commit(second).unwrap().is_none());
         assert_eq!(
-            read_application_head(&runtime.storage, &runtime.ownership_graph.budget).unwrap(),
+            read_application_head(
+                &runtime.storage,
+                &runtime.ownership_graph.snapshot_budget,
+                &runtime.ownership_graph.budget,
+            )
+            .unwrap(),
             FrontierPosition::AppliedThrough(second)
         );
 

@@ -130,6 +130,16 @@ pub(crate) fn validate_received_prefixes_on_view(
     tables: &std::collections::BTreeSet<&'static str>,
     receipt: &AuthoritativeTransactionV3,
 ) -> Result<(), StorageError> {
+    validate_received_prefixes_on_view_with_memo(view, tables, receipt, None)?;
+    Ok(())
+}
+
+pub(crate) fn validate_received_prefixes_on_view_with_memo<'a>(
+    view: &dyn crate::follower_validation_view::AuthoritativeReadView,
+    tables: &std::collections::BTreeSet<&'static str>,
+    receipt: &'a AuthoritativeTransactionV3,
+    bundles: Option<&BundleMemo>,
+) -> Result<Vec<(&'a [u8], riffdb_storage_api::StoredCommandSegmentV1)>, StorageError> {
     // Retention can re-encode an old segment without advancing its commands.
     // Its retained prefix frontiers belong to the original command receipt,
     // not the administrative transaction that rewrites the segment.
@@ -138,7 +148,7 @@ pub(crate) fn validate_received_prefixes_on_view(
         ChangelogAttributionV3::JournaledApplicationGroup
             | ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup
     ) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let corrupt = || storage_error(StorageErrorKind::CorruptData);
     let mut segments = Vec::new();
@@ -176,10 +186,10 @@ pub(crate) fn validate_received_prefixes_on_view(
             .checked_add(segment.commands().len())
             .filter(|count| *count <= riffdb_storage_api::MAX_STAGED_COMMANDS)
             .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
-        segments.push(segment);
+        segments.push((mutation.key(), segment));
     }
     if segments.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if legacy {
         return Err(corrupt());
@@ -189,7 +199,7 @@ pub(crate) fn validate_received_prefixes_on_view(
     // copies independent post-images from the decoded segments.
     let evidence = segments
         .iter()
-        .flat_map(|segment| segment.commands())
+        .flat_map(|(_, segment)| segment.commands())
         .map(|command| command.prefix_evidence().ok_or_else(corrupt))
         .collect::<Result<Vec<_>, _>>()?;
     validate_independent_prefixes(view, tables, &evidence, receipt)?;
@@ -199,13 +209,15 @@ pub(crate) fn validate_received_prefixes_on_view(
     catalog::validate_received_catalog_images_on_view(
         view,
         tables,
-        segments.iter().flat_map(|segment| segment.commands()),
+        segments.iter().flat_map(|(_, segment)| segment.commands()),
+        bundles,
     )?;
     predecessor::validate_commands_on_view(
         view,
         tables,
-        segments.iter().flat_map(|segment| segment.commands()),
-    )
+        segments.iter().flat_map(|(_, segment)| segment.commands()),
+    )?;
+    Ok(segments)
 }
 
 fn validate_independent_prefixes<

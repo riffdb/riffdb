@@ -84,6 +84,13 @@ mod retention;
 pub struct RedbHoldAdvanceOffers(Arc<SharedRedb>);
 
 impl RedbHoldAdvanceOffers {
+    /// Whether the offer slot for `id` already caches the persisted hold bytes,
+    /// so [`Self::offer`] runs purely in memory without opening a redb read.
+    #[must_use]
+    pub fn knows_prior(&self, id: riffdb_storage_api::ReplicationSourceHoldIdV1) -> bool {
+        self.0.hold_advance_offers.knows_prior(id).unwrap_or(false)
+    }
+
     /// Offers `id`'s persisted advance to `acknowledged`, replacing an untaken
     /// offer. `admit` runs under the slot lock and answers `None` while a
     /// cutover freeze is open; the admission it returns is held until the

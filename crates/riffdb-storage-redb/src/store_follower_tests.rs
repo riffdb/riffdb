@@ -766,3 +766,42 @@ fn follower_export_ledger_applies_complete_prefix_and_survives_exact_retry_resta
         encoded_page.as_bytes()
     );
 }
+
+// req: REP-002, REP-005
+#[test]
+fn standard_follower_drain_journal_bypasses_checkpoint_pacing_immediately() {
+    let scope = crate::test_path::ScopedDirectory::new("follower-drain-bypasses-pacing");
+    let path = scope.join("db.redb");
+    let mut chain = batch::Chain::new(fixture(&path));
+    let first_bytes = chain.frame(vec![vec![
+        Mutation::put(N::OutboxStatus, b"k1", None, b"v1").unwrap(),
+    ]]);
+    let p1_expected = chain.history.tail();
+    let second_bytes = chain.frame(vec![vec![
+        Mutation::put(N::OutboxStatus, b"k2", None, b"v2").unwrap(),
+    ]]);
+    let p2_expected = chain.history.tail();
+
+    let mut applier = isolated_applier(
+        RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Standard).unwrap(),
+    );
+    let p1 = applier.apply_frame(&first_bytes).unwrap();
+    assert_eq!(p1, p1_expected);
+    applier.drain_journal().unwrap();
+    assert_eq!(applier.materialized_position().unwrap(), p1);
+
+    // Immediately apply a second batch within the 50 ms inter-checkpoint
+    // pacing interval: `drain_journal()` must wake the worker immediately
+    // without sleeping out the pacing window (ADR-0422 Amendment 1 decision 2).
+    let p2 = applier.apply_frame(&second_bytes).unwrap();
+    assert_eq!(p2, p2_expected);
+    let before_drain = std::time::Instant::now();
+    applier.drain_journal().unwrap();
+    let elapsed = before_drain.elapsed();
+    assert_eq!(applier.materialized_position().unwrap(), p2);
+    assert!(
+        elapsed < std::time::Duration::from_millis(45),
+        "drain_journal waited for checkpoint pacing instead of bypassing it immediately: {elapsed:?}"
+    );
+    applier.close().unwrap();
+}

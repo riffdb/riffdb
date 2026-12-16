@@ -39663,6 +39663,26 @@ work_packages:
   human_review_triggers:
   - A contract or language change is needed to express the workload.
   - A worker bypasses the driver host or retries outside the declared budget.
+  closure:
+    status: complete
+    completed_at: '2026-12-16'
+    requirements_satisfied: [END-005, END-006, REP-004]
+    evidence:
+      - tests/endurance_history/campaign_workload.rs (campaign_workload_manifest_and_role_policy_acknowledgement, four_language_campaign_workload_passes_history_oracle_on_local_cluster)
+      - fixtures/endurance/campaign-workload-v1.json
+      - scripts/generate-multi-node-campaign-apps
+      - examples/ticketdesk/campaign, campaign-v2, campaign-v3, wide
+      - examples/orderdesk, examples/orderdesk/v2
+      - examples/ticketdesk/src/campaign_workload/
+      - docs/performance/multi-node-endurance.md
+    decisions_taken:
+      - Per accepted ADR-0399, pre-1.0 releases refuse older stores instead of upgrading them, so no v0.2.5 client/contract pre-phase driver or store conversion path was built; the campaign workload starts cleanly on candidate stores and exercises candidate-to-candidate online migrations (desk v1->v2->v3 and orders v1->v2).
+      - Added six locked campaign applications (TicketDesk campaign v1/v2/v3, isolated over-bound projection app wide, and OrderDesk saga v1/v2) with four-language generated bindings checked by scripts/generate-multi-node-campaign-apps --check inside scripts/check-generated.
+      - Built open-loop workers across Rust, Go, TypeScript, and Python exercising TicketDesk append-log writes/reads, OrderDesk five-arm sagas with conservation checking, hosted MCP sessions (protocol 2025-11-25), durable consumers, contextual subscriptions, columnar and 384-d ANN reads under causal/available/bounded freshness on both primary and follower through riffdb-driverd standby and replica endpoints, and WP-972 continuous + complete history oracle verification.
+      - Fixed three server/service defects surfaced during local cluster qualification in standalone internal-tier commits prior to closing WP-973: concurrent Standard-follower materialization during projection tail replay (884bf9ffc), follower commit_metadata wiring for bounded-lag projected reads (752f7c032), and projection-qualified/scalar query parameter type materialization (30c67538).
+    hazards:
+      - The Python native extension in clients/python/runtime/src/riffdb_application/ may contain a stale untracked _native.abi3.so in local developer trees; tests/endurance_history/campaign_workload.rs stages a clean py-site excluding pre-existing *.so files and copies the freshly built target/debug/lib_native.so.
+      - Saga abandon and pinned-compensation paths remain deferred to WP-954 as noted in the package objective; OrderDesk covers all five currently supported saga arms and conservation invariants.
 - id: WP-974
   name: Multi-node endurance scenario set and shake-down profile
   tier: guarantee
@@ -39715,6 +39735,28 @@ work_packages:
   human_review_triggers:
   - A scenario is removed, merged, or marked passing while its prerequisite is incomplete.
   - A scenario exposes a product defect; the defect is fixed under its own package, never worked around in the schedule.
+  closure:
+    status: complete
+    completed_at: '2026-12-16'
+    requirements_satisfied: [END-005, END-006, END-008, REP-005, REP-006, REP-011, END-014, END-023]
+    evidence:
+      - tests/multi_node_endurance_harness.rs (multi_node_endurance_frozen_catalog_and_four_lap_schedule_validate, multi_node_shake_down_subset_passes_on_local_containers)
+      - tests/multi_node_endurance.rs
+      - fixtures/endurance/campaign-catalog-v1.json, campaign-manifest-v1.json, campaign-schedule-v1.json
+      - fixtures/endurance/shake-down-manifest-v1.json, shake-down-hardened-manifest-v1.json, shake-down-schedule-v1.json
+      - fixtures/endurance/shake-down-subset-catalog-v1.json, shake-down-subset-manifest-v1.json, shake-down-subset-hardened-manifest-v1.json, shake-down-subset-schedule-v1.json
+      - scripts/generate-multi-node-endurance-fixtures
+      - crates/riffdb-testkit-server/src/endurance/{catalog,schedule,action,manifest,fault,validate,gate,gate_scenarios,container,vocabulary}.rs
+      - crates/riffdb-testkit-server/src/bin/multi-node-endurance.rs
+      - docs/performance/multi-node-endurance.md
+    decisions_taken:
+      - "Implemented the frozen 57-scenario catalog across all 11 families with 14 now scenarios and registered prerequisite packages (accepting both complete and done closure statuses in work_packages.yaml; mapping superseded WP-977 to WP-998 and projection successor to WP-991..WP-994)."
+      - Extended endurance::schedule with closed OperatorOp (43 public operator/probe actions), QuiescentCheckpoint, phase-scoped fault-overlap and unhealed-fault rejection, and ADR-0385 decision 11 fault-free final-90-minute enforcement on Campaign attempts.
+      - Added optional measured_seconds on ProfilePolicy permitted only on AttemptKind::ShakeDown (rejected on Campaign) and allowed container-placement skips of Action::ClockStep on local ShakeDown while keeping Campaign fail-closed.
+      - Added multi-node-endurance shake-down and local-container executors for S6, C2, M6 (v1->v2 policy-narrowing acknowledgement + v2 query module activation), R4, H1, H3, B1, B4, B5, T1, T2, and Profile B P2 (lag + primary fence + accepted-loss promotion with exact non-zero RPO verified by WP-972 history oracle), plus Hardened Profile A quorum shake-down verification.
+    hazards:
+      - Nine catalog scenarios (U1, U2, U3, R1, R2, R3, R5, B2, B3) remain gated on open projection-successor prerequisites WP-991..WP-994; local shake-downs accurately classify Partial(PrerequisiteOpen) until those packages close and WP-975 runs the zero-skip full catalog.
+      - Container-host clock steps (N6) cannot step wall clock per container without CAP_SYS_TIME and are recorded as skipped_other (UnsupportedPlacement) on local shake-downs; full N6 execution runs on dedicated VMs in WP-975.
 - id: WP-975
   name: Twenty-four-hour multi-node qualification for release 0.3.0
   tier: guarantee
@@ -46507,6 +46549,71 @@ work_packages:
     interface_safety: No surface can acknowledge before the sync, skip a check, read an unmaterialized frame, or report the materialized point as durable.
     scale: Per follower at most 32,768 suffix transitions, 128 MiB of frames and 128 MiB of overlay; one sync per batch of at most 32 frames.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-15'
+    requirements_satisfied: [REP-002, REP-004, REP-005, REP-006, REP-008]
+    evidence: >-
+      Implemented ADR-0422 Decisions 1 to 11 (d020bf04e) and ADR-0422 Amendment 1 Decisions 1 and 2
+      (b529a8d38, 6cd5e7a98). All six obligations pass:
+      (1) OBL-0422-1 to OBL-0422-5 real-daemon boundary tests in
+      tests/replication_control_plane/follower_journal.rs verify crash recovery across all 7
+      journal/checkpoint kill steps under quorum K = 1, promotion replay of a near-ceiling suffix
+      under Fork and Continue (including mid-replay kill), journal-tail vs materialized-point
+      separation across frontier reports and causal reads, journal and read lag exposure across
+      gRPC/MCP/CLI, and vote-gated Fork crossing and accepted-loss reanchoring;
+      (2) Amendment 1 unit regressions prove immediate open-stream acknowledgement under a paused
+      clock without the 20 ms quiet stall while 32-frame backlogs still coalesce
+      (open_stream_acknowledges_each_durable_batch_immediately_without_quiet_delay_while_backlog_coalesces)
+      and immediate drain_journal bypass of the 50 ms inter-checkpoint spacing
+      (standard_follower_drain_journal_bypasses_checkpoint_pacing_immediately);
+      (3) OBL-0422-6 performance gate passed on a two-host pair (2 x 8 vCPU, AMD EPYC 9B14,
+      750 GB pd-balanced, release profile, commit_acknowledgement = quorum, K = 1, 32 writers,
+      10,000 rows, 15 s per run, fresh database per run, interleaved base 2b7315d44 vs candidate
+      6cd5e7a98):
+      two-host Standard quorum (5 pairs): base median 974 ops/s (spread 967..980, p50 32.66 ms,
+      p99 36.00 ms) vs candidate median 6,106 ops/s (spread 5,814..6,411, p50 4.93 ms,
+      p99 11.23 ms) = 6.27x base (gate >= 1.8x, p50 -85%, p99 -69%; max journal lag 0 sequences,
+      max read lag 707..779 sequences, end read lag 422..590 sequences);
+      two-host Hardened quorum (3 pairs): base median 975 ops/s (spread 971..980, p50 32.62 ms,
+      p99 35.92 ms) vs candidate median 2,357 ops/s (spread 2,355..2,359, p50 13.65 ms,
+      p99 16.08 ms) = 2.42x base (candidate Standard vs candidate Hardened = 2.59x);
+      single-host Standard quorum (3 pairs): base median 944 ops/s (spread 942..967, p50 33.66 ms,
+      p99 36.81 ms) vs candidate median 6,174 ops/s (spread 6,040..6,258, p50 4.83 ms,
+      p99 11.72 ms) = 6.54x base;
+      promotion replay: 222.72 ms for 2,048 writes and 1,658.56 ms for 16,000 writes
+      (~32,000 transitions, near the 32,768-transition suffix ceiling).
+      All replication_follower (97/97), replication_control_plane follower_journal,
+      batched_acknowledgement_crash, replication_acceptance, seam-sim-sweep --budget change,
+      handbook, clippy, and governance acceptance checks pass.
+    decisions_taken:
+    - >-
+      Aligned follower suffix admission ceilings with the primary's live ADR-0435 scheduled
+      checkpoint triggers (32,768 transitions, 64 MiB frames, 32 MiB overlay under the 256 MiB
+      hard overlay ceiling) so Review Trigger 4 holds.
+    - >-
+      Combined durable journal tail and validated source head into one atomic
+      DurableJournalObservation watch slot so concurrent Health/Stats RPCs never pair an advanced
+      journal tail with a stale source head.
+    - >-
+      Preserved existing Compact vs Standard extent profiles across offline recovery, crossings,
+      online migration cutovers, and prepared-marker promotion drains; gated profile-defaulting
+      follower startup helpers behind #[cfg(test)].
+    - >-
+      Kept acknowledgement_owed in the quiet-window fallback solely so a concurrent vote race
+      between acknowledgement_sendable and acknowledge_on_stream preserves fail-closed vote gating.
+    - >-
+      Inspected active .riffjournal extents read-only in materialize_follower_journal_if_present
+      so empty cleanly-anchored extents skip writable redb open and preserve byte-identical stores
+      on refused cutovers and anchor checks.
+    hazards:
+    - >-
+      Follower reads pin only materialized redb roots (lagging acknowledged writes by up to one
+      paced checkpoint window under sustained load, ~707..779 sequences at 6,100 ops/s); overlay
+      reads and non-durable materialization remain deferred per ADR-0422 option 6.
+    - >-
+      Serving source history directly from a promoted follower's received journal extents remains
+      deferred per ADR-0422 consequences.
 - id: WP-1020
   name: Deterministic simulation runs the production control and data plane seam
   tier: guarantee
@@ -48222,7 +48329,7 @@ work_packages:
     capping it independently of hidden volume, or admits it as an accepted inference in
     docs/security/ROW-SECURITY.md, then implement the accepted decision.
   requirements: [RAP-006, RAP-007, FTS-007]
-  required_adrs: [ADR-0427, ADR-0173]
+  required_adrs: [ADR-0437, ADR-0427, ADR-0173, ADR-0266]
   allowed_paths:
   - SPEC.md
   - work_packages.yaml
@@ -48244,6 +48351,31 @@ work_packages:
     interface_safety: No request, contract or configuration surface lets a caller or author choose the budget or opt out of the decision.
     scale: Any ownership charged elsewhere or capped stays bounded by the existing provider budget and per-partition bounds.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: "2026-12-15"
+    requirements_satisfied: [RAP-006, RAP-007, FTS-007]
+    decisions_taken:
+    - Add a separate compiled, non-configurable process-wide ProviderOwnershipGraph::snapshot_budget (1 GiB, EXACT_PROVIDER_BUDGET_BYTES) for shared native storage-snapshot and source-pin custody, amending ADR-0266 Decisions 2 and 3.
+    - Split RedbOwnedSnapshot::pin_derived_source_admitted_v1, RedbDerivedSourcePin::at_admitted_v1, ProjectionReadSource::read_provider_entity_v1, ProjectionReadSource::read_provider_index_page_v1, and exact_text_adapter::read_application_head to charge snapshot custody on snapshot_budget and per-rebuild/delta work on ProviderBudget.
+    - Add RedbDerivedSourcePin::into_detached (optional RedbReadAccess + Option<ProviderSnapshotOwnership>) and detach stored resume pins in Selected::from_shared, Delta::read, capture_derived_source_pin, and partition_unchanged_since_pin while preserving DerivedSourcePins reclamation flooring and V3 delta catch-up.
+    - Tighten the protected text payload fixture free window in hidden_row_noninterference_regressions.rs from 128 MiB down to 48 MiB (~40.3 MiB peak for 8 MiB registry metadata + 500-key protected rebuild with relationship-policy index scan scratch, strictly below the ~80-100 MiB uncheckpointed snapshot charge and > 64 MiB admitted 500 x 64 KiB hidden page).
+    - Keep docs/security/ROW-SECURITY.md and ADR-0427 accepted inferences unchanged per ADR-0437 Decision 5 because the hidden-write-volume channel is closed with zero new public surface.
+    summary:
+    - Accepted ADR-0437 in standalone commit 9b5954019 and bound all three public-boundary obligations (OBL-0437-1, OBL-0437-2, OBL-0437-3).
+    - Verified RED before fix on 9b5954019 for protected_text_rebuild_ignores_hidden_uncheckpointed_write_volume and protected_text_rebuild_ignores_hidden_payload_size (both failed with RDB-QUERY-0102 QueryUnavailable), then verified GREEN after implementing ADR-0437.
+    - Verified OBL-0437-3 (idle_provider_slot_releases_uncheckpointed_overlay_after_selection) on a real riffdbd under Group durability: rebuild over a 256 x 64 KiB uncheckpointed overlay peaks > 40 MiB (~68.4 MiB) in snapshot_budget, drops its snapshot capsule immediately on AfterSelection, releases >= 16 MiB (~21 MiB retired overlay) when a background checkpoint rotates the overlay while the slot stays idle, advances over unrelated commits via V3 delta inspection with zero FullPartitionRead, and catches up on visible writes.
+    - Added storage unit proof detached_derived_source_pin_releases_snapshot_ownership_and_resumes_delta proving detached pins drop snapshot ownership to 0 bytes once the store drops while retaining DerivedSourcePins reclamation flooring and V3 delta resume.
+    verification:
+    - cargo test -p riffdb-storage-redb --lib derived_source_pin
+    - cargo test -p riffdb-server --lib exact_
+    - cargo test --features test-fixtures --test hidden_row_noninterference -- protected_text_
+    - cargo test --features test-fixtures --test hidden_row_noninterference -- tokenized_
+    - cargo test --features test-fixtures --test hidden_row_noninterference -- idle_provider_slot_releases_uncheckpointed_overlay_after_selection
+    - ./scripts/check-row-noninterference && ./scripts/check-row-noninterference --self-test
+    - ./scripts/acceptance --wp WP-1035 (17/18 steps passed; 6,251/6,309 nextest passed; 37/37 hidden_row_noninterference passed after re-running 2 contention timeouts; 56 unrelated pre-existing failures on main from WP-1019 store_follower_journal/replication and WP-1040 V4 compressed journal tests)
+    known_limitations: Full nextest battery on main currently carries 56 pre-existing failures unrelated to WP-1035 from WP-1019 (store_follower_journal epoch-boundary check, replication_control_plane, archive replay) and WP-1040 (compressed V4 journal frame/extent assertions); all WP-1035, exact-provider, derived-source-pin, owned-snapshot, row-noninterference, and 37/37 hidden_row_noninterference tests pass.
+    deferred: []
 - id: WP-1036
   name: The online cutover hold-deadline proof counts proposal attempts deterministically under load
   tier: internal

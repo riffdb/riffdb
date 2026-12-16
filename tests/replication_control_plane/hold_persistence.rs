@@ -185,7 +185,7 @@ async fn a_quorum_release_commits_no_hold_receipt_and_the_carried_hold_reaches_i
 
     let mut primary = fixture.start("primary", None);
     let mut follower = fixture.start("follower", Some("follower"));
-    for probe in 0x60..0x74_u8 {
+    for probe in 0x60..0x74_u32 {
         await_quorum_acknowledged_probe(&fixture, &application, probe, deadline).await;
     }
     stop(&mut follower);
@@ -223,7 +223,7 @@ async fn a_caught_up_follower_is_never_degraded_by_its_lazily_persisted_hold() {
     let mut primary = fixture.start("primary", None);
     let mut follower = fixture.start("follower", Some("follower"));
     await_quorum_acknowledged_write(&fixture, &application, deadline).await;
-    for probe in 0x60..0x6c_u8 {
+    for probe in 0x60..0x6c_u32 {
         await_quorum_acknowledged_probe(&fixture, &application, probe, deadline).await;
     }
     let mut client = fixture.client("primary").await;
@@ -292,7 +292,7 @@ async fn registration_maintenance_records_no_degradation_for_a_caught_up_followe
     let mut primary = fixture.start("primary", None);
     let mut follower = fixture.start("follower", Some("follower"));
     let window = Instant::now();
-    let mut probe = 0x60_u8;
+    let mut probe = 0x60_u32;
     while window.elapsed() < WINDOW || probe < 0x6c {
         await_quorum_acknowledged_probe(&fixture, &application, probe, deadline).await;
         probe = probe.checked_add(1).expect("bounded probes");
@@ -351,7 +351,8 @@ async fn a_stuck_follower_past_its_budget_is_degraded_by_health_and_registration
     let mut primary = fixture.start("primary", None);
     let (served, reader) = stuck_follower(&fixture, &replication, history, hold).await;
     for probe in 0..WRITES {
-        await_quorum_acknowledged_probe(&fixture, &application, 0x60 + probe, deadline).await;
+        await_quorum_acknowledged_probe(&fixture, &application, 0x60 + u32::from(probe), deadline)
+            .await;
     }
     let mut client = fixture.client("primary").await;
     let (component, _) = replication_health_and_statistics(&mut client, &admin).await;

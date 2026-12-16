@@ -26,7 +26,14 @@ pub(super) fn inputs() -> StartupValidationInputs {
 }
 
 pub(super) fn open_follower(path: &Path) -> RedbFollowerApplier {
-    let mut session = RedbFollowerStore::open(path)
+    open_follower_with_profile(path, RedbCommitProfile::Standard)
+}
+
+pub(super) fn open_follower_with_profile(
+    path: &Path,
+    profile: RedbCommitProfile,
+) -> RedbFollowerApplier {
+    let mut session = RedbFollowerStore::open_with_commit_profile(path, profile)
         .unwrap()
         .begin_structural_evidence(inputs())
         .unwrap();
