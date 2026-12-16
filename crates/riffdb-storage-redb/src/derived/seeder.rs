@@ -57,7 +57,11 @@ pub(super) fn seed_candidate_from_authoritative_source(
         return Ok(ProjectionSeedResult::NoSource);
     };
     let locator = object.descriptor().reference().locator();
-    let incarnation = locator.allocation_history_incarnation();
+    let incarnation = crate::changelog_v3_roots::read_checkpoint_roots(primary.deref())?
+        .map_or_else(
+            || locator.allocation_history_incarnation(),
+            |history| history.lineage().history_incarnation(),
+        );
     let _closure_pin = ports.source_pins().map(|pins| {
         pins.pin_generation_closure(
             incarnation,

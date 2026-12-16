@@ -274,40 +274,43 @@ impl RedbOperationalPorts {
         let mut read = captured.logical()?;
         let watermark = read.watermark()?;
         let history = read.history_position()?;
-        let (prior_source, prior_object_pin, base_through) = if watermark == 0 {
-            (None, None, 0_u64)
-        } else if let Some(identity) = incremental_identity {
-            if let Some((_, prior_object)) = read.selected_source_object(identity)? {
-                let covered = prior_object.descriptor().applied_through().get();
-                if covered >= watermark {
-                    let object_pin = self
-                        .shared
-                        .source_pins
-                        .pin_source_object(prior_object.descriptor().reference().locator());
-                    (Some(prior_object), Some(object_pin), covered)
-                } else if read.pruned_range_is_event_free(covered, watermark)? {
-                    // ADR-0392 D7: pruned range between prior source and watermark
-                    // has zero events and counts as read.
-                    let object_pin = self
-                        .shared
-                        .source_pins
-                        .pin_source_object(prior_object.descriptor().reference().locator());
-                    (Some(prior_object), Some(object_pin), watermark)
+        let (prior_source, prior_object_pin, base_through) =
+            if let Some(identity) = incremental_identity {
+                if let Some((_, prior_object)) = read.selected_source_object(identity)? {
+                    let covered = prior_object.descriptor().applied_through().get();
+                    if covered >= watermark {
+                        let object_pin = self
+                            .shared
+                            .source_pins
+                            .pin_source_object(prior_object.descriptor().reference().locator());
+                        (Some(prior_object), Some(object_pin), covered)
+                    } else if read.pruned_range_is_event_free(covered, watermark)? {
+                        // ADR-0392 D7: pruned range between prior source and watermark
+                        // has zero events and counts as read.
+                        let object_pin = self
+                            .shared
+                            .source_pins
+                            .pin_source_object(prior_object.descriptor().reference().locator());
+                        (Some(prior_object), Some(object_pin), watermark)
+                    } else {
+                        return Err(storage_error(StorageErrorKind::HistoryPruned));
+                    }
+                } else if watermark == 0 {
+                    (None, None, 0_u64)
+                } else if read.pruned_range_is_event_free(0, watermark)? {
+                    // ADR-0392 D7: no prior source, and every pruned tombstone in
+                    // `1..=watermark` records zero events; pruned prefix counts as read.
+                    (None, None, watermark)
                 } else {
                     return Err(storage_error(StorageErrorKind::HistoryPruned));
                 }
+            } else if watermark == 0 {
+                (None, None, 0_u64)
             } else if read.pruned_range_is_event_free(0, watermark)? {
-                // ADR-0392 D7: no prior source, and every pruned tombstone in
-                // `1..=watermark` records zero events; pruned prefix counts as read.
                 (None, None, watermark)
             } else {
                 return Err(storage_error(StorageErrorKind::HistoryPruned));
-            }
-        } else if read.pruned_range_is_event_free(0, watermark)? {
-            (None, None, watermark)
-        } else {
-            return Err(storage_error(StorageErrorKind::HistoryPruned));
-        };
+            };
 
         let catalog = history.lineage().catalog_digest();
         let v3 = catalog == riffdb_storage_api::AuthoritativeStateCatalogV3.digest();

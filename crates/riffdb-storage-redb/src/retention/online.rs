@@ -557,6 +557,19 @@ impl RedbOnlineRetentionLane {
         }
         drop(logical);
         let mut phases = OnlineRetentionPhases::default();
+        // ADR-0408 decision 7: a persisted vote above the store's current
+        // lineage epoch transiently fences primary-side writes until the
+        // control plane finishes its epoch step. Yield rather than refusing
+        // the online retention lane permanently.
+        if let Ok(read) = self.shared.database.begin_read()
+            && let Ok(Some(history)) = crate::changelog_v3_roots::read_checkpoint_roots(&read)
+            && !crate::vote_fence::permits(history.lineage().leadership_epoch())
+        {
+            return Ok((
+                OnlineRetentionStep::Held(OnlineRetentionHold::RowBoundary),
+                phases,
+            ));
+        }
         let reclaiming = std::time::Instant::now();
         let reclamation = self.shared.reclaim_one_extent()?;
         phases.reclaim_us = elapsed_us(reclaiming, std::time::Instant::now());
@@ -805,6 +818,13 @@ impl RedbOperationalPorts {
             .begin_read()
             .map_err(transaction_error)?;
         let derived = self.begin_derived_read()?;
+        let current_epoch = crate::changelog_v3_roots::read_checkpoint_roots(&read)?
+            .map(|history| history.lineage().leadership_epoch());
+        if current_epoch.is_some_and(|epoch| !crate::vote_fence::permits(epoch)) {
+            phases.plan_us = elapsed_us(validating, std::time::Instant::now());
+            access.abort()?;
+            return Ok(OnlineRetentionStep::Held(OnlineRetentionHold::RowBoundary));
+        }
         if load_history_incarnation(&read)? != prepared.incarnation {
             phases.plan_us = elapsed_us(validating, std::time::Instant::now());
             access.abort()?;
@@ -900,8 +920,16 @@ impl RedbOperationalPorts {
             .database
             .source_prefix_pins()
             .prepare_prune_in_incarnation(prepared.incarnation, prepared.last)?;
-        source_prune.submission_started();
-        let fence = access.submit_retention_prune(through)?;
+        let fence = match access.submit_retention_prune(through, &mut source_prune) {
+            Ok(fence) => fence,
+            Err(error)
+                if error.kind() == StorageErrorKind::Unavailable
+                    && current_epoch.is_some_and(|epoch| !crate::vote_fence::permits(epoch)) =>
+            {
+                return Ok(OnlineRetentionStep::Held(OnlineRetentionHold::RowBoundary));
+            }
+            Err(error) => return Err(error),
+        };
         let released = std::time::Instant::now();
         phases.commit_us = elapsed_us(submitting, released);
         // Submission released the sole gate. The existing ordered durability

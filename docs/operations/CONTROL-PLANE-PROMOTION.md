@@ -31,6 +31,22 @@ The promoted primary publishes exactly epoch E with a new history
 incarnation. Its application RPO is 0: the anchor is the drained head
 itself.
 
+## Projection sources and re-attachment
+
+Across both `Fork` failovers and `Continue` switchovers, the promoted primary
+preserves inherited authoritative V3 projection sources verbatim without
+rewriting their source identifiers (`ADR-0392`). On a `Fork` promotion,
+`<db>.derived` is rebound to the new `history_incarnation` and the promoted
+primary's source worker allocates new projection sources starting at ordinal `1`
+in the new incarnation; on a `Continue` switchover, it continues allocating
+higher ordinals in the unchanged incarnation. After promotion and across
+subsequent restarts, the promoted primary advances retention pruning on its own
+and seeds fresh followers from its authoritative projection sources plus
+retained tail. When a deposed primary re-attaches after a prune — whether by
+switchover at `S_handoff + 1`, prefix resume across a `Fork` anchor, or suffix
+truncation — it rebinds or rebuilds `<db>.derived` automatically without
+re-bootstrapping its data volume and acknowledges replication once caught up.
+
 ## Audit provenance
 
 A designation promotion is audited like an operator promotion. Its attempt

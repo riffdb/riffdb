@@ -633,8 +633,12 @@ impl ControlWrite {
         Ok(())
     }
     /// Commits one staged epoch step (ADR-0403) and publishes its successor.
-    pub(crate) fn commit_epoch_step(self) -> Result<(), StorageError> {
-        self.commit_with_test_operation(None)?;
+    pub(crate) fn commit_epoch_step(
+        self,
+        to_epoch: riffdb_types::LeadershipEpochV1,
+        encoded_leadership: &[u8],
+    ) -> Result<(), StorageError> {
+        self.commit_published_with_epoch_step(None, Some((to_epoch, encoded_leadership)))?;
         Ok(())
     }
     pub(super) fn commit_reclamation(
@@ -659,8 +663,23 @@ impl ControlWrite {
     }
 
     fn commit_published(
+        self,
+        operation: Option<RedbTestOperation>,
+    ) -> Result<
+        (
+            Observation,
+            crate::checkpoint_root::CheckpointRootOwner,
+            u64,
+        ),
+        StorageError,
+    > {
+        self.commit_published_with_epoch_step(operation, None)
+    }
+
+    fn commit_published_with_epoch_step(
         mut self,
         operation: Option<RedbTestOperation>,
+        epoch_step: Option<(riffdb_types::LeadershipEpochV1, &[u8])>,
     ) -> Result<
         (
             Observation,
@@ -683,6 +702,15 @@ impl ControlWrite {
         ) {
             shared.fence_writes(error.capacity_refusal());
             return Err(error);
+        }
+        if let Some((to_epoch, encoded_leadership)) = epoch_step
+            && let Err(error) = shared
+                .database
+                .native_origin_context()
+                .advance_leadership_epoch(to_epoch, encoded_leadership)
+        {
+            shared.fence_writes(error.capacity_refusal());
+            return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
         }
         if let Some(operation) = operation
             && let Err(error) = shared.after_test_commit(operation)

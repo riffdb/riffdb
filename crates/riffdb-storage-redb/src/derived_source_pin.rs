@@ -155,8 +155,19 @@ impl Reclamation<'_> {
         }
     }
 
-    pub(crate) fn reserve(&mut self, lineage: ChangelogLineageV3, floor: ChangelogHistoryPointV3) {
-        self.0.reserved_floor = Some((lineage, floor));
+    pub(crate) fn reserve(
+        &mut self,
+        lineage: ChangelogLineageV3,
+        floor: ChangelogHistoryPointV3,
+    ) -> Option<(ChangelogLineageV3, ChangelogHistoryPointV3)> {
+        self.0.reserved_floor.replace((lineage, floor))
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        previous: Option<(ChangelogLineageV3, ChangelogHistoryPointV3)>,
+    ) {
+        self.0.reserved_floor = previous;
     }
 }
 

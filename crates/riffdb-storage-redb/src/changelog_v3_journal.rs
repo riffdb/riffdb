@@ -216,7 +216,7 @@ impl<'a> RecoveryWalk<'a> {
                 self.history.lineage().catalog_digest(),
             )
             .map_err(value_error)?;
-            crate::primary_admission_roots::validate_write_receipt_summary(
+            crate::primary_admission_roots::validate_drained_journal_receipt_summary(
                 &self
                     .transaction
                     .open_table(crate::layout::META)
@@ -421,13 +421,13 @@ fn materialize_native_frame(
     }
     let stub_only = locator.is_some() && frame.changelog().is_some();
     let advance = match (chained, stub_only) {
-        (None, false) => PreparedHistoryAdvance::prepare(transaction, &receipt)?,
-        (None, true) => PreparedHistoryAdvance::prepare_stub(transaction, &receipt)?,
+        (None, false) => PreparedHistoryAdvance::prepare_drained(transaction, &receipt)?,
+        (None, true) => PreparedHistoryAdvance::prepare_drained_stub(transaction, &receipt)?,
         (Some(_), false) => {
-            PreparedHistoryAdvance::prepare_chained(transaction, history, &receipt)?
+            PreparedHistoryAdvance::prepare_drained_chained(transaction, history, &receipt)?
         }
         (Some(_), true) => {
-            PreparedHistoryAdvance::prepare_stub_chained(transaction, history, &receipt)?
+            PreparedHistoryAdvance::prepare_drained_stub_chained(transaction, history, &receipt)?
         }
     };
     let tables = table_inventory(transaction)?;

@@ -27,6 +27,7 @@ pub(crate) struct OwnedEngineOpen {
 
 enum EngineMedium<'a> {
     File(&'a Path),
+    PinnedFile(std::fs::File),
     Backend(Box<dyn redb::StorageBackend>),
 }
 
@@ -63,7 +64,8 @@ impl OwnedEngineOpen {
         // sidecar after process death (ADR-0240 two-store crash).
         let checkpoint_rewrite = Arc::new(crate::checkpoint_rewrite::CheckpointRewrite::default());
         let evidence = Arc::new(crate::evidence_outlet::StorageEvidenceOutlet::default());
-        let source_native_file_backend = matches!(&medium, EngineMedium::File(_));
+        let source_native_file_backend =
+            matches!(&medium, EngineMedium::File(_) | EngineMedium::PinnedFile(_));
         let database = match medium {
             EngineMedium::Backend(backend) => builder.create_with_backend(
                 crate::checkpoint_rewrite::CheckpointRewriteBackend::new(
@@ -72,6 +74,16 @@ impl OwnedEngineOpen {
                     Arc::clone(&evidence),
                 ),
             ),
+            EngineMedium::PinnedFile(file) => {
+                let backend = redb::backends::FileBackend::new(file);
+                builder.create_with_backend(
+                    crate::checkpoint_rewrite::CheckpointRewriteBackend::new(
+                        backend,
+                        Arc::clone(&checkpoint_rewrite),
+                        Arc::clone(&evidence),
+                    ),
+                )
+            }
             EngineMedium::File(path) => {
                 crate::store_identity_probe::refuse_undecodable_follower_record(path)?;
                 // Preserve Builder::create's exact opening and exclusive-lock
@@ -543,6 +555,33 @@ impl RedbStore {
             test_controller,
             changelog_port,
             initialize_marker_witness,
+            journal_media,
+            engine,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_pinned_file_after_format_preflight_with_extent_profile(
+        open_mode: OpenMode,
+        path: &Path,
+        file: std::fs::File,
+        application_commit_profile: RedbCommitProfile,
+        extent_profile: crate::journal::JournalExtentProfile,
+        changelog_port: Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
+        journal_media: Arc<dyn JournalMedia>,
+        repair_policy: EngineRepairPolicy,
+    ) -> Result<Self, StorageError> {
+        let refuse_repair =
+            open_mode.is_private_validation() || repair_policy == EngineRepairPolicy::Refuse;
+        let engine = OwnedEngineOpen::create(EngineMedium::PinnedFile(file), refuse_repair)?;
+        Self::finish_owned_engine_open_with_extent_profile(
+            open_mode,
+            path,
+            application_commit_profile,
+            extent_profile,
+            None,
+            changelog_port,
+            None,
             journal_media,
             engine,
         )

@@ -492,17 +492,22 @@ impl FollowerJournalRuntime {
             (guard.journal_tail_history, guard.last_journal_frame_hash)
         };
 
+        // Acquire `overlay.read()` BEFORE `begin_read()`: the checkpoint worker
+        // commits materialized frames to redb BEFORE acquiring `overlay.write()`
+        // to trim them from the suffix overlay, so holding `overlay.read()`
+        // across `begin_read()` guarantees every received frame is visible in
+        // either `suffix_guard` or `read_tx` (never dropped in the gap between).
+        let suffix_guard = self
+            .state
+            .overlay
+            .read()
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
         let read_tx = self
             .shared
             .database
             .begin_read()
             .map_err(transaction_error)?;
         let tables = table_inventory_read(&read_tx)?;
-        let suffix_guard = self
-            .state
-            .overlay
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
 
         // Check follower attached state & absence of META_CLEAN_CLOSE_LIFECYCLE.
         {

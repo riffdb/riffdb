@@ -323,6 +323,26 @@ impl RedbMaintenanceStorage {
         transaction.commit().map_err(commit_error)?;
         edge("committed");
         self.cleanup_demoted_follower_artifacts()?;
+        // ADR-0392 D9: a former primary crossing a Fork anchor changes
+        // history_incarnation; rewrite an existing sidecar's binding after the
+        // commit (open-time validation still discards controls ahead of head).
+        if new_lineage.history_incarnation() != plan.before.lineage().history_incarnation() {
+            let prev_binding = riffdb_storage_api::StoredSidecarBindingV1::new(
+                plan.before.lineage().database_id(),
+                plan.before.lineage().history_incarnation(),
+            )
+            .map_err(|_| corrupt())?;
+            let next_binding = riffdb_storage_api::StoredSidecarBindingV1::new(
+                new_lineage.database_id(),
+                new_lineage.history_incarnation(),
+            )
+            .map_err(|_| corrupt())?;
+            crate::derived::binding::rewrite_sidecar_binding_if_present(
+                &self.database_file,
+                Some(prev_binding),
+                next_binding,
+            )?;
+        }
         edge("retired");
         crate::store::validate_follower_open(
             &database,
@@ -537,14 +557,16 @@ impl RedbMaintenanceStorage {
         let (_file, _marker, inspection) =
             self.replay_unfolded_journal(file, marker, inspection)?;
         let read = inspection.begin_read()?;
+        // A killed or cleanly-closed primary's tail can be a stub over its
+        // sealed extents, so register the resolver before validating roots.
+        let _resolver =
+            crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
         let Some(history) = crate::changelog_v3_roots::read_checkpoint_roots(&read)? else {
             return Ok(None);
         };
         if history.tail().sequence() <= fork_sequence {
             return Ok(None);
         }
-        let _resolver =
-            crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
         scan_primary_suffix(&read, fork_sequence, history.tail().sequence()).map(Some)
     }
 

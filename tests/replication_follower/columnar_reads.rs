@@ -701,3 +701,425 @@ async fn independently_issued_token(head: u64) -> (riffdb_types::DatabaseId, Com
     stop(&mut primary);
     (lineage.database_id(), token)
 }
+
+/// ADR-0392 (`columnar-and-vector-survive-a-prune`):
+/// A follower serving both a scalar columnar projection (`document_board`) and
+/// a production vector projection (`SimilarDocuments`) survives a replicated
+/// retention prune on the primary, restarts cleanly after the prune, continues
+/// serving exact matching columnar and vector results, and applies subsequent
+/// writes cleanly.
+// req: REC-003, PRJ-003, PRJ-004, REP-005, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn columnar_and_vector_follower_restarts_after_a_replicated_prune() {
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
+
+    fn sealed_extent_count(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|entry| {
+                entry.as_ref().ok().is_some_and(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .contains(".riffjournal.sealed.")
+                })
+            })
+            .count()
+    }
+
+    fn create_padded_document(
+        doc_uuid: [u8; 16],
+        org: u8,
+        idem: &str,
+        body: &str,
+    ) -> v1::ExecuteCommandRequest {
+        let mut fields = [
+            (
+                "idempotency_key",
+                v1::value::Kind::StringValue(idem.to_owned()),
+            ),
+            ("organization_id", v1::value::Kind::UuidValue(vec![org; 16])),
+            ("document_id", v1::value::Kind::UuidValue(doc_uuid.to_vec())),
+            ("title", v1::value::Kind::StringValue("filler".into())),
+            ("body", v1::value::Kind::StringValue(body.to_owned())),
+            (
+                "embedding",
+                v1::value::Kind::VectorValue(v1::VectorValue {
+                    components: vec![0.0, 0.0, 0.0, 1.0],
+                }),
+            ),
+            (
+                "submitted_model",
+                v1::value::Kind::StringValue("embed-v1".into()),
+            ),
+            (
+                "submitted_version",
+                v1::value::Kind::StringValue("2026-08-21".into()),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, kind)| v1::ValueField {
+            name: name.into(),
+            field_id: None,
+            value: Some(v1::Value { kind: Some(kind) }),
+        })
+        .collect::<Vec<_>>();
+        fields.sort_by(|left, right| left.name.cmp(&right.name));
+        v1::ExecuteCommandRequest {
+            request_id: riffdb_client_rust::generate_request_id()
+                .unwrap()
+                .into_bytes()
+                .to_vec(),
+            command_name: "CreateEmbeddedDocument".into(),
+            expected_contract_version: Some(1),
+            input: Some(v1::Value {
+                kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord { fields })),
+            }),
+        }
+    }
+
+    let fixture = Fixture::new();
+    let mut initial = fixture.start("primary", None);
+    stop(&mut initial);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    let module = deploy(&mut client, &admin).await;
+    let caller = authority(&mut client, &admin, module).await;
+
+    // Capability with ReadCommit so we can observe retention pruning at the public boundary.
+    let read_commit_caller = {
+        let response = client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    rotates_capability_id: None,
+                    request_id: request_id(63),
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: capability_id(63).as_bytes().to_vec(),
+                    principal_id: "columnar-prune-observer".into(),
+                    actor_kind: v1::ActorKind::Service as i32,
+                    requested_lifetime_seconds: 3600,
+                    audiences: vec!["replication-process-test".into()],
+                    grant: Some(v1::CapabilityGrant {
+                        tenant_scope: Some(v1::TenantScope {
+                            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                        }),
+                        partition_scope: Some(v1::PartitionScope {
+                            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                        }),
+                        permissions: vec![v1::CapabilityPermission {
+                            permission: Some(v1::capability_permission::Permission::ReadCommit(
+                                v1::Unit {},
+                            )),
+                        }],
+                        max_scan_rows: 100,
+                        ..Default::default()
+                    }),
+                },
+                &admin,
+            )
+            .await
+            .unwrap();
+        let Some(v1::create_capability_response::Result::Normal(normal)) = response.result else {
+            panic!("normal capability")
+        };
+        let Some(v1::normal_create_capability_result::Result::Created(created)) = normal.result
+        else {
+            panic!("created capability")
+        };
+        CallMetadata::authenticated(BearerCredential::new(&created.token).unwrap())
+    };
+    drop(client);
+    stop(&mut primary);
+
+    // Configure scalar columnar + vector projections on both nodes, and online
+    // retention pruning on the primary (`retained_sequences = 4`).
+    fixture.configure_document_projection("primary");
+    {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(fixture.config("primary"))
+            .unwrap();
+        writeln!(
+            file,
+            "\n[maintenance.retention]\nretained_sequences = 4\nsequences_per_epoch = 256"
+        )
+        .unwrap();
+    }
+    fixture.configure_source_on(
+        "follower",
+        lineage,
+        &replication,
+        &fixture.endpoint("primary"),
+    );
+    fixture.configure_document_projection("follower");
+
+    let mut primary = fixture.start("primary", None);
+    let mut follower = fixture.start("follower", Some("follower"));
+    let mut primary_client = fixture.client("primary").await;
+    let mut primary_queries = fixture.application_client().await;
+    let mut follower_queries = fixture.application_client_for("follower").await;
+
+    let mut target_head = 0;
+    for (id, title, vec4) in [
+        (11_u8, "alpha", [1.0_f32, 0.0, 0.0, 0.0]),
+        (12_u8, "beta", [0.8, 0.2, 0.0, 0.0]),
+        (13_u8, "gamma", [0.5, 0.5, 0.0, 0.0]),
+        (14_u8, "delta", [0.1, 0.9, 0.0, 0.0]),
+    ] {
+        target_head = write(&mut primary_client, &caller, id, 0x11, title, vec4).await;
+    }
+
+    // Write padded filler documents in a disjoint org (`0x22`) until the compact
+    // journal extent rotates and seals, so commits 1..=target_head become eligible
+    // for online retention pruning on Standard profile.
+    let primary_dir = fixture.database("primary").parent().unwrap().to_path_buf();
+    let before_sealed = sealed_extent_count(&primary_dir);
+    let pad_body = "x".repeat(3500);
+    let mut lanes = tokio::task::JoinSet::new();
+    for lane in 0_u32..8 {
+        let mut lane_client = fixture.client("primary").await;
+        let lane_caller = caller.clone();
+        let lane_dir = primary_dir.clone();
+        let lane_body = pad_body.clone();
+        lanes.spawn(async move {
+            let mut max_seq = 0_u64;
+            for idx in 0_u32..4096 {
+                let mut uuid = [0_u8; 16];
+                uuid[0..4].copy_from_slice(&lane.to_be_bytes());
+                uuid[4..8].copy_from_slice(&idx.to_be_bytes());
+                uuid[15] = 0x22;
+                let req =
+                    create_padded_document(uuid, 0x22, &format!("filler-{lane}-{idx}"), &lane_body);
+                let resp = lane_client.execute(req, &lane_caller).await.unwrap();
+                max_seq = max_seq.max(resp.commit_sequence);
+                if idx % 16 == 15 && sealed_extent_count(&lane_dir) > before_sealed {
+                    break;
+                }
+            }
+            max_seq
+        });
+    }
+    let mut head = target_head;
+    while let Some(res) = lanes.join_next().await {
+        head = head.max(res.unwrap());
+    }
+    assert!(
+        sealed_extent_count(&primary_dir) > before_sealed,
+        "compact extent must seal to enable online retention on Standard profile"
+    );
+
+    async fn nearest_ready(
+        client: &mut StableApplicationClient,
+        caller: &CallMetadata,
+        module: [u8; 32],
+        head: u64,
+    ) -> NamedQueryResult {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let query = NamedQuery::new(
+                ApplicationContract::Active,
+                "SimilarDocuments",
+                Some(module),
+                BTreeMap::from([
+                    (
+                        "organization_id".into(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x11; 16])),
+                    ),
+                    (
+                        "query_vector".into(),
+                        ApplicationValue::Vector(
+                            CanonicalVector::new(vec![1.0, 0.0, 0.0, 0.0]).unwrap(),
+                        ),
+                    ),
+                    ("k".into(), ApplicationValue::U64(10)),
+                ]),
+                None,
+            )
+            .unwrap()
+            .with_options(
+                QueryOptions::new()
+                    .read_after_commit(head)
+                    .at_least_admission_head(),
+            )
+            .unwrap();
+            match client.execute_named_query(query, caller).await {
+                Ok(result) => return result,
+                Err(error)
+                    if matches!(
+                        &error,
+                        riffdb_client_rust::ApplicationClientError::Client(client)
+                            if client.application_error().map(|e| e.code())
+                                == Some(riffdb_errors::ApplicationErrorCode::FreshnessUnsatisfied)
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(other) => panic!("nearest read at {head} refused: {other:?}"),
+            }
+        }
+    }
+
+    // Query both scalar columnar and vector views on primary so their durable
+    // retention frontiers advance past the prune target.
+    let token_before_prune = CommitToken::new_scoped(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        CommitSequence::new(head).unwrap(),
+    );
+    let primary_scalar_before =
+        scalar(&mut primary_queries, &caller, token_before_prune.clone()).await;
+    let primary_vector_before = nearest_ready(&mut primary_queries, &caller, module, head).await;
+
+    // Wait for retention to actually prune commits 1..=target_head on the primary.
+    let prune_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match primary_client
+            .get_commit(
+                v1::GetCommitRequest {
+                    request_id: riffdb_client_rust::generate_request_id()
+                        .unwrap()
+                        .into_bytes()
+                        .to_vec(),
+                    commit_sequence: target_head,
+                    observed_history_incarnation: None,
+                },
+                &read_commit_caller,
+            )
+            .await
+        {
+            Err(error)
+                if error.public_error().map(|e| e.kind())
+                    == Some(riffdb_errors::PublicErrorKind::HistoryPruned) =>
+            {
+                break;
+            }
+            Ok(_) => {}
+            Err(other) => panic!("unexpected get_commit error: {other:?}"),
+        }
+        if std::time::Instant::now() >= prune_deadline {
+            let health = primary_client
+                .health(
+                    v1::HealthRequest {
+                        request_id: Some(
+                            riffdb_client_rust::generate_request_id()
+                                .unwrap()
+                                .into_bytes()
+                                .to_vec(),
+                        ),
+                    },
+                    &admin,
+                )
+                .await;
+            drop(primary_client);
+            drop(primary_queries);
+            drop(follower_queries);
+            stop(&mut follower);
+            stop(&mut primary);
+            panic!("primary never pruned through sequence {target_head} (health: {health:?})");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Write a post-prune commit on the primary and wait for the follower to
+    // apply it. Because replication delivers frames in strict commit/log order,
+    // observing `post_prune_head` on the follower guarantees the preceding
+    // `RetentionPrune` frame has been replicated and materialized.
+    let post_prune_head = write(
+        &mut primary_client,
+        &caller,
+        16,
+        0x11,
+        "zeta",
+        [0.1, 0.2, 0.9, 0.0],
+    )
+    .await;
+    let token_before_restart = CommitToken::new_scoped(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        CommitSequence::new(post_prune_head).unwrap(),
+    );
+    let primary_scalar_before_restart =
+        scalar(&mut primary_queries, &caller, token_before_restart.clone()).await;
+    let primary_vector_before_restart =
+        nearest_ready(&mut primary_queries, &caller, module, post_prune_head).await;
+    assert_ne!(
+        primary_scalar_before_restart, primary_scalar_before,
+        "post-prune write must advance scalar projection"
+    );
+    assert_ne!(
+        primary_vector_before_restart, primary_vector_before,
+        "post-prune write must advance vector projection"
+    );
+    super::wait_for_commit(&fixture, &admin, post_prune_head).await;
+    assert_eq!(
+        scalar(&mut follower_queries, &caller, token_before_restart.clone()).await,
+        primary_scalar_before_restart
+    );
+    assert_eq!(
+        nearest_ready(&mut follower_queries, &caller, module, post_prune_head).await,
+        primary_vector_before_restart
+    );
+
+    // Stop the follower and prove its durable retention watermark advanced
+    // through `target_head` before restarting it.
+    drop(follower_queries);
+    stop(&mut follower);
+    let follower_retention =
+        riffdb_storage_redb::RedbOfflineRetention::bind(fixture.database("follower"))
+            .status()
+            .expect("follower retention status readable after replicated prune");
+    assert!(
+        follower_retention.watermark_sequence >= target_head,
+        "follower durable retention watermark {} must be >= pruned primary target_head {}",
+        follower_retention.watermark_sequence,
+        target_head
+    );
+    follower = fixture.start("follower", Some("follower"));
+    let mut follower_queries = fixture.application_client_for("follower").await;
+
+    // Restarted follower must serve exact matching scalar columnar and vector views.
+    assert_eq!(
+        scalar(&mut follower_queries, &caller, token_before_restart).await,
+        primary_scalar_before_restart,
+        "restarted follower scalar columnar view must match primary after replicated prune"
+    );
+    assert_eq!(
+        nearest_ready(&mut follower_queries, &caller, module, post_prune_head).await,
+        primary_vector_before_restart,
+        "restarted follower vector view must match primary after replicated prune"
+    );
+
+    // Write another document on the pruned primary and verify the restarted follower updates both views.
+    let head2 = write(
+        &mut primary_client,
+        &caller,
+        15,
+        0x11,
+        "epsilon",
+        [0.95, 0.05, 0.0, 0.0],
+    )
+    .await;
+    let token_after = CommitToken::new_scoped(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        CommitSequence::new(head2).unwrap(),
+    );
+    let primary_scalar_after = scalar(&mut primary_queries, &caller, token_after.clone()).await;
+    let primary_vector_after = nearest_ready(&mut primary_queries, &caller, module, head2).await;
+    super::wait_for_commit(&fixture, &admin, head2).await;
+    assert_eq!(
+        scalar(&mut follower_queries, &caller, token_after).await,
+        primary_scalar_after,
+        "restarted follower scalar columnar view must advance after replicated prune"
+    );
+    assert_eq!(
+        nearest_ready(&mut follower_queries, &caller, module, head2).await,
+        primary_vector_after,
+        "restarted follower vector view must advance after replicated prune"
+    );
+
+    stop(&mut follower);
+    stop(&mut primary);
+}

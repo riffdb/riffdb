@@ -358,6 +358,59 @@ impl SourceUsageDomain {
         })
     }
 
+    /// Begins an unaccounted D10 maintenance publication under an already-held
+    /// exclusive `Barrier`. When aborting an interrupted `Copying`/`Aborting`
+    /// candidate (`aborting_candidate = true`), releases an idle retained
+    /// `input_obligation` (`unresolved_intent.is_none()`) belonging to that
+    /// exact `locator` so D10 cleanup can remove the aborted candidate and
+    /// restore source publication liveness after a transient mid-publication
+    /// failure. Any in-flight transition, unresolved intent, or foreign
+    /// obligation still fails closed with `Unavailable`.
+    #[cfg(feature = "projection-source-driver")]
+    pub(crate) fn begin_d10_maintenance_publication(
+        &self,
+        locator: riffdb_types::ProjectionSourceLocatorV1,
+        aborting_candidate: bool,
+    ) -> Result<SourceUsagePublication<'_>, StorageError> {
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if state.pending.is_some_and(|pending| pending.in_flight)
+            || state
+                .publication
+                .is_some_and(|publication| publication.in_flight)
+        {
+            return Err(unavailable());
+        }
+        let released_inputs = if let Some(obligation) = state.input_obligation.as_ref() {
+            if !aborting_candidate
+                || obligation.unresolved_intent.is_some()
+                || obligation.inputs.captured_locator() != locator
+            {
+                return Err(unavailable());
+            }
+            state.input_obligation.take()
+        } else {
+            None
+        };
+        let version = state.version.checked_add(1).ok_or_else(limit)?;
+        let prior = state
+            .complete
+            .or_else(|| state.publication.and_then(|publication| publication.prior));
+        state.version = version;
+        state.complete = None;
+        state.complete_candidate = None;
+        state.publication = Some(Publication {
+            version,
+            in_flight: true,
+            prior,
+        });
+        drop(state);
+        drop(released_inputs);
+        Ok(SourceUsagePublication {
+            domain: self,
+            version,
+        })
+    }
+
     /// Uncertainty diagnostics retain maxima, never a selectable usage proof.
     pub(crate) fn retained_uncertain_bytes(&self) -> Result<Option<u64>, StorageError> {
         let state = self.state.lock().map_err(|_| unavailable())?;

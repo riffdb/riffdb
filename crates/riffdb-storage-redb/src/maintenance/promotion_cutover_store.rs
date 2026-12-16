@@ -9,12 +9,11 @@ use crate::{
 };
 use redb::{Durability, ReadableTable};
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3, AuthoritativeStateCatalogV3,
-    ChangelogHistoryStateV3, NativeTransitionEnvelopeBytesV1, ReplicationAuthorityClassV1,
-    ReplicationPrimaryAdmissionV1, ReplicationPromotionReceiptV1, ReplicationTransferV1,
-    SourceInheritanceAdministrationPartsV1, SourceInheritanceAdministrationV1,
-    SourceInheritanceCauseV1, SourceInheritancePredecessorScalarsV1,
-    StoredPromotionAdministrationV1, proto_codec::*,
+    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV3, ChangelogHistoryStateV3,
+    NativeTransitionEnvelopeBytesV1, ReplicationAuthorityClassV1, ReplicationPrimaryAdmissionV1,
+    ReplicationPromotionReceiptV1, ReplicationTransferV1, SourceInheritanceAdministrationPartsV1,
+    SourceInheritanceAdministrationV1, SourceInheritanceCauseV1,
+    SourceInheritancePredecessorScalarsV1, StoredPromotionAdministrationV1, proto_codec::*,
 };
 use riffdb_types::{ProjectionSourceWorkingBudgetV1, ServiceIngressKindV1, Timestamp};
 
@@ -454,18 +453,18 @@ fn switchover_reference(
 }
 
 /// The promotion inheritance fact of a catalog V3 failover (ADR-0326 decisions
-/// 11 to 15, ADR-0395 decision 1), built from the store as found: the exact
-/// predecessor history, the original catalog origin reached from its anchor,
-/// the selection commitment, an empty witness list and the exact predecessor
-/// scalars. Any populated projection source namespace refuses before a write,
-/// since no source is published yet (ADR-0384 decision 5).
+/// 11 to 15, ADR-0395 decision 1, ADR-0392 decision 14), built from the store
+/// as found: the exact predecessor history, the original catalog origin reached
+/// from its anchor, the selection commitment, an empty witness list and the
+/// exact predecessor scalars. Inherited projection source namespaces remain
+/// intact without rewriting source IDs, while `Fork` installs `Next(1)` for the
+/// new incarnation.
 fn promotion_inheritance_fact(
     transaction: &redb::ReadTransaction,
     before: ChangelogHistoryStateV3,
     record: &StoredPromotionAdministrationV1,
 ) -> Result<Vec<u8>, StorageError> {
     use crate::native_source_fresh::inheritance as recipe;
-    use redb::ReadableTableMetadata as _;
     let selection = record.attempt().selection().ok_or_else(corrupt)?;
     let budget = ProjectionSourceWorkingBudgetV1::new();
     let read = |key: &str| -> Result<Option<Box<[u8]>>, StorageError> {
@@ -479,24 +478,6 @@ fn promotion_inheritance_fact(
     let incarnation = read(crate::layout::META_HISTORY_INCARNATION)?.ok_or_else(corrupt)?;
     let registry = read(crate::layout::META_RECORD_REGISTRY)?.ok_or_else(corrupt)?;
     let watermark = read(crate::layout::META_RETENTION_WATERMARK)?;
-    for namespace in [
-        AuthoritativeNamespaceV3::ProjectionSourceRows,
-        AuthoritativeNamespaceV3::ProjectionSourceObjects,
-        AuthoritativeNamespaceV3::ProjectionSourceRoots,
-        AuthoritativeNamespaceV3::ProjectionSourceMaintenance,
-    ] {
-        match transaction.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
-            namespace.table(),
-        )) {
-            Ok(table) => {
-                if !table.is_empty().map_err(precommit_storage_error)? {
-                    return Err(storage_error(StorageErrorKind::Unavailable));
-                }
-            }
-            Err(redb::TableError::TableDoesNotExist(_)) => {}
-            Err(error) => return Err(table_error(error)),
-        }
-    }
     let original_origin = {
         let audit = transaction
             .open_table(crate::layout::AUDIT)

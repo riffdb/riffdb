@@ -1441,7 +1441,10 @@ async fn a_pruned_store_reports_each_projection_and_holds_retention_for_the_unso
         assert_eq!(expected_p1.len(), 1);
         drop(client);
         // Bounded check loop so slow CI/parallel load never flakes waiting for
-        // `source_worker`'s initial publication while `watermark == 0`.
+        // `source_worker`'s initial publication while `watermark == 0`. Wait
+        // until Projection 1's published source actually covers sequence 4
+        // (not just ordinal >= 1, which may have published midway through the
+        // 8 allocations before commit 4).
         let mut p1_published = false;
         for attempt in 0..20 {
             if attempt > 0 {
@@ -1449,14 +1452,14 @@ async fn a_pruned_store_reports_each_projection_and_holds_retention_for_the_unso
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
             stop(&mut primary);
-            if max_published_source_root_ordinal(&fixture.database("primary")) >= 1 {
+            if max_published_source_applied_through(&fixture.database("primary")) >= 4 {
                 p1_published = true;
                 break;
             }
         }
         assert!(
             p1_published,
-            "Projection 1 must have a published authoritative source before deploying v2"
+            "Projection 1 must have a published authoritative source covering >= 4 before deploying v2"
         );
 
         // Step 2: Disable retention and source worker, then deploy v2 while
@@ -2126,6 +2129,37 @@ async fn measure_source_publication_interference() {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(&output_path, json).unwrap();
+}
+
+fn max_published_source_applied_through(database: &Path) -> u64 {
+    use redb::{ReadableDatabase as _, ReadableTable as _};
+    use riffdb_storage_api::{
+        AuthoritativeNamespaceV3, ProjectionSourceLifecycleV1,
+        proto_codec::decode_projection_source_object_admitted_v1,
+    };
+    use riffdb_types::ProjectionSourceWorkingBudgetV1;
+
+    let db = redb::Database::open(database).unwrap();
+    let read = db.begin_read().unwrap();
+    let def: redb::TableDefinition<'_, &[u8], &[u8]> =
+        redb::TableDefinition::new(AuthoritativeNamespaceV3::ProjectionSourceObjects.table());
+    let table = match read.open_table(def) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return 0,
+        Err(other) => panic!("failed reading projection source objects table: {other:?}"),
+    };
+    let budget = ProjectionSourceWorkingBudgetV1::new();
+    let mut max_applied = 0_u64;
+    for entry in table.iter().unwrap() {
+        let (_, value) = entry.unwrap();
+        let (object, _) = decode_projection_source_object_admitted_v1(value.value(), &budget)
+            .unwrap()
+            .into_parts();
+        if object.lifecycle() == ProjectionSourceLifecycleV1::Published {
+            max_applied = max_applied.max(object.descriptor().applied_through().get());
+        }
+    }
+    max_applied
 }
 
 fn max_published_source_root_ordinal(database: &Path) -> u64 {

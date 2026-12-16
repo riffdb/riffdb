@@ -443,6 +443,10 @@ impl ReplicationSourceControl {
             drop(derived);
             return self.journaled_yield(AdmissionYield::PendingJournal);
         }
+        if !crate::vote_fence::permits(history.lineage().leadership_epoch()) {
+            drop(derived);
+            return self.journaled_yield(AdmissionYield::BusyWriter);
+        }
         crash_edge("reclamation-planned");
         let removed = u64::try_from(prepared.proof.removed().len()).map_err(|_| invariant())?;
         let floor = prepared.proof.retained().minimum_resume();
@@ -452,14 +456,27 @@ impl ReplicationSourceControl {
             .source_prefix_pins()
             .prepare_receipt_prune(history.lineage(), floor)?;
         let write = self.shared.begin_source_journal_write(lease, view)?;
-        derived.reserve(history.lineage(), floor);
+        let previous_derived_floor = derived.reserve(history.lineage(), floor);
         self.online_validation
             .as_mut()
             .ok_or_else(invariant)?
             .release_completed_pin();
         let accounting_proof = prepared.proof.clone();
-        source_prefix_cut.submission_started();
-        let fence = write.submit_source_reclamation(prepared.proof)?;
+        let fence = match write.submit_source_reclamation(prepared.proof, &mut source_prefix_cut) {
+            Ok(fence) => fence,
+            Err(error) => {
+                if !source_prefix_cut.was_submitted() {
+                    derived.restore(previous_derived_floor);
+                }
+                if error.kind() == StorageErrorKind::Unavailable
+                    && !crate::vote_fence::permits(history.lineage().leadership_epoch())
+                {
+                    drop(derived);
+                    return self.journaled_yield(AdmissionYield::BusyWriter);
+                }
+                return Err(error);
+            }
+        };
         let (successor, qualification) = fence.source_successor().ok_or_else(invariant)?;
         drop(derived);
         let fence_wait_started = std::time::Instant::now();

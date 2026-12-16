@@ -820,13 +820,22 @@ impl PreparedHistoryAdvance {
         Self::from_captured_predecessor(transaction, history, receipt)
     }
 
-    pub(crate) fn prepare_stub(
+    pub(crate) fn prepare_drained(
         transaction: &WriteTransaction,
         receipt: &AuthoritativeTransactionV3,
     ) -> Result<Self, StorageError> {
         let history = read_checkpoint_roots_for_write(transaction)?
             .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
-        Self::from_predecessor(transaction, history, receipt, false)
+        Self::from_predecessor(transaction, history, receipt, true, true)
+    }
+
+    pub(crate) fn prepare_drained_stub(
+        transaction: &WriteTransaction,
+        receipt: &AuthoritativeTransactionV3,
+    ) -> Result<Self, StorageError> {
+        let history = read_checkpoint_roots_for_write(transaction)?
+            .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
+        Self::from_predecessor(transaction, history, receipt, false, true)
     }
 
     /// [`Self::prepare`] for the next frame of one multi-frame checkpoint
@@ -845,17 +854,25 @@ impl PreparedHistoryAdvance {
         history: ChangelogHistoryStateV3,
         receipt: &AuthoritativeTransactionV3,
     ) -> Result<Self, StorageError> {
-        Self::prepare_chained_with_encoding(transaction, history, receipt, true)
+        Self::prepare_chained_with_encoding(transaction, history, receipt, true, false)
     }
 
-    /// Chained preparation for a retained frame that persists a stub rather
-    /// than canonical receipt bytes. Keep the same per-frame root checks.
-    pub(crate) fn prepare_stub_chained(
+    pub(crate) fn prepare_drained_chained(
         transaction: &WriteTransaction,
         history: ChangelogHistoryStateV3,
         receipt: &AuthoritativeTransactionV3,
     ) -> Result<Self, StorageError> {
-        Self::prepare_chained_with_encoding(transaction, history, receipt, false)
+        Self::prepare_chained_with_encoding(transaction, history, receipt, true, true)
+    }
+
+    /// Chained preparation for a retained journal frame that persists a stub
+    /// rather than canonical receipt bytes. Keep the same per-frame root checks.
+    pub(crate) fn prepare_drained_stub_chained(
+        transaction: &WriteTransaction,
+        history: ChangelogHistoryStateV3,
+        receipt: &AuthoritativeTransactionV3,
+    ) -> Result<Self, StorageError> {
+        Self::prepare_chained_with_encoding(transaction, history, receipt, false, true)
     }
 
     fn prepare_chained_with_encoding(
@@ -863,6 +880,7 @@ impl PreparedHistoryAdvance {
         history: ChangelogHistoryStateV3,
         receipt: &AuthoritativeTransactionV3,
         encode_receipt: bool,
+        drained_journal: bool,
     ) -> Result<Self, StorageError> {
         {
             let meta = transaction.open_table(META).map_err(table_error)?;
@@ -885,10 +903,16 @@ impl PreparedHistoryAdvance {
                 return Err(storage_error(StorageErrorKind::CorruptData));
             }
         }
-        Self::from_predecessor(transaction, history, receipt, encode_receipt)
+        Self::from_predecessor(
+            transaction,
+            history,
+            receipt,
+            encode_receipt,
+            drained_journal,
+        )
     }
 
-    pub(crate) fn prepare_chained_summary(
+    pub(crate) fn prepare_drained_chained_summary(
         transaction: &WriteTransaction,
         history: ChangelogHistoryStateV3,
         summary: &crate::changelog_v3::ValidatedReceiptSummaryV3,
@@ -896,7 +920,7 @@ impl PreparedHistoryAdvance {
         Self::validate_chained_physical_frontier(transaction, history)?;
         {
             let meta = transaction.open_table(META).map_err(table_error)?;
-            crate::primary_admission_roots::validate_write_receipt_summary(
+            crate::primary_admission_roots::validate_drained_journal_receipt_summary(
                 &meta, history, summary,
             )?;
             for (namespace, expected) in [
@@ -990,7 +1014,7 @@ impl PreparedHistoryAdvance {
         history: ChangelogHistoryStateV3,
         receipt: &AuthoritativeTransactionV3,
     ) -> Result<Self, StorageError> {
-        Self::from_predecessor(transaction, history, receipt, true)
+        Self::from_predecessor(transaction, history, receipt, true, false)
     }
 
     fn from_predecessor(
@@ -998,10 +1022,17 @@ impl PreparedHistoryAdvance {
         history: ChangelogHistoryStateV3,
         receipt: &AuthoritativeTransactionV3,
         encode_receipt: bool,
+        drained_journal: bool,
     ) -> Result<Self, StorageError> {
         {
             let meta = transaction.open_table(META).map_err(table_error)?;
-            crate::primary_admission_roots::validate_write_receipt(&meta, history, receipt)?;
+            if drained_journal {
+                crate::primary_admission_roots::validate_drained_journal_receipt(
+                    &meta, history, receipt,
+                )?;
+            } else {
+                crate::primary_admission_roots::validate_write_receipt(&meta, history, receipt)?;
+            }
             for (namespace, expected) in [
                 (
                     N::ChangelogHistoryState,
@@ -1074,8 +1105,9 @@ impl PreparedHistoryAdvance {
 
     /// Stages one frame of a multi-frame checkpoint transaction without the
     /// per-frame physical root re-read. Only for an advance produced by
-    /// [`Self::prepare_chained`], [`Self::prepare_stub_chained`],
-    /// [`Self::prepare_chained_summary`] or
+    /// [`Self::prepare_chained`], [`Self::prepare_drained_chained`],
+    /// [`Self::prepare_drained_stub_chained`],
+    /// [`Self::prepare_drained_chained_summary`] or
     /// [`Self::prepare`] inside a batch whose
     /// owner fully re-reads the roots after its final frame and aborts the
     /// transaction on any mismatch; `stub` is as for [`Self::stage_stub`].

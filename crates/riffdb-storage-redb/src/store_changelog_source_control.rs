@@ -150,6 +150,10 @@ pub(crate) struct ReplicationSourceControl {
     prepared_acknowledgement: Option<(Hold, Vec<u8>)>,
     pub(crate) acknowledgement_active: Option<Hold>,
     bootstrap_reader: Option<std::sync::Weak<()>>,
+    /// Active projection source publication waiters awaiting a shared D25
+    /// pacing turn, so background receipt validation yields the next slot
+    /// instead of starving source publication (`ADR-0392`).
+    source_publication_waiters: usize,
     // A storage primitive has no background scheduler. The graph and closed
     // acknowledgement custodian bind this shared scheduling policy once.
     source_pacing: Option<pacing::SourcePacing>,
@@ -521,6 +525,7 @@ impl RedbOperationalPorts {
             prepared_acknowledgement: None,
             acknowledgement_active: None,
             bootstrap_reader: None,
+            source_publication_waiters: 0,
             source_pacing: None,
             online_validation: None,
             online_independent_sequence: 0,
@@ -577,7 +582,16 @@ impl ReplicationSourceControl {
     pub(crate) fn source_background_work_ready(&self) -> bool {
         self.prepared_acknowledgement.is_none()
             && !self.bootstrap_read_active()
+            && self.source_publication_waiters == 0
             && self.source_work_wait().is_zero()
+    }
+
+    pub(crate) fn enter_source_publication_wait(&mut self) {
+        self.source_publication_waiters = self.source_publication_waiters.saturating_add(1);
+    }
+
+    pub(crate) fn leave_source_publication_wait(&mut self) {
+        self.source_publication_waiters = self.source_publication_waiters.saturating_sub(1);
     }
 
     pub(crate) fn charge_source_work(&mut self, started: std::time::Instant) {
@@ -697,10 +711,6 @@ impl ReplicationSourceControl {
         if self.shared.is_follower_mode() || self.shared.write_fenced.load(Ordering::Acquire) {
             return Ok(crate::SourceD10StepOutcome::Idle);
         }
-        let pending_wait = self.source_work_wait();
-        if !pending_wait.is_zero() {
-            return Ok(crate::SourceD10StepOutcome::PacedWait(pending_wait));
-        }
         let budget = self.shared.database.source_working_budget();
         let candidates = {
             let root = self.shared.capture_checkpoint_root()?;
@@ -729,6 +739,10 @@ impl ReplicationSourceControl {
         let Some(target) = target.cloned() else {
             return Ok(crate::SourceD10StepOutcome::Idle);
         };
+        let pending_wait = self.source_work_wait();
+        if !pending_wait.is_zero() {
+            return Ok(crate::SourceD10StepOutcome::PacedWait(pending_wait));
+        }
         let locator = target.descriptor().reference().locator();
         let started = std::time::Instant::now();
         let barrier = Barrier::acquire(Arc::clone(&self.shared))?;
@@ -736,7 +750,10 @@ impl ReplicationSourceControl {
             .shared
             .database
             .source_usage_domain()
-            .begin_unaccounted_publication()?;
+            .begin_d10_maintenance_publication(
+                locator,
+                matches!(target.lifecycle(), Life::Copying | Life::Aborting),
+            )?;
         // Re-check pins FIRST, then fail-closed live derived bases, under the
         // barrier before mutating. Seeders hold the pin until after `<db>.derived`
         // commits `BASES`, so checking pin before derived bases eliminates TOCTOU.

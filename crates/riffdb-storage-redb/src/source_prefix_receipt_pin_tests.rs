@@ -107,3 +107,65 @@ fn receipt_known_presubmit_abort_restores_prior_floor_and_unrelated_tail_does_no
             .is_ok()
     );
 }
+
+// req: PRJ-004, REP-005, REC-003
+#[test]
+fn receipt_pins_and_floors_continue_across_same_incarnation_epoch_step() {
+    let pins = pins();
+    let epoch1_history = history(2, 9);
+    let epoch1 = epoch1_history.lineage();
+    let epoch2 = ChangelogLineageV3::new_with_catalog(
+        epoch1.database_id(),
+        epoch1.history_incarnation(),
+        riffdb_types::LeadershipEpochV1::new(epoch1.leadership_epoch().get() + 1).unwrap(),
+        epoch1.catalog_digest(),
+    )
+    .unwrap();
+    let foreign_incarnation = ChangelogLineageV3::new_with_catalog(
+        epoch1.database_id(),
+        epoch1.history_incarnation() + 1,
+        epoch2.leadership_epoch(),
+        epoch1.catalog_digest(),
+    )
+    .unwrap();
+
+    // Reserve a receipt prune floor at epoch 1 and commit it.
+    let mut res1 = pins
+        .prepare_receipt_prune(epoch1, epoch1_history.tail())
+        .unwrap();
+    res1.submission_started();
+    drop(res1);
+
+    // Same-incarnation epoch step (`epoch1.continues_into(epoch2)`) stays usable.
+    let epoch2_history = ChangelogHistoryStateV3::new(
+        epoch2,
+        epoch1_history.anchor(),
+        ChangelogHistoryPointV3::new(
+            ChangelogTransactionSequence::new(10).unwrap(),
+            [0x33; 32],
+            DualFrontier::new(Some(CommitSequence::new(10).unwrap()), None),
+        ),
+        epoch1_history.tail(),
+        epoch1.leadership_epoch(),
+    )
+    .unwrap();
+    let pin = pins.try_register_captured(epoch2_history, 0).unwrap();
+    assert_eq!(pins.application_floor(epoch2).unwrap(), Some(0));
+    assert_eq!(pins.receipt_floor(epoch2).unwrap(), Some(9));
+    // Foreign incarnation and downgraded epoch fail closed with Unavailable.
+    assert_eq!(
+        pins.application_floor(foreign_incarnation)
+            .unwrap_err()
+            .kind(),
+        StorageErrorKind::Unavailable
+    );
+    assert_eq!(
+        pins.receipt_floor(epoch1).unwrap_err().kind(),
+        StorageErrorKind::Unavailable
+    );
+    drop(pin);
+    assert!(
+        pins.prepare_receipt_prune(epoch2, epoch2_history.tail())
+            .is_ok()
+    );
+}

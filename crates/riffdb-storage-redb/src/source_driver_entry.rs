@@ -142,6 +142,27 @@ impl RedbOperationalPorts {
         })
     }
 
+    /// On Standard profile, drains and checkpoints any pending journal suffix
+    /// under the Source lane so census and native source publication see an
+    /// up-to-date redb checkpoint root without spinning on `pending_journal`
+    /// or returning `AlreadyCurrent` behind uncheckpointed commits.
+    fn ensure_journal_drained_for_source_work(&self) -> Result<bool, StorageError> {
+        if crate::store::changelog_source_control::drained_for_validation(&self.shared)? {
+            return Ok(true);
+        }
+        let Some(_lease) = self.shared.mutation_gate.acquire_source()? else {
+            return Ok(false);
+        };
+        match self.shared.publish_pending_journal_prefix().and_then(|()| {
+            self.shared
+                .checkpoint_published_journal_suffix_for_barrier()
+        }) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == StorageErrorKind::Unavailable => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Ensures the engine's `SourceUsageDomain` census is installed so source
     /// allocation quota checks can run, stepping boundedly.
     fn ensure_source_usage_census_ready(
@@ -159,14 +180,8 @@ impl RedbOperationalPorts {
         }
         // On Standard profile, ensure pending journal suffix is drained so
         // census sees a consistent checkpoint root.
-        if !crate::store::changelog_source_control::drained_for_validation(&self.shared)? {
-            if let Some(_lease) = self.shared.mutation_gate.acquire_source()? {
-                self.shared.publish_pending_journal_prefix()?;
-                self.shared
-                    .checkpoint_published_journal_suffix_for_barrier()?;
-            } else {
-                return Ok(false);
-            }
+        if !self.ensure_journal_drained_for_source_work()? {
+            return Ok(false);
         }
         let mut census = match SourceUsageCensus::start(self) {
             Ok(census) => census,
@@ -231,6 +246,11 @@ impl RedbOperationalPorts {
         if !self.ensure_source_usage_census_ready(&worker_control)? {
             return Ok(SourcePublicationOutcome::BusyOrDeferred("census_not_ready"));
         }
+        if !self.ensure_journal_drained_for_source_work()? {
+            return Ok(SourcePublicationOutcome::BusyOrDeferred(
+                "pending_journal_drain_busy",
+            ));
+        }
         // If a crashed candidate still occupies the candidate slot, abort it first.
         if let Ok(usage) = self
             .shared
@@ -239,10 +259,19 @@ impl RedbOperationalPorts {
             .complete_observation()
             && usage.candidate_reserved_bytes().is_some()
         {
-            let _ = self.step_source_d10_maintenance_v1()?;
-            return Ok(SourcePublicationOutcome::BusyOrDeferred(
-                "candidate_aborting",
-            ));
+            match self.step_source_d10_maintenance_v1() {
+                Ok(_) => {
+                    return Ok(SourcePublicationOutcome::BusyOrDeferred(
+                        "candidate_aborting",
+                    ));
+                }
+                Err(error) if error.kind() == StorageErrorKind::Unavailable => {
+                    return Ok(SourcePublicationOutcome::BusyOrDeferred(
+                        "candidate_abort_unavailable",
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
         }
 
         let prefix = match self.capture_source_prefix_retention_for_identity(identity) {

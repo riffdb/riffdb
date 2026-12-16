@@ -3,6 +3,20 @@
 use super::*;
 use crate::journal::transition_kill::{TransitionKillStep, TransitionLabel};
 
+enum MaintenancePruneReservation<'a> {
+    Prune(&'a mut crate::source_prefix_pin::PruneReservation),
+    ReceiptPrune(&'a mut crate::source_prefix_pin::ReceiptPruneReservation),
+}
+
+impl MaintenancePruneReservation<'_> {
+    fn submission_started(self) {
+        match self {
+            Self::Prune(reservation) => reservation.submission_started(),
+            Self::ReceiptPrune(reservation) => reservation.submission_started(),
+        }
+    }
+}
+
 impl RedbWriteAccess {
     pub(crate) fn stage_retention_mutation(
         &self,
@@ -35,26 +49,35 @@ impl RedbWriteAccess {
         self,
         results: Vec<riffdb_storage_api::ServiceAuditAppendResult>,
     ) -> Result<RedbSubmittedServiceAuditFence, StorageError> {
-        self.submit_maintenance(results, None, None, None)
+        self.submit_maintenance(results, None, None, None, None)
     }
 
     pub(crate) fn submit_retention_prune(
         self,
         through: CommitSequence,
+        reservation: &mut crate::source_prefix_pin::PruneReservation,
     ) -> Result<RedbSubmittedServiceAuditFence, StorageError> {
         self.submit_maintenance(
             Vec::new(),
             Some(RetentionPrunePublication { through }),
             None,
             None,
+            Some(MaintenancePruneReservation::Prune(reservation)),
         )
     }
 
     pub(crate) fn submit_source_reclamation(
         self,
         proof: crate::journal::SourceReclamationProof,
+        reservation: &mut crate::source_prefix_pin::ReceiptPruneReservation,
     ) -> Result<RedbSubmittedServiceAuditFence, StorageError> {
-        self.submit_maintenance(Vec::new(), None, Some(proof), None)
+        self.submit_maintenance(
+            Vec::new(),
+            None,
+            Some(proof),
+            None,
+            Some(MaintenancePruneReservation::ReceiptPrune(reservation)),
+        )
     }
 
     pub(crate) fn saga_put_fits(&self, key: &[u8], value: &[u8]) -> Result<bool, StorageError> {
@@ -114,7 +137,7 @@ impl RedbWriteAccess {
     ) -> Result<(), StorageError> {
         let label = transition.label();
         let outbox_frame = matches!(transition, JournaledTransition::Outbox { .. });
-        let fence = self.submit_maintenance(results, None, None, Some(transition))?;
+        let fence = self.submit_maintenance(results, None, None, Some(transition), None)?;
         let waiting = std::time::Instant::now();
         fence.wait_labelled(label)?;
         if outbox_frame {
@@ -151,6 +174,7 @@ impl RedbWriteAccess {
         prune: Option<RetentionPrunePublication>,
         source_cut: Option<crate::journal::SourceReclamationProof>,
         transition: Option<JournaledTransition>,
+        reservation: Option<MaintenancePruneReservation<'_>>,
     ) -> Result<RedbSubmittedServiceAuditFence, StorageError> {
         let began = std::time::Instant::now();
         let sealed_at;
@@ -228,6 +252,15 @@ impl RedbWriteAccess {
                 .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
                 .borrow_mut(),
         )?;
+        // ADR-0408 decision 7: refuse new journaled maintenance frames once the
+        // persisted vote moves above the store's lineage epoch. Already-durable
+        // frames in the journal still drain cleanly (ADR-0387 decision 6(a)).
+        if (prune.is_some() || source_cut.is_some() || transition.is_some())
+            && let Some(history) = changelog_predecessor
+            && !crate::vote_fence::permits(history.lineage().leadership_epoch())
+        {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
         let mut prospective_encoded_bytes = self
             .journal_mutations
             .as_ref()
@@ -540,6 +573,17 @@ impl RedbWriteAccess {
                             .map(|(key, value)| (key.into_vec(), value.into_vec())))
                     },
                 )?;
+            // ADR-0408 decision 7: re-check the vote fence inside
+            // `runtime_guard` after any headroom wait/rebase and immediately
+            // before invalidating continuation state or appending to the
+            // journal lane. Any refusal here is guaranteed pre-submission, so
+            // prune/receipt reservations roll back cleanly.
+            if (prune.is_some() || source_cut.is_some() || transition.is_some())
+                && let Some(history) = changelog_predecessor
+                && !crate::vote_fence::permits(history.lineage().leadership_epoch())
+            {
+                return Err(storage_error(StorageErrorKind::Unavailable));
+            }
             #[cfg(feature = "test-fixtures")]
             let epoch_before = self
                 .shared
@@ -574,6 +618,9 @@ impl RedbWriteAccess {
             let kill_label = transition.as_ref().and_then(JournaledTransition::label);
             if let Some(label) = kill_label {
                 crate::journal::transition_kill::reach(label, TransitionKillStep::AfterStaging);
+            }
+            if let Some(reservation) = reservation {
+                reservation.submission_started();
             }
             sealed_at = std::time::Instant::now();
             let receipt = runtime.lane.submit(frame).map_err(journal_io_error)?;

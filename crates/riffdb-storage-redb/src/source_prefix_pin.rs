@@ -146,7 +146,7 @@ impl SourcePrefixPins {
             }
         }
         if let Some((owner, reserved)) = state.receipt_reserved_floor {
-            if owner != lineage {
+            if !owner.continues_into(lineage) {
                 return Err(unavailable());
             }
             if receipt_floor.is_some_and(|point| point.sequence() < reserved.sequence()) {
@@ -180,7 +180,7 @@ impl SourcePrefixPins {
             return Err(unavailable());
         }
         match state.active {
-            Some(position) if position.lineage != lineage => Err(unavailable()),
+            Some(position) if !position.lineage.continues_into(lineage) => Err(unavailable()),
             Some(position) => Ok(Some(position.base_through)),
             None => Ok(None),
         }
@@ -216,7 +216,7 @@ impl SourcePrefixPins {
             return Err(unavailable());
         }
         match state.active {
-            Some(position) if position.lineage != lineage => Err(unavailable()),
+            Some(position) if !position.lineage.continues_into(lineage) => Err(unavailable()),
             Some(position) => Ok(position.receipt_floor.map(|point| point.sequence().get())),
             None => Ok(None),
         }
@@ -233,7 +233,7 @@ impl SourcePrefixPins {
             return Err(unavailable());
         }
         if let Some(position) = state.active {
-            if position.lineage != lineage {
+            if !position.lineage.continues_into(lineage) {
                 return Err(unavailable());
             }
             if position
@@ -245,7 +245,7 @@ impl SourcePrefixPins {
         }
         let previous = state.receipt_reserved_floor;
         let floor = match previous {
-            Some((owner, prior)) if owner == lineage => {
+            Some((owner, prior)) if owner.continues_into(lineage) => {
                 if prior.sequence() > through.sequence() {
                     prior
                 } else {
@@ -387,6 +387,9 @@ pub(crate) struct ReceiptPruneReservation {
 impl ReceiptPruneReservation {
     pub(crate) fn submission_started(&mut self) {
         self.submitted = true;
+    }
+    pub(crate) fn was_submitted(&self) -> bool {
+        self.submitted
     }
 }
 impl Drop for ReceiptPruneReservation {

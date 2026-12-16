@@ -92,6 +92,23 @@ pub(crate) fn validate_write_receipt(
     history: ChangelogHistoryStateV3,
     receipt: &riffdb_storage_api::AuthoritativeTransactionV3,
 ) -> Result<(), StorageError> {
+    validate_write_receipt_with_origin(meta, history, receipt, false)
+}
+
+pub(crate) fn validate_drained_journal_receipt(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+    history: ChangelogHistoryStateV3,
+    receipt: &riffdb_storage_api::AuthoritativeTransactionV3,
+) -> Result<(), StorageError> {
+    validate_write_receipt_with_origin(meta, history, receipt, true)
+}
+
+fn validate_write_receipt_with_origin(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+    history: ChangelogHistoryStateV3,
+    receipt: &riffdb_storage_api::AuthoritativeTransactionV3,
+    drained_journal: bool,
+) -> Result<(), StorageError> {
     use riffdb_storage_api::AuthoritativeNamespaceV1 as N;
     validate_write_receipt_fields(
         meta,
@@ -110,10 +127,11 @@ pub(crate) fn validate_write_receipt(
                 )
             )
         }),
+        drained_journal,
     )
 }
 
-pub(crate) fn validate_write_receipt_summary(
+pub(crate) fn validate_drained_journal_receipt_summary(
     meta: &impl ReadableTable<&'static str, &'static [u8]>,
     history: ChangelogHistoryStateV3,
     summary: &crate::changelog_v3::ValidatedReceiptSummaryV3,
@@ -125,6 +143,7 @@ pub(crate) fn validate_write_receipt_summary(
         summary.attribution(),
         summary.is_empty(),
         summary.all_audit_fenced_namespaces(),
+        true,
     )
 }
 
@@ -135,11 +154,17 @@ fn validate_write_receipt_fields(
     attribution: riffdb_storage_api::ChangelogAttributionV3,
     is_empty: bool,
     all_audit_fenced_namespaces: bool,
+    drained_journal: bool,
 ) -> Result<(), StorageError> {
     use riffdb_storage_api::ChangelogAttributionV3 as A;
     // Every receipt this node writes itself, whatever its kind, is fenced
-    // here by its persisted vote (ADR-0408 decision 7).
-    crate::vote_fence::require_permitted(attribution, history.lineage().leadership_epoch())?;
+    // here by its persisted vote (ADR-0408 decision 7), while already-durable
+    // journal frames remain drainable after a vote moves (ADR-0387 decision 6(a)).
+    crate::vote_fence::require_permitted_for_origin(
+        attribution,
+        history.lineage().leadership_epoch(),
+        drained_journal,
+    )?;
     if !crate::catalog_dispatch::requires_primary_admission(history.lineage().catalog_digest())? {
         return Ok(());
     }

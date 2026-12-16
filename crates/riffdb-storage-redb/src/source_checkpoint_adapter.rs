@@ -779,15 +779,33 @@ impl<'session, 'work>
         }
         let gate_work = std::time::Duration::from_nanos(observation.gate_cost_nanos());
         let control = self.brand.ports.shared_source_control()?;
-        let wait = {
+        struct WaitRegistration(
+            std::sync::Arc<std::sync::Mutex<crate::store::ReplicationSourceControl>>,
+        );
+        impl Drop for WaitRegistration {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.leave_source_publication_wait();
+                }
+            }
+        }
+        let has_worker_control = self.state.worker_control.is_some();
+        let (wait, _wait_guard) = {
             let mut guard = control
                 .lock()
                 .map_err(|_| SourceDriverError::SourceUnavailable)?;
             guard.bind_source_scheduler();
-            if self.state.worker_control.is_some() && !gate_work.is_zero() {
+            if has_worker_control && !gate_work.is_zero() {
                 guard.charge_source_work_duration(gate_work);
             }
-            guard.source_work_wait()
+            let wait = guard.source_work_wait();
+            let registration = if has_worker_control && !wait.is_zero() {
+                guard.enter_source_publication_wait();
+                Some(WaitRegistration(std::sync::Arc::clone(&control)))
+            } else {
+                None
+            };
+            (wait, registration)
         };
         let Some(worker_control) = self.state.worker_control.as_ref() else {
             if !wait.is_zero() {

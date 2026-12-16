@@ -51,6 +51,8 @@ mod online_cutover;
 #[allow(dead_code)]
 #[path = "replication_follower/oracle.rs"]
 mod oracle;
+#[path = "replication_control_plane/projection_sources_v3.rs"]
+mod projection_sources_v3;
 #[path = "replication_control_plane/promote.rs"]
 mod promote;
 #[path = "replication_control_plane/reads.rs"]

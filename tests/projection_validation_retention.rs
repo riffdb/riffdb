@@ -336,7 +336,13 @@ async fn query(
         .expect("projection query result")
 }
 
-async fn served_at(client: &mut RiffDbClient, writer: &CallMetadata, sequence: u64, rows: usize) {
+async fn served_at(
+    client: &mut RiffDbClient,
+    writer: &CallMetadata,
+    sequence: u64,
+    rows: usize,
+    timeout: Duration,
+) {
     let started = Instant::now();
     loop {
         let current_status = status(client, writer).await;
@@ -351,7 +357,7 @@ async fn served_at(client: &mut RiffDbClient, writer: &CallMetadata, sequence: u
             break;
         }
         assert!(
-            started.elapsed() < TIMEOUT,
+            started.elapsed() < timeout,
             "projection never applied through {sequence}: {current_status:?}"
         );
         tokio::time::sleep(STATUS_POLL_INTERVAL).await;
@@ -364,7 +370,7 @@ async fn served_at(client: &mut RiffDbClient, writer: &CallMetadata, sequence: u
             }
             v1::query_projection_response::Result::WaitTimedOut(waited) => {
                 assert!(
-                    started.elapsed() < TIMEOUT,
+                    started.elapsed() < timeout,
                     "projection never applied through {sequence}: {waited:?}"
                 );
             }
@@ -495,8 +501,12 @@ async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
     let mut follower = database.start_follower();
     let mut reader = fixture.client("follower").await;
 
+    let profile_timeout = match profile {
+        Profile::Hardened => TIMEOUT,
+        Profile::Standard => Duration::from_secs(180),
+    };
     let head = allocate_all(&mut client, &writer).await;
-    served_at(&mut client, &writer, head, 1).await;
+    served_at(&mut client, &writer, head, 1, profile_timeout).await;
     // Commit enough early transactions (> retained_sequences = 4) so
     // `source_worker` publishes its initial authoritative source quickly before
     // sealing a Standard journal extent.
@@ -504,9 +514,9 @@ async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
         let _ = create(&mut client, &writer, 500_000 + early).await;
     }
     let early_head = allocate(&mut client, &writer, ALLOCATIONS).await;
-    served_at(&mut client, &writer, early_head, 1).await;
+    served_at(&mut client, &writer, early_head, 1, profile_timeout).await;
     follower_applied(&mut reader, &admin, early_head).await;
-    served_at(&mut reader, &writer, early_head, 1).await;
+    served_at(&mut reader, &writer, early_head, 1, profile_timeout).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     database
         .commit_prunable_prefix(&mut client, &writer, 0)
@@ -524,7 +534,7 @@ async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
     let next = allocate(&mut client, &writer, ALLOCATIONS + 1).await;
     assert!(next > early_head);
     follower_applied(&mut reader, &admin, next).await;
-    served_at(&mut reader, &writer, next, 1).await;
+    served_at(&mut reader, &writer, next, 1, profile_timeout).await;
     drop(reader);
     stop(&mut follower);
 
@@ -540,20 +550,16 @@ async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
     assert_zero_authoritative_projection_rows(&fixture.database("follower"));
 
     // Restart follower after first replicated prune.
-    let restart_timeout = match profile {
-        Profile::Hardened => TIMEOUT,
-        Profile::Standard => Duration::from_secs(180),
-    };
     let mut follower = database.spawn_follower();
     let readiness = follower
-        .wait_for_readiness("riffdbd-", restart_timeout)
+        .wait_for_readiness("riffdbd-", profile_timeout)
         .unwrap();
     assert!(
         readiness.starts_with("riffdbd-ready-v1\t"),
         "the follower refused to restart after first replicated prune: {readiness}"
     );
     let mut reader = fixture.client("follower").await;
-    served_at(&mut reader, &writer, next, 1).await;
+    served_at(&mut reader, &writer, next, 1, profile_timeout).await;
 
     // Cycle 2: Drive further commits and a second replicated prune cycle, then
     // restart the follower again and verify Ready convergence and exact rows.
@@ -579,7 +585,7 @@ async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
     let after_second = allocate(&mut client, &writer, ALLOCATIONS + 10).await;
     assert!(after_second > latest);
     follower_applied(&mut reader, &admin, after_second).await;
-    served_at(&mut reader, &writer, after_second, 1).await;
+    served_at(&mut reader, &writer, after_second, 1, profile_timeout).await;
     drop(reader);
     stop(&mut follower);
 
@@ -597,7 +603,7 @@ async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
     // Restart follower after several replicated prunes.
     let mut follower = database.spawn_follower();
     let readiness = follower
-        .wait_for_readiness("riffdbd-", restart_timeout)
+        .wait_for_readiness("riffdbd-", profile_timeout)
         .unwrap();
     assert!(
         readiness.starts_with("riffdbd-ready-v1\t"),
@@ -606,7 +612,7 @@ async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
     let mut reader = fixture.client("follower").await;
     let last = allocate(&mut client, &writer, ALLOCATIONS + 11).await;
     follower_applied(&mut reader, &admin, last).await;
-    served_at(&mut reader, &writer, last, 1).await;
+    served_at(&mut reader, &writer, last, 1, profile_timeout).await;
     assert_eq!(
         status(&mut reader, &writer).await.lifecycle,
         v1::ProjectionLifecycle::Ready as i32

@@ -157,7 +157,7 @@ impl SharedRedb {
                             history.lineage().catalog_digest(),
                         )
                         .map_err(value_error)?;
-                    PreparedHistoryAdvance::prepare_chained_summary(
+                    PreparedHistoryAdvance::prepare_drained_chained_summary(
                         &transaction,
                         history,
                         &summary,
@@ -171,7 +171,11 @@ impl SharedRedb {
                             history.lineage().catalog_digest(),
                         )
                         .map_err(value_error)?;
-                    PreparedHistoryAdvance::prepare_chained(&transaction, history, &receipt)?
+                    PreparedHistoryAdvance::prepare_drained_chained(
+                        &transaction,
+                        history,
+                        &receipt,
+                    )?
                 };
                 if source_proof.is_some() {
                     source_successor = Some(advance.successor());

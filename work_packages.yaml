@@ -42023,6 +42023,58 @@ work_packages:
   human_review_triggers:
   - A source id is rewritten or rebound at promotion or re-attachment.
   - A columnar or vector projection is found to share the removed cache copy.
+  closure:
+    status: complete
+    completed_at: '2026-12-16'
+    summary: >-
+      Completed ADR-0392 Decision 14, columnar and vector follower replicated-prune
+      restart coverage, and handbook/release-notes documentation. Fixed production
+      bugs uncovered by the public-boundary promotion and re-attachment proofs:
+      monotonic `OriginContextCellV1` leadership-epoch advancement across Continue
+      `EpochStep` commits; Fork promotion inheritance preserving V3 source IDs
+      verbatim with allocator reset to `Next(1)`; same-incarnation `continues_into`
+      checks in source observation, checkpoint preparation, and `SourcePrefixPins`;
+      generation-closure pinning under current store `history_incarnation` in
+      `derived/seeder.rs`; post-commit `<db>.derived` sidecar rebinding and
+      `HistoryResolver::register_beside` ordering in `demotion_cutover_store.rs`;
+      TOCTOU-free ADR-0408 D7 vote-fencing on journaled maintenance submission with
+      pre-submission reservation rollback while allowing already-durable journal
+      frames to drain (ADR-0387 D6(a)); `store_follower_journal.rs` lock-ordering
+      fix; D25 source-worker pacing starvation and `EngineMedium::PinnedFile` native
+      file-backend enablement on promoted stores; Standard uncheckpointed-journal
+      drain and D10 aborted-candidate `input_obligation` release on
+      `SourceUsageDomain`. Updated `docs/operations/FOLLOWER-ADMINISTRATION.md`,
+      `docs/operations/CONTROL-PLANE-PROMOTION.md`, and `release/RELEASE_NOTES.md`.
+    verification: >-
+      All three WP-994 public-boundary proofs passed on production-default Standard
+      durability: `columnar_and_vector_follower_restarts_after_a_replicated_prune`
+      in `tests/replication_follower/columnar_reads.rs` (verifying durable follower
+      retention watermark >= target_head before restart), plus
+      `a_follower_promoted_after_a_prune_serves_prunes_and_seeds_a_follower` (both
+      Continue switchover and Fork failover, restart over inherited V3 sources,
+      further pruning, and fresh-follower seeding) and
+      `a_former_primary_reattached_after_a_prune_rebuilds_and_acknowledges_after_replay`
+      (switchover, prefix resume across Fork anchor, and suffix truncation past T)
+      in `tests/replication_control_plane/projection_sources_v3.rs`. Regression
+      suites passed: `riffdb-storage-redb` unit suites (119/119 including 4 new
+      unit tests for epoch-step stamps, `SourcePrefixPins` continues_into,
+      drained-journal vote-fence handling, and `PinnedFile` promotion open),
+      `epoch_step` (4/4), `derived_sink_boundary` (3/3), `vote_fence` (1/1),
+      `tests/projection_sources_v3.rs` (all 9 active tests), and
+      `tests/projection_validation_retention.rs` (Hardened + Standard 2/2).
+      `cargo fmt --all -- --check`, `cargo check -p riffdb-storage-redb
+      --no-default-features`, `cargo clippy --workspace --all-targets
+      --all-features -- -D warnings`, `cargo deny check licenses bans sources`,
+      and governance scripts (`check-allowed-paths`, `check-requirement-coverage`,
+      `check-adr-obligations` 499/499 with 0 outstanding,
+      `check-dead-code-allowances`, `check-production-prints`,
+      `check-file-size-guard`, `check-shipped-binary-features`, `handbook check`
+      inventory/audience/diagrams/CLI, and 29/30 generator scripts) all passed.
+    decisions_taken:
+    - Replaced frozen `OnceLock` leadership epoch/stamps in `OriginContextCellV1` with an inline `RwLock<(LeadershipEpochV1, [u8; 32])>` advanced monotonically on authorized `EpochStep` commits and read once in `checked_observed_origin`.
+    - Enforced ADR-0408 D7 vote-fencing both before headroom wait and inside `runtime_guard` immediately before `runtime.lane.submit`, marking `PruneReservation`/`ReceiptPruneReservation` submitted only at that point so guaranteed pre-submission refusals roll back both `SourcePrefixPins` and `DerivedSourcePins` floors while already-durable journal frames still drain under ADR-0387 D6(a).
+    - Added `EngineMedium::PinnedFile` so `open_promotion_file` preserves `source_native_file_backend = true` for promoted/restored primaries, and added `SourceUsageDomain::begin_d10_maintenance_publication` so D10 cleanup under exclusive `Barrier` can release an idle `input_obligation` for the exact aborting candidate locator.
+    - Confirmed columnar and vector projections do not share the removed primary cache copy; both restart cleanly from authoritative state/replicated prune without any defect.
 - id: WP-995
   name: Promotion receipt health component and audited loss acknowledgement
   tier: guarantee

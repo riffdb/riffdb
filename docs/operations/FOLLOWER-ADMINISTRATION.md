@@ -221,20 +221,34 @@ on a follower is refused with the typed follower-mode error. Scrub the primary.
 A follower serves `QueryProjection` and `GetProjectionStatus` for every
 projection in its active contract, with the same capability permissions
 (`QueryProjection`, `ReadProjectionStatus`) as the primary. No follower
-configuration is required. The follower computes the projection rows itself from
-the commits it has materialized into redb. Under the default `standard` commit
-profile, received frames synced in the follower's journal are materialized by
-continuous in-place checkpoints before projections replay and before those
-commits are published to readers, so follower reads never observe an
-unmaterialized frame. Once `Stats` or the
-`replication` component reports an `applied_frontier` of `N`, a projection query
-with `required_sequence` at or below `N` answers `Ready` at frontier `N`, with
-the rows the primary serves at sequence `N`. A larger `required_sequence` waits
-for materialization and replay within the request's `wait_nanos` and then returns
-`WaitTimedOut` with the follower's current materialized frontier. On a follower,
-`GetProjectionStatus` reports `Ready` with the published frontier at the
-materialized `applied_frontier`. The follower's generation is its own, and it
-can differ from the primary's.
+configuration is required. The follower stores its derived history-projection
+generations and replay controls in its local rebuildable sidecar
+(`<db>.derived`), bound to `(database_id, history_incarnation)`
+(`ADR-0392`). A follower bootstrapped from a primary that has already run
+retention pruning seeds its projections from the primary's replicated
+authoritative V3 projection sources plus the retained commit tail, without
+requiring pruned history.
+
+Under the default `standard` commit profile, received frames synced in the
+follower's journal are materialized by continuous in-place checkpoints into
+redb before projections replay and before those commits are published to
+readers, so follower reads never observe an unmaterialized frame. Derived
+projection replay runs asynchronously behind commit materialization, and
+replication acknowledgement is decoupled from derived projection replay (except
+where a contract migration cutover barrier requires prepared derived state).
+When replay is caught up to the materialized `applied_frontier` `N`,
+`GetProjectionStatus` reports `Ready` at frontier `N` and `QueryProjection`
+with `required_sequence` at or below `N` answers `Ready` at `N` with the rows
+the primary serves at sequence `N`. While replay is catching up,
+`GetProjectionStatus` reports `Lagging` at the published projection frontier,
+and `QueryProjection` with a larger `required_sequence` waits for
+materialization and replay within the request's `wait_nanos` before returning
+`WaitTimedOut` with the current published frontier. If a replicated retention
+prune advances past a follower projection's published frontier, the follower
+automatically rolls over to the replicated authoritative source and replays the
+retained tail, surviving subsequent restarts without losing columnar or vector
+projection reads. The follower's derived generation is its own, and it can
+differ from the primary's.
 
 ## Primary fencing, promotion, and quorum durability
 
@@ -490,12 +504,22 @@ failover (`riffdb follower failover`) continues to advance
 `history_incarnation + 1`.
 
 Every store this release opens is catalog V3, and the two kinds of promotion
-record differently. A lossless switchover writes exactly a start,
-its control record and a success, and the control record names the audit fact
-that began the unchanged incarnation. A failover first writes a source
-inheritance fact naming the catalog origin, then the same three records. Both
-end with the promotion retirement described below, before the promoted node
-reports readiness.
+record differently. A lossless switchover (`Continue`) writes a start, its
+control record naming the audit fact that began the unchanged incarnation, and
+a success; inherited authoritative V3 projection sources remain verbatim and
+subsequent source publications continue allocating higher ordinals in the same
+incarnation. A failover (`Fork`) first writes a source inheritance fact naming
+the catalog origin, then the same three records; inherited V3 projection
+sources remain verbatim under their predecessor incarnation while new source
+publications begin at ordinal `1` in the new `history_incarnation`, and
+`<db>.derived` is rebound to that new incarnation. Both end with the promotion
+retirement described below before the promoted node reports readiness, and the
+promoted primary runs its own background source worker so it can continue
+advancing retention pruning and seed fresh followers after restart. When a
+former primary re-attaches after a prune — via switchover at `S_handoff + 1`,
+prefix resume across a `Fork` anchor, or suffix truncation — it rebinds or
+rebuilds `<db>.derived` from authoritative sources and retained history and
+resumes acknowledging replication once caught up.
 
 Both demotion phases require `FenceReplicationPrimary` authority. The server
 rejects unauthorized requests before initiating role changes.

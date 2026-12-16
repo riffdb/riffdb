@@ -327,7 +327,7 @@ where
                 }
                 let prior_lineage = descriptor.captured_source().lineage();
                 if same_incarnation {
-                    if prior_lineage != history.lineage() {
+                    if !prior_lineage.continues_into(history.lineage()) {
                         return Err(SourceDriverError::SourceUnavailable);
                     }
                     if prior_locator.ordinal() >= locator.ordinal() {

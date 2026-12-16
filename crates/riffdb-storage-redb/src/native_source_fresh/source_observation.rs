@@ -104,7 +104,7 @@ impl CheckedCurrentSourceOriginV1 {
         }
         let captured = descriptor.captured_source().lineage();
         if source_incarnation == current_incarnation {
-            if captured != self.lineage {
+            if !captured.continues_into(self.lineage) {
                 return Err(value_error(()));
             }
         } else if captured.database_id() != self.lineage.database_id()

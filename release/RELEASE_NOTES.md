@@ -21,8 +21,8 @@ authority with `ExecuteSaga` on at least one saga. Replace a credential with
 outcomes and sagas; a credential issued any other way starts a new lineage and
 cannot reach them.
 
-This release writes durable epoch 2, writer 8. Stores, backups, and archives
-from writer 7 or earlier are refused before engine open with
+This release writes durable epoch 2, writer 10. Stores, backups, and archives
+from writer 9 or earlier are refused before engine open with
 `RDB-FORMAT-0101 unsupported_format` and action `create_new_database`.
 
 ## Row-policy operation refusals
@@ -61,6 +61,32 @@ through `MaintenanceArtifactHandle` (`ADR-0389`, `WP-989`).
   for `BUSY` responses and should be upgraded alongside the server. Application
   clients, MCP, SDKs, `PublicErrorKind`, follower `FollowerMode` maintenance
   refusals, and on-disk formats are unchanged.
+
+## Authoritative projection sources across retention pruning (`ADR-0392`)
+
+Authoritative projection sources now live on Catalog V3 (`writer 10`) and
+replace the earlier snapshot-blob projection cache (`ADR-0392`, `WP-991`–`WP-994`):
+
+- **Durable source publication and retention coordination:** Primary stores
+  publish authoritative V3 projection sources incrementally via a background
+  source worker and coordinate retention pruning against source pins, so
+  history retention advances without stranding projection recovery, backup
+  restore, or fresh-follower bootstrap.
+- **Rebuildable derived sidecar (`<db>.derived`):** `<db>.derived` is bound to
+  `(database_id, history_incarnation)` via `sidecar_binding/v1` and now owns
+  follower history-projection generations and replay controls. Missing,
+  stale, or mismatched sidecars are discarded and rebuilt automatically from
+  authoritative projection sources and retained commits.
+- **Follower replay, prune rollover, and promotion continuity:** Follower
+  projection replay runs asynchronously behind commit materialization
+  (`GetProjectionStatus` reports `Lagging` while catching up) and automatically
+  rolls over to replicated authoritative sources when a replicated retention
+  prune overtakes the local replay frontier, preserving columnar and vector
+  projection reads across prunes and restarts. Both `Continue` switchovers and
+  `Fork` failovers preserve inherited V3 projection sources verbatim, rebind
+  `<db>.derived`, continue source publication and retention pruning after
+  restart, and allow re-attaching former primaries to rebuild derived state and
+  resume replication without re-bootstrapping.
 
 # RiffDB v0.2.5
 

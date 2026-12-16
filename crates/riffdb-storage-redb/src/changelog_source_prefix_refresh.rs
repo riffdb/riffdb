@@ -167,13 +167,37 @@ impl PendingPrefixRefresh {
                 elapsed_us(start, std::time::Instant::now()),
             ));
         }
+        // ADR-0408 decision 7: a persisted vote above the store's current
+        // lineage epoch transiently fences primary-side receipts until the
+        // control plane finishes its epoch step. Yield rather than refusing
+        // the online retention lane permanently.
+        if !crate::vote_fence::permits(self.history.lineage().leadership_epoch()) {
+            return Ok((
+                PrefixRefreshPublication::Yielded,
+                elapsed_us(start, std::time::Instant::now()),
+            ));
+        }
         shared.clear_composite_publication()?;
         let disposition = if let Some(receipt) = self.receipt {
-            let prepared = crate::changelog_v3_write::PreparedImmediateReceipt::apply(
+            let prepared = match crate::changelog_v3_write::PreparedImmediateReceipt::apply(
                 &shared.database,
                 crate::store::RedbCommitProfile::Hardened,
                 &receipt,
-            )?;
+            ) {
+                Ok(prepared) => prepared,
+                Err(error)
+                    if error.kind() == StorageErrorKind::Unavailable
+                        && !crate::vote_fence::permits(
+                            self.history.lineage().leadership_epoch(),
+                        ) =>
+                {
+                    return Ok((
+                        PrefixRefreshPublication::Yielded,
+                        elapsed_us(start, std::time::Instant::now()),
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
             shared.before_test_commit(RedbTestOperation::ValidatedPrefixCheckpoint)?;
             prepared.commit(shared)?;
             shared.after_test_commit(RedbTestOperation::ValidatedPrefixCheckpoint)?;

@@ -1,6 +1,6 @@
 //! Exact engine-owned fixed evidence for an already validated native control head.
 //! Only the enclosing actual Fresh/cut/cold owner may prepare or install it.
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use crate::engine_owner::EngineOwner;
 use riffdb_storage_api::{
@@ -91,8 +91,33 @@ struct OriginContextV1 {
 }
 struct AdmittedOriginContextV1 {
     value: OriginContextV1,
+    /// Current valid leadership epoch and its canonical postimage digest,
+    /// initialized from `value` and monotonically advanced only by an
+    /// authorized in-process `EpochStep` commit (`ADR-0403` / `ADR-0392`).
+    leadership: RwLock<(riffdb_types::LeadershipEpochV1, [u8; 32])>,
     // Fixed context bytes and accountant alias remain admitted until after data.
     _control: ProjectionSourceWorkReservationV1,
+}
+
+impl AdmittedOriginContextV1 {
+    fn current_value(&self) -> Result<OriginContextV1, StorageError> {
+        let mut value = self.value;
+        let (epoch, leadership_digest) = *self
+            .leadership
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if epoch != value.lineage.leadership_epoch() {
+            value.lineage = ChangelogLineageV3::new_with_catalog(
+                value.lineage.database_id(),
+                value.lineage.history_incarnation(),
+                epoch,
+                value.lineage.catalog_digest(),
+            )
+            .map_err(|_| corrupt())?;
+            value.stamps.leadership = leadership_digest;
+        }
+        Ok(value)
+    }
 }
 
 /// Inline engine control; callers can check exact evidence but cannot assign it.
@@ -121,6 +146,46 @@ impl OriginContextCellV1 {
         self.0.set(prepared.admitted).map_err(|_| corrupt())
     }
 
+    /// Monotonically advances the installed leadership epoch and its canonical
+    /// postimage stamp after an authorized in-process `EpochStep` commit
+    /// (`ADR-0403` / `ADR-0392`). Never alters immutable catalog origin or
+    /// incarnation evidence, and never downgrades.
+    pub(crate) fn advance_leadership_epoch(
+        &self,
+        to_epoch: riffdb_types::LeadershipEpochV1,
+        encoded_leadership: &[u8],
+    ) -> Result<(), StorageError> {
+        if encoded_leadership.is_empty() || encoded_leadership.len() > 512 {
+            return Err(corrupt());
+        }
+        let decoded =
+            *riffdb_storage_api::proto_codec::decode_leadership_epoch_v1(encoded_leadership)
+                .map_err(|_| corrupt())?
+                .value();
+        if decoded != to_epoch {
+            return Err(corrupt());
+        }
+        let next_digest = digest(encoded_leadership);
+        let Some(context) = self.0.get() else {
+            return Ok(());
+        };
+        let mut guard = context
+            .leadership
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if to_epoch < guard.0 {
+            return Err(corrupt());
+        }
+        if to_epoch == guard.0 {
+            if guard.1 != next_digest {
+                return Err(corrupt());
+            }
+            return Ok(());
+        }
+        *guard = (to_epoch, next_digest);
+        Ok(())
+    }
+
     /// Ordinary authoritative append performs only bounded fixed comparisons.
     /// Missing proof and any mismatch refuse; this does not reserve Source64.
     pub(crate) fn check_control_head(
@@ -139,6 +204,7 @@ impl OriginContextCellV1 {
         }
         let stamps = LineageStampsV1::from_checked_postimages(catalog, incarnation, leadership)?;
         self.check_control_head_observed(key, encoded.len(), digest(encoded), stamps)
+            .map(|value| value.head.administration)
     }
     // Both byte-taking hot/cold callers and the bounded same-pin observer use
     // this one exact immutable control checker. It installs no context.
@@ -148,9 +214,9 @@ impl OriginContextCellV1 {
         encoded_len: usize,
         artifact: [u8; 32],
         stamps: LineageStampsV1,
-    ) -> Result<AdministrationSequence, StorageError> {
+    ) -> Result<OriginContextV1, StorageError> {
         let context = self.0.get().ok_or_else(corrupt)?;
-        let value = context.value;
+        let value = context.current_value()?;
         let maximum = value.head.role.maximum();
         // The origin head is the original fact itself; an inheritance head is
         // a later fact that references an earlier original origin.
@@ -181,7 +247,7 @@ impl OriginContextCellV1 {
         {
             return Err(corrupt());
         }
-        Ok(value.head.administration)
+        Ok(value)
     }
     /// Checks a catalog fact retained below the installed head. The original
     /// origin must equal its referenced digest exactly; an earlier inheritance
@@ -196,7 +262,7 @@ impl OriginContextCellV1 {
     ) -> Result<(), StorageError> {
         use riffdb_storage_api::proto_codec::decode_source_inheritance_admitted_v1;
         let context = self.0.get().ok_or_else(corrupt)?;
-        let value = context.value;
+        let value = context.current_value()?;
         let sequence = crate::keys::decode_audit_key(key).map_err(|_| corrupt())?;
         if sequence >= value.head.administration || encoded.is_empty() {
             return Err(corrupt());
@@ -240,11 +306,8 @@ impl OriginContextCellV1 {
         artifact: [u8; 32],
         stamps: LineageStampsV1,
     ) -> Result<(NativeCatalogOriginReferenceV1, ChangelogLineageV3), StorageError> {
-        self.check_control_head_observed(key, encoded_len, artifact, stamps)?;
-        self.0
-            .get()
-            .map(|context| (context.value.original_origin, context.value.lineage))
-            .ok_or_else(corrupt)
+        let value = self.check_control_head_observed(key, encoded_len, artifact, stamps)?;
+        Ok((value.original_origin, value.lineage))
     }
     #[cfg(any(test, feature = "projection-source-driver"))]
     pub(super) fn checked_origin_reference(
@@ -333,6 +396,7 @@ pub(super) fn prepare<'engine, T>(
         owner,
         admitted: AdmittedOriginContextV1 {
             value,
+            leadership: RwLock::new((value.lineage.leadership_epoch(), value.stamps.leadership)),
             _control: control,
         },
     })
@@ -383,6 +447,10 @@ mod tests {
             owner,
             admitted: AdmittedOriginContextV1 {
                 value: original,
+                leadership: RwLock::new((
+                    original.lineage.leadership_epoch(),
+                    original.stamps.leadership,
+                )),
                 _control: owner
                     .source_working_budget()
                     .reserve(u64::try_from(std::mem::size_of::<AdmittedOriginContextV1>()).unwrap())
@@ -420,6 +488,56 @@ mod tests {
         assert_eq!(
             final_evidence.head.canonical_artifact,
             original.head.canonical_artifact
+        );
+    }
+
+    #[test]
+    // req: REP-002, REC-001, PRJ-004
+    fn advance_leadership_epoch_updates_stamps_monotonically_and_refuses_downgrade() {
+        let root = crate::test_path::ScopedDirectory::new("native-origin-epoch-step");
+        let mut store = crate::RedbStore::open(root.join("database.redb")).unwrap();
+        let database = riffdb_types::DatabaseId::from_unix_milliseconds_and_random(
+            1_700_000_000_000,
+            [0x75; 10],
+        )
+        .unwrap();
+        store
+            .initialize_projection_source_fixture(database)
+            .unwrap();
+        let cell = store.shared.database.native_origin_context();
+        let before = cell.0.get().unwrap().current_value().unwrap();
+        let e1 = before.lineage.leadership_epoch();
+        let e2 = riffdb_types::LeadershipEpochV1::new(e1.get() + 1).unwrap();
+        let encoded_e2 = riffdb_storage_api::proto_codec::encode_leadership_epoch_v1(e2).unwrap();
+
+        cell.advance_leadership_epoch(e2, encoded_e2.as_bytes())
+            .unwrap();
+        let after = cell.0.get().unwrap().current_value().unwrap();
+        assert_eq!(after.lineage.leadership_epoch(), e2);
+        assert_eq!(
+            after.lineage.history_incarnation(),
+            before.lineage.history_incarnation()
+        );
+        assert_eq!(after.original_origin, before.original_origin);
+        assert_eq!(after.stamps.leadership, digest(encoded_e2.as_bytes()));
+
+        // Same-epoch replay with identical bytes is idempotent.
+        cell.advance_leadership_epoch(e2, encoded_e2.as_bytes())
+            .unwrap();
+        // Downgrade below current epoch fails closed.
+        let encoded_e1 = riffdb_storage_api::proto_codec::encode_leadership_epoch_v1(e1).unwrap();
+        assert_eq!(
+            cell.advance_leadership_epoch(e1, encoded_e1.as_bytes())
+                .unwrap_err()
+                .kind(),
+            StorageErrorKind::CorruptData
+        );
+        // Mismatched bytes for target epoch fail closed.
+        assert_eq!(
+            cell.advance_leadership_epoch(e2, encoded_e1.as_bytes())
+                .unwrap_err()
+                .kind(),
+            StorageErrorKind::CorruptData
         );
     }
 }

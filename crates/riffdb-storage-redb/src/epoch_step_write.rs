@@ -218,7 +218,9 @@ impl RedbOperationalPorts {
             Staged::Done(outcome) => Ok(outcome),
             Staged::Write(step) => {
                 write.validate()?;
-                write.commit_epoch_step()?;
+                let encoded_leadership =
+                    encode_leadership_epoch_v1(step.to_epoch()).map_err(codec_error)?;
+                write.commit_epoch_step(step.to_epoch(), encoded_leadership.as_bytes())?;
                 Ok(Outcome::Stepped(step))
             }
         }
