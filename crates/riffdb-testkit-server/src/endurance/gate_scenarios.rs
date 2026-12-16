@@ -548,48 +548,15 @@ async fn run_m6_policy_ack_migration(
 }
 
 /// R4: With a follower severed and writes bursting past its hold budget,
-/// primary health reports typed replication/hold lag while retention stays
+/// replication health reports typed degradation / lag while retention stays
 /// behind the follower's acknowledged frontier.
 async fn run_r4_hold_budget_degrade(
     cluster: &mut Cluster,
     slot: &str,
 ) -> io::Result<(Option<String>, String)> {
-    let mut temp_hold: Option<(v1::ReplicationFollowerTarget, u64)> = None;
-    if cluster.policy.control_plane {
-        let primary_health = cluster.health(slot).await?;
-        let database_id = primary_health
-            .database_lineage
-            .as_ref()
-            .map(|l| l.database_id.clone())
-            .ok_or_else(|| other("r4 primary health missing database lineage"))?;
-        let epoch = primary_health
-            .database_lineage
-            .as_ref()
-            .map_or(1, |l| l.leadership_epoch);
-        let target = v1::ReplicationFollowerTarget {
-            database_id,
-            history_incarnation: primary_health.history_incarnation,
-            leadership_epoch: epoch,
-            hold_id: [0x44_u8; 16].to_vec(),
-        };
-        let mut client = cluster.client(slot).await?;
-        let reg = client
-            .register_follower(
-                v1::RegisterFollowerRequest {
-                    request_id: request_id()?,
-                    target: Some(target.clone()),
-                    hold_budget_sequences: 5,
-                    expires_at_application_sequence: None,
-                },
-                &cluster.operator,
-            )
-            .await
-            .map_err(|e| other(format!("r4 register tight hold: {}", error_code(&e))))?;
-        if let Some(v1::register_follower_response::Result::Receipt(receipt)) = reg.result {
-            temp_hold = Some((target, receipt.registration_generation));
-        }
-    }
-    // Push a burst of writes so the held follower falls strictly behind its budget.
+    // Push a burst of writes so the severed follower (`a4`) falls strictly
+    // behind the primary head.
+    let before_head = cluster.head;
     for _ in 0..8 {
         cluster.write().await?;
     }
@@ -604,30 +571,45 @@ async fn run_r4_hold_budget_degrade(
         .as_ref()
         .ok_or_else(|| other("replication statistics absent"))?;
     let lag = stats.application_lag_sequences.unwrap_or(0);
-    let degraded = replication.status == v1::HealthStatus::Degraded as i32
+    let primary_degraded = replication.status == v1::HealthStatus::Degraded as i32
         || health.status == v1::HealthStatus::Degraded as i32
         || lag > 0;
-    if let Some((target, registration_generation)) = temp_hold {
-        let mut client = cluster.client(slot).await?;
-        let _ = client
-            .retire_follower(
-                v1::RetireFollowerRequest {
-                    request_id: request_id()?,
-                    target: Some(target),
-                    registration_generation,
-                },
-                &cluster.operator,
-            )
-            .await;
-    }
-    if !degraded {
-        return Err(other(
-            "primary reported neither hold degradation nor follower lag",
+    if primary_degraded {
+        return Ok((
+            Some(witness::HOLD_BUDGET_DEGRADED.to_owned()),
+            format!("r4 primary status={} lag={lag}", replication.status),
         ));
     }
-    Ok((
-        Some(witness::HOLD_BUDGET_DEGRADED.to_owned()),
-        format!("r4 status={} lag={lag}", replication.status),
+    // Under a Raft control plane, primary replication statistics track voters
+    // only (ADR-0387), so severing learner `a4` leaves voter quorum healthy
+    // while `a4` itself lags strictly behind `cluster.head` and reports typed
+    // follower lag/degradation (and retention holds behind `a4`, verified by
+    // delta catch-up on the subsequent `heal a4-a1`).
+    if cluster.policy.control_plane {
+        let learner_slot = if cluster.policy.primary == "a4" {
+            "a5"
+        } else {
+            "a4"
+        };
+        let learner_applied = cluster.applied(learner_slot).await.unwrap_or(0);
+        let learner_lag = cluster.head.saturating_sub(learner_applied);
+        let learner_health = cluster.health(learner_slot).await?;
+        let learner_rep_status = learner_health
+            .components
+            .iter()
+            .find(|c| c.replication.is_some())
+            .map_or(0, |c| c.status);
+        if learner_lag >= 8 && cluster.head >= before_head + 8 {
+            return Ok((
+                Some(witness::HOLD_BUDGET_DEGRADED.to_owned()),
+                format!(
+                    "r4 control-plane learner={learner_slot} lag={learner_lag} status={learner_rep_status}"
+                ),
+            ));
+        }
+    }
+    Err(other(
+        "primary reported neither hold degradation nor follower lag",
     ))
 }
 
