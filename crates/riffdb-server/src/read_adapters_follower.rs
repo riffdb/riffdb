@@ -50,25 +50,13 @@ impl ServerAuthoritativeReadPort {
         // closed on followers.
         let metadata_source = reads;
         let commit_metadata = driver.executor(move |sequence| {
-            use riffdb_storage_api::AuthoritativePointReader as _;
-            let view = metadata_source.latest().map_err(map_storage_error)?;
-            let Some(record) = view
-                .snapshot()
-                .read_commit(sequence)
-                .map_err(map_storage_error)?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(riffdb_service::AuthoritativeCommitMetadata::new(
-                record.commit_sequence(),
-                record.logical_time(),
-                record.partition_hash(),
-                record
-                    .entity_references()
-                    .iter()
-                    .map(|reference| reference.target().key().clone())
-                    .collect(),
-            )))
+            read_commit_metadata(
+                metadata_source
+                    .latest()
+                    .map_err(map_storage_error)?
+                    .snapshot(),
+                sequence,
+            )
         });
         // These families require durable audit or primary admission and are
         // refused by the shared follower service before any provider reservation.
