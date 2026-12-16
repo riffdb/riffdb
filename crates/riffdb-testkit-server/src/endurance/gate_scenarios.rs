@@ -327,16 +327,40 @@ async fn run_c2_idempotency_conflict(
 }
 
 /// M6: Role and row-policy change is refused without `acknowledge` and applies
-/// cleanly with explicit acknowledgement, advancing the active contract from v1 to v2.
+/// cleanly with explicit acknowledgement, advancing the active contract from `from` to `from + 1`.
 async fn run_m6_policy_ack_migration(
     cluster: &mut Cluster,
     slot: &str,
 ) -> io::Result<(Option<String>, String)> {
-    let parent = riffdb_contract_compiler::compile_contract_source(CONTRACT_V1_FOR_M6)
-        .map_err(|_| other("v1 contract compile failed"))?;
+    let from = cluster.contract_version;
+    let to = from + 1;
+    let current_source = if from == 1 {
+        CONTRACT_V1_FOR_M6.to_owned()
+    } else {
+        super::gate_scenarios_advanced::additive_successor_contract(from, false)
+    };
+    let next_source = if from == 1 {
+        CONTRACT_V2_FOR_M6.to_owned()
+    } else {
+        super::gate_scenarios_advanced::additive_successor_contract(to, true)
+    };
+    let unack_source = if from == 1 {
+        MIGRATION_V1_TO_V2_UNACK.to_owned()
+    } else {
+        format!("migration HistoryAppend from {from} to {to} {{}}\n")
+    };
+    let ack_source = if from == 1 {
+        MIGRATION_V1_TO_V2_ACK.to_owned()
+    } else {
+        format!(
+            "migration HistoryAppend from {from} to {to} {{\n  acknowledge row_policy AuditNoteAccess\n}}\n"
+        )
+    };
+    let parent = riffdb_contract_compiler::compile_contract_source(&current_source)
+        .map_err(|_| other(format!("v{from} contract compile failed")))?;
     let unack = riffdb_contract_compiler::compile_contract_migration_successor_with_source(
-        CONTRACT_V2_FOR_M6,
-        MIGRATION_V1_TO_V2_UNACK,
+        &next_source,
+        &unack_source,
         &parent,
     );
     if unack.is_ok() {
@@ -346,11 +370,15 @@ async fn run_m6_policy_ack_migration(
     }
     let (candidate, migration) =
         riffdb_contract_compiler::compile_contract_migration_successor_with_source(
-            CONTRACT_V2_FOR_M6,
-            MIGRATION_V1_TO_V2_ACK,
+            &next_source,
+            &ack_source,
             &parent,
         )
-        .map_err(|e| other(format!("acknowledged v2 migration compile failed: {e:?}")))?;
+        .map_err(|e| {
+            other(format!(
+                "acknowledged v{to} migration compile failed: {e:?}"
+            ))
+        })?;
     let candidate_bytes = candidate.canonical_bytes().to_vec();
     let migration_bytes = migration.canonical_bytes().to_vec();
     let migration_hash = migration.bundle_hash().as_bytes().to_vec();
@@ -437,13 +465,13 @@ async fn run_m6_policy_ack_migration(
     cluster.recorder.finish(|now| {
         Record::Migration(Migration {
             database: mig_database,
-            contract_version: 2,
+            contract_version: u64::from(to),
             prepared_ns: now,
         })
     })?;
 
-    // Deploy v2 query module and grant caller permissions on it so subsequent
-    // writes and reads continue seamlessly on contract version 2. Reconnect
+    // Deploy next-version query module and grant caller permissions on it so subsequent
+    // writes and reads continue seamlessly on contract version `to`. Reconnect
     // cleanly after cutover reopen and verify the module actually activated.
     let deadline = Instant::now() + Duration::from_secs(10);
     let module_resp = loop {
@@ -454,11 +482,11 @@ async fn run_m6_policy_ack_migration(
                     request_id: request_id()?,
                     contract: Some(app_v1::ContractSelector {
                         lineage: super::gate::LINEAGE.into(),
-                        version: 2,
+                        version: u64::from(to),
                         bundle_hash: bundle_hash.clone(),
                     }),
                     module_name: "logs".into(),
-                    module_version: 2,
+                    module_version: u64::from(to),
                     queries: ["ReadLog", "ReadPage"]
                         .into_iter()
                         .zip([READ_LOG, READ_PAGE])
@@ -506,15 +534,16 @@ async fn run_m6_policy_ack_migration(
         &mut caller_client,
         &cluster.operator,
         module_hash,
-        CONTRACT_V2_FOR_M6,
+        &next_source,
     )
     .await?;
     cluster.module = module_hash;
-    cluster.contract_version = 2;
+    cluster.contract_version = to;
+    cluster.policy_narrowed = true;
     cluster.write().await?;
     Ok((
         Some(witness::POLICY_ACK_REFUSED_THEN_APPLIED.to_owned()),
-        "m6 unack refused then v2 active".into(),
+        format!("m6 unack refused then v{to} active"),
     ))
 }
 
@@ -525,8 +554,42 @@ async fn run_r4_hold_budget_degrade(
     cluster: &mut Cluster,
     slot: &str,
 ) -> io::Result<(Option<String>, String)> {
-    // Push a burst of writes so the severed follower (`a4`, registered with a
-    // tight hold budget) falls strictly behind its budget.
+    let mut temp_hold: Option<(v1::ReplicationFollowerTarget, u64)> = None;
+    if cluster.policy.control_plane {
+        let primary_health = cluster.health(slot).await?;
+        let database_id = primary_health
+            .database_lineage
+            .as_ref()
+            .map(|l| l.database_id.clone())
+            .ok_or_else(|| other("r4 primary health missing database lineage"))?;
+        let epoch = primary_health
+            .database_lineage
+            .as_ref()
+            .map_or(1, |l| l.leadership_epoch);
+        let target = v1::ReplicationFollowerTarget {
+            database_id,
+            history_incarnation: primary_health.history_incarnation,
+            leadership_epoch: epoch,
+            hold_id: [0x44_u8; 16].to_vec(),
+        };
+        let mut client = cluster.client(slot).await?;
+        let reg = client
+            .register_follower(
+                v1::RegisterFollowerRequest {
+                    request_id: request_id()?,
+                    target: Some(target.clone()),
+                    hold_budget_sequences: 5,
+                    expires_at_application_sequence: None,
+                },
+                &cluster.operator,
+            )
+            .await
+            .map_err(|e| other(format!("r4 register tight hold: {}", error_code(&e))))?;
+        if let Some(v1::register_follower_response::Result::Receipt(receipt)) = reg.result {
+            temp_hold = Some((target, receipt.registration_generation));
+        }
+    }
+    // Push a burst of writes so the held follower falls strictly behind its budget.
     for _ in 0..8 {
         cluster.write().await?;
     }
@@ -544,6 +607,19 @@ async fn run_r4_hold_budget_degrade(
     let degraded = replication.status == v1::HealthStatus::Degraded as i32
         || health.status == v1::HealthStatus::Degraded as i32
         || lag > 0;
+    if let Some((target, registration_generation)) = temp_hold {
+        let mut client = cluster.client(slot).await?;
+        let _ = client
+            .retire_follower(
+                v1::RetireFollowerRequest {
+                    request_id: request_id()?,
+                    target: Some(target),
+                    registration_generation,
+                },
+                &cluster.operator,
+            )
+            .await;
+    }
     if !degraded {
         return Err(other(
             "primary reported neither hold degradation nor follower lag",

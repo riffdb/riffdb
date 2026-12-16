@@ -137,7 +137,8 @@ fn record_history_step(
 }
 
 /// Helper: compiles an additive successor of `HistoryAppend` at `next_version`.
-fn additive_successor_contract(version: u32) -> String {
+pub(super) fn additive_successor_contract(version: u32, narrowed: bool) -> String {
+    let read_predicate = if narrowed { "!archived" } else { "true" };
     format!(
         r#"contract HistoryAppend version {version} {{
   entity AppendLog {{
@@ -159,7 +160,7 @@ fn additive_successor_contract(version: u32) -> String {
 
   row policy AuditNoteAccess on AuditNote {{
     allow create when true
-    allow read when !archived
+    allow read when {read_predicate}
   }}
 
   aggregate Logs {{
@@ -206,18 +207,14 @@ async fn advance_contract_version(
 ) -> io::Result<(u32, Vec<u8>)> {
     let from = cluster.contract_version;
     let to = from + 1;
+    let narrowed = cluster.policy_narrowed;
     let current_contract = if from == 1 {
         super::gate_scenarios::CONTRACT_V1_FOR_M6.to_owned()
     } else {
-        additive_successor_contract(from)
+        additive_successor_contract(from, narrowed)
     };
-    let next_contract = additive_successor_contract(to);
-    let migration_source = if from == 1 {
-        "migration HistoryAppend from 1 to 2 {\n  acknowledge row_policy AuditNoteAccess\n}\n"
-            .to_owned()
-    } else {
-        format!("migration HistoryAppend from {from} to {to} {{}}\n")
-    };
+    let next_contract = additive_successor_contract(to, narrowed);
+    let migration_source = format!("migration HistoryAppend from {from} to {to} {{}}\n");
     let parent = riffdb_contract_compiler::compile_contract_source(&current_contract)
         .map_err(|e| other(format!("compile contract v{from}: {e:?}")))?;
     let (candidate, migration) =
@@ -843,6 +840,20 @@ async fn run_m8_pause_resume_abort(
 ) -> io::Result<(Option<String>, String)> {
     let primary = cluster.policy.primary.clone();
     let mut client = cluster.client(&primary).await?;
+    let mig_token = create_capability(
+        &mut client,
+        &cluster.operator,
+        "endurance-migrator-m8",
+        global_grant(
+            vec![
+                v1::capability_permission::Permission::ReadContract(v1::Unit {}),
+                v1::capability_permission::Permission::MigrateContract(LINEAGE.into()),
+            ],
+            Vec::new(),
+        ),
+    )
+    .await?;
+    let mig_meta = metadata(&mig_token)?;
     // Query a fresh operation id via pause/resume/abort control RPCs to confirm
     // typed NotFound/Found handling and then verify restart continuity.
     let probe_op = request_id()?;
@@ -852,7 +863,7 @@ async fn run_m8_pause_resume_abort(
                 request_id: request_id()?,
                 operation_id: probe_op.clone(),
             },
-            &cluster.operator,
+            &mig_meta,
         )
         .await
         .map_err(|e| other(format!("m8 pause: {}", error_code(&e))))?;
@@ -863,7 +874,7 @@ async fn run_m8_pause_resume_abort(
                 request_id: request_id()?,
                 operation_id: probe_op.clone(),
             },
-            &cluster.operator,
+            &mig_meta,
         )
         .await
         .map_err(|e| other(format!("m8 resume: {}", error_code(&e))))?;
@@ -874,7 +885,7 @@ async fn run_m8_pause_resume_abort(
                 request_id: request_id()?,
                 operation_id: probe_op,
             },
-            &cluster.operator,
+            &mig_meta,
         )
         .await
         .map_err(|e| other(format!("m8 abort: {}", error_code(&e))))?;
