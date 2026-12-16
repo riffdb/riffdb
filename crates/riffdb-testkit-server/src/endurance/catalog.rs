@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 /// The most scenarios a catalog may hold.
 pub const MAX_SCENARIOS: usize = 128;
 /// The most prerequisites one scenario may name.
-pub const MAX_PREREQUISITES: usize = 16;
+pub const MAX_PREREQUISITES: usize = 24;
 
 /// A scenario family; a closed set.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -156,10 +156,46 @@ impl Catalog {
         }
         out
     }
+    /// Structural findings against `work_packages.yaml`: every prerequisite
+    /// must name a registered work package (ADR-0385 decision 9).
+    #[must_use]
+    pub fn registered_prerequisite_findings(&self, work_packages: &str) -> Vec<Finding> {
+        let registered = registered_packages(work_packages);
+        let mut out = Vec::new();
+        for scenario in &self.scenarios {
+            for prerequisite in &scenario.prerequisites {
+                if !registered.contains(prerequisite) {
+                    out.push(Finding::new(
+                        FindingCode::Malformed,
+                        format!(
+                            "scenario {:.8} names prerequisite {:.16} that is not registered",
+                            scenario.id, prerequisite
+                        ),
+                    ));
+                }
+            }
+        }
+        out
+    }
 }
 
-/// The packages whose closure records `status: complete` in a
-/// `work_packages.yaml` text.
+/// Every package identifier registered in a `work_packages.yaml` text.
+#[must_use]
+pub fn registered_packages(work_packages: &str) -> BTreeSet<String> {
+    let mut registered = BTreeSet::new();
+    for line in work_packages.lines() {
+        if let Some(id) = line.strip_prefix("- id: ") {
+            let id = id.trim();
+            if is_package_id(id) {
+                registered.insert(id.to_owned());
+            }
+        }
+    }
+    registered
+}
+
+/// The packages whose closure records `status: complete` or `status: done`
+/// in a `work_packages.yaml` text.
 #[must_use]
 pub fn closed_packages(work_packages: &str) -> BTreeSet<String> {
     let mut closed = BTreeSet::new();
@@ -176,7 +212,7 @@ pub fn closed_packages(work_packages: &str) -> BTreeSet<String> {
             continue;
         }
         if in_closure
-            && line.trim_end() == "    status: complete"
+            && matches!(line.trim_end(), "    status: complete" | "    status: done")
             && let Some(id) = current
             && is_package_id(id)
         {

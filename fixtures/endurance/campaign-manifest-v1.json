@@ -1,0 +1,122 @@
+{
+  "schema": "riffdb.multi-node-endurance-manifest/v1",
+  "kind": "campaign",
+  "release_candidate": {
+    "version": "0.3.0",
+    "artifact_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "binaries": {
+      "riffdb": "0000000000000000000000000000000000000000000000000000000000000000",
+      "riffdb-driverd": "0000000000000000000000000000000000000000000000000000000000000000",
+      "riffdbd": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "topology": {
+    "kind": "cloud",
+    "shape_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "profiles": [
+    {
+      "profile": "a",
+      "primary": "a1",
+      "voters": [
+        "a1",
+        "a2",
+        "a3"
+      ],
+      "followers": [
+        "a4",
+        "a5"
+      ],
+      "commit_profile": "standard",
+      "commit_acknowledgement": "quorum",
+      "quorum_ack_followers": 1,
+      "auto_failover": true,
+      "control_plane": true,
+      "measured_minutes": 1440,
+      "max_operation_gap_seconds": 30,
+      "min_commands_per_hour": 36000,
+      "min_reads_per_hour": 144000
+    },
+    {
+      "profile": "b",
+      "primary": "b1",
+      "voters": [],
+      "followers": [
+        "b2"
+      ],
+      "commit_profile": "hardened",
+      "commit_acknowledgement": "local",
+      "quorum_ack_followers": 0,
+      "auto_failover": false,
+      "control_plane": false,
+      "measured_minutes": 180,
+      "max_operation_gap_seconds": 30,
+      "min_commands_per_hour": 9000,
+      "min_reads_per_hour": 36000
+    }
+  ],
+  "databases": [
+    {
+      "database": "desk",
+      "profile": "a"
+    },
+    {
+      "database": "orders",
+      "profile": "a"
+    },
+    {
+      "database": "wide",
+      "profile": "a"
+    },
+    {
+      "database": "desk_b",
+      "profile": "b"
+    }
+  ],
+  "history_phase": {
+    "operation_count": 10000,
+    "steps": [
+      "seed_and_run",
+      "promotion",
+      "rebootstrap",
+      "retirement",
+      "prune_and_recycle"
+    ]
+  },
+  "phases": [
+    {
+      "phase": "pre_measurement",
+      "machines": 5,
+      "minutes": 180
+    },
+    {
+      "phase": "profile_a",
+      "machines": 5,
+      "minutes": 1440
+    },
+    {
+      "phase": "replica_release",
+      "machines": 2,
+      "minutes": 15
+    },
+    {
+      "phase": "profile_a_close_out",
+      "machines": 3,
+      "minutes": 30
+    },
+    {
+      "phase": "profile_b",
+      "machines": 3,
+      "minutes": 180
+    },
+    {
+      "phase": "profile_b_close_out",
+      "machines": 3,
+      "minutes": 15
+    }
+  ],
+  "ceiling_machine_minutes": 8880,
+  "catalog_sha256": "6d411671f49ca85351e887129fee143cf4f7bb8762c034b0922a6c69392e7afd",
+  "checker": "riffdb-history-oracle/v2",
+  "checkpoint_bound_seconds": 60
+}

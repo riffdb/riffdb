@@ -21,7 +21,7 @@ SOURCES = [
     "crates/riffdb-testkit-server/src/endurance/" + name
     for name in [
         "action.rs", "attempt.rs", "budget.rs", "catalog.rs", "evidence.rs",
-        "gate.rs", "host.rs", "ledger.rs", "manifest.rs", "mod.rs",
+        "gate.rs", "gate_scenarios.rs", "host.rs", "ledger.rs", "manifest.rs", "mod.rs",
         "observation.rs", "provider.rs", "receipt.rs", "schedule.rs",
         "topology.rs", "validate.rs",
     ]
@@ -32,6 +32,8 @@ SOURCES = [
 FIXTURES = [
     "fixtures/endurance/exit-gate-catalog-v1.json",
     "fixtures/endurance/control-plane-catalog-v1.json",
+    "fixtures/endurance/campaign-catalog-v1.json",
+    "fixtures/endurance/shake-down-subset-catalog-v1.json",
 ]
 # Words of credential, resource, and placement vocabulary that the sources
 # use for other ends (a bearer credential file, a provider export's

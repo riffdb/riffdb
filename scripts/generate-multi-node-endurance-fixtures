@@ -1,0 +1,1372 @@
+#!/usr/bin/env python3
+# req: END-014, END-023
+# Generates and checks the frozen WP-974 multi-node endurance fixtures:
+#   - fixtures/endurance/campaign-catalog-v1.json          (all 57 scenarios)
+#   - fixtures/endurance/campaign-manifest-v1.json         (24h Profile A + 3h Profile B)
+#   - fixtures/endurance/campaign-schedule-v1.json         (4 laps + seeded random kills + fault-free final 90m)
+#   - fixtures/endurance/shake-down-manifest-v1.json       (45m local shake-down, Standard Profile A + Hardened Profile B)
+#   - fixtures/endurance/shake-down-hardened-manifest-v1.json (45m local shake-down, Hardened quorum Profile A + Hardened Profile B)
+#   - fixtures/endurance/shake-down-schedule-v1.json       (all 57 scenarios once)
+#   - fixtures/endurance/shake-down-subset-catalog-v1.json (seeded 11-family subset: all 14 now + M6, S6, K1 + U1)
+#   - fixtures/endurance/shake-down-subset-manifest-v1.json (CI subset, Standard Profile A + Hardened Profile B)
+#   - fixtures/endurance/shake-down-subset-hardened-manifest-v1.json (CI subset, Hardened quorum Profile A + Hardened Profile B)
+#   - fixtures/endurance/shake-down-subset-schedule-v1.json (seeded 11-family CI subset schedule)
+import hashlib
+import json
+import pathlib
+import random
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+ENDURANCE_DIR = ROOT / "fixtures" / "endurance"
+
+CATALOG_SCHEMA = "riffdb.multi-node-endurance-catalog/v1"
+MANIFEST_SCHEMA = "riffdb.multi-node-endurance-manifest/v1"
+SCHEDULE_SCHEMA = "riffdb.multi-node-endurance-schedule/v1"
+CHECKER = "riffdb-history-oracle/v2"
+ZERO64 = "0" * 64
+
+PROJ_SUCCESSOR = ["WP-991", "WP-992", "WP-993", "WP-994"]
+CONTROL_PLANE = ["WP-983", "WP-984", "WP-985"]
+U1_PREREQS = [
+    "WP-956",
+    "WP-965",
+    "WP-966",
+    "WP-967",
+    "WP-968",
+    "WP-969",
+    "WP-970",
+    "WP-976",
+    "WP-978",
+    "WP-979",
+    "WP-983",
+    "WP-984",
+    "WP-998",
+    *PROJ_SUCCESSOR,
+]
+U3_PREREQS = [
+    "WP-956",
+    "WP-965",
+    "WP-966",
+    "WP-967",
+    "WP-968",
+    "WP-969",
+    "WP-970",
+    "WP-976",
+    "WP-978",
+    "WP-979",
+    "WP-998",
+    *PROJ_SUCCESSOR,
+]
+
+# Exact 57-scenario frozen catalog matching docs/performance/multi-node-endurance.md
+# and ADR-0385 decision 9 (prose uses only closed vocabulary; no dotted versions or denied words).
+SCENARIOS = [
+    # History phase (U1..U3, once-only)
+    {
+        "id": "U1",
+        "family": "history",
+        "profile": "a",
+        "timing": "pre-measurement history phase, once",
+        "prerequisites": U1_PREREQS,
+        "witness": "the history pre-phase completed and acknowledged a quorum write within its outage bound",
+        "once_only": True,
+    },
+    {
+        "id": "U2",
+        "family": "history",
+        "profile": "a",
+        "timing": "pre-measurement history phase, once",
+        "prerequisites": ["WP-970", *PROJ_SUCCESSOR],
+        "witness": "the candidate refused the older peer fail-closed with no corruption on either side",
+        "once_only": True,
+    },
+    {
+        "id": "U3",
+        "family": "history",
+        "profile": "a",
+        "timing": "pre-measurement history phase, once",
+        "prerequisites": U3_PREREQS,
+        "witness": "the history oracle verified authoritative state, retired registrations, and stored outcomes",
+        "once_only": True,
+    },
+    # Retention (R1..R5)
+    {
+        "id": "R1",
+        "family": "retention",
+        "profile": "a",
+        "timing": "profile A, retention family, lap minutes 0 to 60",
+        "prerequisites": ["WP-952", *CONTROL_PLANE, *PROJ_SUCCESSOR],
+        "witness": "retention watermark advanced on every node before primary kill and new incarnation pruned again",
+        "once_only": False,
+    },
+    {
+        "id": "R2",
+        "family": "retention",
+        "profile": "a",
+        "timing": "profile A, retention family, lap minutes 0 to 60",
+        "prerequisites": [*CONTROL_PLANE, *PROJ_SUCCESSOR],
+        "witness": "restarted voter validated and resumed its applied frontier past the retention watermark",
+        "once_only": False,
+    },
+    {
+        "id": "R3",
+        "family": "retention",
+        "profile": "a",
+        "timing": "profile A, retention family, lap minutes 0 to 60",
+        "prerequisites": [*CONTROL_PLANE, *PROJ_SUCCESSOR],
+        "witness": "replacement follower bootstrapped empty from the pruned primary and served follower reads",
+        "once_only": False,
+    },
+    {
+        "id": "R4",
+        "family": "retention",
+        "profile": "a",
+        "timing": "profile A, retention family, lap minutes 0 to 60",
+        "prerequisites": [],
+        "witness": "primary hold health degraded typed while retention held behind the follower acknowledged frontier",
+        "once_only": False,
+    },
+    {
+        "id": "R5",
+        "family": "retention",
+        "profile": "a",
+        "timing": "profile A, retention family, lap minutes 0 to 60",
+        "prerequisites": [*PROJ_SUCCESSOR],
+        "witness": "retention on wide held with a typed reason naming the over-bound projection",
+        "once_only": False,
+    },
+    # Contract migration (M1..M9)
+    {
+        "id": "M1",
+        "family": "contract_migration",
+        "profile": "a",
+        "timing": "profile A, contract migration family, lap minutes 60 to 150",
+        "prerequisites": ["WP-953", "WP-958", "WP-959"],
+        "witness": "migration status reported prepared members before activation on desk and orders",
+        "once_only": False,
+    },
+    {
+        "id": "M2",
+        "family": "contract_migration",
+        "profile": "a",
+        "timing": "profile A, contract migration family, lap minutes 60 to 150",
+        "prerequisites": ["WP-953", "WP-958", "WP-959", *CONTROL_PLANE],
+        "witness": "migration status phase observed before primary kill and clean recovery followed",
+        "once_only": False,
+    },
+    {
+        "id": "M3",
+        "family": "contract_migration",
+        "profile": "a",
+        "timing": "profile A, contract migration family, lap minutes 60 to 150",
+        "prerequisites": ["WP-959", *CONTROL_PLANE],
+        "witness": "voter killed during prepare phase recorded the observed phase and recovered cleanly",
+        "once_only": False,
+    },
+    {
+        "id": "M4",
+        "family": "contract_migration",
+        "profile": "a",
+        "timing": "profile A, contract migration family, lap minutes 60 to 150",
+        "prerequisites": ["WP-958", *CONTROL_PLANE],
+        "witness": "partitioned proposal withdrew at deadline and retry activated after heal",
+        "once_only": False,
+    },
+    {
+        "id": "M5",
+        "family": "contract_migration",
+        "profile": "a",
+        "timing": "profile A, contract migration family, lap minutes 60 to 150",
+        "prerequisites": ["WP-952", *CONTROL_PLANE],
+        "witness": "migration activated on a promoted incarnation live and again after restart",
+        "once_only": False,
+    },
+    {
+        "id": "M6",
+        "family": "contract_migration",
+        "profile": "a",
+        "timing": "profile A, contract migration family, lap minutes 60 to 150",
+        "prerequisites": ["WP-950"],
+        "witness": "role and row-policy narrowing refused typed without acknowledgement and activated with acknowledgement",
+        "once_only": False,
+    },
+    {
+        "id": "M7",
+        "family": "contract_migration",
+        "profile": "a",
+        "timing": "profile A, contract migration family, lap minutes 60 to 150",
+        "prerequisites": ["WP-959", *CONTROL_PLANE],
+        "witness": "prepared marker reported before failover and unprepared operator promotion refused typed",
+        "once_only": False,
+    },
+    {
+        "id": "M8",
+        "family": "contract_migration",
+        "profile": "a",
+        "timing": "profile A, contract migration family, lap minutes 60 to 150",
+        "prerequisites": ["WP-950"],
+        "witness": "migration pause, resume, and abort status persisted cleanly across restarts",
+        "once_only": False,
+    },
+    {
+        "id": "M9",
+        "family": "contract_migration",
+        "profile": "a",
+        "timing": "profile A, contract migration family, lap minutes 60 to 150",
+        "prerequisites": ["WP-955"],
+        "witness": "requests stayed refused until quorum members held the offline contract cutover",
+        "once_only": False,
+    },
+    # Promotion, switchover, retirement (P1..P6)
+    {
+        "id": "P1",
+        "family": "promotion",
+        "profile": "a",
+        "timing": "profile A, promotion family, lap minutes 150 to 195",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "lossless transfer switchover receipt and reattached former primary frontier",
+        "once_only": False,
+    },
+    {
+        "id": "P2",
+        "family": "promotion",
+        "profile": "b",
+        "timing": "profile B, once",
+        "prerequisites": [],
+        "witness": "pre-fence follower frontier and accepted-loss promotion receipt with matching non-zero RPO",
+        "once_only": True,
+    },
+    {
+        "id": "P3",
+        "family": "promotion",
+        "profile": "a",
+        "timing": "profile A, promotion family, lap minutes 150 to 195",
+        "prerequisites": ["WP-950", *CONTROL_PLANE],
+        "witness": "live voter replaced by learner under write load with membership change and retirement receipt",
+        "once_only": False,
+    },
+    {
+        "id": "P4",
+        "family": "promotion",
+        "profile": "a",
+        "timing": "profile A, promotion family, lap minutes 150 to 195",
+        "prerequisites": ["WP-950", *CONTROL_PLANE],
+        "witness": "killed voter replaced by learner while writes continue with membership change and retirement receipt",
+        "once_only": False,
+    },
+    {
+        "id": "P5",
+        "family": "promotion",
+        "profile": "a",
+        "timing": "profile A, promotion family, lap minutes 150 to 195",
+        "prerequisites": ["WP-952", *CONTROL_PLANE],
+        "witness": "promoted node failed over and restarted with startup reporting no validation walk",
+        "once_only": False,
+    },
+    {
+        "id": "P6",
+        "family": "promotion",
+        "profile": "a",
+        "timing": "profile A, promotion family, lap minutes 150 to 195",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "diverged deposed primary refused typed and rejoined via rebootstrap receipt and membership change",
+        "once_only": False,
+    },
+    # Sagas (S1..S6)
+    {
+        "id": "S1",
+        "family": "saga",
+        "profile": "a",
+        "timing": "profile A, migration family, minute 70",
+        "prerequisites": ["WP-951"],
+        "witness": "saga parked on revoked capability before cancel with forward step dropped or compensated",
+        "once_only": False,
+    },
+    {
+        "id": "S2",
+        "family": "saga",
+        "profile": "a",
+        "timing": "profile A, migration family, minute 100",
+        "prerequisites": ["WP-950"],
+        "witness": "saga resume accepted narrowed capability and denied widened capability typed",
+        "once_only": False,
+    },
+    {
+        "id": "S3",
+        "family": "saga",
+        "profile": "a",
+        "timing": "profile A, network family, during N6",
+        "prerequisites": ["WP-954"],
+        "witness": "starting capability expiry observed and pinned compensation completed cleanly",
+        "once_only": False,
+    },
+    {
+        "id": "S4",
+        "family": "saga",
+        "profile": "a",
+        "timing": "profile A, backup family, minute 200",
+        "prerequisites": ["WP-954"],
+        "witness": "uncompensable saga parked and operator abandon recorded its uncompensated steps",
+        "once_only": False,
+    },
+    {
+        "id": "S5",
+        "family": "saga",
+        "profile": "a",
+        "timing": "profile A, promotion family, during automatic failover",
+        "prerequisites": ["WP-951", *CONTROL_PLANE],
+        "witness": "superseded saga step committed once across failover incarnations",
+        "once_only": False,
+    },
+    {
+        "id": "S6",
+        "family": "saga",
+        "profile": "a",
+        "timing": "profile A, retention family, minute 10",
+        "prerequisites": ["WP-951"],
+        "witness": "capability naming the reserved saga namespace refused typed",
+        "once_only": False,
+    },
+    # Clients and consumers (C1..C5)
+    {
+        "id": "C1",
+        "family": "client",
+        "profile": "a",
+        "timing": "profile A, migration family, minute 120",
+        "prerequisites": ["WP-957"],
+        "witness": "at least one stored outcome recovered by same-key lookup per language after relay sever",
+        "once_only": False,
+    },
+    {
+        "id": "C2",
+        "family": "client",
+        "profile": "a",
+        "timing": "profile A, retention family, minute 30",
+        "prerequisites": [],
+        "witness": "same idempotency key with different input refused typed with no second effect",
+        "once_only": False,
+    },
+    {
+        "id": "C3",
+        "family": "client",
+        "profile": "a",
+        "timing": "profile A, promotion family, with automatic failover",
+        "prerequisites": ["WP-957", *CONTROL_PLANE],
+        "witness": "same-key lookup resolved cleanly on the promoted primary after sever and kill",
+        "once_only": False,
+    },
+    {
+        "id": "C4",
+        "family": "client",
+        "profile": "a",
+        "timing": "profile A, promotion family, after P1 and failover",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "prior-incarnation token refused typed after failover and honoured after lossless switchover",
+        "once_only": False,
+    },
+    {
+        "id": "C5",
+        "family": "client",
+        "profile": "a",
+        "timing": "profile A, promotion family, with automatic failover",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "consumer redelivery after kill and failover replayed the stored outcome",
+        "once_only": False,
+    },
+    # Hosted MCP (H1..H4)
+    {
+        "id": "H1",
+        "family": "hosted_mcp",
+        "profile": "a",
+        "timing": "profile A, network family, minute 250",
+        "prerequisites": [],
+        "witness": "hosted MCP session exceeded rate bucket and received typed limit while peers stayed healthy",
+        "once_only": False,
+    },
+    {
+        "id": "H2",
+        "family": "hosted_mcp",
+        "profile": "a",
+        "timing": "profile A, backup family, minute 210",
+        "prerequisites": ["WP-950"],
+        "witness": "five rejected authentication attempts terminated one MCP session while authenticated activity reset count",
+        "once_only": False,
+    },
+    {
+        "id": "H3",
+        "family": "hosted_mcp",
+        "profile": "a",
+        "timing": "profile A, whole lap, lifetime-driven",
+        "prerequisites": [],
+        "witness": "idle expiry, lifetime expiry, and explicit deletion each ended a hosted MCP session",
+        "once_only": False,
+    },
+    {
+        "id": "H4",
+        "family": "hosted_mcp",
+        "profile": "a",
+        "timing": "profile A, promotion family, with automatic failover",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "hosted MCP sessions failed typed on killed primary and re-established on promoted node",
+        "once_only": False,
+    },
+    # Backup and restore (B1..B5)
+    {
+        "id": "B1",
+        "family": "backup",
+        "profile": "a",
+        "timing": "profile A, backup family, lap minutes 195 to 240",
+        "prerequisites": [],
+        "witness": "online backup restored into empty replacement with restore frontier equal to backup frontier",
+        "once_only": False,
+    },
+    {
+        "id": "B2",
+        "family": "backup",
+        "profile": "a",
+        "timing": "profile A, backup family, lap minutes 195 to 240",
+        "prerequisites": [*PROJ_SUCCESSOR],
+        "witness": "post-prune online backup restored with retention watermark preserved inside restored store",
+        "once_only": False,
+    },
+    {
+        "id": "B3",
+        "family": "backup",
+        "profile": "a",
+        "timing": "profile A, backup family, lap minutes 195 to 240",
+        "prerequisites": [*PROJ_SUCCESSOR],
+        "witness": "fresh follower bootstrapped cleanly from the restored node",
+        "once_only": False,
+    },
+    {
+        "id": "B4",
+        "family": "backup",
+        "profile": "a",
+        "timing": "profile A, backup family, lap minutes 195 to 240",
+        "prerequisites": [],
+        "witness": "corrupt, incomplete, and foreign backups refused typed before target replacement",
+        "once_only": False,
+    },
+    {
+        "id": "B5",
+        "family": "backup",
+        "profile": "a",
+        "timing": "profile A, backup family, lap minutes 195 to 240",
+        "prerequisites": [],
+        "witness": "backup retirement held retained-artifact bound through its receipted operation",
+        "once_only": False,
+    },
+    # Certificates (T1..T3, once-only)
+    {
+        "id": "T1",
+        "family": "certificate",
+        "profile": "a",
+        "timing": "profile A, lap 3, minutes 300 to 330, once",
+        "prerequisites": [],
+        "witness": "clients observed a new leaf serial under the same CA without daemon restart",
+        "once_only": True,
+    },
+    {
+        "id": "T2",
+        "family": "certificate",
+        "profile": "a",
+        "timing": "profile A, lap 3, minutes 300 to 330, once",
+        "prerequisites": [],
+        "witness": "restarted node served the renewed leaf serial under the same CA",
+        "once_only": True,
+    },
+    {
+        "id": "T3",
+        "family": "certificate",
+        "profile": "a",
+        "timing": "profile A, lap 3, minutes 300 to 330, once",
+        "prerequisites": ["WP-950"],
+        "witness": "node with a missing CA file failed closed typed at start",
+        "once_only": True,
+    },
+    # Network, disk, clock (N1..N8)
+    {
+        "id": "N1",
+        "family": "network",
+        "profile": "a",
+        "timing": "profile A, network family, lap minutes 240 to 300",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "isolated minority primary self-fences at lease expiry and surviving voters designate a new incarnation",
+        "once_only": False,
+    },
+    {
+        "id": "N2",
+        "family": "network",
+        "profile": "a",
+        "timing": "profile A, network family, lap minutes 240 to 300",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "isolated voter frontier stalled below primary head and resumed from its acknowledged sequence after heal",
+        "once_only": False,
+    },
+    {
+        "id": "N3",
+        "family": "network",
+        "profile": "a",
+        "timing": "profile A, network family, lap minutes 240 to 300",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "non-transitive partition keeps primary incarnation while writes continue and cut voter catches up after heal",
+        "once_only": False,
+    },
+    {
+        "id": "N4",
+        "family": "network",
+        "profile": "a",
+        "timing": "profile A, network family, lap minutes 240 to 300",
+        "prerequisites": [],
+        "witness": "primary data device stall observed and primary answered health and writes after resuming",
+        "once_only": False,
+    },
+    {
+        "id": "N5",
+        "family": "network",
+        "profile": "a",
+        "timing": "profile A, network family, lap minutes 240 to 300",
+        "prerequisites": [],
+        "witness": "voter data device stall paused applied frontier and voter caught up after resuming",
+        "once_only": False,
+    },
+    {
+        "id": "N6",
+        "family": "network",
+        "profile": "a",
+        "timing": "profile A, network family, lap minutes 240 to 300",
+        "prerequisites": [],
+        "witness": "wall clock step left monotonic leases intact and expired capability answered typed expiry",
+        "once_only": False,
+    },
+    {
+        "id": "N7",
+        "family": "network",
+        "profile": "a",
+        "timing": "profile A, network family, lap minutes 240 to 300",
+        "prerequisites": [],
+        "witness": "added replication link delay caused follower lag to rise and drain back to primary head",
+        "once_only": False,
+    },
+    {
+        "id": "N8",
+        "family": "network",
+        "profile": "a",
+        "timing": "profile A, network family, lap minutes 240 to 300",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "primary paused beyond lease yields new designation before resume and admits no write after lease expiry",
+        "once_only": False,
+    },
+    # Process kills (K1..K3)
+    {
+        "id": "K1",
+        "family": "process",
+        "profile": "a",
+        "timing": "profile A, seeded random kill about every 30 minutes outside final 90 minutes",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "killed daemon exited with SIGKILL status and restarted node reported ready at primary head",
+        "once_only": False,
+    },
+    {
+        "id": "K2",
+        "family": "process",
+        "profile": "a",
+        "timing": "profile A, process family, observed status edges",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "public status observed before SIGKILL and node recovered ready after restart",
+        "once_only": False,
+    },
+    {
+        "id": "K3",
+        "family": "process",
+        "profile": "a",
+        "timing": "profile A, process family, rolling restart",
+        "prerequisites": [*CONTROL_PLANE],
+        "witness": "every node completed graceful rolling restart and reported ready",
+        "once_only": False,
+    },
+]
+
+assert len(SCENARIOS) == 57, f"expected 57 scenarios, got {len(SCENARIOS)}"
+assert sum(1 for s in SCENARIOS if not s["prerequisites"]) == 14, "expected exactly 14 now scenarios"
+
+SUBSET_IDS = [
+    # History (1 — open prerequisite WP-991..994 -> PrerequisiteOpen)
+    "U1",
+    # Retention (now)
+    "R4",
+    # Contract migration (WP-950 closed)
+    "M6",
+    # Promotion (now, Profile B Hardened)
+    "P2",
+    # Saga (WP-951 closed)
+    "S6",
+    # Client (now)
+    "C2",
+    # Hosted MCP (now)
+    "H1",
+    "H3",
+    # Backup (now)
+    "B1",
+    "B4",
+    "B5",
+    # Certificate (now)
+    "T1",
+    "T2",
+    # Network (now: N4, N5, N6 [UnsupportedPlacement], N7)
+    "N4",
+    "N5",
+    "N6",
+    "N7",
+    # Process (WP-983..985 closed)
+    "K1",
+]
+
+
+def canonical_bytes(obj) -> bytes:
+    return (json.dumps(obj, indent=2) + "\n").encode("utf-8")
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def local_topology_shape_sha256() -> str:
+    topo = json.loads((ENDURANCE_DIR / "multi-node-topology-local-v1.json").read_text())
+    return sha256_hex(canonical_bytes(topo))
+
+
+def campaign_topology_shape_sha256() -> str:
+    # Cloud topology shape (identical slots/links, cloud machine shapes) matches
+    # multi-node-topology-local-v1.json's slot/link structure; bound at registration
+    # time by WP-975. Use ZERO64 placeholder in the template manifest, just like
+    # exit-gate-manifest-v1.json.
+    return ZERO64
+
+
+def make_catalog(scenarios):
+    return {
+        "schema": CATALOG_SCHEMA,
+        "scenarios": scenarios,
+    }
+
+
+def make_campaign_manifest(catalog_sha: str):
+    return {
+        "schema": MANIFEST_SCHEMA,
+        "kind": "campaign",
+        "release_candidate": {
+            "version": "0.3.0",
+            "artifact_sha256": ZERO64,
+            "binaries": {
+                "riffdb": ZERO64,
+                "riffdb-driverd": ZERO64,
+                "riffdbd": ZERO64,
+            },
+        },
+        "topology": {
+            "kind": "cloud",
+            "shape_sha256": campaign_topology_shape_sha256(),
+        },
+        "profiles": [
+            {
+                "profile": "a",
+                "primary": "a1",
+                "voters": ["a1", "a2", "a3"],
+                "followers": ["a4", "a5"],
+                "commit_profile": "standard",
+                "commit_acknowledgement": "quorum",
+                "quorum_ack_followers": 1,
+                "auto_failover": True,
+                "control_plane": True,
+                "measured_minutes": 1440,
+                "max_operation_gap_seconds": 30,
+                "min_commands_per_hour": 36000,
+                "min_reads_per_hour": 144000,
+            },
+            {
+                "profile": "b",
+                "primary": "b1",
+                "voters": [],
+                "followers": ["b2"],
+                "commit_profile": "hardened",
+                "commit_acknowledgement": "local",
+                "quorum_ack_followers": 0,
+                "auto_failover": False,
+                "control_plane": False,
+                "measured_minutes": 180,
+                "max_operation_gap_seconds": 30,
+                "min_commands_per_hour": 9000,
+                "min_reads_per_hour": 36000,
+            },
+        ],
+        "databases": [
+            {"database": "desk", "profile": "a"},
+            {"database": "orders", "profile": "a"},
+            {"database": "wide", "profile": "a"},
+            {"database": "desk_b", "profile": "b"},
+        ],
+        "history_phase": {
+            "operation_count": 10000,
+            "steps": [
+                "seed_and_run",
+                "promotion",
+                "rebootstrap",
+                "retirement",
+                "prune_and_recycle",
+            ],
+        },
+        "phases": [
+            {"phase": "pre_measurement", "machines": 5, "minutes": 180},
+            {"phase": "profile_a", "machines": 5, "minutes": 1440},
+            {"phase": "replica_release", "machines": 2, "minutes": 15},
+            {"phase": "profile_a_close_out", "machines": 3, "minutes": 30},
+            {"phase": "profile_b", "machines": 3, "minutes": 180},
+            {"phase": "profile_b_close_out", "machines": 3, "minutes": 15},
+        ],
+        "ceiling_machine_minutes": 8880,
+        "catalog_sha256": catalog_sha,
+        "checker": CHECKER,
+        "checkpoint_bound_seconds": 60,
+    }
+
+
+def make_shakedown_manifest(catalog_sha: str, commit_profile_a: str, *, subset: bool):
+    if subset:
+        phases = [
+            {"phase": "pre_measurement", "machines": 5, "minutes": 2},
+            {"phase": "profile_a", "machines": 5, "minutes": 5},
+            {"phase": "profile_b", "machines": 3, "minutes": 3},
+        ]
+        ceiling = 60
+        measured_a = 1
+        measured_b = 1
+        measured_seconds_a = 35
+        measured_seconds_b = 20
+        databases = [
+            {"database": "desk", "profile": "a"},
+            {"database": "desk_b", "profile": "b"},
+        ]
+    else:
+        phases = [
+            {"phase": "pre_measurement", "machines": 5, "minutes": 5},
+            {"phase": "profile_a", "machines": 5, "minutes": 35},
+            {"phase": "profile_b", "machines": 3, "minutes": 10},
+        ]
+        ceiling = 240
+        measured_a = 35
+        measured_b = 10
+        measured_seconds_a = None
+        measured_seconds_b = None
+        databases = [
+            {"database": "desk", "profile": "a"},
+            {"database": "orders", "profile": "a"},
+            {"database": "wide", "profile": "a"},
+            {"database": "desk_b", "profile": "b"},
+        ]
+
+    profile_a = {
+        "profile": "a",
+        "primary": "a1",
+        "voters": [],
+        "followers": ["a2", "a3", "a4", "a5"],
+        "commit_profile": commit_profile_a,
+        "commit_acknowledgement": "quorum",
+        "quorum_ack_followers": 1,
+        "auto_failover": False,
+        "control_plane": False,
+        "measured_minutes": measured_a,
+        "max_operation_gap_seconds": 25,
+        "min_commands_per_hour": 300,
+        "min_reads_per_hour": 300,
+    }
+    if measured_seconds_a is not None:
+        profile_a["measured_seconds"] = measured_seconds_a
+
+    profile_b = {
+        "profile": "b",
+        "primary": "b1",
+        "voters": [],
+        "followers": ["b2"],
+        "commit_profile": "hardened",
+        "commit_acknowledgement": "local",
+        "quorum_ack_followers": 0,
+        "auto_failover": False,
+        "control_plane": False,
+        "measured_minutes": measured_b,
+        "max_operation_gap_seconds": 25,
+        "min_commands_per_hour": 300,
+        "min_reads_per_hour": 300,
+    }
+    if measured_seconds_b is not None:
+        profile_b["measured_seconds"] = measured_seconds_b
+
+    return {
+        "schema": MANIFEST_SCHEMA,
+        "kind": "shake_down",
+        "release_candidate": {
+            "version": "0.3.0",
+            "artifact_sha256": ZERO64,
+            "binaries": {
+                "riffdb": ZERO64,
+                "riffdb-driverd": ZERO64,
+                "riffdbd": ZERO64,
+            },
+        },
+        "topology": {
+            "kind": "local",
+            "shape_sha256": local_topology_shape_sha256(),
+        },
+        "profiles": [profile_a, profile_b],
+        "databases": databases,
+        "history_phase": None,
+        "phases": phases,
+        "ceiling_machine_minutes": ceiling,
+        "catalog_sha256": catalog_sha,
+        "checker": CHECKER,
+        "checkpoint_bound_seconds": 60,
+    }
+
+
+def op(slot: str, database: str, operation: str):
+    return {"kind": "operator", "slot": slot, "database": database, "op": operation}
+
+
+def make_campaign_schedule(manifest_sha: str, catalog_sha: str):
+    """Builds the frozen 4-lap 24-hour campaign schedule:
+    - Every non-once-only scenario runs >= 2 times with rotated targets.
+    - Every once-only scenario (U1..U3, P2, T1..T3) runs once.
+    - Continuous saga, client, and MCP slots inside their declared family windows.
+    - Seeded random SIGKILL (K1) roughly every 30 minutes across laps 1..3 and lap 4 mins 0..270.
+    - Zero fault injections in lap 4 minutes 270..360 (seconds 81000..86400).
+    - Zero overlapping or unhealed faults.
+    """
+    actions = []
+    run_counter = {}
+
+    def next_run(scenario: str) -> int:
+        n = run_counter.get(scenario, 0) + 1
+        run_counter[scenario] = n
+        return n
+
+    seq = [0]
+
+    def add(phase: str, at_second: int, scenario, run, action):
+        seq[0] += 1
+        prefix = scenario.lower() if scenario else "ckpt"
+        actions.append(
+            {
+                "id": f"c{seq[0]:04d}-{prefix}",
+                "phase": phase,
+                "at_second": at_second,
+                "scenario": scenario,
+                "run": run,
+                "action": action,
+            }
+        )
+
+    # Pre-measurement phase: U1..U3 (once-only)
+    add("pre_measurement", 60, "U1", next_run("U1"), op("a1", "desk", "history_pre_phase"))
+    add("pre_measurement", 300, "U2", next_run("U2"), op("a1", "desk", "reject_older_peer"))
+    add("pre_measurement", 600, "U3", next_run("U3"), op("a1", "desk", "verify_history_oracle"))
+
+    # Four 6-hour laps in Profile A (lap 0..3 -> offsets 0, 21600, 43200, 64800)
+    # Lap 4 compresses families into 0..270m so 270..360m (81000..86400s) is strictly fault-free.
+    rng = random.Random(974)
+    voter_ring = ["a2", "a3"]
+    follower_ring = ["a4", "a2", "a3", "a4"]
+
+    for lap in range(4):
+        base = lap * 360 * 60
+        scale = 0.75 if lap == 3 else 1.0
+
+        def t(minute: float) -> int:
+            return base + int(round(minute * scale * 60))
+
+        v = voter_ring[lap % 2]
+        v_other = voter_ring[(lap + 1) % 2]
+        f = follower_ring[lap]
+        v_link = f"{v}-a1"
+        f_link = f"{f}-a1"
+
+        # --- Retention family (lap minutes 0..60) ---
+        r1 = next_run("R1")
+        add("profile_a", t(2), "R1", r1, op("a1", "desk", "online_prune"))
+        add("profile_a", t(4), "R1", r1, {"kind": "kill", "slot": "a1"})
+        add("profile_a", t(6), "R1", r1, {"kind": "restart", "slot": "a1"})
+
+        # S6 at minute 10
+        add("profile_a", t(10), "S6", next_run("S6"), op("a1", "orders", "saga_reserved_namespace_refusal"))
+
+        r2 = next_run("R2")
+        add("profile_a", t(14), "R2", r2, op("a1", "desk", "online_prune"))
+        add("profile_a", t(16), "R2", r2, {"kind": "kill", "slot": v})
+        add("profile_a", t(18), "R2", r2, {"kind": "restart", "slot": v})
+
+        r3 = next_run("R3")
+        add("profile_a", t(22), "R3", r3, op("a1", "desk", "online_prune"))
+        add("profile_a", t(24), "R3", r3, op("a5", "desk", "bootstrap_pruned_follower"))
+
+        # C2 at minute 30
+        add("profile_a", t(30), "C2", next_run("C2"), op("a1", "desk", "client_idempotency_conflict"))
+
+        r4 = next_run("R4")
+        add("profile_a", t(34), "R4", r4, {"kind": "sever", "link": f_link})
+        add("profile_a", t(36), "R4", r4, op("a1", "desk", "hold_budget_degrade"))
+        add("profile_a", t(38), "R4", r4, {"kind": "heal", "link": f_link})
+
+        add("profile_a", t(44), "R5", next_run("R5"), op("a1", "wide", "over_bound_prune_hold"))
+
+        # --- Contract migration family (lap minutes 60..150) ---
+        add("profile_a", t(62), "M1", next_run("M1"), op("a1", "desk", "migrate_two_phase"))
+
+        # S1 at minute 70
+        add("profile_a", t(70), "S1", next_run("S1"), op("a1", "orders", "saga_cancel_revoked"))
+
+        m2 = next_run("M2")
+        add("profile_a", t(74), "M2", m2, op("a1", "desk", "prepare_cutover"))
+        add("profile_a", t(76), "M2", m2, {"kind": "kill", "slot": "a1"})
+        add("profile_a", t(78), "M2", m2, {"kind": "restart", "slot": "a1"})
+
+        m3 = next_run("M3")
+        add("profile_a", t(82), "M3", m3, op("a1", "desk", "prepare_cutover"))
+        add("profile_a", t(84), "M3", m3, {"kind": "kill", "slot": v})
+        add("profile_a", t(86), "M3", m3, {"kind": "restart", "slot": v})
+
+        m4 = next_run("M4")
+        add("profile_a", t(90), "M4", m4, {"kind": "partition", "links": ["a2-a1", "a3-a1"]})
+        add("profile_a", t(92), "M4", m4, {"kind": "heal_all"})
+        add("profile_a", t(94), "M4", m4, op("a1", "desk", "withdraw_and_retry_migration"))
+
+        # S2 at minute 100
+        add("profile_a", t(100), "S2", next_run("S2"), op("a1", "orders", "saga_resume_capability_scope"))
+
+        add("profile_a", t(104), "M5", next_run("M5"), op("a1", "desk", "prepare_cutover"))
+        add("profile_a", t(110), "M6", next_run("M6"), op("a1", "desk", "migrate_with_policy_ack"))
+
+        m7 = next_run("M7")
+        add("profile_a", t(114), "M7", m7, op("a1", "desk", "prepare_cutover"))
+        add("profile_a", t(116), "M7", m7, {"kind": "kill", "slot": "a1"})
+        add("profile_a", t(118), "M7", m7, {"kind": "restart", "slot": "a1"})
+
+        # C1 at minute 120
+        c1 = next_run("C1")
+        add("profile_a", t(120), "C1", c1, {"kind": "sever", "link": "load-a1"})
+        add("profile_a", t(121), "C1", c1, {"kind": "heal", "link": "load-a1"})
+        add("profile_a", t(122), "C1", c1, op("a1", "desk", "client_same_key_recovery"))
+
+        add("profile_a", t(130), "M8", next_run("M8"), op("a1", "desk", "pause_resume_abort_migration"))
+        add("profile_a", t(138), "M9", next_run("M9"), op("a1", "desk", "offline_contract_apply"))
+
+        # --- Promotion, switchover, retirement (lap minutes 150..195) ---
+        add("profile_a", t(152), "P1", next_run("P1"), op("a1", "desk", "lossless_switchover"))
+        add("profile_a", t(158), "P3", next_run("P3"), op("a1", "desk", "replace_live_voter"))
+
+        p4 = next_run("P4")
+        add("profile_a", t(164), "P4", p4, {"kind": "kill", "slot": v})
+        add("profile_a", t(166), "P4", p4, op("a1", "desk", "replace_dead_voter"))
+        add("profile_a", t(168), "P4", p4, {"kind": "restart", "slot": v})
+
+        add("profile_a", t(172), "P5", next_run("P5"), op("a1", "desk", "verify_no_validation_walk"))
+        add("profile_a", t(176), "P6", next_run("P6"), op("a1", "desk", "rebootstrap_diverged_former_primary"))
+
+        # S5, C3, C4, C5, H4 in promotion family
+        add("profile_a", t(180), "S5", next_run("S5"), op("a1", "orders", "saga_failover_single_commit"))
+        add("profile_a", t(182), "C3", next_run("C3"), op("a1", "desk", "client_failover_outcome_lookup"))
+        add("profile_a", t(184), "C4", next_run("C4"), op("a1", "desk", "client_incarnation_token_check"))
+        add("profile_a", t(186), "C5", next_run("C5"), op("a1", "desk", "consumer_redelivery_failover"))
+        add("profile_a", t(188), "H4", next_run("H4"), op("a1", "desk", "mcp_failover_reestablish"))
+
+        # --- Backup and restore (lap minutes 195..240) ---
+        add("profile_a", t(196), "B1", next_run("B1"), op("a1", "desk", "online_backup_restore"))
+        # S4 at minute 200
+        add("profile_a", t(200), "S4", next_run("S4"), op("a1", "orders", "saga_abandon_parked"))
+        add("profile_a", t(205), "B2", next_run("B2"), op("a1", "desk", "online_backup_restore_pruned"))
+        # H2 at minute 210
+        add("profile_a", t(210), "H2", next_run("H2"), op("a1", "desk", "mcp_wrong_credentials"))
+        add("profile_a", t(216), "B3", next_run("B3"), op("a5", "desk", "bootstrap_from_restored"))
+        add("profile_a", t(222), "B4", next_run("B4"), op("a1", "desk", "refuse_invalid_backups"))
+        add("profile_a", t(228), "B5", next_run("B5"), op("a1", "desk", "retire_backup_bound"))
+
+        # --- Network, disk, clock (lap minutes 240..300) ---
+        n1 = next_run("N1")
+        add("profile_a", t(242), "N1", n1, {"kind": "partition", "links": ["a2-a1", "a3-a1"]})
+        add("profile_a", t(244), "N1", n1, {"kind": "heal_all"})
+
+        n2 = next_run("N2")
+        add("profile_a", t(246), "N2", n2, {"kind": "sever", "link": v_link})
+        add("profile_a", t(248), "N2", n2, {"kind": "heal", "link": v_link})
+
+        # H1 at minute 250
+        add("profile_a", t(250), "H1", next_run("H1"), op("a1", "desk", "mcp_rate_limit"))
+
+        n3 = next_run("N3")
+        add("profile_a", t(254), "N3", n3, {"kind": "partition", "links": [v_link]})
+        add("profile_a", t(256), "N3", n3, {"kind": "heal", "link": v_link})
+
+        add("profile_a", t(260), "N4", next_run("N4"), {"kind": "storage_stall", "slot": "a1", "seconds": 20})
+        add("profile_a", t(264), "N5", next_run("N5"), {"kind": "storage_stall", "slot": v_other, "seconds": 20})
+
+        n6 = next_run("N6")
+        add("profile_a", t(268), "N6", n6, {"kind": "clock_step", "slot": v, "seconds": 600})
+        # S3 during N6
+        add("profile_a", t(269), "S3", next_run("S3"), op("a1", "orders", "saga_compensate_expired"))
+
+        n7 = next_run("N7")
+        add("profile_a", t(274), "N7", n7, {"kind": "delay", "link": v_link, "millis": 200})
+        add("profile_a", t(276), "N7", n7, {"kind": "delay", "link": v_link, "millis": 0})
+
+        n8 = next_run("N8")
+        add("profile_a", t(280), "N8", n8, {"kind": "stop", "slot": "a1"})
+        add("profile_a", t(282), "N8", n8, {"kind": "resume", "slot": "a1"})
+
+        # H3 once per lap (lifetime-driven)
+        add("profile_a", t(288), "H3", next_run("H3"), op("a1", "desk", "mcp_session_lifecycles"))
+
+        # K2 (observed status edge kill) and K3 (graceful rolling restart)
+        k2 = next_run("K2")
+        add("profile_a", t(292), "K2", k2, {"kind": "kill", "slot": v_other})
+        add("profile_a", t(294), "K2", k2, {"kind": "restart", "slot": v_other})
+
+        add("profile_a", t(296), "K3", next_run("K3"), op("a1", "desk", "graceful_rolling_restart"))
+
+        # Certificates (T1..T3) in lap 3 (index 2), minutes 300..330 (once-only)
+        if lap == 2:
+            add("profile_a", t(304), "T1", next_run("T1"), op("a1", "desk", "cert_auto_renew"))
+            add("profile_a", t(312), "T2", next_run("T2"), op("a4", "desk", "cert_renewed_after_restart"))
+            add("profile_a", t(320), "T3", next_run("T3"), op("a5", "desk", "cert_missing_ca_refusal"))
+
+        # Seeded random SIGKILL track (K1): ~every 30 minutes at dedicated quiet gaps
+        # outside the fault-free final 90 minutes of lap 4.
+        k1_slots = ["a2", "a3", "a4"]
+        k1_minutes = [50, 145, 235, 315] if lap < 3 else [50, 145, 235]
+        for km in k1_minutes:
+            target = rng.choice(k1_slots)
+            at = t(km)
+            # Never inject into lap 4's fault-free final 90 minutes (>= 81000s)
+            if at + 60 >= 81000:
+                continue
+            k1 = next_run("K1")
+            add("profile_a", at, "K1", k1, {"kind": "kill", "slot": target})
+            add("profile_a", at + 45, "K1", k1, {"kind": "restart", "slot": target})
+
+        # Quiescent checkpoint closing each lap (lap 4 at minute 350 -> 85800s)
+        ckpt_sec = base + 350 * 60
+        add("profile_a", ckpt_sec, None, None, {"kind": "quiescent_checkpoint", "database": "desk"})
+        add("profile_a", ckpt_sec + 10, None, None, {"kind": "quiescent_checkpoint", "database": "orders"})
+
+    # Profile B: P2 (once-only lag + fence + accepted-loss promotion) + final checkpoint
+    p2 = next_run("P2")
+    add("profile_b", 600, "P2", p2, {"kind": "delay", "link": "b2-b1", "millis": 1500})
+    add("profile_b", 660, "P2", p2, op("b1", "desk_b", "profile_b_fence_promote"))
+    add("profile_b", 720, "P2", p2, {"kind": "delay", "link": "b2-b1", "millis": 0})
+    add("profile_b", 10200, None, None, {"kind": "quiescent_checkpoint", "database": "desk_b"})
+
+    # Sort strictly by (phase order, at_second, original insertion order)
+    phase_order = {"pre_measurement": 0, "profile_a": 1, "profile_b": 2}
+    actions.sort(key=lambda a: (phase_order[a["phase"]], a["at_second"]))
+
+    return {
+        "schema": SCHEDULE_SCHEMA,
+        "manifest_sha256": manifest_sha,
+        "catalog_sha256": catalog_sha,
+        "seed": 974,
+        "actions": actions,
+    }
+
+
+def make_shakedown_schedule(manifest_sha: str, catalog_sha: str):
+    """Builds the 45-minute local shake-down schedule running every one of the 57
+    catalog scenarios once, with zero overlapping or unhealed faults."""
+    actions = []
+    seq = [0]
+
+    def add(phase: str, at_second: int, scenario, run, action):
+        seq[0] += 1
+        prefix = scenario.lower() if scenario else "ckpt"
+        actions.append(
+            {
+                "id": f"s{seq[0]:03d}-{prefix}",
+                "phase": phase,
+                "at_second": at_second,
+                "scenario": scenario,
+                "run": run,
+                "action": action,
+            }
+        )
+
+    # Pre-measurement: U1..U3
+    add("pre_measurement", 5, "U1", 1, op("a1", "desk", "history_pre_phase"))
+    add("pre_measurement", 10, "U2", 1, op("a1", "desk", "reject_older_peer"))
+    add("pre_measurement", 15, "U3", 1, op("a1", "desk", "verify_history_oracle"))
+
+    # Profile A (35 minutes = 2100s): all 53 Profile A scenarios once, cleanly spaced
+    # Retention (R1..R5)
+    add("profile_a", 20, "R1", 1, op("a1", "desk", "online_prune"))
+    add("profile_a", 30, "R1", 1, {"kind": "kill", "slot": "a1"})
+    add("profile_a", 40, "R1", 1, {"kind": "restart", "slot": "a1"})
+
+    add("profile_a", 60, "R2", 1, op("a1", "desk", "online_prune"))
+    add("profile_a", 70, "R2", 1, {"kind": "kill", "slot": "a2"})
+    add("profile_a", 80, "R2", 1, {"kind": "restart", "slot": "a2"})
+
+    add("profile_a", 100, "R3", 1, op("a5", "desk", "bootstrap_pruned_follower"))
+
+    add("profile_a", 120, "R4", 1, {"kind": "sever", "link": "a4-a1"})
+    add("profile_a", 130, "R4", 1, op("a1", "desk", "hold_budget_degrade"))
+    add("profile_a", 140, "R4", 1, {"kind": "heal", "link": "a4-a1"})
+
+    add("profile_a", 160, "R5", 1, op("a1", "wide", "over_bound_prune_hold"))
+
+    # Contract migration (M1..M9)
+    add("profile_a", 200, "M1", 1, op("a1", "desk", "migrate_two_phase"))
+
+    add("profile_a", 230, "M2", 1, op("a1", "desk", "prepare_cutover"))
+    add("profile_a", 240, "M2", 1, {"kind": "kill", "slot": "a1"})
+    add("profile_a", 250, "M2", 1, {"kind": "restart", "slot": "a1"})
+
+    add("profile_a", 280, "M3", 1, op("a1", "desk", "prepare_cutover"))
+    add("profile_a", 290, "M3", 1, {"kind": "kill", "slot": "a2"})
+    add("profile_a", 300, "M3", 1, {"kind": "restart", "slot": "a2"})
+
+    add("profile_a", 330, "M4", 1, {"kind": "partition", "links": ["a2-a1", "a3-a1"]})
+    add("profile_a", 345, "M4", 1, {"kind": "heal_all"})
+    add("profile_a", 355, "M4", 1, op("a1", "desk", "withdraw_and_retry_migration"))
+
+    add("profile_a", 380, "M5", 1, op("a1", "desk", "prepare_cutover"))
+    add("profile_a", 410, "M6", 1, op("a1", "desk", "migrate_with_policy_ack"))
+
+    add("profile_a", 440, "M7", 1, op("a1", "desk", "prepare_cutover"))
+    add("profile_a", 450, "M7", 1, {"kind": "kill", "slot": "a1"})
+    add("profile_a", 460, "M7", 1, {"kind": "restart", "slot": "a1"})
+
+    add("profile_a", 490, "M8", 1, op("a1", "desk", "pause_resume_abort_migration"))
+    add("profile_a", 520, "M9", 1, op("a1", "desk", "offline_contract_apply"))
+
+    # Promotion, switchover, retirement (P1, P3..P6)
+    add("profile_a", 560, "P1", 1, op("a1", "desk", "lossless_switchover"))
+    add("profile_a", 600, "P3", 1, op("a1", "desk", "replace_live_voter"))
+
+    add("profile_a", 640, "P4", 1, {"kind": "kill", "slot": "a3"})
+    add("profile_a", 650, "P4", 1, op("a1", "desk", "replace_dead_voter"))
+    add("profile_a", 660, "P4", 1, {"kind": "restart", "slot": "a3"})
+
+    add("profile_a", 700, "P5", 1, op("a1", "desk", "verify_no_validation_walk"))
+    add("profile_a", 740, "P6", 1, op("a1", "desk", "rebootstrap_diverged_former_primary"))
+
+    # Sagas (S1..S6)
+    add("profile_a", 780, "S1", 1, op("a1", "orders", "saga_cancel_revoked"))
+    add("profile_a", 820, "S2", 1, op("a1", "orders", "saga_resume_capability_scope"))
+    add("profile_a", 860, "S3", 1, op("a1", "orders", "saga_compensate_expired"))
+    add("profile_a", 900, "S4", 1, op("a1", "orders", "saga_abandon_parked"))
+    add("profile_a", 940, "S5", 1, op("a1", "orders", "saga_failover_single_commit"))
+    add("profile_a", 980, "S6", 1, op("a1", "orders", "saga_reserved_namespace_refusal"))
+
+    # Clients and consumers (C1..C5)
+    add("profile_a", 1020, "C1", 1, {"kind": "sever", "link": "load-a1"})
+    add("profile_a", 1030, "C1", 1, {"kind": "heal", "link": "load-a1"})
+    add("profile_a", 1040, "C1", 1, op("a1", "desk", "client_same_key_recovery"))
+
+    add("profile_a", 1070, "C2", 1, op("a1", "desk", "client_idempotency_conflict"))
+    add("profile_a", 1100, "C3", 1, op("a1", "desk", "client_failover_outcome_lookup"))
+    add("profile_a", 1130, "C4", 1, op("a1", "desk", "client_incarnation_token_check"))
+    add("profile_a", 1160, "C5", 1, op("a1", "desk", "consumer_redelivery_failover"))
+
+    # Hosted MCP (H1..H4)
+    add("profile_a", 1200, "H1", 1, op("a1", "desk", "mcp_rate_limit"))
+    add("profile_a", 1240, "H2", 1, op("a1", "desk", "mcp_wrong_credentials"))
+    add("profile_a", 1280, "H3", 1, op("a1", "desk", "mcp_session_lifecycles"))
+    add("profile_a", 1320, "H4", 1, op("a1", "desk", "mcp_failover_reestablish"))
+
+    # Backup and restore (B1..B5)
+    add("profile_a", 1360, "B1", 1, op("a1", "desk", "online_backup_restore"))
+    add("profile_a", 1400, "B2", 1, op("a1", "desk", "online_backup_restore_pruned"))
+    add("profile_a", 1440, "B3", 1, op("a5", "desk", "bootstrap_from_restored"))
+    add("profile_a", 1480, "B4", 1, op("a1", "desk", "refuse_invalid_backups"))
+    add("profile_a", 1520, "B5", 1, op("a1", "desk", "retire_backup_bound"))
+
+    # Certificates (T1..T3)
+    add("profile_a", 1560, "T1", 1, op("a1", "desk", "cert_auto_renew"))
+    add("profile_a", 1600, "T2", 1, op("a4", "desk", "cert_renewed_after_restart"))
+    add("profile_a", 1640, "T3", 1, op("a5", "desk", "cert_missing_ca_refusal"))
+
+    # Network, disk, clock (N1..N8)
+    add("profile_a", 1680, "N1", 1, {"kind": "partition", "links": ["a2-a1", "a3-a1"]})
+    add("profile_a", 1695, "N1", 1, {"kind": "heal_all"})
+
+    add("profile_a", 1720, "N2", 1, {"kind": "sever", "link": "a2-a1"})
+    add("profile_a", 1735, "N2", 1, {"kind": "heal", "link": "a2-a1"})
+
+    add("profile_a", 1760, "N3", 1, {"kind": "partition", "links": ["a3-a1"]})
+    add("profile_a", 1775, "N3", 1, {"kind": "heal", "link": "a3-a1"})
+
+    add("profile_a", 1800, "N4", 1, {"kind": "storage_stall", "slot": "a1", "seconds": 5})
+    add("profile_a", 1830, "N5", 1, {"kind": "storage_stall", "slot": "a2", "seconds": 5})
+    add("profile_a", 1860, "N6", 1, {"kind": "clock_step", "slot": "a2", "seconds": 600})
+
+    add("profile_a", 1890, "N7", 1, {"kind": "delay", "link": "a3-a1", "millis": 200})
+    add("profile_a", 1910, "N7", 1, {"kind": "delay", "link": "a3-a1", "millis": 0})
+
+    add("profile_a", 1940, "N8", 1, {"kind": "stop", "slot": "a1"})
+    add("profile_a", 1955, "N8", 1, {"kind": "resume", "slot": "a1"})
+
+    # Process kills (K1..K3)
+    add("profile_a", 1980, "K1", 1, {"kind": "kill", "slot": "a3"})
+    add("profile_a", 1995, "K1", 1, {"kind": "restart", "slot": "a3"})
+
+    add("profile_a", 2020, "K2", 1, {"kind": "kill", "slot": "a4"})
+    add("profile_a", 2035, "K2", 1, {"kind": "restart", "slot": "a4"})
+
+    add("profile_a", 2060, "K3", 1, op("a1", "desk", "graceful_rolling_restart"))
+    add("profile_a", 2080, None, None, {"kind": "quiescent_checkpoint", "database": "desk"})
+
+    # Profile B: P2
+    add("profile_b", 60, "P2", 1, {"kind": "delay", "link": "b2-b1", "millis": 1500})
+    add("profile_b", 80, "P2", 1, op("b1", "desk_b", "profile_b_fence_promote"))
+    add("profile_b", 100, "P2", 1, {"kind": "delay", "link": "b2-b1", "millis": 0})
+    add("profile_b", 540, None, None, {"kind": "quiescent_checkpoint", "database": "desk_b"})
+
+    return {
+        "schema": SCHEDULE_SCHEMA,
+        "manifest_sha256": manifest_sha,
+        "catalog_sha256": catalog_sha,
+        "seed": 97400,
+        "actions": actions,
+    }
+
+
+def make_subset_schedule(manifest_sha: str, catalog_sha: str):
+    """Builds the seeded CI shake-down subset schedule covering every one of the
+    11 scenario families (all 14 now scenarios + closed M6, S6, K1 + open U1)."""
+    actions = []
+    seq = [0]
+
+    def add(phase: str, at_second: int, scenario, run, action):
+        seq[0] += 1
+        prefix = scenario.lower() if scenario else "ckpt"
+        actions.append(
+            {
+                "id": f"sub{seq[0]:02d}-{prefix}",
+                "phase": phase,
+                "at_second": at_second,
+                "scenario": scenario,
+                "run": run,
+                "action": action,
+            }
+        )
+
+    # Pre-measurement: U1 (skipped PrerequisiteOpen while WP-991..994 are open)
+    add("pre_measurement", 1, "U1", 1, op("a1", "desk", "history_pre_phase"))
+
+    # Profile A (35s measured, 5m phase deadline): all 10 Profile A families
+    add("profile_a", 2, "S6", 1, op("a1", "desk", "saga_reserved_namespace_refusal"))
+    add("profile_a", 3, "C2", 1, op("a1", "desk", "client_idempotency_conflict"))
+    add("profile_a", 4, "M6", 1, op("a1", "desk", "migrate_with_policy_ack"))
+
+    add("profile_a", 5, "R4", 1, {"kind": "sever", "link": "a4-a1"})
+    add("profile_a", 7, "R4", 1, op("a1", "desk", "hold_budget_degrade"))
+    add("profile_a", 8, "R4", 1, {"kind": "heal", "link": "a4-a1"})
+
+    add("profile_a", 10, "H1", 1, op("a1", "desk", "mcp_rate_limit"))
+    add("profile_a", 11, "H3", 1, op("a1", "desk", "mcp_session_lifecycles"))
+
+    add("profile_a", 12, "B1", 1, op("a1", "desk", "online_backup_restore"))
+    add("profile_a", 13, "B4", 1, op("a1", "desk", "refuse_invalid_backups"))
+    add("profile_a", 14, "B5", 1, op("a1", "desk", "retire_backup_bound"))
+
+    add("profile_a", 15, "T1", 1, op("a1", "desk", "cert_auto_renew"))
+    add("profile_a", 16, "T2", 1, op("a4", "desk", "cert_renewed_after_restart"))
+
+    add("profile_a", 17, "N4", 1, {"kind": "storage_stall", "slot": "a1", "seconds": 2})
+    add("profile_a", 20, "N5", 1, {"kind": "storage_stall", "slot": "a2", "seconds": 2})
+    add("profile_a", 23, "N6", 1, {"kind": "clock_step", "slot": "a2", "seconds": 600})
+
+    add("profile_a", 24, "N7", 1, {"kind": "delay", "link": "a3-a1", "millis": 200})
+    add("profile_a", 27, "N7", 1, {"kind": "delay", "link": "a3-a1", "millis": 0})
+
+    add("profile_a", 29, "K1", 1, {"kind": "kill", "slot": "a3"})
+    add("profile_a", 31, "K1", 1, {"kind": "restart", "slot": "a3"})
+
+    # Profile B (20s measured, 3m phase deadline): P2 lag + fence + accepted-loss promotion
+    add("profile_b", 4, "P2", 1, {"kind": "delay", "link": "b2-b1", "millis": 1500})
+    add("profile_b", 7, "P2", 1, op("b1", "desk_b", "profile_b_fence_promote"))
+    add("profile_b", 12, "P2", 1, {"kind": "delay", "link": "b2-b1", "millis": 0})
+
+    return {
+        "schema": SCHEDULE_SCHEMA,
+        "manifest_sha256": manifest_sha,
+        "catalog_sha256": catalog_sha,
+        "seed": 97401,
+        "actions": actions,
+    }
+
+
+def render(obj) -> str:
+    return json.dumps(obj, indent=2) + "\n"
+
+
+def build_all() -> dict[pathlib.Path, str]:
+    campaign_catalog = make_catalog(SCENARIOS)
+    campaign_catalog_sha = sha256_hex(canonical_bytes(campaign_catalog))
+
+    campaign_manifest = make_campaign_manifest(campaign_catalog_sha)
+    campaign_manifest_sha = sha256_hex(canonical_bytes(campaign_manifest))
+    campaign_schedule = make_campaign_schedule(campaign_manifest_sha, campaign_catalog_sha)
+
+    sd_manifest = make_shakedown_manifest(campaign_catalog_sha, "standard", subset=False)
+    sd_manifest_sha = sha256_hex(canonical_bytes(sd_manifest))
+    sd_hardened_manifest = make_shakedown_manifest(campaign_catalog_sha, "hardened", subset=False)
+    sd_schedule = make_shakedown_schedule(sd_manifest_sha, campaign_catalog_sha)
+
+    by_id = {s["id"]: s for s in SCENARIOS}
+    subset_catalog = make_catalog([by_id[sid] for sid in SUBSET_IDS])
+    subset_catalog_sha = sha256_hex(canonical_bytes(subset_catalog))
+
+    subset_manifest = make_shakedown_manifest(subset_catalog_sha, "standard", subset=True)
+    subset_manifest_sha = sha256_hex(canonical_bytes(subset_manifest))
+    subset_hardened_manifest = make_shakedown_manifest(subset_catalog_sha, "hardened", subset=True)
+    subset_schedule = make_subset_schedule(subset_manifest_sha, subset_catalog_sha)
+
+    return {
+        ENDURANCE_DIR / "campaign-catalog-v1.json": render(campaign_catalog),
+        ENDURANCE_DIR / "campaign-manifest-v1.json": render(campaign_manifest),
+        ENDURANCE_DIR / "campaign-schedule-v1.json": render(campaign_schedule),
+        ENDURANCE_DIR / "shake-down-manifest-v1.json": render(sd_manifest),
+        ENDURANCE_DIR / "shake-down-hardened-manifest-v1.json": render(sd_hardened_manifest),
+        ENDURANCE_DIR / "shake-down-schedule-v1.json": render(sd_schedule),
+        ENDURANCE_DIR / "shake-down-subset-catalog-v1.json": render(subset_catalog),
+        ENDURANCE_DIR / "shake-down-subset-manifest-v1.json": render(subset_manifest),
+        ENDURANCE_DIR / "shake-down-subset-hardened-manifest-v1.json": render(subset_hardened_manifest),
+        ENDURANCE_DIR / "shake-down-subset-schedule-v1.json": render(subset_schedule),
+    }
+
+
+def main():
+    check = sys.argv[1:] == ["--check"]
+    if not (len(sys.argv) == 1 or check):
+        sys.stderr.write("usage: generate-multi-node-endurance-fixtures [--check]\n")
+        sys.exit(2)
+
+    files = build_all()
+    if check:
+        stale = []
+        for path, expected in files.items():
+            if not path.is_file() or path.read_text() != expected:
+                stale.append(str(path.relative_to(ROOT)))
+        if stale:
+            sys.stderr.write(
+                "multi-node endurance fixtures are stale: " + ", ".join(stale) + "\n"
+            )
+            sys.exit(1)
+        print(f"Multi-node endurance fixtures are current ({len(files)} files).")
+        return
+
+    for path, content in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    print(f"Generated {len(files)} multi-node endurance fixtures.")
+
+
+if __name__ == "__main__":
+    main()

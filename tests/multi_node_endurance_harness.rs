@@ -598,3 +598,453 @@ fn multi_node_endurance_reads_packages_from_the_objects_and_an_ancestor_only() {
         "a replace ref redirected the read"
     );
 }
+
+// req: END-005, END-006, END-008, REP-005, REP-006, REP-011, END-014
+#[test]
+fn multi_node_endurance_frozen_catalog_and_four_lap_schedule_validate() {
+    use riffdb_testkit_server::endurance::budget::Phase;
+    use riffdb_testkit_server::endurance::catalog::{Catalog, Family, closed_packages};
+    use riffdb_testkit_server::endurance::disclosure::{scan, shape_findings};
+    use riffdb_testkit_server::endurance::manifest::{CommitProfile, Manifest};
+    use riffdb_testkit_server::endurance::schedule::{Schedule, ScheduledAction, required_runs};
+    use riffdb_testkit_server::endurance::topology::ProfileId;
+    use riffdb_testkit_server::endurance::{canonical_bytes, load};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fx = fixtures();
+    let wp_yaml = std::fs::read_to_string(root.join("work_packages.yaml")).expect("wp yaml");
+
+    // 1. Frozen 57-scenario catalog checks.
+    let catalog: Catalog = load::<Catalog>(&fx.join("campaign-catalog-v1.json"))
+        .expect("campaign catalog")
+        .document;
+    assert_eq!(
+        catalog.scenarios.len(),
+        57,
+        "catalog must hold all 57 scenarios"
+    );
+    let now_count = catalog
+        .scenarios
+        .iter()
+        .filter(|s| s.prerequisites.is_empty())
+        .count();
+    assert_eq!(now_count, 14, "exactly 14 scenarios are marked now");
+    let families: BTreeSet<Family> = catalog.scenarios.iter().map(|s| s.family).collect();
+    assert_eq!(
+        families.len(),
+        11,
+        "all 11 scenario families must be present"
+    );
+    assert!(
+        catalog.findings().is_empty(),
+        "catalog structural findings: {:?}",
+        catalog.findings()
+    );
+    assert!(
+        catalog
+            .registered_prerequisite_findings(&wp_yaml)
+            .is_empty(),
+        "unregistered prerequisite: {:?}",
+        catalog.registered_prerequisite_findings(&wp_yaml)
+    );
+    let catalog_val = serde_json::to_value(&catalog).expect("catalog json");
+    assert!(
+        shape_findings(&catalog_val).is_empty(),
+        "catalog shape findings: {:?}",
+        shape_findings(&catalog_val)
+    );
+    assert!(
+        scan(&catalog_val).is_empty(),
+        "catalog disclosure findings: {:?}",
+        scan(&catalog_val)
+    );
+
+    // Closed-package reader recognizes both `complete` and `done`.
+    let closed = closed_packages(&wp_yaml);
+    for wp in [
+        "WP-950", "WP-955", "WP-958", "WP-959", "WP-960", "WP-983", "WP-984", "WP-985",
+    ] {
+        assert!(closed.contains(wp), "{wp} must be recognized as closed");
+    }
+
+    // 2. Campaign manifest + 4-lap 24-hour schedule validation against a cloud topology.
+    let local_topo: Topology = load::<Topology>(&fx.join("multi-node-topology-local-v1.json"))
+        .expect("local topology")
+        .document;
+    let cloud_topo = cloud_topology("test");
+    assert!(
+        cloud_topo.campaign_findings().is_empty(),
+        "cloud topology findings: {:?}",
+        cloud_topo.campaign_findings()
+    );
+
+    let catalog_sha = sha256_hex(&canonical_bytes(&catalog).expect("canonical catalog"));
+    let mut campaign_manifest: Manifest = load::<Manifest>(&fx.join("campaign-manifest-v1.json"))
+        .expect("campaign manifest")
+        .document;
+    campaign_manifest.topology.shape_sha256 = cloud_topo.shape_sha256();
+    let campaign_manifest_sha =
+        sha256_hex(&canonical_bytes(&campaign_manifest).expect("canonical manifest"));
+    assert!(
+        campaign_manifest.findings(&cloud_topo).is_empty(),
+        "campaign manifest findings: {:?}",
+        campaign_manifest.findings(&cloud_topo)
+    );
+
+    let mut campaign_schedule: Schedule = load::<Schedule>(&fx.join("campaign-schedule-v1.json"))
+        .expect("campaign schedule")
+        .document;
+    campaign_schedule.manifest_sha256 = campaign_manifest_sha.clone();
+    let sched_findings = campaign_schedule.findings(
+        &campaign_manifest,
+        &campaign_manifest_sha,
+        &catalog,
+        &catalog_sha,
+        &cloud_topo,
+    );
+    assert!(
+        sched_findings.is_empty(),
+        "campaign schedule findings: {sched_findings:?}"
+    );
+    // Every scenario appears with at least required_runs (2 for non-once-only, 1 for once-only).
+    let mut runs_by_scenario: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    for action in &campaign_schedule.actions {
+        if let (Some(sc), Some(run)) = (action.scenario.as_deref(), action.run) {
+            runs_by_scenario.entry(sc).or_default().insert(run);
+        }
+    }
+    for scenario in &catalog.scenarios {
+        let required = required_runs(&campaign_manifest, &catalog, &scenario.id);
+        let actual = runs_by_scenario
+            .get(scenario.id.as_str())
+            .map_or(0, |r| u32::try_from(r.len()).unwrap_or(0));
+        assert!(
+            actual >= required,
+            "scenario {} has {actual} runs in campaign schedule, needs >= {required}",
+            scenario.id
+        );
+    }
+    // Cloud plan renders cleanly for the entire 4-lap schedule.
+    let plan = cloud_plan(&cloud_topo, &campaign_schedule).expect("campaign cloud plan");
+    assert!(!plan.is_empty(), "cloud plan must emit remote steps");
+
+    // 3. Shake-down manifests (both Standard and Hardened) + 57-scenario shake-down schedule.
+    for (manifest_name, expected_profile_a) in [
+        ("shake-down-manifest-v1.json", CommitProfile::Standard),
+        (
+            "shake-down-hardened-manifest-v1.json",
+            CommitProfile::Hardened,
+        ),
+    ] {
+        let manifest: Manifest = load::<Manifest>(&fx.join(manifest_name))
+            .expect("shake-down manifest")
+            .document;
+        assert_eq!(
+            manifest
+                .profile(ProfileId::A)
+                .expect("profile A")
+                .commit_profile,
+            expected_profile_a
+        );
+        assert_eq!(
+            manifest
+                .profile(ProfileId::B)
+                .expect("profile B")
+                .commit_profile,
+            CommitProfile::Hardened
+        );
+        assert!(
+            manifest.findings(&local_topo).is_empty(),
+            "{manifest_name} findings: {:?}",
+            manifest.findings(&local_topo)
+        );
+        let manifest_sha = sha256_hex(&canonical_bytes(&manifest).expect("canonical manifest"));
+        let mut sd_schedule: Schedule = load::<Schedule>(&fx.join("shake-down-schedule-v1.json"))
+            .expect("shake-down schedule")
+            .document;
+        sd_schedule.manifest_sha256 = manifest_sha.clone();
+        let findings = sd_schedule.findings(
+            &manifest,
+            &manifest_sha,
+            &catalog,
+            &catalog_sha,
+            &local_topo,
+        );
+        assert!(
+            findings.is_empty(),
+            "{manifest_name} schedule findings: {findings:?}"
+        );
+        // Every one of the 57 catalog scenarios is scheduled once.
+        let scheduled_ids: BTreeSet<&str> = sd_schedule
+            .actions
+            .iter()
+            .filter_map(|a| a.scenario.as_deref())
+            .collect();
+        assert_eq!(
+            scheduled_ids.len(),
+            57,
+            "shake-down schedule covers all 57 scenarios"
+        );
+    }
+
+    // 4. Negative schedule validation: overlap rejection, unhealed fault rejection,
+    // and fault-free final 90 minutes enforcement.
+    let mut overlapped = campaign_schedule.clone();
+    overlapped.actions.push(ScheduledAction {
+        id: "bad-overlap-1".into(),
+        phase: Phase::ProfileB,
+        at_second: 610,
+        scenario: None,
+        run: None,
+        action: Action::Sever {
+            link: "b2-b1".into(),
+        },
+    });
+    overlapped
+        .actions
+        .sort_by_key(|a| (a.phase as u8, a.at_second));
+    let overlap_findings = overlapped.findings(
+        &campaign_manifest,
+        &campaign_manifest_sha,
+        &catalog,
+        &catalog_sha,
+        &cloud_topo,
+    );
+    assert!(
+        overlap_findings
+            .iter()
+            .any(|f| f.detail.contains("overlaps fault")),
+        "overlapping faults on same target must be rejected: {overlap_findings:?}"
+    );
+
+    let mut quiet_violation = campaign_schedule.clone();
+    quiet_violation.actions.push(ScheduledAction {
+        id: "bad-quiet-kill".into(),
+        phase: Phase::ProfileA,
+        at_second: 82_000,
+        scenario: None,
+        run: None,
+        action: Action::Kill { slot: "a4".into() },
+    });
+    quiet_violation.actions.push(ScheduledAction {
+        id: "bad-quiet-restart".into(),
+        phase: Phase::ProfileA,
+        at_second: 82_030,
+        scenario: None,
+        run: None,
+        action: Action::Restart { slot: "a4".into() },
+    });
+    quiet_violation
+        .actions
+        .sort_by_key(|a| (a.phase as u8, a.at_second));
+    let quiet_findings = quiet_violation.findings(
+        &campaign_manifest,
+        &campaign_manifest_sha,
+        &catalog,
+        &catalog_sha,
+        &cloud_topo,
+    );
+    assert!(
+        quiet_findings
+            .iter()
+            .any(|f| f.detail.contains("fault-free final 90 minutes")),
+        "fault inside final 90 minutes must be rejected: {quiet_findings:?}"
+    );
+
+    // 5. Committed-file disclosure check: a valid campaign manifest (pairing
+    // `topology.kind = "cloud"` with integer phase `machines`) is clean, while
+    // a manifest that smuggles a cloud topology inside a string field is refused.
+    let manifest_bytes =
+        read_bounded(&fixtures().join("campaign-manifest-v1.json")).expect("read manifest bytes");
+    let committed_findings = riffdb_testkit_server::endurance::topology::check_committed(
+        "fixtures/endurance/campaign-manifest-v1.json",
+        &manifest_bytes,
+    );
+    assert!(
+        committed_findings.is_empty(),
+        "valid campaign manifest must pass check_committed: {committed_findings:?}"
+    );
+    let mut smuggled = campaign_manifest.clone();
+    smuggled.checker = concat!(
+        r#"{"schema":"riffdb.multi-node-endurance-topology/v1","kind":"cl"#,
+        r#"oud","machines":[],"slots":[],"links":[]}"#
+    )
+    .into();
+    let smuggled_bytes = serde_json::to_vec_pretty(&smuggled).expect("encode smuggled manifest");
+    let smuggled_findings = riffdb_testkit_server::endurance::topology::check_committed(
+        "fixtures/endurance/campaign-manifest-v1.json",
+        &smuggled_bytes,
+    );
+    assert!(
+        !smuggled_findings.is_empty(),
+        "cloud topology smuggled inside a manifest string must be refused"
+    );
+}
+
+// req: END-005, END-006, END-008, REP-005, REP-006, REP-011, END-014, END-023
+#[test]
+fn multi_node_shake_down_subset_passes_on_local_containers() {
+    use riffdb_testkit_server::endurance::catalog::{Catalog, Family};
+    use riffdb_testkit_server::endurance::disclosure::{scan, shape_findings};
+    use riffdb_testkit_server::endurance::gate::{GateConfig, ShakeDownConfig, run_shake_down};
+    use riffdb_testkit_server::endurance::validate::{Classification, PartialCause};
+    use riffdb_testkit_server::endurance::{FindingCode, load};
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    let binaries = target_dir.join("debug");
+    for name in ["riffdb", "riffdbd", "riffdb-driverd"] {
+        if !binaries.join(name).is_file() {
+            let status = Command::new("cargo")
+                .args([
+                    "build",
+                    "--locked",
+                    "--quiet",
+                    "-p",
+                    "riffdb-cli",
+                    "-p",
+                    "riffdb-server",
+                    "-p",
+                    "riffdb-driver-host",
+                    "--bins",
+                ])
+                .current_dir(&root)
+                .status()
+                .expect("build local binaries for shake-down subset");
+            assert!(
+                status.success(),
+                "cargo build for shake-down binaries failed"
+            );
+            break;
+        }
+    }
+
+    let head = git_in(&root, &["rev-parse", "HEAD"]);
+    let lock = read_bounded(&root.join("Cargo.lock")).expect("read Cargo.lock");
+    let scratch = ScratchDir::new("multi-node-shakedown-subset").expect("scratch");
+    let work = scratch.path().join("run");
+
+    // Verify subset catalog covers all 11 scenario families before running.
+    let subset_catalog: Catalog =
+        load::<Catalog>(&fixtures().join("shake-down-subset-catalog-v1.json"))
+            .expect("subset catalog")
+            .document;
+    let families: BTreeSet<Family> = subset_catalog.scenarios.iter().map(|s| s.family).collect();
+    assert_eq!(
+        families.len(),
+        11,
+        "subset catalog must cover all 11 families"
+    );
+
+    let config = ShakeDownConfig {
+        gate: GateConfig {
+            repository: root.clone(),
+            binaries,
+            fixtures: fixtures(),
+            work: work.clone(),
+            source: Source {
+                revision: head.clone(),
+                clean: true,
+                cargo_lock_sha256: sha256_hex(&lock),
+            },
+        },
+        manifest: PathBuf::from("shake-down-subset-manifest-v1.json"),
+        catalog: PathBuf::from("shake-down-subset-catalog-v1.json"),
+        schedule: PathBuf::from("shake-down-subset-schedule-v1.json"),
+        require_build_revision: false,
+    };
+
+    let verdict = run_shake_down(&config).expect("local container shake-down subset runs");
+    assert!(
+        verdict
+            .history
+            .as_ref()
+            .is_some_and(|h| h.passed && h.first_violation.is_none()),
+        "history oracle must pass cleanly: {:?}\nfindings: {:?}",
+        verdict.history,
+        verdict.findings
+    );
+    // While projection-successor prerequisites (WP-991..WP-994) remain open on U1,
+    // the validator must classify the receipt Partial(PrerequisiteOpen); once they
+    // close, it classifies ShakeDown. Never Failed, Interrupted, InvalidHost,
+    // OverBudget, or Partial(Other).
+    let closed = closed_packages_at(&root, &head).expect("closed packages");
+    let u1_open = subset_catalog
+        .scenario("U1")
+        .expect("U1")
+        .prerequisites
+        .iter()
+        .any(|p| !closed.contains(p));
+    if u1_open {
+        assert_eq!(
+            verdict.class,
+            Some(Classification::Partial),
+            "expected Partial while U1 prerequisites are open: {:?}",
+            verdict.findings
+        );
+        assert_eq!(
+            verdict.partial_cause,
+            Some(PartialCause::PrerequisiteOpen),
+            "expected PrerequisiteOpen cause only: {:?}",
+            verdict.findings
+        );
+        assert!(
+            verdict
+                .findings
+                .iter()
+                .all(|f| f.code == FindingCode::PrerequisiteOpen),
+            "only PrerequisiteOpen findings are permitted: {:?}",
+            verdict.findings
+        );
+    } else {
+        assert_eq!(
+            verdict.class,
+            Some(Classification::ShakeDown),
+            "expected ShakeDown once all prerequisites close: {:?}",
+            verdict.findings
+        );
+    }
+
+    // Every runnable scenario ran with its witness; N6 skipped on container placement;
+    // U1 skipped on open prerequisite when open.
+    for cov in &verdict.coverage {
+        if cov.id == "U1" && u1_open {
+            assert_eq!(
+                cov.skipped_prerequisite, 1,
+                "U1 must be skipped PrerequisiteOpen"
+            );
+        } else if cov.id == "N6" {
+            assert_eq!(
+                cov.skipped_other, 1,
+                "N6 must be listed skipped on local containers"
+            );
+        } else {
+            assert!(
+                cov.runs >= 1 && cov.witnessed == cov.runs,
+                "scenario {} must run and record its witness: {cov:?}",
+                cov.id
+            );
+        }
+    }
+
+    // Committed-evidence redaction checks pass on the emitted receipt and action results.
+    let receipt_val: serde_json::Value = serde_json::from_slice(
+        &read_bounded(&work.join("attempt/receipt.json")).expect("receipt bytes"),
+    )
+    .expect("receipt json");
+    assert!(
+        shape_findings(&receipt_val).is_empty(),
+        "receipt shape findings: {:?}",
+        shape_findings(&receipt_val)
+    );
+    assert!(
+        scan(&receipt_val).is_empty(),
+        "receipt disclosure findings: {:?}",
+        scan(&receipt_val)
+    );
+}

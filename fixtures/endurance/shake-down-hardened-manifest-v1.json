@@ -1,0 +1,96 @@
+{
+  "schema": "riffdb.multi-node-endurance-manifest/v1",
+  "kind": "shake_down",
+  "release_candidate": {
+    "version": "0.3.0",
+    "artifact_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "binaries": {
+      "riffdb": "0000000000000000000000000000000000000000000000000000000000000000",
+      "riffdb-driverd": "0000000000000000000000000000000000000000000000000000000000000000",
+      "riffdbd": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "topology": {
+    "kind": "local",
+    "shape_sha256": "226f5b2b4364ac6871705a3eef0fff9e4457c39abc84b1bf5beeef8d8c41d1ef"
+  },
+  "profiles": [
+    {
+      "profile": "a",
+      "primary": "a1",
+      "voters": [],
+      "followers": [
+        "a2",
+        "a3",
+        "a4",
+        "a5"
+      ],
+      "commit_profile": "hardened",
+      "commit_acknowledgement": "quorum",
+      "quorum_ack_followers": 1,
+      "auto_failover": false,
+      "control_plane": false,
+      "measured_minutes": 35,
+      "max_operation_gap_seconds": 25,
+      "min_commands_per_hour": 300,
+      "min_reads_per_hour": 300
+    },
+    {
+      "profile": "b",
+      "primary": "b1",
+      "voters": [],
+      "followers": [
+        "b2"
+      ],
+      "commit_profile": "hardened",
+      "commit_acknowledgement": "local",
+      "quorum_ack_followers": 0,
+      "auto_failover": false,
+      "control_plane": false,
+      "measured_minutes": 10,
+      "max_operation_gap_seconds": 25,
+      "min_commands_per_hour": 300,
+      "min_reads_per_hour": 300
+    }
+  ],
+  "databases": [
+    {
+      "database": "desk",
+      "profile": "a"
+    },
+    {
+      "database": "orders",
+      "profile": "a"
+    },
+    {
+      "database": "wide",
+      "profile": "a"
+    },
+    {
+      "database": "desk_b",
+      "profile": "b"
+    }
+  ],
+  "history_phase": null,
+  "phases": [
+    {
+      "phase": "pre_measurement",
+      "machines": 5,
+      "minutes": 5
+    },
+    {
+      "phase": "profile_a",
+      "machines": 5,
+      "minutes": 35
+    },
+    {
+      "phase": "profile_b",
+      "machines": 3,
+      "minutes": 10
+    }
+  ],
+  "ceiling_machine_minutes": 240,
+  "catalog_sha256": "6d411671f49ca85351e887129fee143cf4f7bb8762c034b0922a6c69392e7afd",
+  "checker": "riffdb-history-oracle/v2",
+  "checkpoint_bound_seconds": 60
+}

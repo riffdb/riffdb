@@ -24,7 +24,7 @@ use riffdb_testkit_server::endurance::attempt::{
     clean_revision, tracked_files, validate_directory,
 };
 use riffdb_testkit_server::endurance::fault::cloud_plan;
-use riffdb_testkit_server::endurance::gate::{GateConfig, run};
+use riffdb_testkit_server::endurance::gate::{GateConfig, ShakeDownConfig, run, run_shake_down};
 use riffdb_testkit_server::endurance::provider::bind_gce_export;
 use riffdb_testkit_server::endurance::receipt::Source;
 use riffdb_testkit_server::endurance::schedule::Schedule;
@@ -39,7 +39,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: multi-node-endurance <self-test|check-committed|check-evidence|validate|bind-provider|plan|exit-gate> [options]"
+        "usage: multi-node-endurance <self-test|check-committed|check-evidence|validate|bind-provider|plan|exit-gate|shake-down> [options]"
     );
     ExitCode::from(2)
 }
@@ -259,6 +259,47 @@ fn exit_gate(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
     })
 }
 
+fn shake_down(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
+    let lock = read_bounded(&path(named, "cargo-lock")?).map_err(|e| e.to_string())?;
+    let repository = path(named, "repository")?;
+    let revision = clean_revision(&repository).map_err(|e| e.to_string())?;
+    let manifest = named.get("manifest").map_or_else(
+        || PathBuf::from("shake-down-manifest-v1.json"),
+        PathBuf::from,
+    );
+    let catalog = named
+        .get("catalog")
+        .map_or_else(|| PathBuf::from("campaign-catalog-v1.json"), PathBuf::from);
+    let schedule = named.get("schedule").map_or_else(
+        || PathBuf::from("shake-down-schedule-v1.json"),
+        PathBuf::from,
+    );
+    let config = ShakeDownConfig {
+        gate: GateConfig {
+            repository,
+            binaries: path(named, "binaries")?,
+            fixtures: path(named, "fixtures")?,
+            work: path(named, "work")?,
+            source: Source {
+                revision,
+                clean: true,
+                cargo_lock_sha256: sha256_hex(&lock),
+            },
+        },
+        manifest,
+        catalog,
+        schedule,
+        require_build_revision: true,
+    };
+    let verdict = run_shake_down(&config).map_err(|e| e.to_string())?;
+    print_verdict(&verdict);
+    Ok(if verdict.class.is_some() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let Some((command, rest)) = args.split_first() else {
@@ -275,6 +316,7 @@ fn main() -> ExitCode {
         "bind-provider" => bind_provider(&named),
         "plan" => plan(&named),
         "exit-gate" => exit_gate(&named),
+        "shake-down" => shake_down(&named),
         _ => return usage(),
     };
     match result {

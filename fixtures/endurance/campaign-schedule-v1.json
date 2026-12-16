@@ -1,0 +1,4180 @@
+{
+  "schema": "riffdb.multi-node-endurance-schedule/v1",
+  "manifest_sha256": "97028e0709b936bf58475a355932174a8c67c2ffd47b0aa7804af2d20b063de0",
+  "catalog_sha256": "6d411671f49ca85351e887129fee143cf4f7bb8762c034b0922a6c69392e7afd",
+  "seed": 974,
+  "actions": [
+    {
+      "id": "c0001-u1",
+      "phase": "pre_measurement",
+      "at_second": 60,
+      "scenario": "U1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "history_pre_phase"
+      }
+    },
+    {
+      "id": "c0002-u2",
+      "phase": "pre_measurement",
+      "at_second": 300,
+      "scenario": "U2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "reject_older_peer"
+      }
+    },
+    {
+      "id": "c0003-u3",
+      "phase": "pre_measurement",
+      "at_second": 600,
+      "scenario": "U3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "verify_history_oracle"
+      }
+    },
+    {
+      "id": "c0004-r1",
+      "phase": "profile_a",
+      "at_second": 120,
+      "scenario": "R1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0005-r1",
+      "phase": "profile_a",
+      "at_second": 240,
+      "scenario": "R1",
+      "run": 1,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0006-r1",
+      "phase": "profile_a",
+      "at_second": 360,
+      "scenario": "R1",
+      "run": 1,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0007-s6",
+      "phase": "profile_a",
+      "at_second": 600,
+      "scenario": "S6",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_reserved_namespace_refusal"
+      }
+    },
+    {
+      "id": "c0008-r2",
+      "phase": "profile_a",
+      "at_second": 840,
+      "scenario": "R2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0009-r2",
+      "phase": "profile_a",
+      "at_second": 960,
+      "scenario": "R2",
+      "run": 1,
+      "action": {
+        "kind": "kill",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0010-r2",
+      "phase": "profile_a",
+      "at_second": 1080,
+      "scenario": "R2",
+      "run": 1,
+      "action": {
+        "kind": "restart",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0011-r3",
+      "phase": "profile_a",
+      "at_second": 1320,
+      "scenario": "R3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0012-r3",
+      "phase": "profile_a",
+      "at_second": 1440,
+      "scenario": "R3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a5",
+        "database": "desk",
+        "op": "bootstrap_pruned_follower"
+      }
+    },
+    {
+      "id": "c0013-c2",
+      "phase": "profile_a",
+      "at_second": 1800,
+      "scenario": "C2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_idempotency_conflict"
+      }
+    },
+    {
+      "id": "c0014-r4",
+      "phase": "profile_a",
+      "at_second": 2040,
+      "scenario": "R4",
+      "run": 1,
+      "action": {
+        "kind": "sever",
+        "link": "a4-a1"
+      }
+    },
+    {
+      "id": "c0015-r4",
+      "phase": "profile_a",
+      "at_second": 2160,
+      "scenario": "R4",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "hold_budget_degrade"
+      }
+    },
+    {
+      "id": "c0016-r4",
+      "phase": "profile_a",
+      "at_second": 2280,
+      "scenario": "R4",
+      "run": 1,
+      "action": {
+        "kind": "heal",
+        "link": "a4-a1"
+      }
+    },
+    {
+      "id": "c0017-r5",
+      "phase": "profile_a",
+      "at_second": 2640,
+      "scenario": "R5",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "wide",
+        "op": "over_bound_prune_hold"
+      }
+    },
+    {
+      "id": "c0078-k1",
+      "phase": "profile_a",
+      "at_second": 3000,
+      "scenario": "K1",
+      "run": 1,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0079-k1",
+      "phase": "profile_a",
+      "at_second": 3045,
+      "scenario": "K1",
+      "run": 1,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0018-m1",
+      "phase": "profile_a",
+      "at_second": 3720,
+      "scenario": "M1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "migrate_two_phase"
+      }
+    },
+    {
+      "id": "c0019-s1",
+      "phase": "profile_a",
+      "at_second": 4200,
+      "scenario": "S1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_cancel_revoked"
+      }
+    },
+    {
+      "id": "c0020-m2",
+      "phase": "profile_a",
+      "at_second": 4440,
+      "scenario": "M2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0021-m2",
+      "phase": "profile_a",
+      "at_second": 4560,
+      "scenario": "M2",
+      "run": 1,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0022-m2",
+      "phase": "profile_a",
+      "at_second": 4680,
+      "scenario": "M2",
+      "run": 1,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0023-m3",
+      "phase": "profile_a",
+      "at_second": 4920,
+      "scenario": "M3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0024-m3",
+      "phase": "profile_a",
+      "at_second": 5040,
+      "scenario": "M3",
+      "run": 1,
+      "action": {
+        "kind": "kill",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0025-m3",
+      "phase": "profile_a",
+      "at_second": 5160,
+      "scenario": "M3",
+      "run": 1,
+      "action": {
+        "kind": "restart",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0026-m4",
+      "phase": "profile_a",
+      "at_second": 5400,
+      "scenario": "M4",
+      "run": 1,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a2-a1",
+          "a3-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0027-m4",
+      "phase": "profile_a",
+      "at_second": 5520,
+      "scenario": "M4",
+      "run": 1,
+      "action": {
+        "kind": "heal_all"
+      }
+    },
+    {
+      "id": "c0028-m4",
+      "phase": "profile_a",
+      "at_second": 5640,
+      "scenario": "M4",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "withdraw_and_retry_migration"
+      }
+    },
+    {
+      "id": "c0029-s2",
+      "phase": "profile_a",
+      "at_second": 6000,
+      "scenario": "S2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_resume_capability_scope"
+      }
+    },
+    {
+      "id": "c0030-m5",
+      "phase": "profile_a",
+      "at_second": 6240,
+      "scenario": "M5",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0031-m6",
+      "phase": "profile_a",
+      "at_second": 6600,
+      "scenario": "M6",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "migrate_with_policy_ack"
+      }
+    },
+    {
+      "id": "c0032-m7",
+      "phase": "profile_a",
+      "at_second": 6840,
+      "scenario": "M7",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0033-m7",
+      "phase": "profile_a",
+      "at_second": 6960,
+      "scenario": "M7",
+      "run": 1,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0034-m7",
+      "phase": "profile_a",
+      "at_second": 7080,
+      "scenario": "M7",
+      "run": 1,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0035-c1",
+      "phase": "profile_a",
+      "at_second": 7200,
+      "scenario": "C1",
+      "run": 1,
+      "action": {
+        "kind": "sever",
+        "link": "load-a1"
+      }
+    },
+    {
+      "id": "c0036-c1",
+      "phase": "profile_a",
+      "at_second": 7260,
+      "scenario": "C1",
+      "run": 1,
+      "action": {
+        "kind": "heal",
+        "link": "load-a1"
+      }
+    },
+    {
+      "id": "c0037-c1",
+      "phase": "profile_a",
+      "at_second": 7320,
+      "scenario": "C1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_same_key_recovery"
+      }
+    },
+    {
+      "id": "c0038-m8",
+      "phase": "profile_a",
+      "at_second": 7800,
+      "scenario": "M8",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "pause_resume_abort_migration"
+      }
+    },
+    {
+      "id": "c0039-m9",
+      "phase": "profile_a",
+      "at_second": 8280,
+      "scenario": "M9",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "offline_contract_apply"
+      }
+    },
+    {
+      "id": "c0080-k1",
+      "phase": "profile_a",
+      "at_second": 8700,
+      "scenario": "K1",
+      "run": 2,
+      "action": {
+        "kind": "kill",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0081-k1",
+      "phase": "profile_a",
+      "at_second": 8745,
+      "scenario": "K1",
+      "run": 2,
+      "action": {
+        "kind": "restart",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0040-p1",
+      "phase": "profile_a",
+      "at_second": 9120,
+      "scenario": "P1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "lossless_switchover"
+      }
+    },
+    {
+      "id": "c0041-p3",
+      "phase": "profile_a",
+      "at_second": 9480,
+      "scenario": "P3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "replace_live_voter"
+      }
+    },
+    {
+      "id": "c0042-p4",
+      "phase": "profile_a",
+      "at_second": 9840,
+      "scenario": "P4",
+      "run": 1,
+      "action": {
+        "kind": "kill",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0043-p4",
+      "phase": "profile_a",
+      "at_second": 9960,
+      "scenario": "P4",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "replace_dead_voter"
+      }
+    },
+    {
+      "id": "c0044-p4",
+      "phase": "profile_a",
+      "at_second": 10080,
+      "scenario": "P4",
+      "run": 1,
+      "action": {
+        "kind": "restart",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0045-p5",
+      "phase": "profile_a",
+      "at_second": 10320,
+      "scenario": "P5",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "verify_no_validation_walk"
+      }
+    },
+    {
+      "id": "c0046-p6",
+      "phase": "profile_a",
+      "at_second": 10560,
+      "scenario": "P6",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "rebootstrap_diverged_former_primary"
+      }
+    },
+    {
+      "id": "c0047-s5",
+      "phase": "profile_a",
+      "at_second": 10800,
+      "scenario": "S5",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_failover_single_commit"
+      }
+    },
+    {
+      "id": "c0048-c3",
+      "phase": "profile_a",
+      "at_second": 10920,
+      "scenario": "C3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_failover_outcome_lookup"
+      }
+    },
+    {
+      "id": "c0049-c4",
+      "phase": "profile_a",
+      "at_second": 11040,
+      "scenario": "C4",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_incarnation_token_check"
+      }
+    },
+    {
+      "id": "c0050-c5",
+      "phase": "profile_a",
+      "at_second": 11160,
+      "scenario": "C5",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "consumer_redelivery_failover"
+      }
+    },
+    {
+      "id": "c0051-h4",
+      "phase": "profile_a",
+      "at_second": 11280,
+      "scenario": "H4",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_failover_reestablish"
+      }
+    },
+    {
+      "id": "c0052-b1",
+      "phase": "profile_a",
+      "at_second": 11760,
+      "scenario": "B1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_backup_restore"
+      }
+    },
+    {
+      "id": "c0053-s4",
+      "phase": "profile_a",
+      "at_second": 12000,
+      "scenario": "S4",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_abandon_parked"
+      }
+    },
+    {
+      "id": "c0054-b2",
+      "phase": "profile_a",
+      "at_second": 12300,
+      "scenario": "B2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_backup_restore_pruned"
+      }
+    },
+    {
+      "id": "c0055-h2",
+      "phase": "profile_a",
+      "at_second": 12600,
+      "scenario": "H2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_wrong_credentials"
+      }
+    },
+    {
+      "id": "c0056-b3",
+      "phase": "profile_a",
+      "at_second": 12960,
+      "scenario": "B3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a5",
+        "database": "desk",
+        "op": "bootstrap_from_restored"
+      }
+    },
+    {
+      "id": "c0057-b4",
+      "phase": "profile_a",
+      "at_second": 13320,
+      "scenario": "B4",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "refuse_invalid_backups"
+      }
+    },
+    {
+      "id": "c0058-b5",
+      "phase": "profile_a",
+      "at_second": 13680,
+      "scenario": "B5",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "retire_backup_bound"
+      }
+    },
+    {
+      "id": "c0082-k1",
+      "phase": "profile_a",
+      "at_second": 14100,
+      "scenario": "K1",
+      "run": 3,
+      "action": {
+        "kind": "kill",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0083-k1",
+      "phase": "profile_a",
+      "at_second": 14145,
+      "scenario": "K1",
+      "run": 3,
+      "action": {
+        "kind": "restart",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0059-n1",
+      "phase": "profile_a",
+      "at_second": 14520,
+      "scenario": "N1",
+      "run": 1,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a2-a1",
+          "a3-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0060-n1",
+      "phase": "profile_a",
+      "at_second": 14640,
+      "scenario": "N1",
+      "run": 1,
+      "action": {
+        "kind": "heal_all"
+      }
+    },
+    {
+      "id": "c0061-n2",
+      "phase": "profile_a",
+      "at_second": 14760,
+      "scenario": "N2",
+      "run": 1,
+      "action": {
+        "kind": "sever",
+        "link": "a2-a1"
+      }
+    },
+    {
+      "id": "c0062-n2",
+      "phase": "profile_a",
+      "at_second": 14880,
+      "scenario": "N2",
+      "run": 1,
+      "action": {
+        "kind": "heal",
+        "link": "a2-a1"
+      }
+    },
+    {
+      "id": "c0063-h1",
+      "phase": "profile_a",
+      "at_second": 15000,
+      "scenario": "H1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_rate_limit"
+      }
+    },
+    {
+      "id": "c0064-n3",
+      "phase": "profile_a",
+      "at_second": 15240,
+      "scenario": "N3",
+      "run": 1,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a2-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0065-n3",
+      "phase": "profile_a",
+      "at_second": 15360,
+      "scenario": "N3",
+      "run": 1,
+      "action": {
+        "kind": "heal",
+        "link": "a2-a1"
+      }
+    },
+    {
+      "id": "c0066-n4",
+      "phase": "profile_a",
+      "at_second": 15600,
+      "scenario": "N4",
+      "run": 1,
+      "action": {
+        "kind": "storage_stall",
+        "slot": "a1",
+        "seconds": 20
+      }
+    },
+    {
+      "id": "c0067-n5",
+      "phase": "profile_a",
+      "at_second": 15840,
+      "scenario": "N5",
+      "run": 1,
+      "action": {
+        "kind": "storage_stall",
+        "slot": "a3",
+        "seconds": 20
+      }
+    },
+    {
+      "id": "c0068-n6",
+      "phase": "profile_a",
+      "at_second": 16080,
+      "scenario": "N6",
+      "run": 1,
+      "action": {
+        "kind": "clock_step",
+        "slot": "a2",
+        "seconds": 600
+      }
+    },
+    {
+      "id": "c0069-s3",
+      "phase": "profile_a",
+      "at_second": 16140,
+      "scenario": "S3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_compensate_expired"
+      }
+    },
+    {
+      "id": "c0070-n7",
+      "phase": "profile_a",
+      "at_second": 16440,
+      "scenario": "N7",
+      "run": 1,
+      "action": {
+        "kind": "delay",
+        "link": "a2-a1",
+        "millis": 200
+      }
+    },
+    {
+      "id": "c0071-n7",
+      "phase": "profile_a",
+      "at_second": 16560,
+      "scenario": "N7",
+      "run": 1,
+      "action": {
+        "kind": "delay",
+        "link": "a2-a1",
+        "millis": 0
+      }
+    },
+    {
+      "id": "c0072-n8",
+      "phase": "profile_a",
+      "at_second": 16800,
+      "scenario": "N8",
+      "run": 1,
+      "action": {
+        "kind": "stop",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0073-n8",
+      "phase": "profile_a",
+      "at_second": 16920,
+      "scenario": "N8",
+      "run": 1,
+      "action": {
+        "kind": "resume",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0074-h3",
+      "phase": "profile_a",
+      "at_second": 17280,
+      "scenario": "H3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_session_lifecycles"
+      }
+    },
+    {
+      "id": "c0075-k2",
+      "phase": "profile_a",
+      "at_second": 17520,
+      "scenario": "K2",
+      "run": 1,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0076-k2",
+      "phase": "profile_a",
+      "at_second": 17640,
+      "scenario": "K2",
+      "run": 1,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0077-k3",
+      "phase": "profile_a",
+      "at_second": 17760,
+      "scenario": "K3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "graceful_rolling_restart"
+      }
+    },
+    {
+      "id": "c0084-k1",
+      "phase": "profile_a",
+      "at_second": 18900,
+      "scenario": "K1",
+      "run": 4,
+      "action": {
+        "kind": "kill",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0085-k1",
+      "phase": "profile_a",
+      "at_second": 18945,
+      "scenario": "K1",
+      "run": 4,
+      "action": {
+        "kind": "restart",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0086-ckpt",
+      "phase": "profile_a",
+      "at_second": 21000,
+      "scenario": null,
+      "run": null,
+      "action": {
+        "kind": "quiescent_checkpoint",
+        "database": "desk"
+      }
+    },
+    {
+      "id": "c0087-ckpt",
+      "phase": "profile_a",
+      "at_second": 21010,
+      "scenario": null,
+      "run": null,
+      "action": {
+        "kind": "quiescent_checkpoint",
+        "database": "orders"
+      }
+    },
+    {
+      "id": "c0088-r1",
+      "phase": "profile_a",
+      "at_second": 21720,
+      "scenario": "R1",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0089-r1",
+      "phase": "profile_a",
+      "at_second": 21840,
+      "scenario": "R1",
+      "run": 2,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0090-r1",
+      "phase": "profile_a",
+      "at_second": 21960,
+      "scenario": "R1",
+      "run": 2,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0091-s6",
+      "phase": "profile_a",
+      "at_second": 22200,
+      "scenario": "S6",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_reserved_namespace_refusal"
+      }
+    },
+    {
+      "id": "c0092-r2",
+      "phase": "profile_a",
+      "at_second": 22440,
+      "scenario": "R2",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0093-r2",
+      "phase": "profile_a",
+      "at_second": 22560,
+      "scenario": "R2",
+      "run": 2,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0094-r2",
+      "phase": "profile_a",
+      "at_second": 22680,
+      "scenario": "R2",
+      "run": 2,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0095-r3",
+      "phase": "profile_a",
+      "at_second": 22920,
+      "scenario": "R3",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0096-r3",
+      "phase": "profile_a",
+      "at_second": 23040,
+      "scenario": "R3",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a5",
+        "database": "desk",
+        "op": "bootstrap_pruned_follower"
+      }
+    },
+    {
+      "id": "c0097-c2",
+      "phase": "profile_a",
+      "at_second": 23400,
+      "scenario": "C2",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_idempotency_conflict"
+      }
+    },
+    {
+      "id": "c0098-r4",
+      "phase": "profile_a",
+      "at_second": 23640,
+      "scenario": "R4",
+      "run": 2,
+      "action": {
+        "kind": "sever",
+        "link": "a2-a1"
+      }
+    },
+    {
+      "id": "c0099-r4",
+      "phase": "profile_a",
+      "at_second": 23760,
+      "scenario": "R4",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "hold_budget_degrade"
+      }
+    },
+    {
+      "id": "c0100-r4",
+      "phase": "profile_a",
+      "at_second": 23880,
+      "scenario": "R4",
+      "run": 2,
+      "action": {
+        "kind": "heal",
+        "link": "a2-a1"
+      }
+    },
+    {
+      "id": "c0101-r5",
+      "phase": "profile_a",
+      "at_second": 24240,
+      "scenario": "R5",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "wide",
+        "op": "over_bound_prune_hold"
+      }
+    },
+    {
+      "id": "c0162-k1",
+      "phase": "profile_a",
+      "at_second": 24600,
+      "scenario": "K1",
+      "run": 5,
+      "action": {
+        "kind": "kill",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0163-k1",
+      "phase": "profile_a",
+      "at_second": 24645,
+      "scenario": "K1",
+      "run": 5,
+      "action": {
+        "kind": "restart",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0102-m1",
+      "phase": "profile_a",
+      "at_second": 25320,
+      "scenario": "M1",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "migrate_two_phase"
+      }
+    },
+    {
+      "id": "c0103-s1",
+      "phase": "profile_a",
+      "at_second": 25800,
+      "scenario": "S1",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_cancel_revoked"
+      }
+    },
+    {
+      "id": "c0104-m2",
+      "phase": "profile_a",
+      "at_second": 26040,
+      "scenario": "M2",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0105-m2",
+      "phase": "profile_a",
+      "at_second": 26160,
+      "scenario": "M2",
+      "run": 2,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0106-m2",
+      "phase": "profile_a",
+      "at_second": 26280,
+      "scenario": "M2",
+      "run": 2,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0107-m3",
+      "phase": "profile_a",
+      "at_second": 26520,
+      "scenario": "M3",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0108-m3",
+      "phase": "profile_a",
+      "at_second": 26640,
+      "scenario": "M3",
+      "run": 2,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0109-m3",
+      "phase": "profile_a",
+      "at_second": 26760,
+      "scenario": "M3",
+      "run": 2,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0110-m4",
+      "phase": "profile_a",
+      "at_second": 27000,
+      "scenario": "M4",
+      "run": 2,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a2-a1",
+          "a3-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0111-m4",
+      "phase": "profile_a",
+      "at_second": 27120,
+      "scenario": "M4",
+      "run": 2,
+      "action": {
+        "kind": "heal_all"
+      }
+    },
+    {
+      "id": "c0112-m4",
+      "phase": "profile_a",
+      "at_second": 27240,
+      "scenario": "M4",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "withdraw_and_retry_migration"
+      }
+    },
+    {
+      "id": "c0113-s2",
+      "phase": "profile_a",
+      "at_second": 27600,
+      "scenario": "S2",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_resume_capability_scope"
+      }
+    },
+    {
+      "id": "c0114-m5",
+      "phase": "profile_a",
+      "at_second": 27840,
+      "scenario": "M5",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0115-m6",
+      "phase": "profile_a",
+      "at_second": 28200,
+      "scenario": "M6",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "migrate_with_policy_ack"
+      }
+    },
+    {
+      "id": "c0116-m7",
+      "phase": "profile_a",
+      "at_second": 28440,
+      "scenario": "M7",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0117-m7",
+      "phase": "profile_a",
+      "at_second": 28560,
+      "scenario": "M7",
+      "run": 2,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0118-m7",
+      "phase": "profile_a",
+      "at_second": 28680,
+      "scenario": "M7",
+      "run": 2,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0119-c1",
+      "phase": "profile_a",
+      "at_second": 28800,
+      "scenario": "C1",
+      "run": 2,
+      "action": {
+        "kind": "sever",
+        "link": "load-a1"
+      }
+    },
+    {
+      "id": "c0120-c1",
+      "phase": "profile_a",
+      "at_second": 28860,
+      "scenario": "C1",
+      "run": 2,
+      "action": {
+        "kind": "heal",
+        "link": "load-a1"
+      }
+    },
+    {
+      "id": "c0121-c1",
+      "phase": "profile_a",
+      "at_second": 28920,
+      "scenario": "C1",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_same_key_recovery"
+      }
+    },
+    {
+      "id": "c0122-m8",
+      "phase": "profile_a",
+      "at_second": 29400,
+      "scenario": "M8",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "pause_resume_abort_migration"
+      }
+    },
+    {
+      "id": "c0123-m9",
+      "phase": "profile_a",
+      "at_second": 29880,
+      "scenario": "M9",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "offline_contract_apply"
+      }
+    },
+    {
+      "id": "c0164-k1",
+      "phase": "profile_a",
+      "at_second": 30300,
+      "scenario": "K1",
+      "run": 6,
+      "action": {
+        "kind": "kill",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0165-k1",
+      "phase": "profile_a",
+      "at_second": 30345,
+      "scenario": "K1",
+      "run": 6,
+      "action": {
+        "kind": "restart",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0124-p1",
+      "phase": "profile_a",
+      "at_second": 30720,
+      "scenario": "P1",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "lossless_switchover"
+      }
+    },
+    {
+      "id": "c0125-p3",
+      "phase": "profile_a",
+      "at_second": 31080,
+      "scenario": "P3",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "replace_live_voter"
+      }
+    },
+    {
+      "id": "c0126-p4",
+      "phase": "profile_a",
+      "at_second": 31440,
+      "scenario": "P4",
+      "run": 2,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0127-p4",
+      "phase": "profile_a",
+      "at_second": 31560,
+      "scenario": "P4",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "replace_dead_voter"
+      }
+    },
+    {
+      "id": "c0128-p4",
+      "phase": "profile_a",
+      "at_second": 31680,
+      "scenario": "P4",
+      "run": 2,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0129-p5",
+      "phase": "profile_a",
+      "at_second": 31920,
+      "scenario": "P5",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "verify_no_validation_walk"
+      }
+    },
+    {
+      "id": "c0130-p6",
+      "phase": "profile_a",
+      "at_second": 32160,
+      "scenario": "P6",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "rebootstrap_diverged_former_primary"
+      }
+    },
+    {
+      "id": "c0131-s5",
+      "phase": "profile_a",
+      "at_second": 32400,
+      "scenario": "S5",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_failover_single_commit"
+      }
+    },
+    {
+      "id": "c0132-c3",
+      "phase": "profile_a",
+      "at_second": 32520,
+      "scenario": "C3",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_failover_outcome_lookup"
+      }
+    },
+    {
+      "id": "c0133-c4",
+      "phase": "profile_a",
+      "at_second": 32640,
+      "scenario": "C4",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_incarnation_token_check"
+      }
+    },
+    {
+      "id": "c0134-c5",
+      "phase": "profile_a",
+      "at_second": 32760,
+      "scenario": "C5",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "consumer_redelivery_failover"
+      }
+    },
+    {
+      "id": "c0135-h4",
+      "phase": "profile_a",
+      "at_second": 32880,
+      "scenario": "H4",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_failover_reestablish"
+      }
+    },
+    {
+      "id": "c0136-b1",
+      "phase": "profile_a",
+      "at_second": 33360,
+      "scenario": "B1",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_backup_restore"
+      }
+    },
+    {
+      "id": "c0137-s4",
+      "phase": "profile_a",
+      "at_second": 33600,
+      "scenario": "S4",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_abandon_parked"
+      }
+    },
+    {
+      "id": "c0138-b2",
+      "phase": "profile_a",
+      "at_second": 33900,
+      "scenario": "B2",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_backup_restore_pruned"
+      }
+    },
+    {
+      "id": "c0139-h2",
+      "phase": "profile_a",
+      "at_second": 34200,
+      "scenario": "H2",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_wrong_credentials"
+      }
+    },
+    {
+      "id": "c0140-b3",
+      "phase": "profile_a",
+      "at_second": 34560,
+      "scenario": "B3",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a5",
+        "database": "desk",
+        "op": "bootstrap_from_restored"
+      }
+    },
+    {
+      "id": "c0141-b4",
+      "phase": "profile_a",
+      "at_second": 34920,
+      "scenario": "B4",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "refuse_invalid_backups"
+      }
+    },
+    {
+      "id": "c0142-b5",
+      "phase": "profile_a",
+      "at_second": 35280,
+      "scenario": "B5",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "retire_backup_bound"
+      }
+    },
+    {
+      "id": "c0166-k1",
+      "phase": "profile_a",
+      "at_second": 35700,
+      "scenario": "K1",
+      "run": 7,
+      "action": {
+        "kind": "kill",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0167-k1",
+      "phase": "profile_a",
+      "at_second": 35745,
+      "scenario": "K1",
+      "run": 7,
+      "action": {
+        "kind": "restart",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0143-n1",
+      "phase": "profile_a",
+      "at_second": 36120,
+      "scenario": "N1",
+      "run": 2,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a2-a1",
+          "a3-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0144-n1",
+      "phase": "profile_a",
+      "at_second": 36240,
+      "scenario": "N1",
+      "run": 2,
+      "action": {
+        "kind": "heal_all"
+      }
+    },
+    {
+      "id": "c0145-n2",
+      "phase": "profile_a",
+      "at_second": 36360,
+      "scenario": "N2",
+      "run": 2,
+      "action": {
+        "kind": "sever",
+        "link": "a3-a1"
+      }
+    },
+    {
+      "id": "c0146-n2",
+      "phase": "profile_a",
+      "at_second": 36480,
+      "scenario": "N2",
+      "run": 2,
+      "action": {
+        "kind": "heal",
+        "link": "a3-a1"
+      }
+    },
+    {
+      "id": "c0147-h1",
+      "phase": "profile_a",
+      "at_second": 36600,
+      "scenario": "H1",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_rate_limit"
+      }
+    },
+    {
+      "id": "c0148-n3",
+      "phase": "profile_a",
+      "at_second": 36840,
+      "scenario": "N3",
+      "run": 2,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a3-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0149-n3",
+      "phase": "profile_a",
+      "at_second": 36960,
+      "scenario": "N3",
+      "run": 2,
+      "action": {
+        "kind": "heal",
+        "link": "a3-a1"
+      }
+    },
+    {
+      "id": "c0150-n4",
+      "phase": "profile_a",
+      "at_second": 37200,
+      "scenario": "N4",
+      "run": 2,
+      "action": {
+        "kind": "storage_stall",
+        "slot": "a1",
+        "seconds": 20
+      }
+    },
+    {
+      "id": "c0151-n5",
+      "phase": "profile_a",
+      "at_second": 37440,
+      "scenario": "N5",
+      "run": 2,
+      "action": {
+        "kind": "storage_stall",
+        "slot": "a2",
+        "seconds": 20
+      }
+    },
+    {
+      "id": "c0152-n6",
+      "phase": "profile_a",
+      "at_second": 37680,
+      "scenario": "N6",
+      "run": 2,
+      "action": {
+        "kind": "clock_step",
+        "slot": "a3",
+        "seconds": 600
+      }
+    },
+    {
+      "id": "c0153-s3",
+      "phase": "profile_a",
+      "at_second": 37740,
+      "scenario": "S3",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_compensate_expired"
+      }
+    },
+    {
+      "id": "c0154-n7",
+      "phase": "profile_a",
+      "at_second": 38040,
+      "scenario": "N7",
+      "run": 2,
+      "action": {
+        "kind": "delay",
+        "link": "a3-a1",
+        "millis": 200
+      }
+    },
+    {
+      "id": "c0155-n7",
+      "phase": "profile_a",
+      "at_second": 38160,
+      "scenario": "N7",
+      "run": 2,
+      "action": {
+        "kind": "delay",
+        "link": "a3-a1",
+        "millis": 0
+      }
+    },
+    {
+      "id": "c0156-n8",
+      "phase": "profile_a",
+      "at_second": 38400,
+      "scenario": "N8",
+      "run": 2,
+      "action": {
+        "kind": "stop",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0157-n8",
+      "phase": "profile_a",
+      "at_second": 38520,
+      "scenario": "N8",
+      "run": 2,
+      "action": {
+        "kind": "resume",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0158-h3",
+      "phase": "profile_a",
+      "at_second": 38880,
+      "scenario": "H3",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_session_lifecycles"
+      }
+    },
+    {
+      "id": "c0159-k2",
+      "phase": "profile_a",
+      "at_second": 39120,
+      "scenario": "K2",
+      "run": 2,
+      "action": {
+        "kind": "kill",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0160-k2",
+      "phase": "profile_a",
+      "at_second": 39240,
+      "scenario": "K2",
+      "run": 2,
+      "action": {
+        "kind": "restart",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0161-k3",
+      "phase": "profile_a",
+      "at_second": 39360,
+      "scenario": "K3",
+      "run": 2,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "graceful_rolling_restart"
+      }
+    },
+    {
+      "id": "c0168-k1",
+      "phase": "profile_a",
+      "at_second": 40500,
+      "scenario": "K1",
+      "run": 8,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0169-k1",
+      "phase": "profile_a",
+      "at_second": 40545,
+      "scenario": "K1",
+      "run": 8,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0170-ckpt",
+      "phase": "profile_a",
+      "at_second": 42600,
+      "scenario": null,
+      "run": null,
+      "action": {
+        "kind": "quiescent_checkpoint",
+        "database": "desk"
+      }
+    },
+    {
+      "id": "c0171-ckpt",
+      "phase": "profile_a",
+      "at_second": 42610,
+      "scenario": null,
+      "run": null,
+      "action": {
+        "kind": "quiescent_checkpoint",
+        "database": "orders"
+      }
+    },
+    {
+      "id": "c0172-r1",
+      "phase": "profile_a",
+      "at_second": 43320,
+      "scenario": "R1",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0173-r1",
+      "phase": "profile_a",
+      "at_second": 43440,
+      "scenario": "R1",
+      "run": 3,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0174-r1",
+      "phase": "profile_a",
+      "at_second": 43560,
+      "scenario": "R1",
+      "run": 3,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0175-s6",
+      "phase": "profile_a",
+      "at_second": 43800,
+      "scenario": "S6",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_reserved_namespace_refusal"
+      }
+    },
+    {
+      "id": "c0176-r2",
+      "phase": "profile_a",
+      "at_second": 44040,
+      "scenario": "R2",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0177-r2",
+      "phase": "profile_a",
+      "at_second": 44160,
+      "scenario": "R2",
+      "run": 3,
+      "action": {
+        "kind": "kill",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0178-r2",
+      "phase": "profile_a",
+      "at_second": 44280,
+      "scenario": "R2",
+      "run": 3,
+      "action": {
+        "kind": "restart",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0179-r3",
+      "phase": "profile_a",
+      "at_second": 44520,
+      "scenario": "R3",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0180-r3",
+      "phase": "profile_a",
+      "at_second": 44640,
+      "scenario": "R3",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a5",
+        "database": "desk",
+        "op": "bootstrap_pruned_follower"
+      }
+    },
+    {
+      "id": "c0181-c2",
+      "phase": "profile_a",
+      "at_second": 45000,
+      "scenario": "C2",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_idempotency_conflict"
+      }
+    },
+    {
+      "id": "c0182-r4",
+      "phase": "profile_a",
+      "at_second": 45240,
+      "scenario": "R4",
+      "run": 3,
+      "action": {
+        "kind": "sever",
+        "link": "a3-a1"
+      }
+    },
+    {
+      "id": "c0183-r4",
+      "phase": "profile_a",
+      "at_second": 45360,
+      "scenario": "R4",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "hold_budget_degrade"
+      }
+    },
+    {
+      "id": "c0184-r4",
+      "phase": "profile_a",
+      "at_second": 45480,
+      "scenario": "R4",
+      "run": 3,
+      "action": {
+        "kind": "heal",
+        "link": "a3-a1"
+      }
+    },
+    {
+      "id": "c0185-r5",
+      "phase": "profile_a",
+      "at_second": 45840,
+      "scenario": "R5",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "wide",
+        "op": "over_bound_prune_hold"
+      }
+    },
+    {
+      "id": "c0249-k1",
+      "phase": "profile_a",
+      "at_second": 46200,
+      "scenario": "K1",
+      "run": 9,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0250-k1",
+      "phase": "profile_a",
+      "at_second": 46245,
+      "scenario": "K1",
+      "run": 9,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0186-m1",
+      "phase": "profile_a",
+      "at_second": 46920,
+      "scenario": "M1",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "migrate_two_phase"
+      }
+    },
+    {
+      "id": "c0187-s1",
+      "phase": "profile_a",
+      "at_second": 47400,
+      "scenario": "S1",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_cancel_revoked"
+      }
+    },
+    {
+      "id": "c0188-m2",
+      "phase": "profile_a",
+      "at_second": 47640,
+      "scenario": "M2",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0189-m2",
+      "phase": "profile_a",
+      "at_second": 47760,
+      "scenario": "M2",
+      "run": 3,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0190-m2",
+      "phase": "profile_a",
+      "at_second": 47880,
+      "scenario": "M2",
+      "run": 3,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0191-m3",
+      "phase": "profile_a",
+      "at_second": 48120,
+      "scenario": "M3",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0192-m3",
+      "phase": "profile_a",
+      "at_second": 48240,
+      "scenario": "M3",
+      "run": 3,
+      "action": {
+        "kind": "kill",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0193-m3",
+      "phase": "profile_a",
+      "at_second": 48360,
+      "scenario": "M3",
+      "run": 3,
+      "action": {
+        "kind": "restart",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0194-m4",
+      "phase": "profile_a",
+      "at_second": 48600,
+      "scenario": "M4",
+      "run": 3,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a2-a1",
+          "a3-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0195-m4",
+      "phase": "profile_a",
+      "at_second": 48720,
+      "scenario": "M4",
+      "run": 3,
+      "action": {
+        "kind": "heal_all"
+      }
+    },
+    {
+      "id": "c0196-m4",
+      "phase": "profile_a",
+      "at_second": 48840,
+      "scenario": "M4",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "withdraw_and_retry_migration"
+      }
+    },
+    {
+      "id": "c0197-s2",
+      "phase": "profile_a",
+      "at_second": 49200,
+      "scenario": "S2",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_resume_capability_scope"
+      }
+    },
+    {
+      "id": "c0198-m5",
+      "phase": "profile_a",
+      "at_second": 49440,
+      "scenario": "M5",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0199-m6",
+      "phase": "profile_a",
+      "at_second": 49800,
+      "scenario": "M6",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "migrate_with_policy_ack"
+      }
+    },
+    {
+      "id": "c0200-m7",
+      "phase": "profile_a",
+      "at_second": 50040,
+      "scenario": "M7",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0201-m7",
+      "phase": "profile_a",
+      "at_second": 50160,
+      "scenario": "M7",
+      "run": 3,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0202-m7",
+      "phase": "profile_a",
+      "at_second": 50280,
+      "scenario": "M7",
+      "run": 3,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0203-c1",
+      "phase": "profile_a",
+      "at_second": 50400,
+      "scenario": "C1",
+      "run": 3,
+      "action": {
+        "kind": "sever",
+        "link": "load-a1"
+      }
+    },
+    {
+      "id": "c0204-c1",
+      "phase": "profile_a",
+      "at_second": 50460,
+      "scenario": "C1",
+      "run": 3,
+      "action": {
+        "kind": "heal",
+        "link": "load-a1"
+      }
+    },
+    {
+      "id": "c0205-c1",
+      "phase": "profile_a",
+      "at_second": 50520,
+      "scenario": "C1",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_same_key_recovery"
+      }
+    },
+    {
+      "id": "c0206-m8",
+      "phase": "profile_a",
+      "at_second": 51000,
+      "scenario": "M8",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "pause_resume_abort_migration"
+      }
+    },
+    {
+      "id": "c0207-m9",
+      "phase": "profile_a",
+      "at_second": 51480,
+      "scenario": "M9",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "offline_contract_apply"
+      }
+    },
+    {
+      "id": "c0251-k1",
+      "phase": "profile_a",
+      "at_second": 51900,
+      "scenario": "K1",
+      "run": 10,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0252-k1",
+      "phase": "profile_a",
+      "at_second": 51945,
+      "scenario": "K1",
+      "run": 10,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0208-p1",
+      "phase": "profile_a",
+      "at_second": 52320,
+      "scenario": "P1",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "lossless_switchover"
+      }
+    },
+    {
+      "id": "c0209-p3",
+      "phase": "profile_a",
+      "at_second": 52680,
+      "scenario": "P3",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "replace_live_voter"
+      }
+    },
+    {
+      "id": "c0210-p4",
+      "phase": "profile_a",
+      "at_second": 53040,
+      "scenario": "P4",
+      "run": 3,
+      "action": {
+        "kind": "kill",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0211-p4",
+      "phase": "profile_a",
+      "at_second": 53160,
+      "scenario": "P4",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "replace_dead_voter"
+      }
+    },
+    {
+      "id": "c0212-p4",
+      "phase": "profile_a",
+      "at_second": 53280,
+      "scenario": "P4",
+      "run": 3,
+      "action": {
+        "kind": "restart",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0213-p5",
+      "phase": "profile_a",
+      "at_second": 53520,
+      "scenario": "P5",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "verify_no_validation_walk"
+      }
+    },
+    {
+      "id": "c0214-p6",
+      "phase": "profile_a",
+      "at_second": 53760,
+      "scenario": "P6",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "rebootstrap_diverged_former_primary"
+      }
+    },
+    {
+      "id": "c0215-s5",
+      "phase": "profile_a",
+      "at_second": 54000,
+      "scenario": "S5",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_failover_single_commit"
+      }
+    },
+    {
+      "id": "c0216-c3",
+      "phase": "profile_a",
+      "at_second": 54120,
+      "scenario": "C3",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_failover_outcome_lookup"
+      }
+    },
+    {
+      "id": "c0217-c4",
+      "phase": "profile_a",
+      "at_second": 54240,
+      "scenario": "C4",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_incarnation_token_check"
+      }
+    },
+    {
+      "id": "c0218-c5",
+      "phase": "profile_a",
+      "at_second": 54360,
+      "scenario": "C5",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "consumer_redelivery_failover"
+      }
+    },
+    {
+      "id": "c0219-h4",
+      "phase": "profile_a",
+      "at_second": 54480,
+      "scenario": "H4",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_failover_reestablish"
+      }
+    },
+    {
+      "id": "c0220-b1",
+      "phase": "profile_a",
+      "at_second": 54960,
+      "scenario": "B1",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_backup_restore"
+      }
+    },
+    {
+      "id": "c0221-s4",
+      "phase": "profile_a",
+      "at_second": 55200,
+      "scenario": "S4",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_abandon_parked"
+      }
+    },
+    {
+      "id": "c0222-b2",
+      "phase": "profile_a",
+      "at_second": 55500,
+      "scenario": "B2",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_backup_restore_pruned"
+      }
+    },
+    {
+      "id": "c0223-h2",
+      "phase": "profile_a",
+      "at_second": 55800,
+      "scenario": "H2",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_wrong_credentials"
+      }
+    },
+    {
+      "id": "c0224-b3",
+      "phase": "profile_a",
+      "at_second": 56160,
+      "scenario": "B3",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a5",
+        "database": "desk",
+        "op": "bootstrap_from_restored"
+      }
+    },
+    {
+      "id": "c0225-b4",
+      "phase": "profile_a",
+      "at_second": 56520,
+      "scenario": "B4",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "refuse_invalid_backups"
+      }
+    },
+    {
+      "id": "c0226-b5",
+      "phase": "profile_a",
+      "at_second": 56880,
+      "scenario": "B5",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "retire_backup_bound"
+      }
+    },
+    {
+      "id": "c0253-k1",
+      "phase": "profile_a",
+      "at_second": 57300,
+      "scenario": "K1",
+      "run": 11,
+      "action": {
+        "kind": "kill",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0254-k1",
+      "phase": "profile_a",
+      "at_second": 57345,
+      "scenario": "K1",
+      "run": 11,
+      "action": {
+        "kind": "restart",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0227-n1",
+      "phase": "profile_a",
+      "at_second": 57720,
+      "scenario": "N1",
+      "run": 3,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a2-a1",
+          "a3-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0228-n1",
+      "phase": "profile_a",
+      "at_second": 57840,
+      "scenario": "N1",
+      "run": 3,
+      "action": {
+        "kind": "heal_all"
+      }
+    },
+    {
+      "id": "c0229-n2",
+      "phase": "profile_a",
+      "at_second": 57960,
+      "scenario": "N2",
+      "run": 3,
+      "action": {
+        "kind": "sever",
+        "link": "a2-a1"
+      }
+    },
+    {
+      "id": "c0230-n2",
+      "phase": "profile_a",
+      "at_second": 58080,
+      "scenario": "N2",
+      "run": 3,
+      "action": {
+        "kind": "heal",
+        "link": "a2-a1"
+      }
+    },
+    {
+      "id": "c0231-h1",
+      "phase": "profile_a",
+      "at_second": 58200,
+      "scenario": "H1",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_rate_limit"
+      }
+    },
+    {
+      "id": "c0232-n3",
+      "phase": "profile_a",
+      "at_second": 58440,
+      "scenario": "N3",
+      "run": 3,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a2-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0233-n3",
+      "phase": "profile_a",
+      "at_second": 58560,
+      "scenario": "N3",
+      "run": 3,
+      "action": {
+        "kind": "heal",
+        "link": "a2-a1"
+      }
+    },
+    {
+      "id": "c0234-n4",
+      "phase": "profile_a",
+      "at_second": 58800,
+      "scenario": "N4",
+      "run": 3,
+      "action": {
+        "kind": "storage_stall",
+        "slot": "a1",
+        "seconds": 20
+      }
+    },
+    {
+      "id": "c0235-n5",
+      "phase": "profile_a",
+      "at_second": 59040,
+      "scenario": "N5",
+      "run": 3,
+      "action": {
+        "kind": "storage_stall",
+        "slot": "a3",
+        "seconds": 20
+      }
+    },
+    {
+      "id": "c0236-n6",
+      "phase": "profile_a",
+      "at_second": 59280,
+      "scenario": "N6",
+      "run": 3,
+      "action": {
+        "kind": "clock_step",
+        "slot": "a2",
+        "seconds": 600
+      }
+    },
+    {
+      "id": "c0237-s3",
+      "phase": "profile_a",
+      "at_second": 59340,
+      "scenario": "S3",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_compensate_expired"
+      }
+    },
+    {
+      "id": "c0238-n7",
+      "phase": "profile_a",
+      "at_second": 59640,
+      "scenario": "N7",
+      "run": 3,
+      "action": {
+        "kind": "delay",
+        "link": "a2-a1",
+        "millis": 200
+      }
+    },
+    {
+      "id": "c0239-n7",
+      "phase": "profile_a",
+      "at_second": 59760,
+      "scenario": "N7",
+      "run": 3,
+      "action": {
+        "kind": "delay",
+        "link": "a2-a1",
+        "millis": 0
+      }
+    },
+    {
+      "id": "c0240-n8",
+      "phase": "profile_a",
+      "at_second": 60000,
+      "scenario": "N8",
+      "run": 3,
+      "action": {
+        "kind": "stop",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0241-n8",
+      "phase": "profile_a",
+      "at_second": 60120,
+      "scenario": "N8",
+      "run": 3,
+      "action": {
+        "kind": "resume",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0242-h3",
+      "phase": "profile_a",
+      "at_second": 60480,
+      "scenario": "H3",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_session_lifecycles"
+      }
+    },
+    {
+      "id": "c0243-k2",
+      "phase": "profile_a",
+      "at_second": 60720,
+      "scenario": "K2",
+      "run": 3,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0244-k2",
+      "phase": "profile_a",
+      "at_second": 60840,
+      "scenario": "K2",
+      "run": 3,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0245-k3",
+      "phase": "profile_a",
+      "at_second": 60960,
+      "scenario": "K3",
+      "run": 3,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "graceful_rolling_restart"
+      }
+    },
+    {
+      "id": "c0246-t1",
+      "phase": "profile_a",
+      "at_second": 61440,
+      "scenario": "T1",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "cert_auto_renew"
+      }
+    },
+    {
+      "id": "c0247-t2",
+      "phase": "profile_a",
+      "at_second": 61920,
+      "scenario": "T2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a4",
+        "database": "desk",
+        "op": "cert_renewed_after_restart"
+      }
+    },
+    {
+      "id": "c0255-k1",
+      "phase": "profile_a",
+      "at_second": 62100,
+      "scenario": "K1",
+      "run": 12,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0256-k1",
+      "phase": "profile_a",
+      "at_second": 62145,
+      "scenario": "K1",
+      "run": 12,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0248-t3",
+      "phase": "profile_a",
+      "at_second": 62400,
+      "scenario": "T3",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "a5",
+        "database": "desk",
+        "op": "cert_missing_ca_refusal"
+      }
+    },
+    {
+      "id": "c0257-ckpt",
+      "phase": "profile_a",
+      "at_second": 64200,
+      "scenario": null,
+      "run": null,
+      "action": {
+        "kind": "quiescent_checkpoint",
+        "database": "desk"
+      }
+    },
+    {
+      "id": "c0258-ckpt",
+      "phase": "profile_a",
+      "at_second": 64210,
+      "scenario": null,
+      "run": null,
+      "action": {
+        "kind": "quiescent_checkpoint",
+        "database": "orders"
+      }
+    },
+    {
+      "id": "c0259-r1",
+      "phase": "profile_a",
+      "at_second": 64890,
+      "scenario": "R1",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0260-r1",
+      "phase": "profile_a",
+      "at_second": 64980,
+      "scenario": "R1",
+      "run": 4,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0261-r1",
+      "phase": "profile_a",
+      "at_second": 65070,
+      "scenario": "R1",
+      "run": 4,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0262-s6",
+      "phase": "profile_a",
+      "at_second": 65250,
+      "scenario": "S6",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_reserved_namespace_refusal"
+      }
+    },
+    {
+      "id": "c0263-r2",
+      "phase": "profile_a",
+      "at_second": 65430,
+      "scenario": "R2",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0264-r2",
+      "phase": "profile_a",
+      "at_second": 65520,
+      "scenario": "R2",
+      "run": 4,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0265-r2",
+      "phase": "profile_a",
+      "at_second": 65610,
+      "scenario": "R2",
+      "run": 4,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0266-r3",
+      "phase": "profile_a",
+      "at_second": 65790,
+      "scenario": "R3",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_prune"
+      }
+    },
+    {
+      "id": "c0267-r3",
+      "phase": "profile_a",
+      "at_second": 65880,
+      "scenario": "R3",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a5",
+        "database": "desk",
+        "op": "bootstrap_pruned_follower"
+      }
+    },
+    {
+      "id": "c0268-c2",
+      "phase": "profile_a",
+      "at_second": 66150,
+      "scenario": "C2",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_idempotency_conflict"
+      }
+    },
+    {
+      "id": "c0269-r4",
+      "phase": "profile_a",
+      "at_second": 66330,
+      "scenario": "R4",
+      "run": 4,
+      "action": {
+        "kind": "sever",
+        "link": "a4-a1"
+      }
+    },
+    {
+      "id": "c0270-r4",
+      "phase": "profile_a",
+      "at_second": 66420,
+      "scenario": "R4",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "hold_budget_degrade"
+      }
+    },
+    {
+      "id": "c0271-r4",
+      "phase": "profile_a",
+      "at_second": 66510,
+      "scenario": "R4",
+      "run": 4,
+      "action": {
+        "kind": "heal",
+        "link": "a4-a1"
+      }
+    },
+    {
+      "id": "c0272-r5",
+      "phase": "profile_a",
+      "at_second": 66780,
+      "scenario": "R5",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "wide",
+        "op": "over_bound_prune_hold"
+      }
+    },
+    {
+      "id": "c0333-k1",
+      "phase": "profile_a",
+      "at_second": 67050,
+      "scenario": "K1",
+      "run": 13,
+      "action": {
+        "kind": "kill",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0334-k1",
+      "phase": "profile_a",
+      "at_second": 67095,
+      "scenario": "K1",
+      "run": 13,
+      "action": {
+        "kind": "restart",
+        "slot": "a4"
+      }
+    },
+    {
+      "id": "c0273-m1",
+      "phase": "profile_a",
+      "at_second": 67590,
+      "scenario": "M1",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "migrate_two_phase"
+      }
+    },
+    {
+      "id": "c0274-s1",
+      "phase": "profile_a",
+      "at_second": 67950,
+      "scenario": "S1",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_cancel_revoked"
+      }
+    },
+    {
+      "id": "c0275-m2",
+      "phase": "profile_a",
+      "at_second": 68130,
+      "scenario": "M2",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0276-m2",
+      "phase": "profile_a",
+      "at_second": 68220,
+      "scenario": "M2",
+      "run": 4,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0277-m2",
+      "phase": "profile_a",
+      "at_second": 68310,
+      "scenario": "M2",
+      "run": 4,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0278-m3",
+      "phase": "profile_a",
+      "at_second": 68490,
+      "scenario": "M3",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0279-m3",
+      "phase": "profile_a",
+      "at_second": 68580,
+      "scenario": "M3",
+      "run": 4,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0280-m3",
+      "phase": "profile_a",
+      "at_second": 68670,
+      "scenario": "M3",
+      "run": 4,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0281-m4",
+      "phase": "profile_a",
+      "at_second": 68850,
+      "scenario": "M4",
+      "run": 4,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a2-a1",
+          "a3-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0282-m4",
+      "phase": "profile_a",
+      "at_second": 68940,
+      "scenario": "M4",
+      "run": 4,
+      "action": {
+        "kind": "heal_all"
+      }
+    },
+    {
+      "id": "c0283-m4",
+      "phase": "profile_a",
+      "at_second": 69030,
+      "scenario": "M4",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "withdraw_and_retry_migration"
+      }
+    },
+    {
+      "id": "c0284-s2",
+      "phase": "profile_a",
+      "at_second": 69300,
+      "scenario": "S2",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_resume_capability_scope"
+      }
+    },
+    {
+      "id": "c0285-m5",
+      "phase": "profile_a",
+      "at_second": 69480,
+      "scenario": "M5",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0286-m6",
+      "phase": "profile_a",
+      "at_second": 69750,
+      "scenario": "M6",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "migrate_with_policy_ack"
+      }
+    },
+    {
+      "id": "c0287-m7",
+      "phase": "profile_a",
+      "at_second": 69930,
+      "scenario": "M7",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "prepare_cutover"
+      }
+    },
+    {
+      "id": "c0288-m7",
+      "phase": "profile_a",
+      "at_second": 70020,
+      "scenario": "M7",
+      "run": 4,
+      "action": {
+        "kind": "kill",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0289-m7",
+      "phase": "profile_a",
+      "at_second": 70110,
+      "scenario": "M7",
+      "run": 4,
+      "action": {
+        "kind": "restart",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0290-c1",
+      "phase": "profile_a",
+      "at_second": 70200,
+      "scenario": "C1",
+      "run": 4,
+      "action": {
+        "kind": "sever",
+        "link": "load-a1"
+      }
+    },
+    {
+      "id": "c0291-c1",
+      "phase": "profile_a",
+      "at_second": 70245,
+      "scenario": "C1",
+      "run": 4,
+      "action": {
+        "kind": "heal",
+        "link": "load-a1"
+      }
+    },
+    {
+      "id": "c0292-c1",
+      "phase": "profile_a",
+      "at_second": 70290,
+      "scenario": "C1",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_same_key_recovery"
+      }
+    },
+    {
+      "id": "c0293-m8",
+      "phase": "profile_a",
+      "at_second": 70650,
+      "scenario": "M8",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "pause_resume_abort_migration"
+      }
+    },
+    {
+      "id": "c0294-m9",
+      "phase": "profile_a",
+      "at_second": 71010,
+      "scenario": "M9",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "offline_contract_apply"
+      }
+    },
+    {
+      "id": "c0335-k1",
+      "phase": "profile_a",
+      "at_second": 71325,
+      "scenario": "K1",
+      "run": 14,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0336-k1",
+      "phase": "profile_a",
+      "at_second": 71370,
+      "scenario": "K1",
+      "run": 14,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0295-p1",
+      "phase": "profile_a",
+      "at_second": 71640,
+      "scenario": "P1",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "lossless_switchover"
+      }
+    },
+    {
+      "id": "c0296-p3",
+      "phase": "profile_a",
+      "at_second": 71910,
+      "scenario": "P3",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "replace_live_voter"
+      }
+    },
+    {
+      "id": "c0297-p4",
+      "phase": "profile_a",
+      "at_second": 72180,
+      "scenario": "P4",
+      "run": 4,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0298-p4",
+      "phase": "profile_a",
+      "at_second": 72270,
+      "scenario": "P4",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "replace_dead_voter"
+      }
+    },
+    {
+      "id": "c0299-p4",
+      "phase": "profile_a",
+      "at_second": 72360,
+      "scenario": "P4",
+      "run": 4,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0300-p5",
+      "phase": "profile_a",
+      "at_second": 72540,
+      "scenario": "P5",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "verify_no_validation_walk"
+      }
+    },
+    {
+      "id": "c0301-p6",
+      "phase": "profile_a",
+      "at_second": 72720,
+      "scenario": "P6",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "rebootstrap_diverged_former_primary"
+      }
+    },
+    {
+      "id": "c0302-s5",
+      "phase": "profile_a",
+      "at_second": 72900,
+      "scenario": "S5",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_failover_single_commit"
+      }
+    },
+    {
+      "id": "c0303-c3",
+      "phase": "profile_a",
+      "at_second": 72990,
+      "scenario": "C3",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_failover_outcome_lookup"
+      }
+    },
+    {
+      "id": "c0304-c4",
+      "phase": "profile_a",
+      "at_second": 73080,
+      "scenario": "C4",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "client_incarnation_token_check"
+      }
+    },
+    {
+      "id": "c0305-c5",
+      "phase": "profile_a",
+      "at_second": 73170,
+      "scenario": "C5",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "consumer_redelivery_failover"
+      }
+    },
+    {
+      "id": "c0306-h4",
+      "phase": "profile_a",
+      "at_second": 73260,
+      "scenario": "H4",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_failover_reestablish"
+      }
+    },
+    {
+      "id": "c0307-b1",
+      "phase": "profile_a",
+      "at_second": 73620,
+      "scenario": "B1",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_backup_restore"
+      }
+    },
+    {
+      "id": "c0308-s4",
+      "phase": "profile_a",
+      "at_second": 73800,
+      "scenario": "S4",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_abandon_parked"
+      }
+    },
+    {
+      "id": "c0309-b2",
+      "phase": "profile_a",
+      "at_second": 74025,
+      "scenario": "B2",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "online_backup_restore_pruned"
+      }
+    },
+    {
+      "id": "c0310-h2",
+      "phase": "profile_a",
+      "at_second": 74250,
+      "scenario": "H2",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_wrong_credentials"
+      }
+    },
+    {
+      "id": "c0311-b3",
+      "phase": "profile_a",
+      "at_second": 74520,
+      "scenario": "B3",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a5",
+        "database": "desk",
+        "op": "bootstrap_from_restored"
+      }
+    },
+    {
+      "id": "c0312-b4",
+      "phase": "profile_a",
+      "at_second": 74790,
+      "scenario": "B4",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "refuse_invalid_backups"
+      }
+    },
+    {
+      "id": "c0313-b5",
+      "phase": "profile_a",
+      "at_second": 75060,
+      "scenario": "B5",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "retire_backup_bound"
+      }
+    },
+    {
+      "id": "c0337-k1",
+      "phase": "profile_a",
+      "at_second": 75375,
+      "scenario": "K1",
+      "run": 15,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0338-k1",
+      "phase": "profile_a",
+      "at_second": 75420,
+      "scenario": "K1",
+      "run": 15,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "c0314-n1",
+      "phase": "profile_a",
+      "at_second": 75690,
+      "scenario": "N1",
+      "run": 4,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a2-a1",
+          "a3-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0315-n1",
+      "phase": "profile_a",
+      "at_second": 75780,
+      "scenario": "N1",
+      "run": 4,
+      "action": {
+        "kind": "heal_all"
+      }
+    },
+    {
+      "id": "c0316-n2",
+      "phase": "profile_a",
+      "at_second": 75870,
+      "scenario": "N2",
+      "run": 4,
+      "action": {
+        "kind": "sever",
+        "link": "a3-a1"
+      }
+    },
+    {
+      "id": "c0317-n2",
+      "phase": "profile_a",
+      "at_second": 75960,
+      "scenario": "N2",
+      "run": 4,
+      "action": {
+        "kind": "heal",
+        "link": "a3-a1"
+      }
+    },
+    {
+      "id": "c0318-h1",
+      "phase": "profile_a",
+      "at_second": 76050,
+      "scenario": "H1",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_rate_limit"
+      }
+    },
+    {
+      "id": "c0319-n3",
+      "phase": "profile_a",
+      "at_second": 76230,
+      "scenario": "N3",
+      "run": 4,
+      "action": {
+        "kind": "partition",
+        "links": [
+          "a3-a1"
+        ]
+      }
+    },
+    {
+      "id": "c0320-n3",
+      "phase": "profile_a",
+      "at_second": 76320,
+      "scenario": "N3",
+      "run": 4,
+      "action": {
+        "kind": "heal",
+        "link": "a3-a1"
+      }
+    },
+    {
+      "id": "c0321-n4",
+      "phase": "profile_a",
+      "at_second": 76500,
+      "scenario": "N4",
+      "run": 4,
+      "action": {
+        "kind": "storage_stall",
+        "slot": "a1",
+        "seconds": 20
+      }
+    },
+    {
+      "id": "c0322-n5",
+      "phase": "profile_a",
+      "at_second": 76680,
+      "scenario": "N5",
+      "run": 4,
+      "action": {
+        "kind": "storage_stall",
+        "slot": "a2",
+        "seconds": 20
+      }
+    },
+    {
+      "id": "c0323-n6",
+      "phase": "profile_a",
+      "at_second": 76860,
+      "scenario": "N6",
+      "run": 4,
+      "action": {
+        "kind": "clock_step",
+        "slot": "a3",
+        "seconds": 600
+      }
+    },
+    {
+      "id": "c0324-s3",
+      "phase": "profile_a",
+      "at_second": 76905,
+      "scenario": "S3",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "orders",
+        "op": "saga_compensate_expired"
+      }
+    },
+    {
+      "id": "c0325-n7",
+      "phase": "profile_a",
+      "at_second": 77130,
+      "scenario": "N7",
+      "run": 4,
+      "action": {
+        "kind": "delay",
+        "link": "a3-a1",
+        "millis": 200
+      }
+    },
+    {
+      "id": "c0326-n7",
+      "phase": "profile_a",
+      "at_second": 77220,
+      "scenario": "N7",
+      "run": 4,
+      "action": {
+        "kind": "delay",
+        "link": "a3-a1",
+        "millis": 0
+      }
+    },
+    {
+      "id": "c0327-n8",
+      "phase": "profile_a",
+      "at_second": 77400,
+      "scenario": "N8",
+      "run": 4,
+      "action": {
+        "kind": "stop",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0328-n8",
+      "phase": "profile_a",
+      "at_second": 77490,
+      "scenario": "N8",
+      "run": 4,
+      "action": {
+        "kind": "resume",
+        "slot": "a1"
+      }
+    },
+    {
+      "id": "c0329-h3",
+      "phase": "profile_a",
+      "at_second": 77760,
+      "scenario": "H3",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "mcp_session_lifecycles"
+      }
+    },
+    {
+      "id": "c0330-k2",
+      "phase": "profile_a",
+      "at_second": 77940,
+      "scenario": "K2",
+      "run": 4,
+      "action": {
+        "kind": "kill",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0331-k2",
+      "phase": "profile_a",
+      "at_second": 78030,
+      "scenario": "K2",
+      "run": 4,
+      "action": {
+        "kind": "restart",
+        "slot": "a2"
+      }
+    },
+    {
+      "id": "c0332-k3",
+      "phase": "profile_a",
+      "at_second": 78120,
+      "scenario": "K3",
+      "run": 4,
+      "action": {
+        "kind": "operator",
+        "slot": "a1",
+        "database": "desk",
+        "op": "graceful_rolling_restart"
+      }
+    },
+    {
+      "id": "c0339-ckpt",
+      "phase": "profile_a",
+      "at_second": 85800,
+      "scenario": null,
+      "run": null,
+      "action": {
+        "kind": "quiescent_checkpoint",
+        "database": "desk"
+      }
+    },
+    {
+      "id": "c0340-ckpt",
+      "phase": "profile_a",
+      "at_second": 85810,
+      "scenario": null,
+      "run": null,
+      "action": {
+        "kind": "quiescent_checkpoint",
+        "database": "orders"
+      }
+    },
+    {
+      "id": "c0341-p2",
+      "phase": "profile_b",
+      "at_second": 600,
+      "scenario": "P2",
+      "run": 1,
+      "action": {
+        "kind": "delay",
+        "link": "b2-b1",
+        "millis": 1500
+      }
+    },
+    {
+      "id": "c0342-p2",
+      "phase": "profile_b",
+      "at_second": 660,
+      "scenario": "P2",
+      "run": 1,
+      "action": {
+        "kind": "operator",
+        "slot": "b1",
+        "database": "desk_b",
+        "op": "profile_b_fence_promote"
+      }
+    },
+    {
+      "id": "c0343-p2",
+      "phase": "profile_b",
+      "at_second": 720,
+      "scenario": "P2",
+      "run": 1,
+      "action": {
+        "kind": "delay",
+        "link": "b2-b1",
+        "millis": 0
+      }
+    },
+    {
+      "id": "c0344-ckpt",
+      "phase": "profile_b",
+      "at_second": 10200,
+      "scenario": null,
+      "run": null,
+      "action": {
+        "kind": "quiescent_checkpoint",
+        "database": "desk_b"
+      }
+    }
+  ]
+}

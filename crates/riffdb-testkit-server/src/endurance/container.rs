@@ -42,6 +42,7 @@ fn process_error(error: ChildProcessError) -> io::Error {
 #[derive(Clone, Debug)]
 pub struct Runtime {
     program: PathBuf,
+    is_podman: bool,
 }
 
 impl Runtime {
@@ -53,9 +54,27 @@ impl Runtime {
     pub fn podman() -> io::Result<Self> {
         let runtime = Self {
             program: PathBuf::from("podman"),
+            is_podman: true,
         };
         runtime.run(&["--version".into()], "report its version")?;
         Ok(runtime)
+    }
+
+    /// Finds `podman` or falls back to `docker` on the path.
+    ///
+    /// # Errors
+    ///
+    /// Fails if neither container runtime is runnable.
+    pub fn detect() -> io::Result<Self> {
+        if let Ok(runtime) = Self::podman() {
+            return Ok(runtime);
+        }
+        let docker = Self {
+            program: PathBuf::from("docker"),
+            is_podman: false,
+        };
+        docker.run(&["--version".into()], "report its version")?;
+        Ok(docker)
     }
 
     fn run(&self, args: &[OsString], what: &str) -> io::Result<String> {
@@ -191,10 +210,19 @@ pub struct ContainerSpec {
 }
 
 impl ContainerSpec {
-    fn arguments(&self) -> Vec<OsString> {
+    fn arguments(&self, is_podman: bool) -> Vec<OsString> {
         let volume = |host: &Path, guest: &str, mode: &str| {
             let mut spec = OsString::from(host);
-            spec.push(format!(":{guest}:{mode}"));
+            if is_podman {
+                spec.push(format!(":{guest}:{mode}"));
+            } else {
+                let docker_mode = mode.trim_end_matches(",z").trim_end_matches('z');
+                if docker_mode.is_empty() {
+                    spec.push(format!(":{guest}"));
+                } else {
+                    spec.push(format!(":{guest}:{docker_mode}"));
+                }
+            }
             spec
         };
         let mut args: Vec<OsString> = vec![
@@ -206,7 +234,11 @@ impl ContainerSpec {
             "--network".into(),
             "host".into(),
             "--read-only".into(),
-            "--userns=keep-id:uid=65532,gid=65532".into(),
+        ];
+        if is_podman {
+            args.push("--userns=keep-id:uid=65532,gid=65532".into());
+        }
+        args.extend([
             "--user".into(),
             "65532:65532".into(),
             "-v".into(),
@@ -219,7 +251,7 @@ impl ContainerSpec {
             "riffdbd".into(),
             "--config".into(),
             "/etc/riffdb/riffdbd.toml".into(),
-        ];
+        ]);
         if self.follower {
             args.extend(["--mode".into(), "follower".into()]);
         }
@@ -243,7 +275,7 @@ impl Container {
     pub fn start(runtime: &Runtime, spec: ContainerSpec) -> io::Result<Self> {
         runtime.remove(&spec.name);
         let mut process = ChildProcessSpec::new(&runtime.program).map_err(io::Error::other)?;
-        for arg in spec.arguments() {
+        for arg in spec.arguments(runtime.is_podman) {
             process = process.arg(arg).map_err(io::Error::other)?;
         }
         let mut child = ChildProcessController::spawn(&process).map_err(process_error)?;

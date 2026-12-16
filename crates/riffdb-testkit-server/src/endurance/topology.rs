@@ -941,7 +941,17 @@ fn check_text(
     budget: &mut usize,
     out: &mut Vec<Finding>,
 ) {
-    line_topology(text, out);
+    let whole = serde_json::from_str::<Value>(text).ok();
+    // A strictly parsed Manifest (`deny_unknown_fields` on every struct)
+    // legitimately pairs `topology.kind = "cloud"` with integer phase counts
+    // (`phases[].machines`), which is not a line-keyed topology description.
+    // All JSON/nested/base64/disclosure checks still run on it below.
+    let is_manifest = whole
+        .as_ref()
+        .is_some_and(|v| serde_json::from_value::<super::manifest::Manifest>(v.clone()).is_ok());
+    if !is_manifest {
+        line_topology(text, out);
+    }
     if let Some(bytes) = base64_payload(text)
         && bytes.len() <= *budget
     {
@@ -955,7 +965,6 @@ fn check_text(
         ));
         return;
     };
-    let whole = serde_json::from_str::<Value>(text).ok();
     if named && whole.is_none() {
         out.push(Finding::new(
             FindingCode::Malformed,

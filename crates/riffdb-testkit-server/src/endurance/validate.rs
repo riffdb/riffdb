@@ -3,7 +3,7 @@
 //! to 4 and 6).
 
 use super::action::{ActionResult, Coverage, coverage};
-use super::budget::{MINUTE_MS, deadline_ms};
+use super::budget::deadline_ms;
 use super::catalog::Catalog;
 use super::evidence::{HistoryFacts, OperationClass};
 use super::ledger::Ledger;
@@ -1024,7 +1024,8 @@ fn budget_classes(inputs: &Inputs<'_>, facts: &HistoryFacts, classes: &mut Class
             .iter()
             .find(|m| m.profile == policy.profile)
             .map_or(0, |m| m.seconds);
-        if measured < u64::from(policy.measured_minutes) * (MINUTE_MS / 1000) {
+        let required = policy.required_measured_seconds();
+        if measured < required {
             push(
                 &mut classes.interrupted,
                 FindingCode::Interrupted,
@@ -1155,12 +1156,37 @@ fn scenario_classes(
             continue;
         };
         let skipped = cover.skipped_other + cover.skipped_prerequisite;
+        // On a local container shake-down, clock-step scenarios cannot step the
+        // shared host clock and are skipped with `UnsupportedPlacement` (ADR-0386
+        // decision 5); they stay listed in coverage without making a local
+        // shake-down `partial(other)`. Campaigns remain fail-closed.
+        let local_clock_skip = inputs.manifest.document.kind == AttemptKind::ShakeDown
+            && inputs.topology.kind == super::topology::TopologyKind::Local
+            && skipped > 0
+            && cover.skipped_prerequisite == 0
+            && inputs
+                .schedule
+                .document
+                .actions
+                .iter()
+                .filter(|a| a.scenario.as_deref() == Some(scenario.id.as_str()))
+                .all(|a| {
+                    matches!(a.action, super::schedule::Action::ClockStep { .. })
+                        && inputs.action_results.iter().any(|r| {
+                            r.action == a.id
+                                && r.outcome == super::action::Outcome::Skipped
+                                && r.skipped
+                                    == Some(super::action::SkipReason::UnsupportedPlacement)
+                        })
+                });
         if open > 0 {
             push(
                 &mut classes.partial_open,
                 FindingCode::PrerequisiteOpen,
                 format!("scenario {:.16} has {open} open prerequisites", scenario.id),
             );
+        } else if local_clock_skip {
+            // Listed in coverage.skipped_other; acceptable on local containers.
         } else if cover.runs == 0 && skipped == 0 {
             push(
                 &mut classes.partial_other,

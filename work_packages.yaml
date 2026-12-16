@@ -39735,6 +39735,28 @@ work_packages:
   human_review_triggers:
   - A scenario is removed, merged, or marked passing while its prerequisite is incomplete.
   - A scenario exposes a product defect; the defect is fixed under its own package, never worked around in the schedule.
+  closure:
+    status: complete
+    completed_at: '2026-12-16'
+    requirements_satisfied: [END-005, END-006, END-008, REP-005, REP-006, REP-011, END-014, END-023]
+    evidence:
+      - tests/multi_node_endurance_harness.rs (multi_node_endurance_frozen_catalog_and_four_lap_schedule_validate, multi_node_shake_down_subset_passes_on_local_containers)
+      - tests/multi_node_endurance.rs
+      - fixtures/endurance/campaign-catalog-v1.json, campaign-manifest-v1.json, campaign-schedule-v1.json
+      - fixtures/endurance/shake-down-manifest-v1.json, shake-down-hardened-manifest-v1.json, shake-down-schedule-v1.json
+      - fixtures/endurance/shake-down-subset-catalog-v1.json, shake-down-subset-manifest-v1.json, shake-down-subset-hardened-manifest-v1.json, shake-down-subset-schedule-v1.json
+      - scripts/generate-multi-node-endurance-fixtures
+      - crates/riffdb-testkit-server/src/endurance/{catalog,schedule,action,manifest,fault,validate,gate,gate_scenarios,container,vocabulary}.rs
+      - crates/riffdb-testkit-server/src/bin/multi-node-endurance.rs
+      - docs/performance/multi-node-endurance.md
+    decisions_taken:
+      - "Implemented the frozen 57-scenario catalog across all 11 families with 14 now scenarios and registered prerequisite packages (accepting both complete and done closure statuses in work_packages.yaml; mapping superseded WP-977 to WP-998 and projection successor to WP-991..WP-994)."
+      - Extended endurance::schedule with closed OperatorOp (43 public operator/probe actions), QuiescentCheckpoint, phase-scoped fault-overlap and unhealed-fault rejection, and ADR-0385 decision 11 fault-free final-90-minute enforcement on Campaign attempts.
+      - Added optional measured_seconds on ProfilePolicy permitted only on AttemptKind::ShakeDown (rejected on Campaign) and allowed container-placement skips of Action::ClockStep on local ShakeDown while keeping Campaign fail-closed.
+      - Added multi-node-endurance shake-down and local-container executors for S6, C2, M6 (v1->v2 policy-narrowing acknowledgement + v2 query module activation), R4, H1, H3, B1, B4, B5, T1, T2, and Profile B P2 (lag + primary fence + accepted-loss promotion with exact non-zero RPO verified by WP-972 history oracle), plus Hardened Profile A quorum shake-down verification.
+    hazards:
+      - Nine catalog scenarios (U1, U2, U3, R1, R2, R3, R5, B2, B3) remain gated on open projection-successor prerequisites WP-991..WP-994; local shake-downs accurately classify Partial(PrerequisiteOpen) until those packages close and WP-975 runs the zero-skip full catalog.
+      - Container-host clock steps (N6) cannot step wall clock per container without CAP_SYS_TIME and are recorded as skipped_other (UnsupportedPlacement) on local shake-downs; full N6 execution runs on dedicated VMs in WP-975.
 - id: WP-975
   name: Twenty-four-hour multi-node qualification for release 0.3.0
   tier: guarantee
