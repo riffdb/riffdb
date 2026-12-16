@@ -478,6 +478,8 @@ pub(super) struct Cluster {
     pub(super) severed: BTreeSet<String>,
     /// Links carrying an injected delay.
     pub(super) delayed: BTreeSet<String>,
+    /// Slots currently paused via `SIGSTOP`.
+    pub(super) stopped: BTreeSet<String>,
     /// The final checkpoint's bound, from the manifest.
     pub(super) checkpoint_bound_ns: u64,
     /// Whether online retention pruning is enabled in node configs.
@@ -557,9 +559,13 @@ impl Cluster {
 
     pub(super) async fn client(&self, slot: &str) -> io::Result<RiffDbClient> {
         let config = tls_config(&self.secrets, self.client_address(slot)?)?;
-        RiffDbClient::connect_verified_tls(&config)
-            .await
-            .map_err(|e| client_error("connect", &e))
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            RiffDbClient::connect_verified_tls(&config),
+        )
+        .await
+        .map_err(|_| other("connect timed out"))?
+        .map_err(|e| client_error("connect", &e))
     }
 
     pub(super) async fn application_client(
@@ -567,9 +573,13 @@ impl Cluster {
         slot: &str,
     ) -> io::Result<StableApplicationClient> {
         let config = tls_config(&self.secrets, self.client_address(slot)?)?;
-        StableApplicationClient::connect_verified_tls(&config)
-            .await
-            .map_err(|e| client_error("connect", &e))
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            StableApplicationClient::connect_verified_tls(&config),
+        )
+        .await
+        .map_err(|_| other("connect timed out"))?
+        .map_err(|e| client_error("connect", &e))
     }
 
     async fn cached_client(&mut self, slot: &str) -> io::Result<RiffDbClient> {
@@ -784,15 +794,18 @@ hold_id = "{hold}"
 
     pub(super) async fn health(&self, slot: &str) -> io::Result<v1::AuthenticatedHealth> {
         let mut client = self.client(slot).await?;
-        let response = client
-            .health(
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.health(
                 v1::HealthRequest {
                     request_id: Some(request_id()?),
                 },
                 &self.operator,
-            )
-            .await
-            .map_err(|e| client_error("health", &e))?;
+            ),
+        )
+        .await
+        .map_err(|_| other("health timed out"))?
+        .map_err(|e| client_error("health", &e))?;
         match response.result {
             Some(v1::health_response::Result::Authenticated(health)) => Ok(health),
             _ => Err(other("health answered without authentication")),
@@ -882,11 +895,16 @@ hold_id = "{hold}"
         let invoke = monotonic_ns();
         let result = match self.cached_client(&primary).await {
             Ok(mut client) => {
-                let res = client.execute(request, &self.caller).await;
-                if res.is_ok() {
-                    self.cached_clients.insert(primary.clone(), client);
+                let res =
+                    tokio::time::timeout(RPC_TIMEOUT, client.execute(request, &self.caller)).await;
+                match res {
+                    Ok(Ok(response)) => {
+                        self.cached_clients.insert(primary.clone(), client);
+                        Ok(response)
+                    }
+                    Ok(Err(e)) => Err(error_code(&e)),
+                    Err(_) => Err(ApplicationErrorCode::OutcomeUnknown.as_str()),
                 }
-                res.map_err(|e| error_code(&e))
             }
             Err(_) => Err(classify::NOT_SUBMITTED),
         };
@@ -966,16 +984,22 @@ hold_id = "{hold}"
         let invoke = monotonic_ns();
         let result = match self.cached_app_client(slot).await {
             Ok(mut client) => {
-                let res = client.execute_named_query(query, &self.caller).await;
-                if res.is_ok() {
-                    self.cached_app_clients.insert(slot.to_owned(), client);
-                }
-                res.map_err(|error| {
-                    error
+                let res = tokio::time::timeout(
+                    RPC_TIMEOUT,
+                    client.execute_named_query(query, &self.caller),
+                )
+                .await;
+                match res {
+                    Ok(Ok(response)) => {
+                        self.cached_app_clients.insert(slot.to_owned(), client);
+                        Ok(response)
+                    }
+                    Ok(Err(error)) => Err(error
                         .semantic_error()
                         .map_or(ApplicationErrorCode::OutcomeUnknown, |e| e.code())
-                        .as_str()
-                })
+                        .as_str()),
+                    Err(_) => Err(ApplicationErrorCode::OutcomeUnknown.as_str()),
+                }
             }
             Err(_) => Err(classify::NOT_SUBMITTED),
         };
@@ -1033,7 +1057,7 @@ hold_id = "{hold}"
     fn reachable_followers(&self) -> Vec<String> {
         self.nodes
             .values()
-            .filter(|n| n.follower && n.container.is_some())
+            .filter(|n| n.follower && n.container.is_some() && !self.stopped.contains(&n.slot))
             .filter(|n| {
                 self.peer_links
                     .get(&(n.slot.clone(), self.policy.primary.clone()))
@@ -1489,9 +1513,13 @@ hold_id = "{hold}"
                 async move {
                     let addr = addr.ok_or_else(|| other("missing client link"))?;
                     let config = tls_config(&secrets, addr)?;
-                    RiffDbClient::connect_verified_tls(&config)
-                        .await
-                        .map_err(|e| client_error("connect", &e))
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        RiffDbClient::connect_verified_tls(&config),
+                    )
+                    .await
+                    .map_err(|_| other("connect timed out"))?
+                    .map_err(|e| client_error("connect", &e))
                 }
             },
             &admin,
@@ -1817,6 +1845,8 @@ hold_id = "{hold}"
                                 .name,
                             "STOP",
                         )?;
+                        self.stopped.insert(slot.clone());
+                        self.invalidate_clients(&slot);
                         let class =
                             if primary && self.policy.control_plane && self.policy.auto_failover {
                                 FaultClass::Failover
@@ -1843,6 +1873,8 @@ hold_id = "{hold}"
                                 .name,
                             "CONT",
                         )?;
+                        self.stopped.remove(&slot);
+                        self.invalidate_clients(&slot);
                         let health_deadline = Instant::now() + Duration::from_secs(15);
                         while Instant::now() < health_deadline {
                             if self.health(&slot).await.is_ok() {
@@ -1979,8 +2011,11 @@ hold_id = "{hold}"
             } else {
                 None
             };
-            let applied_sequence = if running {
-                self.applied(&node.slot).await.ok()
+            let applied_sequence = if running && !self.stopped.contains(&node.slot) {
+                tokio::time::timeout(Duration::from_secs(3), self.applied(&node.slot))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
             } else {
                 None
             };
@@ -2683,6 +2718,7 @@ async fn bring_up(
         open_faults: BTreeMap::new(),
         severed: BTreeSet::new(),
         delayed: BTreeSet::new(),
+        stopped: BTreeSet::new(),
         checkpoint_bound_ns: u64::from(documents.manifest.checkpoint_bound_seconds) * 1_000_000_000,
         retention_enabled: needs_retention,
         history_phase_ops: documents
