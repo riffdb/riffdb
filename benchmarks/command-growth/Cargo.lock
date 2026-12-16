@@ -727,6 +727,7 @@ version = "0.2.5"
 dependencies = [
  "riffdb-contract-ir",
  "riffdb-policy",
+ "riffdb-query-ir",
  "riffdb-storage-api",
  "riffdb-types",
 ]
@@ -787,6 +788,7 @@ dependencies = [
  "riffdb-contract-ir",
  "riffdb-invariant",
  "riffdb-observability",
+ "riffdb-query-ir",
  "riffdb-types",
 ]
 
@@ -858,6 +860,7 @@ dependencies = [
  "riffdb-contract-ir",
  "riffdb-errors",
  "riffdb-proto",
+ "riffdb-query-ir",
  "riffdb-types",
  "sha2",
 ]

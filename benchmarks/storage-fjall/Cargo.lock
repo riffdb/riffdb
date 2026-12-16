@@ -856,6 +856,7 @@ dependencies = [
  "riffdb-contract-ir",
  "riffdb-errors",
  "riffdb-proto",
+ "riffdb-query-ir",
  "riffdb-types",
  "sha2",
 ]

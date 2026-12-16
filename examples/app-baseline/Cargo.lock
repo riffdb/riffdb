@@ -1395,6 +1395,9 @@ dependencies = [
  "riffdb-storage-redb",
  "riffdb-types",
  "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
  "tokio",
  "tonic",
 ]
