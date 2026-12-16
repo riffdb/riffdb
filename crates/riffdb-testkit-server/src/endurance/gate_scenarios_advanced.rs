@@ -368,7 +368,7 @@ async fn advance_contract_version(
     let mig_meta = metadata(&mig_token)?;
 
     let op_id = request_id()?;
-    let applied = client
+    let applied_res = client
         .apply_contract_migration(
             v1::ApplyContractMigrationRequest {
                 request_id: request_id()?,
@@ -382,21 +382,34 @@ async fn advance_contract_version(
             },
             &mig_meta,
         )
-        .await
-        .map_err(|e| other(format!("apply migration {from}->{to}: {}", error_code(&e))))?;
-    let disposition = applied.disposition;
-    let ok_disp = disposition == v1::ContractMigrationStartDisposition::Accepted as i32
-        || disposition == v1::ContractMigrationStartDisposition::AlreadyAccepted as i32
-        || disposition == v1::ContractMigrationStartDisposition::Terminal as i32
-        || disposition == v1::ContractMigrationStartDisposition::AlreadyApplied as i32;
-    if !ok_disp {
-        return Err(other(format!(
-            "migration {from}->{to} not accepted (disposition={disposition})"
-        )));
+        .await;
+    match applied_res {
+        Ok(applied) => {
+            let disposition = applied.disposition;
+            let ok_disp = disposition == v1::ContractMigrationStartDisposition::Accepted as i32
+                || disposition == v1::ContractMigrationStartDisposition::AlreadyAccepted as i32
+                || disposition == v1::ContractMigrationStartDisposition::Terminal as i32
+                || disposition == v1::ContractMigrationStartDisposition::AlreadyApplied as i32;
+            if !ok_disp {
+                return Err(other(format!(
+                    "migration {from}->{to} not accepted (disposition={disposition})"
+                )));
+            }
+        }
+        Err(_) if offline => {
+            // Offline apply may close the gRPC listener during cutover; poll
+            // until the primary reopens and reports Succeeded.
+        }
+        Err(e) => {
+            return Err(other(format!(
+                "apply migration {from}->{to}: {}",
+                error_code(&e)
+            )));
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let poll = client
+        let poll_res = client
             .get_contract_migration_operation(
                 v1::GetContractMigrationOperationRequest {
                     request_id: request_id()?,
@@ -404,8 +417,23 @@ async fn advance_contract_version(
                 },
                 &mig_meta,
             )
-            .await
-            .map_err(|e| other(format!("poll migration {from}->{to}: {}", error_code(&e))))?;
+            .await;
+        let poll = match poll_res {
+            Ok(p) => p,
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if let Ok(reconnected) = cluster.client(&primary).await {
+                    client = reconnected;
+                }
+                continue;
+            }
+            Err(e) => {
+                return Err(other(format!(
+                    "poll migration {from}->{to}: {}",
+                    error_code(&e)
+                )));
+            }
+        };
         if let Some(v1::get_contract_migration_operation_response::Result::Found(found)) =
             poll.result
         {
@@ -975,14 +1003,18 @@ async fn run_m8_pause_resume_abort(
     )
     .await?;
     let mig_meta = metadata(&mig_token)?;
-    // Query a fresh operation id via pause/resume/abort control RPCs to confirm
-    // typed NotFound/Found handling and then verify restart continuity.
-    let probe_op = request_id()?;
+    // Query the most recent completed migration operation via pause/resume/abort
+    // control RPCs (unknown operation IDs fail closed with RDB-AUTH-0214) and
+    // verify clean follower restart continuity.
+    let target_op = match cluster.last_migration_operation_id.clone() {
+        Some(id) => id,
+        None => request_id()?,
+    };
     let paused = client
         .pause_contract_migration(
             v1::PauseContractMigrationRequest {
                 request_id: request_id()?,
-                operation_id: probe_op.clone(),
+                operation_id: target_op.clone(),
             },
             &mig_meta,
         )
@@ -993,7 +1025,7 @@ async fn run_m8_pause_resume_abort(
         .resume_contract_migration(
             v1::ResumeContractMigrationRequest {
                 request_id: request_id()?,
-                operation_id: probe_op.clone(),
+                operation_id: target_op.clone(),
             },
             &mig_meta,
         )
@@ -1004,7 +1036,7 @@ async fn run_m8_pause_resume_abort(
         .abort_contract_migration(
             v1::AbortContractMigrationRequest {
                 request_id: request_id()?,
-                operation_id: probe_op,
+                operation_id: target_op,
             },
             &mig_meta,
         )
