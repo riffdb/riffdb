@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# req: AFC-001, GOV-002, GOV-003, VER-001, VER-002, VER-003, VER-004, VER-005, VER-006, VER-007, VER-008
+# req: AFC-001, END-012, END-024, GOV-002, GOV-003, VER-001, VER-002, VER-003, VER-004, VER-005, VER-006, VER-007, VER-008
 """Validate the release-significant version topology without third-party modules."""
 
 from __future__ import annotations
@@ -10,7 +10,9 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -551,11 +553,107 @@ def run_negative_self_tests(
     return failures
 
 
+def parse_release_semver(release_tag: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", release_tag)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def verify_endurance_release_receipt(
+    release_tag: str,
+    *,
+    evidence_dir: str | None = None,
+    ledger: str | None = None,
+    artifact_sha256: str | None = None,
+    binaries_dir: str | None = None,
+    history_dir: str | None = None,
+    require_clean_product_diff: bool = True,
+) -> list[str]:
+    parsed = parse_release_semver(release_tag)
+    if parsed is None or parsed < (0, 3, 0):
+        return []
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT / "target")))
+    binary = target_dir / "debug" / "multi-node-endurance"
+    if not binary.is_file():
+        build = subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--quiet",
+                "--locked",
+                "-p",
+                "riffdb-testkit-server",
+                "--bin",
+                "multi-node-endurance",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if build.returncode != 0:
+            return [
+                f"could not build multi-node-endurance to verify {release_tag}: {build.stderr.strip()}"
+            ]
+    cmd = [
+        str(binary),
+        "check-release",
+        "--release-tag",
+        release_tag,
+        "--repository",
+        str(ROOT),
+    ]
+    if evidence_dir is not None:
+        cmd.extend(["--evidence-dir", evidence_dir])
+    if ledger is not None:
+        cmd.extend(["--ledger", ledger])
+    if artifact_sha256 is not None:
+        cmd.extend(["--artifact-sha256", artifact_sha256])
+    if binaries_dir is not None:
+        cmd.extend(["--binaries-dir", binaries_dir])
+    if history_dir is not None:
+        cmd.extend(["--history-dir", history_dir])
+    if not require_clean_product_diff:
+        cmd.extend(["--require-clean-product-diff", "false"])
+    completed = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode == 0:
+        return []
+    details = (completed.stdout + "\n" + completed.stderr).strip()
+    return [f"multi-node endurance release gate failed for {release_tag}: {details}"]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--release-tag",
         help="Verify that the given release tag (for example v0.1.0) matches the topology and durable manifest.",
+    )
+    parser.add_argument(
+        "--endurance-evidence-dir",
+        help="Override the multi-node endurance evidence directory for release-tag verification.",
+    )
+    parser.add_argument(
+        "--endurance-ledger",
+        help="Override the multi-node endurance ledger path for release-tag verification.",
+    )
+    parser.add_argument(
+        "--endurance-artifact-sha256",
+        help="Require the qualifying multi-node endurance receipt to bind this exact artifact SHA-256.",
+    )
+    parser.add_argument(
+        "--endurance-binaries-dir",
+        help="Hash built release binaries in this directory and verify exact binding to the qualifying receipt.",
+    )
+    parser.add_argument(
+        "--endurance-history-dir",
+        help="Optional external raw history directory for full history oracle re-verification.",
     )
     arguments = parser.parse_args()
     topology = load_json(TOPOLOGY_PATH)
@@ -569,6 +667,17 @@ def main() -> int:
         distribution_manifest=distribution_manifest,
         release_tag=arguments.release_tag,
     )
+    if arguments.release_tag is not None:
+        errors.extend(
+            verify_endurance_release_receipt(
+                arguments.release_tag,
+                evidence_dir=arguments.endurance_evidence_dir,
+                ledger=arguments.endurance_ledger,
+                artifact_sha256=arguments.endurance_artifact_sha256,
+                binaries_dir=arguments.endurance_binaries_dir,
+                history_dir=arguments.endurance_history_dir,
+            )
+        )
     bump_loader = importlib.machinery.SourceFileLoader(
         "bump_version", str(ROOT / "scripts/bump-version")
     )

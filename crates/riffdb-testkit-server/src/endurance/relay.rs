@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _, Write as _};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -363,7 +363,9 @@ struct PeerConnection {
 struct PeerShared {
     listen: SocketAddr,
     peers: Arc<Mutex<BTreeMap<u32, u64>>>,
+    peer_ips: Arc<Mutex<BTreeMap<IpAddr, u64>>>,
     blocked_from: Mutex<BTreeSet<u64>>,
+    delay_from_ms: Mutex<BTreeMap<u64, u64>>,
     severed: AtomicBool,
     stopping: AtomicBool,
     live: Mutex<BTreeMap<u64, PeerConnection>>,
@@ -378,6 +380,18 @@ impl PeerShared {
         self.blocked_from
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn delays(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, u64>> {
+        self.delay_from_ms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn delay_for(&self, from_node: Option<u64>) -> u64 {
+        from_node
+            .and_then(|node| self.delays().get(&node).copied())
+            .unwrap_or(0)
     }
 
     fn live(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, PeerConnection>> {
@@ -420,13 +434,16 @@ impl PeerNodeRelay {
         listen: SocketAddr,
         target: SocketAddr,
         peers: Arc<Mutex<BTreeMap<u32, u64>>>,
+        peer_ips: Arc<Mutex<BTreeMap<IpAddr, u64>>>,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(listen)?;
         let listen = listener.local_addr()?;
         let shared = Arc::new(PeerShared {
             listen,
             peers,
+            peer_ips,
             blocked_from: Mutex::new(BTreeSet::new()),
+            delay_from_ms: Mutex::new(BTreeMap::new()),
             severed: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             live: Mutex::new(BTreeMap::new()),
@@ -457,8 +474,21 @@ impl PeerNodeRelay {
         self.shared.blocked().remove(&from);
     }
 
+    fn delay_from(&self, from: u64, millis: u64) -> io::Result<()> {
+        if millis > u64::from(super::schedule::MAX_DELAY_MS) {
+            return Err(super::invalid("delay exceeds the schedule bound"));
+        }
+        if millis == 0 {
+            self.shared.delays().remove(&from);
+        } else {
+            self.shared.delays().insert(from, millis);
+        }
+        Ok(())
+    }
+
     fn heal_all(&self) {
         self.shared.blocked().clear();
+        self.shared.delays().clear();
         self.shared.severed.store(false, Ordering::SeqCst);
     }
 
@@ -490,10 +520,15 @@ fn peer_accept_loop(listener: &TcpListener, target: SocketAddr, shared: &Arc<Pee
         let Ok(inbound) = incoming else {
             continue;
         };
-        let from_node = inbound
-            .peer_addr()
-            .ok()
-            .and_then(|peer| identify_loopback_peer(peer, shared.listen, &shared.peers));
+        let from_node = inbound.peer_addr().ok().and_then(|peer| {
+            let by_ip = shared
+                .peer_ips
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&peer.ip())
+                .copied();
+            by_ip.or_else(|| identify_loopback_peer(peer, shared.listen, &shared.peers))
+        });
         if shared.is_blocked(from_node) || shared.live().len() >= MAX_CONNECTIONS * 4 {
             shared.refused.fetch_add(1, Ordering::SeqCst);
             let _ = inbound.shutdown(Shutdown::Both);
@@ -574,6 +609,17 @@ fn peer_copy(
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
+        let delay = shared.delay_for(from_node);
+        if delay > 0 {
+            let until = Instant::now() + Duration::from_millis(delay);
+            while Instant::now() < until {
+                if shared.is_blocked(from_node) || shared.stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                let remaining = until.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+        }
         if shared.is_blocked(from_node) || to.write_all(&buffer[..read]).is_err() {
             break;
         }
@@ -650,6 +696,7 @@ fn identify_loopback_peer(
 #[derive(Default)]
 pub struct PeerRelayMesh {
     peers: Arc<Mutex<BTreeMap<u32, u64>>>,
+    peer_ips: Arc<Mutex<BTreeMap<IpAddr, u64>>>,
     relays: BTreeMap<u64, PeerNodeRelay>,
 }
 
@@ -669,7 +716,12 @@ impl PeerRelayMesh {
         if self.relays.contains_key(&node_id) {
             return Err(super::invalid("the node already has a peer relay"));
         }
-        let relay = PeerNodeRelay::start(listen, target, Arc::clone(&self.peers))?;
+        let relay = PeerNodeRelay::start(
+            listen,
+            target,
+            Arc::clone(&self.peers),
+            Arc::clone(&self.peer_ips),
+        )?;
         let bound = relay.listen;
         self.relays.insert(node_id, relay);
         Ok(bound)
@@ -681,6 +733,26 @@ impl PeerRelayMesh {
         let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         peers.retain(|_, existing| *existing != node_id);
         peers.insert(pid, node_id);
+    }
+
+    /// Associates a remote VM's private `ip` with `node_id`, replacing any
+    /// prior IP recorded for `node_id` (used on separate cloud VMs).
+    pub fn register_ip(&self, node_id: u64, ip: IpAddr) {
+        let mut peer_ips = self.peer_ips.lock().unwrap_or_else(PoisonError::into_inner);
+        peer_ips.retain(|_, existing| *existing != node_id);
+        peer_ips.insert(ip, node_id);
+    }
+
+    /// Adds or clears `millis` of delay on the directed link `from -> to`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `millis` exceeds the schedule delay bound.
+    pub fn delay_directed(&self, from: u64, to: u64, millis: u64) -> io::Result<()> {
+        if let Some(relay) = self.relays.get(&to) {
+            relay.delay_from(from, millis)?;
+        }
+        Ok(())
     }
 
     /// Severs the directed link `from -> to` and shuts down its live sockets.

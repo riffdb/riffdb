@@ -18,18 +18,20 @@
     {
       "profile": "a",
       "primary": "a1",
-      "voters": [],
-      "followers": [
+      "voters": [
+        "a1",
         "a2",
-        "a3",
+        "a3"
+      ],
+      "followers": [
         "a4",
         "a5"
       ],
       "commit_profile": "standard",
       "commit_acknowledgement": "quorum",
       "quorum_ack_followers": 1,
-      "auto_failover": false,
-      "control_plane": false,
+      "auto_failover": true,
+      "control_plane": true,
       "measured_minutes": 35,
       "max_operation_gap_seconds": 25,
       "min_commands_per_hour": 300,
@@ -71,12 +73,21 @@
       "profile": "b"
     }
   ],
-  "history_phase": null,
+  "history_phase": {
+    "operation_count": 10000,
+    "steps": [
+      "seed_and_run",
+      "promotion",
+      "rebootstrap",
+      "retirement",
+      "prune_and_recycle"
+    ]
+  },
   "phases": [
     {
       "phase": "pre_measurement",
       "machines": 5,
-      "minutes": 5
+      "minutes": 15
     },
     {
       "phase": "profile_a",
@@ -89,7 +100,7 @@
       "minutes": 10
     }
   ],
-  "ceiling_machine_minutes": 240,
+  "ceiling_machine_minutes": 300,
   "catalog_sha256": "6d411671f49ca85351e887129fee143cf4f7bb8762c034b0922a6c69392e7afd",
   "checker": "riffdb-history-oracle/v2",
   "checkpoint_bound_seconds": 60

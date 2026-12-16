@@ -20,10 +20,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCES = [
     "crates/riffdb-testkit-server/src/endurance/" + name
     for name in [
-        "action.rs", "attempt.rs", "budget.rs", "catalog.rs", "evidence.rs",
-        "gate.rs", "gate_scenarios.rs", "host.rs", "ledger.rs", "manifest.rs", "mod.rs",
-        "observation.rs", "provider.rs", "receipt.rs", "schedule.rs",
-        "topology.rs", "validate.rs",
+        "action.rs", "attempt.rs", "budget.rs", "catalog.rs", "control_plane.rs", "evidence.rs",
+        "freeze.rs", "gate.rs", "gate_scenarios.rs", "gate_scenarios_advanced.rs", "host.rs",
+        "ledger.rs", "manifest.rs", "mod.rs", "observation.rs", "provider.rs", "receipt.rs",
+        "schedule.rs", "topology.rs", "validate.rs",
     ]
 ] + [
     "crates/riffdb-testkit-server/src/history/" + p.name

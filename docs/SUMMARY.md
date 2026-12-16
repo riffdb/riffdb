@@ -97,6 +97,7 @@
 - [Upgrade, Reset, and Removal](upgrade-removal.md)
 - [Troubleshooting](operations/TROUBLESHOOTING.md)
 - [Installed Release Qualification](operations/ANNOUNCEMENT-READINESS.md)
+- [Multi-Node Release Qualification](operations/MULTI-NODE-QUALIFICATION.md)
 - [Security Posture](security.md)
 - [Compatibility](compatibility.md)
 - [Versioning and Retirement](versioning-and-retirement.md)

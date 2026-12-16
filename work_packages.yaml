@@ -39760,7 +39760,7 @@ work_packages:
 - id: WP-975
   name: Twenty-four-hour multi-node qualification for release 0.3.0
   tier: guarantee
-  depends_on: [WP-974, WP-950, WP-951, WP-952, WP-953, WP-954, WP-955, WP-957, WP-958, WP-959, WP-960, WP-965, WP-966, WP-967, WP-968, WP-970, WP-978, WP-979, WP-998, WP-983, WP-984, WP-985]
+  depends_on: [WP-974, WP-950, WP-951, WP-952, WP-953, WP-954, WP-955, WP-957, WP-958, WP-959, WP-960, WP-965, WP-966, WP-967, WP-968, WP-970, WP-978, WP-979, WP-998, WP-983, WP-984, WP-985, WP-991, WP-992, WP-993, WP-994]
   objective: Implement ADR-0385 decisions 1, 8, 14, and 19 and ADR-0386
     decision 5, as ADR-0399 amends them. Run the calibration, run the history
     phase on the candidate (ADR-0399 decision 11) in place of the upgrade

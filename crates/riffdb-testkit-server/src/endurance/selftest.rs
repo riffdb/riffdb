@@ -1219,6 +1219,127 @@ impl Bundle {
         };
         validate(&inputs)
     }
+
+    /// Writes this bundle as a complete on-disk attempt directory and ledger
+    /// (including a nested `shake-down/` directory when `shake_down_bundle` is
+    /// provided) so `validate_directory` and `verify_release_tag` can inspect it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a file cannot be written or the history cannot be checked.
+    pub fn materialize_attempt(
+        &mut self,
+        dir: &Path,
+        ledger_path: &Path,
+        shake_down_bundle: Option<&mut Self>,
+        claim: Option<(Classification, Option<PartialCause>)>,
+    ) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        if let Some(sd) = shake_down_bundle {
+            let sd_dir = dir.join(super::attempt::files::SHAKE_DOWN);
+            sd.materialize_attempt(
+                &sd_dir,
+                ledger_path,
+                None,
+                Some((Classification::ShakeDown, None)),
+            )?;
+            let sd_receipt_bytes =
+                super::read_bounded(&sd_dir.join(super::attempt::files::RECEIPT))?;
+            self.receipt.shake_down_receipt_sha256 = Some(sha256_hex(&sd_receipt_bytes));
+            let sd_ledger = Ledger::load_or_empty(ledger_path)?;
+            let mut combined = sd_ledger.entries;
+            for entry in &self.ledger.entries {
+                if !combined.iter().any(|e| e.attempt == entry.attempt) {
+                    combined.push(entry.clone());
+                }
+            }
+            self.ledger.entries = combined;
+        }
+        let catalog_bytes = canonical_bytes(&self.catalog)?;
+        let catalog_sha = sha256_hex(&catalog_bytes);
+        self.manifest.catalog_sha256 = catalog_sha.clone();
+        self.manifest.topology.kind = self.topology.kind;
+        self.manifest.topology.shape_sha256 = self.topology.shape_sha256();
+        self.receipt.bindings.topology_shape_sha256 = self.topology.shape_sha256();
+        let manifest_bytes = canonical_bytes(&self.manifest)?;
+        let manifest_sha = sha256_hex(&manifest_bytes);
+        self.schedule.manifest_sha256 = manifest_sha.clone();
+        self.schedule.catalog_sha256 = catalog_sha.clone();
+        let schedule_bytes = canonical_bytes(&self.schedule)?;
+        let schedule_sha = sha256_hex(&schedule_bytes);
+        let topology_bytes = canonical_bytes(&self.topology.shape())?;
+        let provider_bytes = canonical_bytes(&self.provider)?;
+        let history_files = write_history(dir, &self.history, &self.anchors)?;
+        let history_sha = super::receipt::history_sha256(&history_files)?;
+        let mut action_bytes = Vec::new();
+        for action in &self.actions {
+            action_bytes.extend(serde_json::to_vec(action).map_err(io::Error::other)?);
+            action_bytes.push(b'\n');
+        }
+        let actions_path = dir.join(super::attempt::files::ACTIONS);
+        fs::write(&actions_path, &action_bytes)?;
+        let (actions, actions_sha) = super::action::read(&actions_path)?;
+        let observations_path = dir.join(super::attempt::files::OBSERVATIONS);
+        fs::write(&observations_path, b"")?;
+        let (_, observations_sha) = super::observation::read(&observations_path)?;
+        let frozen = match self.frozen.clone() {
+            Some(frozen) => frozen,
+            None => Frozen {
+                manifest_sha256: manifest_sha.clone(),
+                catalog_sha256: catalog_sha.clone(),
+                schedule_sha256: schedule_sha.clone(),
+            },
+        };
+        let attempt = self.receipt.attempt;
+        for entry in &mut self.ledger.entries {
+            if entry.attempt == attempt {
+                entry.frozen = frozen.clone();
+            }
+        }
+        let b = &mut self.receipt.bindings;
+        b.manifest_sha256 = manifest_sha;
+        b.catalog_sha256 = catalog_sha;
+        b.schedule_sha256 = schedule_sha;
+        b.provider_summary_sha256 = sha256_hex(&provider_bytes);
+        b.action_results_sha256 = actions_sha;
+        b.observations_sha256 = observations_sha;
+        b.history_sha256 = history_sha;
+
+        let scratch = dir.join("scratch");
+        fs::create_dir_all(&scratch)?;
+        let report = crate::history::check_complete(
+            &history_files,
+            &scratch,
+            &self.manifest.checker_config(),
+        )?;
+        let _ = fs::remove_dir_all(&scratch);
+        self.receipt.history = HistorySummary::of(&report);
+        self.receipt.scenarios = super::action::coverage(&self.catalog, &self.schedule, &actions);
+        let facts = super::evidence::HistoryFacts::scan(&history_files, &self.manifest)?;
+        self.receipt.measured = facts.measured(&self.manifest);
+        self.receipt.history_phase = facts.history_phase(&self.manifest).unwrap_or(None);
+        if let Some((class, cause)) = claim {
+            self.receipt.classification = class;
+            self.receipt.partial_cause = cause;
+        }
+        fs::write(dir.join(super::attempt::files::MANIFEST), &manifest_bytes)?;
+        fs::write(dir.join(super::attempt::files::CATALOG), &catalog_bytes)?;
+        fs::write(dir.join(super::attempt::files::SCHEDULE), &schedule_bytes)?;
+        fs::write(
+            dir.join(super::attempt::files::TOPOLOGY_SHAPE),
+            &topology_bytes,
+        )?;
+        fs::write(dir.join(super::attempt::files::PROVIDER), &provider_bytes)?;
+        fs::write(
+            dir.join(super::attempt::files::RECEIPT),
+            canonical_bytes(&self.receipt)?,
+        )?;
+        if let Some(parent) = ledger_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(ledger_path, canonical_bytes(&self.ledger)?)?;
+        Ok(())
+    }
 }
 
 /// Writes each worker's records as a history file under `dir/history`, the

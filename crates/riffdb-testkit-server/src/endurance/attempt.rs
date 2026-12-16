@@ -567,6 +567,73 @@ impl Attempt {
         publish(&self.dir, &self.ledger, receipt, repository, self.attempt)
     }
 
+    /// Seals a cloud calibration or campaign attempt using provider-exported
+    /// machine records (`ProviderKind::Gce`), per-machine host validity, and
+    /// an independent host record binding (ADR-0386 d4, ADR-0385 d18).
+    ///
+    /// # Errors
+    ///
+    /// Fails if writing the provider summary or receipt fails, or the
+    /// validator rejects the receipt.
+    pub fn seal_cloud(
+        self,
+        source: Source,
+        provider: ProviderSummary,
+        host_validity: Vec<HostValidity>,
+        host_record: Option<super::receipt::HostRecordBinding>,
+        repository: &Path,
+    ) -> io::Result<Verdict> {
+        let shake_down = self.dir.join(files::SHAKE_DOWN).join(files::RECEIPT);
+        let shake_down_receipt_sha256 = if fs::symlink_metadata(&shake_down).is_ok() {
+            Some(sha256_hex(&super::read_bounded(&shake_down)?))
+        } else {
+            None
+        };
+        write_durably(
+            &self.dir.join(files::PROVIDER),
+            &canonical_bytes(&provider)?,
+        )?;
+        let receipt = Receipt {
+            schema: RECEIPT_SCHEMA.into(),
+            kind: self.manifest.document.kind,
+            attempt: self.attempt,
+            source,
+            candidate: self.manifest.document.release_candidate.clone(),
+            bindings: Bindings {
+                manifest_sha256: String::new(),
+                catalog_sha256: String::new(),
+                schedule_sha256: String::new(),
+                topology_shape_sha256: String::new(),
+                provider_summary_sha256: String::new(),
+                action_results_sha256: String::new(),
+                observations_sha256: String::new(),
+                history_sha256: String::new(),
+            },
+            checker: crate::history::CHECKER.into(),
+            shake_down_receipt_sha256,
+            host_validity,
+            host_record,
+            phases: self.phases.clone(),
+            roles: self.roles.clone(),
+            history_phase: None,
+            measured: Vec::new(),
+            history: HistorySummary {
+                checker: crate::history::CHECKER.into(),
+                operations: 0,
+                passed: false,
+                counts: BTreeMap::new(),
+                first_violation: None,
+                excerpt: Vec::new(),
+            },
+            scenarios: Vec::new(),
+            stop: self.stop,
+            classification: super::validate::Classification::Interrupted,
+            partial_cause: None,
+            findings: Vec::new(),
+        };
+        publish(&self.dir, &self.ledger, receipt, repository, self.attempt)
+    }
+
     fn machines_export(&self) -> BTreeMap<String, (u64, Option<u64>)> {
         self.machines
             .iter()

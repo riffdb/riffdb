@@ -194,7 +194,7 @@ pub fn registered_packages(work_packages: &str) -> BTreeSet<String> {
     registered
 }
 
-/// The packages whose closure records `status: complete` or `status: done`
+/// The packages whose closure or top-level status records `complete` or `done`
 /// in a `work_packages.yaml` text.
 #[must_use]
 pub fn closed_packages(work_packages: &str) -> BTreeSet<String> {
@@ -208,7 +208,14 @@ pub fn closed_packages(work_packages: &str) -> BTreeSet<String> {
             continue;
         }
         if line.starts_with("  ") && !line.starts_with("   ") {
-            in_closure = line.trim_end() == "  closure:";
+            let trimmed = line.trim_end();
+            if matches!(trimmed, "  status: complete" | "  status: done")
+                && let Some(id) = current
+                && is_package_id(id)
+            {
+                closed.insert(id.to_owned());
+            }
+            in_closure = trimmed == "  closure:";
             continue;
         }
         if in_closure

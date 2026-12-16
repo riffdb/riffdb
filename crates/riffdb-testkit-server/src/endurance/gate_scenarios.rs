@@ -159,28 +159,56 @@ pub(super) async fn execute_operator(
     runtime: &Runtime,
     attempt: &mut Attempt,
 ) -> io::Result<(Option<String>, String)> {
+    let primary_slot = cluster.policy.primary.clone();
+    let effective_primary = if slot == "a1" && cluster.policy.control_plane {
+        primary_slot.as_str()
+    } else {
+        slot
+    };
     match op {
         OperatorOp::SagaReservedNamespaceRefusal => {
-            run_s6_reserved_saga_namespace(cluster, slot).await
+            Box::pin(run_s6_reserved_saga_namespace(cluster, effective_primary)).await
         }
-        OperatorOp::ClientIdempotencyConflict => run_c2_idempotency_conflict(cluster, slot).await,
-        OperatorOp::MigrateWithPolicyAck => run_m6_policy_ack_migration(cluster, slot).await,
-        OperatorOp::HoldBudgetDegrade => run_r4_hold_budget_degrade(cluster, slot).await,
-        OperatorOp::McpRateLimit => run_h1_mcp_rate_limit(cluster, slot).await,
-        OperatorOp::McpSessionLifecycles => run_h3_mcp_session_lifecycles(cluster, slot).await,
-        OperatorOp::OnlineBackupRestore => run_b1_online_backup_restore(cluster, slot).await,
-        OperatorOp::RefuseInvalidBackups => run_b4_refuse_invalid_backups(cluster, slot).await,
-        OperatorOp::RetireBackupBound => run_b5_retire_backup_bound(cluster, slot).await,
-        OperatorOp::CertAutoRenew => run_t1_cert_auto_renew(cluster, slot).await,
+        OperatorOp::ClientIdempotencyConflict => {
+            Box::pin(run_c2_idempotency_conflict(cluster, effective_primary)).await
+        }
+        OperatorOp::MigrateWithPolicyAck => {
+            Box::pin(run_m6_policy_ack_migration(cluster, effective_primary)).await
+        }
+        OperatorOp::HoldBudgetDegrade => {
+            Box::pin(run_r4_hold_budget_degrade(cluster, effective_primary)).await
+        }
+        OperatorOp::McpRateLimit => {
+            Box::pin(run_h1_mcp_rate_limit(cluster, effective_primary)).await
+        }
+        OperatorOp::McpSessionLifecycles => {
+            Box::pin(run_h3_mcp_session_lifecycles(cluster, effective_primary)).await
+        }
+        OperatorOp::OnlineBackupRestore => {
+            Box::pin(run_b1_online_backup_restore(cluster, effective_primary)).await
+        }
+        OperatorOp::RefuseInvalidBackups => {
+            Box::pin(run_b4_refuse_invalid_backups(cluster, effective_primary)).await
+        }
+        OperatorOp::RetireBackupBound => {
+            Box::pin(run_b5_retire_backup_bound(cluster, effective_primary)).await
+        }
+        OperatorOp::CertAutoRenew => Box::pin(run_t1_cert_auto_renew(cluster, slot)).await,
         OperatorOp::CertRenewedAfterRestart => {
-            run_t2_cert_renewed_after_restart(cluster, slot, runtime, attempt).await
+            Box::pin(run_t2_cert_renewed_after_restart(
+                cluster, slot, runtime, attempt,
+            ))
+            .await
         }
         OperatorOp::ProfileBFencePromote => {
-            run_p2_profile_b_fence_promote(cluster, runtime, attempt).await
+            Box::pin(run_p2_profile_b_fence_promote(cluster, runtime, attempt)).await
         }
-        _ => Err(other(format!(
-            "operator action {op:?} requires a full campaign or control-plane runner"
-        ))),
+        other_op => {
+            Box::pin(super::gate_scenarios_advanced::execute_advanced_operator(
+                cluster, slot, _database, other_op, runtime, attempt,
+            ))
+            .await
+        }
     }
 }
 
@@ -650,7 +678,7 @@ async fn run_h1_mcp_rate_limit(
     slot: &str,
 ) -> io::Result<(Option<String>, String)> {
     let port = cluster
-        .mcp_port
+        .active_mcp_port()
         .ok_or_else(|| other("hosted MCP listener is not configured"))?;
     let token_a = issue_mcp_token(cluster, slot, port, "mcp-rate-agent-a", 600).await?;
     let token_b = issue_mcp_token(cluster, slot, port, "mcp-rate-agent-b", 600).await?;
@@ -699,7 +727,7 @@ async fn run_h3_mcp_session_lifecycles(
     slot: &str,
 ) -> io::Result<(Option<String>, String)> {
     let port = cluster
-        .mcp_port
+        .active_mcp_port()
         .ok_or_else(|| other("hosted MCP listener is not configured"))?;
     let token_del = issue_mcp_token(cluster, slot, port, "mcp-lifecycle-delete", 600).await?;
     let session_del = mcp_open_session(port, &token_del)?;
@@ -737,7 +765,11 @@ async fn run_h3_mcp_session_lifecycles(
     ))
 }
 
-fn run_operator_cli(cluster: &Cluster, slot: &str, extra: &[&str]) -> io::Result<String> {
+pub(super) fn run_operator_cli(
+    cluster: &Cluster,
+    slot: &str,
+    extra: &[&str],
+) -> io::Result<String> {
     let output = run_operator_cli_raw(cluster, slot, extra)?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() {
@@ -780,7 +812,7 @@ fn run_operator_cli_raw(
     cmd.output()
 }
 
-async fn wait_backup_operation(
+pub(super) async fn wait_backup_operation(
     cluster: &Cluster,
     slot: &str,
     op_id: &str,
@@ -826,7 +858,7 @@ async fn wait_backup_operation(
     }
 }
 
-fn extract_operation_id(json_out: &str) -> io::Result<String> {
+pub(super) fn extract_operation_id(json_out: &str) -> io::Result<String> {
     let val: serde_json::Value =
         serde_json::from_str(json_out).map_err(|e| other(format!("parse CLI JSON: {e}")))?;
     let containers = [Some(&val), val.get("result"), val.get("receipt")];
@@ -1122,29 +1154,39 @@ async fn run_t2_cert_renewed_after_restart(
         .renewed_leaf_serial
         .clone()
         .ok_or_else(|| other("T2 ran before T1 renewed the leaf certificate"))?;
-    cluster.stop(slot, runtime, attempt)?;
-    if let Some(node) = cluster.nodes.get_mut(slot) {
+    let target_slot = if cluster.policy.control_plane && slot == cluster.policy.primary {
+        cluster
+            .nodes
+            .values()
+            .find(|n| n.follower && n.container.is_some())
+            .map(|n| n.slot.clone())
+            .unwrap_or_else(|| slot.to_owned())
+    } else {
+        slot.to_owned()
+    };
+    cluster.stop(&target_slot, runtime, attempt)?;
+    if let Some(node) = cluster.nodes.get_mut(&target_slot) {
         node.restarts += 1;
     }
-    cluster.start(slot, runtime, attempt)?;
+    cluster.start(&target_slot, runtime, attempt)?;
     let ca_pem = cluster.secrets.join("client-ca.pem");
-    let address = cluster.client_address(slot)?;
+    let address = cluster.client_address(&target_slot)?;
     let observed = observed_leaf_serial(address, &ca_pem)?;
     if observed != expected {
         return Err(other(format!(
-            "restarted node {slot} served serial {observed}, expected {expected}"
+            "restarted node {target_slot} served serial {observed}, expected {expected}"
         )));
     }
-    if cluster.caught_up(slot).await?.is_none() {
-        let applied = cluster.applied(slot).await.ok();
+    if cluster.caught_up(&target_slot).await?.is_none() {
+        let applied = cluster.applied(&target_slot).await.ok();
         return Err(other(format!(
-            "restarted node {slot} did not catch up after certificate renewal (head={}, applied={applied:?})",
+            "restarted node {target_slot} did not catch up after certificate renewal (head={}, applied={applied:?})",
             cluster.head
         )));
     }
     Ok((
         Some(witness::CERT_RENEWED_AFTER_RESTART.to_owned()),
-        format!("t2 restarted {slot} serial={observed}"),
+        format!("t2 restarted {target_slot} serial={observed}"),
     ))
 }
 

@@ -750,11 +750,11 @@ def make_shakedown_manifest(catalog_sha: str, commit_profile_a: str, *, subset: 
         ]
     else:
         phases = [
-            {"phase": "pre_measurement", "machines": 5, "minutes": 5},
+            {"phase": "pre_measurement", "machines": 5, "minutes": 15},
             {"phase": "profile_a", "machines": 5, "minutes": 35},
             {"phase": "profile_b", "machines": 3, "minutes": 10},
         ]
-        ceiling = 240
+        ceiling = 300
         measured_a = 35
         measured_b = 10
         measured_seconds_a = None
@@ -769,13 +769,13 @@ def make_shakedown_manifest(catalog_sha: str, commit_profile_a: str, *, subset: 
     profile_a = {
         "profile": "a",
         "primary": "a1",
-        "voters": [],
-        "followers": ["a2", "a3", "a4", "a5"],
+        "voters": [] if subset else ["a1", "a2", "a3"],
+        "followers": ["a2", "a3", "a4", "a5"] if subset else ["a4", "a5"],
         "commit_profile": commit_profile_a,
         "commit_acknowledgement": "quorum",
         "quorum_ack_followers": 1,
-        "auto_failover": False,
-        "control_plane": False,
+        "auto_failover": not subset,
+        "control_plane": not subset,
         "measured_minutes": measured_a,
         "max_operation_gap_seconds": 25,
         "min_commands_per_hour": 300,
@@ -820,7 +820,20 @@ def make_shakedown_manifest(catalog_sha: str, commit_profile_a: str, *, subset: 
         },
         "profiles": [profile_a, profile_b],
         "databases": databases,
-        "history_phase": None,
+        "history_phase": (
+            None
+            if subset
+            else {
+                "operation_count": 10000,
+                "steps": [
+                    "seed_and_run",
+                    "promotion",
+                    "rebootstrap",
+                    "retirement",
+                    "prune_and_recycle",
+                ],
+            }
+        ),
         "phases": phases,
         "ceiling_machine_minutes": ceiling,
         "catalog_sha256": catalog_sha,

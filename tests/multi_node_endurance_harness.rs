@@ -1048,3 +1048,858 @@ fn multi_node_shake_down_subset_passes_on_local_containers() {
         scan(&receipt_val)
     );
 }
+
+// req: END-012, END-017, END-024
+#[test]
+fn release_tag_requires_a_qualifying_multi_node_endurance_receipt() {
+    use riffdb_testkit_server::endurance::attempt::files as attempt_files;
+    use riffdb_testkit_server::endurance::catalog::Catalog;
+    use riffdb_testkit_server::endurance::freeze::{
+        CAPACITY_PROBE_MS, CREATE_AND_PREFLIGHT_MS, FreezeInputs, PRE_MEASUREMENT_DEADLINE_MS,
+        ReleaseCheckOptions, check_freeze, freeze_fit_projected_ms, verify_release_tag,
+    };
+    use riffdb_testkit_server::endurance::manifest::AttemptKind;
+    use riffdb_testkit_server::endurance::provider::Provisioning;
+    use riffdb_testkit_server::endurance::receipt::StopReason;
+    use riffdb_testkit_server::endurance::selftest::Bundle;
+    use riffdb_testkit_server::endurance::topology::TopologyKind;
+    use riffdb_testkit_server::endurance::validate::{Classification, PartialCause};
+    use riffdb_testkit_server::endurance::{FindingCode, load};
+    use riffdb_testkit_server::history::record::Record;
+    use std::fs;
+    use std::process::Command;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let head = git_in(&root, &["rev-parse", "HEAD"]);
+    let lock_bytes = read_bounded(&root.join("Cargo.lock")).expect("read Cargo.lock");
+    let lock_sha = sha256_hex(&lock_bytes);
+    let scratch = ScratchDir::new("multi-node-release-gate").expect("scratch");
+
+    // Helper: build a qualifying campaign bundle bound to HEAD, Cargo.lock, and version 0.3.0.
+    let make_campaign = || -> (Bundle, Bundle) {
+        let mut campaign = Bundle::campaign();
+        campaign.manifest.release_candidate.version = "0.3.0".into();
+        campaign.receipt.candidate = campaign.manifest.release_candidate.clone();
+        campaign.receipt.attempt = 2;
+        campaign.ledger.entries[0].attempt = 2;
+        campaign.receipt.source = Source {
+            revision: head.clone(),
+            clean: true,
+            cargo_lock_sha256: lock_sha.clone(),
+        };
+        // Every scenario prerequisite in selftest::Bundle::campaign is closed at HEAD (WP-971..WP-974).
+        let mut sd = Bundle::campaign();
+        sd.topology.kind = TopologyKind::Local;
+        for m in &mut sd.topology.machines {
+            m.cloud = None;
+        }
+        sd.manifest.kind = AttemptKind::ShakeDown;
+        sd.manifest.release_candidate = campaign.manifest.release_candidate.clone();
+        sd.provider.provider = riffdb_testkit_server::endurance::provider::ProviderKind::Local;
+        for m in &mut sd.provider.machines {
+            m.provisioning = Provisioning::Local;
+        }
+        sd.receipt.kind = AttemptKind::ShakeDown;
+        sd.receipt.attempt = 1;
+        sd.receipt.shake_down_receipt_sha256 = None;
+        sd.receipt.candidate = campaign.manifest.release_candidate.clone();
+        sd.receipt.source = campaign.receipt.source.clone();
+        sd.ledger.entries[0].attempt = 1;
+        sd.ledger.entries[0].registered_ms -= 1_000;
+        sd.ledger.entries[0].kind = AttemptKind::ShakeDown;
+        sd.ledger.entries[0].candidate_sha256 =
+            campaign.manifest.release_candidate.artifact_sha256.clone();
+        sd.ledger.entries[0].outcome =
+            Some(riffdb_testkit_server::endurance::ledger::LedgerOutcome {
+                class: Classification::ShakeDown,
+                partial_cause: None,
+            });
+        (campaign, sd)
+    };
+
+    // 1. Pre-0.3.0 tags do not require a multi-node endurance receipt.
+    let pre_030 = verify_release_tag(&ReleaseCheckOptions {
+        release_tag: "v0.2.5",
+        repository: &root,
+        evidence_dir: &scratch.path().join("absent"),
+        ledger: &scratch.path().join("absent/ledger.json"),
+        history_dir: None,
+        expected_artifact_sha256: None,
+        expected_binaries_dir: None,
+        require_clean_product_diff: true,
+    })
+    .expect("v0.2.5 check");
+    assert!(!pre_030.required && pre_030.passed);
+
+    // 2. Missing receipt for v0.3.0 is refused fail-closed.
+    let missing = verify_release_tag(&ReleaseCheckOptions {
+        release_tag: "v0.3.0",
+        repository: &root,
+        evidence_dir: &scratch.path().join("missing"),
+        ledger: &scratch.path().join("missing/ledger.json"),
+        history_dir: None,
+        expected_artifact_sha256: None,
+        expected_binaries_dir: None,
+        require_clean_product_diff: true,
+    })
+    .expect("missing check");
+    assert!(
+        missing.required && !missing.passed,
+        "missing receipt must fail: {missing:?}"
+    );
+
+    // 3. Qualifying receipt bound to exact v0.3.0 artifact passes BOTH with raw history
+    //    and in committed-summary mode (without raw multi-GB history files in git).
+    let (mut qual, mut sd) = make_campaign();
+    let qual_dir = scratch.path().join("qualifying");
+    let qual_ledger = qual_dir.join("ledger.json");
+    qual.materialize_attempt(
+        &qual_dir,
+        &qual_ledger,
+        Some(&mut sd),
+        Some((Classification::Qualifying, None)),
+    )
+    .expect("materialize qualifying");
+    let expected_artifact = qual.manifest.release_candidate.artifact_sha256.clone();
+
+    let qual_raw = verify_release_tag(&ReleaseCheckOptions {
+        release_tag: "v0.3.0",
+        repository: &root,
+        evidence_dir: &qual_dir,
+        ledger: &qual_ledger,
+        history_dir: None,
+        expected_artifact_sha256: Some(&expected_artifact),
+        expected_binaries_dir: None,
+        require_clean_product_diff: true,
+    })
+    .expect("qualifying raw check");
+    assert!(
+        qual_raw.passed
+            && qual_raw.verified_raw_history
+            && qual_raw.classification == Some(Classification::Qualifying),
+        "qualifying receipt with raw history must pass: {qual_raw:?}"
+    );
+
+    // Copy to a committed-summary directory without raw `history/` and verify it still passes.
+    let summary_dir = scratch.path().join("qualifying-summary");
+    fs::create_dir_all(summary_dir.join(attempt_files::SHAKE_DOWN)).expect("mkdir summary");
+    for name in [
+        attempt_files::MANIFEST,
+        attempt_files::CATALOG,
+        attempt_files::SCHEDULE,
+        attempt_files::TOPOLOGY_SHAPE,
+        attempt_files::PROVIDER,
+        attempt_files::ACTIONS,
+        attempt_files::OBSERVATIONS,
+        attempt_files::RECEIPT,
+        "ledger.json",
+    ] {
+        fs::copy(qual_dir.join(name), summary_dir.join(name)).expect("copy summary file");
+        if name != "ledger.json" {
+            fs::copy(
+                qual_dir.join(attempt_files::SHAKE_DOWN).join(name),
+                summary_dir.join(attempt_files::SHAKE_DOWN).join(name),
+            )
+            .expect("copy shake-down file");
+        }
+    }
+    let qual_summary = verify_release_tag(&ReleaseCheckOptions {
+        release_tag: "v0.3.0",
+        repository: &root,
+        evidence_dir: &summary_dir,
+        ledger: &summary_dir.join("ledger.json"),
+        history_dir: None,
+        expected_artifact_sha256: Some(&expected_artifact),
+        expected_binaries_dir: None,
+        require_clean_product_diff: true,
+    })
+    .expect("qualifying summary check");
+    assert!(
+        qual_summary.passed
+            && !qual_summary.verified_raw_history
+            && qual_summary.classification == Some(Classification::Qualifying),
+        "qualifying committed-summary receipt must pass: {qual_summary:?}"
+    );
+
+    // 4. Receipt bound to another artifact digest is refused.
+    let wrong_artifact = sha256_hex(b"different-release-artifact");
+    let wrong_art_res = verify_release_tag(&ReleaseCheckOptions {
+        release_tag: "v0.3.0",
+        repository: &root,
+        evidence_dir: &qual_dir,
+        ledger: &qual_ledger,
+        history_dir: None,
+        expected_artifact_sha256: Some(&wrong_artifact),
+        expected_binaries_dir: None,
+        require_clean_product_diff: true,
+    })
+    .expect("wrong artifact check");
+    assert!(
+        !wrong_art_res.passed
+            && wrong_art_res
+                .findings
+                .iter()
+                .any(|f| f.code == FindingCode::DigestMismatch),
+        "receipt bound to another artifact must be refused: {wrong_art_res:?}"
+    );
+
+    // 5. Every non-qualifying class is refused:
+    //    shake_down, partial(other), partial(prerequisite_open), failed (including oracle violation
+    //    inside host-invalid window & END-017 overflowed latency), invalid_host, interrupted, over_budget.
+    let reject_case = |label: &str,
+                       expected_class: Classification,
+                       expected_cause: Option<PartialCause>,
+                       mutate: &dyn Fn(&mut Bundle)| {
+        let (mut b, mut b_sd) = make_campaign();
+        mutate(&mut b);
+        let dir = scratch.path().join(label);
+        let ledger = dir.join("ledger.json");
+        let sd_opt = if b.manifest.kind == AttemptKind::Campaign {
+            Some(&mut b_sd)
+        } else {
+            None
+        };
+        b.materialize_attempt(
+            &dir,
+            &ledger,
+            sd_opt,
+            Some((expected_class, expected_cause)),
+        )
+        .unwrap_or_else(|e| panic!("materialize {label}: {e}"));
+        let verdict = verify_release_tag(&ReleaseCheckOptions {
+            release_tag: "v0.3.0",
+            repository: &root,
+            evidence_dir: &dir,
+            ledger: &ledger,
+            history_dir: None,
+            expected_artifact_sha256: None,
+            expected_binaries_dir: None,
+            require_clean_product_diff: true,
+        })
+        .expect("verify non-qualifying");
+        assert!(
+            !verdict.passed && verdict.classification == Some(expected_class),
+            "case {label} must be refused with class {expected_class:?}: {verdict:?}"
+        );
+    };
+
+    reject_case("class-shakedown", Classification::ShakeDown, None, &|b| {
+        b.topology.kind = TopologyKind::Local;
+        for m in &mut b.topology.machines {
+            m.cloud = None;
+        }
+        b.manifest.kind = AttemptKind::ShakeDown;
+        b.provider.provider = riffdb_testkit_server::endurance::provider::ProviderKind::Local;
+        for m in &mut b.provider.machines {
+            m.provisioning = Provisioning::Local;
+        }
+        b.receipt.kind = AttemptKind::ShakeDown;
+        b.receipt.attempt = 1;
+        b.receipt.shake_down_receipt_sha256 = None;
+        b.ledger.entries[0].attempt = 1;
+        b.ledger.entries[0].kind = AttemptKind::ShakeDown;
+    });
+    reject_case(
+        "class-partial-other",
+        Classification::Partial,
+        Some(PartialCause::Other),
+        &|b| {
+            b.actions[0].witness = None;
+        },
+    );
+    reject_case(
+        "class-partial-prereq",
+        Classification::Partial,
+        Some(PartialCause::PrerequisiteOpen),
+        &|b| {
+            b.catalog.scenarios[0].prerequisites.push("WP-975".into());
+        },
+    );
+    reject_case(
+        "class-invalid-host",
+        Classification::InvalidHost,
+        None,
+        &|b| {
+            b.provider.machines[0].provisioning = Provisioning::Preemptible;
+        },
+    );
+    reject_case(
+        "class-interrupted",
+        Classification::Interrupted,
+        None,
+        &|b| {
+            let end = b.receipt.phases[1].started_ms + 60_000;
+            b.receipt.stop = Some(riffdb_testkit_server::endurance::receipt::Stop {
+                reason: StopReason::CapacityProbe,
+                phase: riffdb_testkit_server::endurance::budget::Phase::ProfileA,
+                at_ms: end,
+            });
+        },
+    );
+    reject_case(
+        "class-over-budget",
+        Classification::OverBudget,
+        None,
+        &|b| {
+            b.provider.machines[0].deleted_ms = None;
+        },
+    );
+    // END-012 + END-017: an oracle violation (overflowed latency > 120s) classifies `Failed`
+    // even when the host is also invalid, and is refused by the release gate.
+    reject_case(
+        "class-failed-end017-with-invalid-host",
+        Classification::Failed,
+        None,
+        &|b| {
+            b.provider.machines[0].provisioning = Provisioning::Preemptible;
+            if let Some(Record::Read(r)) = b.history[0]
+                .iter_mut()
+                .find(|r| matches!(r, Record::Read(_)))
+            {
+                r.invoke_ns = r.return_ns.saturating_sub(121_000_000_000);
+            }
+        },
+    );
+
+    // 6. CLI `multi-node-endurance check-release` and `scripts/check-version-topology --release-tag v0.3.0`
+    //    must fail closed when no v0.3.0 qualifying receipt is committed yet.
+    let script_out = Command::new("python3")
+        .args([
+            root.join("scripts/check-version-topology")
+                .to_str()
+                .expect("utf8"),
+            "--release-tag",
+            "v0.3.0",
+            "--endurance-evidence-dir",
+            scratch.path().join("missing").to_str().expect("utf8"),
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("run check-version-topology");
+    assert!(
+        !script_out.status.success(),
+        "check-version-topology --release-tag v0.3.0 must fail without a qualifying receipt"
+    );
+
+    // 7. ADR-0385 decision 19 freeze-fit gate & catalog prerequisite parser (including WP-992).
+    assert_eq!(
+        freeze_fit_projected_ms(5_600_000),
+        5_600_000 + 2_800_000 + CREATE_AND_PREFLIGHT_MS + CAPACITY_PROBE_MS
+    );
+    assert_eq!(
+        freeze_fit_projected_ms(5_600_000),
+        PRE_MEASUREMENT_DEADLINE_MS
+    );
+    assert!(freeze_fit_projected_ms(5_600_001) > PRE_MEASUREMENT_DEADLINE_MS);
+
+    let wp_yaml = String::from_utf8(read_bounded(&root.join("work_packages.yaml")).expect("wp"))
+        .expect("utf8");
+    let closed_now = riffdb_testkit_server::endurance::catalog::closed_packages(&wp_yaml);
+    for id in ["WP-991", "WP-992", "WP-993", "WP-994", "WP-974", "WP-985"] {
+        assert!(
+            closed_now.contains(id),
+            "closed_packages must recognize closed prerequisite {id}"
+        );
+    }
+    let full_catalog: Catalog = load::<Catalog>(&fixtures().join("campaign-catalog-v1.json"))
+        .expect("full catalog")
+        .document;
+    for scenario in &full_catalog.scenarios {
+        for prereq in &scenario.prerequisites {
+            assert!(
+                closed_now.contains(prereq),
+                "campaign catalog scenario {} prerequisite {prereq} must be closed",
+                scenario.id
+            );
+        }
+    }
+
+    // Freeze check rejects over-bound pre-phase time and unregistered prerequisites,
+    // and passes when all prerequisites are closed and projected time <= 3.0h.
+    let (mut sd_only, _) = make_campaign();
+    sd_only.topology.kind = TopologyKind::Local;
+    for m in &mut sd_only.topology.machines {
+        m.cloud = None;
+    }
+    sd_only.manifest.kind = AttemptKind::ShakeDown;
+    sd_only.provider.provider = riffdb_testkit_server::endurance::provider::ProviderKind::Local;
+    for m in &mut sd_only.provider.machines {
+        m.provisioning = Provisioning::Local;
+    }
+    sd_only.receipt.kind = AttemptKind::ShakeDown;
+    sd_only.receipt.attempt = 1;
+    sd_only.receipt.shake_down_receipt_sha256 = None;
+    sd_only.ledger.entries[0].attempt = 1;
+    sd_only.ledger.entries[0].kind = AttemptKind::ShakeDown;
+    let sd_verdict = sd_only
+        .verdict(
+            &scratch.path().join("freeze-sd"),
+            Some((Classification::ShakeDown, None)),
+        )
+        .expect("sd verdict");
+    let ok_freeze = check_freeze(&FreezeInputs {
+        catalog: &sd_only.catalog,
+        work_packages_yaml: &wp_yaml,
+        measured_pre_phase_ms: 5_600_000,
+        shake_down_verdict: &sd_verdict,
+        shake_down_schedule: &sd_only.schedule,
+        shake_down_actions: &sd_only.actions,
+        shake_down_topology_kind: TopologyKind::Local,
+        hardened_shake_down: None,
+        calibration: None,
+    });
+    assert!(
+        ok_freeze.allowed,
+        "exact 3.0h ceiling must allow freeze: {ok_freeze:?}"
+    );
+
+    let slow_freeze = check_freeze(&FreezeInputs {
+        catalog: &sd_only.catalog,
+        work_packages_yaml: &wp_yaml,
+        measured_pre_phase_ms: 5_600_001,
+        shake_down_verdict: &sd_verdict,
+        shake_down_schedule: &sd_only.schedule,
+        shake_down_actions: &sd_only.actions,
+        shake_down_topology_kind: TopologyKind::Local,
+        hardened_shake_down: None,
+        calibration: None,
+    });
+    assert!(
+        !slow_freeze.allowed
+            && slow_freeze
+                .findings
+                .iter()
+                .any(|f| f.code == FindingCode::PhaseDeadlineMissed),
+        "exceeding 3.0h freeze-fit sum must refuse freeze: {slow_freeze:?}"
+    );
+
+    let mut unreg_catalog = sd_only.catalog.clone();
+    unreg_catalog.scenarios[0]
+        .prerequisites
+        .push("WP-9999".into());
+    let unreg_freeze = check_freeze(&FreezeInputs {
+        catalog: &unreg_catalog,
+        work_packages_yaml: &wp_yaml,
+        measured_pre_phase_ms: 1_000_000,
+        shake_down_verdict: &sd_verdict,
+        shake_down_schedule: &sd_only.schedule,
+        shake_down_actions: &sd_only.actions,
+        shake_down_topology_kind: TopologyKind::Local,
+        hardened_shake_down: None,
+        calibration: None,
+    });
+    assert!(
+        !unreg_freeze.allowed
+            && unreg_freeze
+                .findings
+                .iter()
+                .any(|f| f.code == FindingCode::Malformed),
+        "unregistered catalog prerequisite must refuse freeze: {unreg_freeze:?}"
+    );
+}
+
+// req: END-005, END-006, REP-005, REP-006, REP-011
+#[test]
+#[ignore = "runs a 5-node control-plane + companion-DB container smoke over real release binaries"]
+fn multi_node_control_plane_smoke_passes_on_local_containers() {
+    use riffdb_testkit_server::endurance::budget::{Phase, PhaseBudget};
+    use riffdb_testkit_server::endurance::catalog::{Catalog, Family, Scenario};
+    use riffdb_testkit_server::endurance::gate::{GateConfig, ShakeDownConfig, run_shake_down};
+    use riffdb_testkit_server::endurance::manifest::{
+        Acknowledgement, AttemptKind, CommitProfile, DatabaseBinding, HISTORY_STEPS, HistoryPhase,
+        Manifest, ProfilePolicy, TopologyBinding,
+    };
+    use riffdb_testkit_server::endurance::schedule::{
+        Action, OperatorOp, Schedule, ScheduledAction,
+    };
+    use riffdb_testkit_server::endurance::topology::{ProfileId, Topology, TopologyKind};
+    use riffdb_testkit_server::endurance::validate::Classification;
+    use riffdb_testkit_server::endurance::{
+        CATALOG_SCHEMA, MANIFEST_SCHEMA, SCHEDULE_SCHEMA, canonical_bytes, load, sha256_hex,
+        write_durably,
+    };
+    use std::fs;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    let binaries = target_dir.join("release");
+    for name in ["riffdb", "riffdbd", "riffdb-driverd"] {
+        assert!(
+            binaries.join(name).is_file(),
+            "release binary {name} must exist in {}",
+            binaries.display()
+        );
+    }
+
+    let head = git_in(&root, &["rev-parse", "HEAD"]);
+    let lock = read_bounded(&root.join("Cargo.lock")).expect("read Cargo.lock");
+    let scratch = ScratchDir::new("multi-node-cp-smoke").expect("scratch");
+    let fx = scratch.path().join("fixtures");
+    fs::create_dir_all(&fx).expect("fixtures dir");
+    fs::copy(
+        fixtures().join("multi-node-topology-local-v1.json"),
+        fx.join("multi-node-topology-local-v1.json"),
+    )
+    .expect("copy local topology");
+    let topo: Topology = load(&fx.join("multi-node-topology-local-v1.json"))
+        .expect("local topo")
+        .document;
+
+    let catalog = Catalog {
+        schema: CATALOG_SCHEMA.into(),
+        scenarios: vec![
+            Scenario {
+                id: "U1".into(),
+                family: Family::History,
+                profile: ProfileId::A,
+                timing: "pre-measurement".into(),
+                prerequisites: vec![],
+                witness: "history pre-phase completed".into(),
+                once_only: true,
+            },
+            Scenario {
+                id: "U2".into(),
+                family: Family::History,
+                profile: ProfileId::A,
+                timing: "pre-measurement".into(),
+                prerequisites: vec![],
+                witness: "older peer refused".into(),
+                once_only: true,
+            },
+            Scenario {
+                id: "U3".into(),
+                family: Family::History,
+                profile: ProfileId::A,
+                timing: "pre-measurement".into(),
+                prerequisites: vec![],
+                witness: "history oracle verified".into(),
+                once_only: true,
+            },
+            Scenario {
+                id: "P1".into(),
+                family: Family::Promotion,
+                profile: ProfileId::A,
+                timing: "profile A".into(),
+                prerequisites: vec![],
+                witness: "lossless switchover reattached".into(),
+                once_only: false,
+            },
+            Scenario {
+                id: "P3".into(),
+                family: Family::Promotion,
+                profile: ProfileId::A,
+                timing: "profile A".into(),
+                prerequisites: vec![],
+                witness: "live voter replaced".into(),
+                once_only: false,
+            },
+            Scenario {
+                id: "P4".into(),
+                family: Family::Promotion,
+                profile: ProfileId::A,
+                timing: "profile A".into(),
+                prerequisites: vec![],
+                witness: "dead voter replaced".into(),
+                once_only: false,
+            },
+            Scenario {
+                id: "N1".into(),
+                family: Family::Network,
+                profile: ProfileId::A,
+                timing: "profile A".into(),
+                prerequisites: vec![],
+                witness: "primary isolated and healed".into(),
+                once_only: false,
+            },
+            Scenario {
+                id: "H4".into(),
+                family: Family::HostedMcp,
+                profile: ProfileId::A,
+                timing: "profile A".into(),
+                prerequisites: vec![],
+                witness: "hosted MCP re-established after failover".into(),
+                once_only: false,
+            },
+            Scenario {
+                id: "K1".into(),
+                family: Family::Process,
+                profile: ProfileId::A,
+                timing: "profile A".into(),
+                prerequisites: vec![],
+                witness: "primary killed and restarted".into(),
+                once_only: false,
+            },
+        ],
+    };
+    let catalog_bytes = canonical_bytes(&catalog).expect("catalog bytes");
+    let catalog_sha = sha256_hex(&catalog_bytes);
+    write_durably(&fx.join("cp-smoke-catalog.json"), &catalog_bytes).expect("write catalog");
+
+    let manifest = Manifest {
+        schema: MANIFEST_SCHEMA.into(),
+        kind: AttemptKind::ShakeDown,
+        release_candidate: riffdb_testkit_server::endurance::gate::candidate(&binaries)
+            .expect("candidate"),
+        topology: TopologyBinding {
+            kind: TopologyKind::Local,
+            shape_sha256: topo.shape_sha256(),
+        },
+        profiles: vec![
+            ProfilePolicy {
+                profile: ProfileId::A,
+                primary: "a1".into(),
+                voters: vec!["a1".into(), "a2".into(), "a3".into()],
+                followers: vec!["a4".into(), "a5".into()],
+                commit_profile: CommitProfile::Standard,
+                commit_acknowledgement: Acknowledgement::Quorum,
+                quorum_ack_followers: 1,
+                auto_failover: true,
+                control_plane: true,
+                measured_minutes: 1,
+                measured_seconds: Some(60),
+                max_operation_gap_seconds: 30,
+                min_commands_per_hour: 60,
+                min_reads_per_hour: 60,
+            },
+            ProfilePolicy {
+                profile: ProfileId::B,
+                primary: "b1".into(),
+                voters: vec![],
+                followers: vec!["b2".into()],
+                commit_profile: CommitProfile::Hardened,
+                commit_acknowledgement: Acknowledgement::Local,
+                quorum_ack_followers: 0,
+                auto_failover: false,
+                control_plane: false,
+                measured_minutes: 1,
+                measured_seconds: Some(15),
+                max_operation_gap_seconds: 30,
+                min_commands_per_hour: 60,
+                min_reads_per_hour: 60,
+            },
+        ],
+        databases: vec![
+            DatabaseBinding {
+                database: "desk".into(),
+                profile: ProfileId::A,
+            },
+            DatabaseBinding {
+                database: "orders".into(),
+                profile: ProfileId::A,
+            },
+            DatabaseBinding {
+                database: "wide".into(),
+                profile: ProfileId::A,
+            },
+            DatabaseBinding {
+                database: "desk_b".into(),
+                profile: ProfileId::B,
+            },
+        ],
+        history_phase: Some(HistoryPhase {
+            operation_count: 100,
+            steps: HISTORY_STEPS.to_vec(),
+        }),
+        phases: vec![
+            PhaseBudget {
+                phase: Phase::PreMeasurement,
+                machines: 5,
+                minutes: 5,
+            },
+            PhaseBudget {
+                phase: Phase::ProfileA,
+                machines: 5,
+                minutes: 10,
+            },
+            PhaseBudget {
+                phase: Phase::ProfileB,
+                machines: 3,
+                minutes: 5,
+            },
+        ],
+        ceiling_machine_minutes: 120,
+        catalog_sha256: catalog_sha.clone(),
+        checker: riffdb_testkit_server::history::CHECKER.into(),
+        checkpoint_bound_seconds: 60,
+    };
+    let manifest_bytes = canonical_bytes(&manifest).expect("manifest bytes");
+    let manifest_sha = sha256_hex(&manifest_bytes);
+    write_durably(&fx.join("cp-smoke-manifest.json"), &manifest_bytes).expect("write manifest");
+
+    let schedule = Schedule {
+        schema: SCHEDULE_SCHEMA.into(),
+        manifest_sha256: manifest_sha,
+        catalog_sha256: catalog_sha,
+        seed: 97501,
+        actions: vec![
+            ScheduledAction {
+                id: "cp01-u1".into(),
+                phase: Phase::PreMeasurement,
+                at_second: 1,
+                scenario: Some("U1".into()),
+                run: Some(1),
+                action: Action::Operator {
+                    slot: "a1".into(),
+                    database: "desk".into(),
+                    op: OperatorOp::HistoryPrePhase,
+                },
+            },
+            ScheduledAction {
+                id: "cp02-u2".into(),
+                phase: Phase::PreMeasurement,
+                at_second: 2,
+                scenario: Some("U2".into()),
+                run: Some(1),
+                action: Action::Operator {
+                    slot: "a1".into(),
+                    database: "desk".into(),
+                    op: OperatorOp::RejectOlderPeer,
+                },
+            },
+            ScheduledAction {
+                id: "cp03-u3".into(),
+                phase: Phase::PreMeasurement,
+                at_second: 3,
+                scenario: Some("U3".into()),
+                run: Some(1),
+                action: Action::Operator {
+                    slot: "a1".into(),
+                    database: "desk".into(),
+                    op: OperatorOp::VerifyHistoryOracle,
+                },
+            },
+            ScheduledAction {
+                id: "cp04-p1".into(),
+                phase: Phase::ProfileA,
+                at_second: 5,
+                scenario: Some("P1".into()),
+                run: Some(1),
+                action: Action::Operator {
+                    slot: "a1".into(),
+                    database: "desk".into(),
+                    op: OperatorOp::LosslessSwitchover,
+                },
+            },
+            ScheduledAction {
+                id: "cp05-p3".into(),
+                phase: Phase::ProfileA,
+                at_second: 15,
+                scenario: Some("P3".into()),
+                run: Some(1),
+                action: Action::Operator {
+                    slot: "a1".into(),
+                    database: "desk".into(),
+                    op: OperatorOp::ReplaceLiveVoter,
+                },
+            },
+            ScheduledAction {
+                id: "cp06-p4-kill".into(),
+                phase: Phase::ProfileA,
+                at_second: 25,
+                scenario: Some("P4".into()),
+                run: Some(1),
+                action: Action::Kill { slot: "a3".into() },
+            },
+            ScheduledAction {
+                id: "cp07-p4-rep".into(),
+                phase: Phase::ProfileA,
+                at_second: 28,
+                scenario: Some("P4".into()),
+                run: Some(1),
+                action: Action::Operator {
+                    slot: "a1".into(),
+                    database: "desk".into(),
+                    op: OperatorOp::ReplaceDeadVoter,
+                },
+            },
+            ScheduledAction {
+                id: "cp08-p4-rst".into(),
+                phase: Phase::ProfileA,
+                at_second: 32,
+                scenario: Some("P4".into()),
+                run: Some(1),
+                action: Action::Restart { slot: "a3".into() },
+            },
+            ScheduledAction {
+                id: "cp09-n1-part".into(),
+                phase: Phase::ProfileA,
+                at_second: 40,
+                scenario: Some("N1".into()),
+                run: Some(1),
+                action: Action::Partition {
+                    links: vec!["a2-a1".into(), "a3-a1".into()],
+                },
+            },
+            ScheduledAction {
+                id: "cp10-n1-heal".into(),
+                phase: Phase::ProfileA,
+                at_second: 45,
+                scenario: Some("N1".into()),
+                run: Some(1),
+                action: Action::HealAll {},
+            },
+            ScheduledAction {
+                id: "cp11-h4".into(),
+                phase: Phase::ProfileA,
+                at_second: 50,
+                scenario: Some("H4".into()),
+                run: Some(1),
+                action: Action::Operator {
+                    slot: "a1".into(),
+                    database: "desk".into(),
+                    op: OperatorOp::McpFailoverReestablish,
+                },
+            },
+            ScheduledAction {
+                id: "cp12-k1-kill".into(),
+                phase: Phase::ProfileA,
+                at_second: 55,
+                scenario: Some("K1".into()),
+                run: Some(1),
+                action: Action::Kill { slot: "a1".into() },
+            },
+            ScheduledAction {
+                id: "cp13-k1-rst".into(),
+                phase: Phase::ProfileA,
+                at_second: 58,
+                scenario: Some("K1".into()),
+                run: Some(1),
+                action: Action::Restart { slot: "a1".into() },
+            },
+        ],
+    };
+    let schedule_bytes = canonical_bytes(&schedule).expect("schedule bytes");
+    write_durably(&fx.join("cp-smoke-schedule.json"), &schedule_bytes).expect("write schedule");
+
+    let config = ShakeDownConfig {
+        gate: GateConfig {
+            repository: root.clone(),
+            binaries,
+            fixtures: fx,
+            work: scratch.path().join("run"),
+            source: Source {
+                revision: head,
+                clean: true,
+                cargo_lock_sha256: sha256_hex(&lock),
+            },
+        },
+        manifest: PathBuf::from("cp-smoke-manifest.json"),
+        catalog: PathBuf::from("cp-smoke-catalog.json"),
+        schedule: PathBuf::from("cp-smoke-schedule.json"),
+        require_build_revision: false,
+    };
+
+    let verdict = run_shake_down(&config).expect("control-plane smoke run");
+    assert_eq!(
+        verdict.class,
+        Some(Classification::ShakeDown),
+        "control-plane smoke must classify as ShakeDown: {verdict:?}"
+    );
+    assert!(
+        verdict.findings.is_empty(),
+        "control-plane smoke findings must be empty: {:?}",
+        verdict.findings
+    );
+}
