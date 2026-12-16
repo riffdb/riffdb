@@ -8165,28 +8165,51 @@ fn query_value_type(
 ) -> Option<riffdb_contract_ir::ValueType> {
     match ty {
         TypeReference::Named(path) => match path.0.as_slice() {
-            [enumeration] if enumeration.value.as_str() == "u64" => {
-                Some(riffdb_contract_ir::ValueType::u64())
+            [single] => match single.value.as_str() {
+                "bool" => Some(riffdb_contract_ir::ValueType::bool()),
+                "i64" => Some(riffdb_contract_ir::ValueType::i64()),
+                "u64" => Some(riffdb_contract_ir::ValueType::u64()),
+                "timestamp" => Some(riffdb_contract_ir::ValueType::timestamp()),
+                "date" => Some(riffdb_contract_ir::ValueType::date()),
+                "uuid" => Some(riffdb_contract_ir::ValueType::uuid()),
+                enumeration => bundle
+                    .schema()
+                    .enums()
+                    .iter()
+                    .find(|candidate| candidate.name() == enumeration)
+                    .map(|enumeration| {
+                        riffdb_contract_ir::ValueType::enumeration(enumeration.id())
+                    }),
+            },
+            [container, field] => {
+                if let Some(value_type) = bundle
+                    .schema()
+                    .entities()
+                    .iter()
+                    .find(|candidate| candidate.name() == container.value.as_str())
+                    .and_then(|entity| {
+                        entity
+                            .record()
+                            .fields()
+                            .iter()
+                            .find(|candidate| candidate.name() == field.value.as_str())
+                    })
+                    .map(|field| field.value_type().clone())
+                {
+                    return Some(value_type);
+                }
+                let catalog = SymbolicCatalog::from_bundle(bundle).ok()?;
+                catalog
+                    .columnar_projection(container.value.as_str())
+                    .map(riffdb_query_ir::ColumnarProjectionSymbol::virtual_entity)
+                    .or_else(|| {
+                        catalog
+                            .event_projection(container.value.as_str())
+                            .map(riffdb_query_ir::EventProjectionSymbol::virtual_entity)
+                    })?
+                    .field(field.value.as_str())
+                    .map(|field| field.value_type().clone())
             }
-            [enumeration] => bundle
-                .schema()
-                .enums()
-                .iter()
-                .find(|candidate| candidate.name() == enumeration.value.as_str())
-                .map(|enumeration| riffdb_contract_ir::ValueType::enumeration(enumeration.id())),
-            [entity, field] => bundle
-                .schema()
-                .entities()
-                .iter()
-                .find(|candidate| candidate.name() == entity.value.as_str())
-                .and_then(|entity| {
-                    entity
-                        .record()
-                        .fields()
-                        .iter()
-                        .find(|candidate| candidate.name() == field.value.as_str())
-                })
-                .map(|field| field.value_type().clone()),
             _ => None,
         },
         TypeReference::Optional(inner) => {
