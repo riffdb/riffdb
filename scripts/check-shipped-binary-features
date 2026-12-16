@@ -83,6 +83,7 @@ NOT_SHIPPED = {
     "scripts/driver-package-conformance": "builds a consumer project against packaged drivers",
     "scripts/endurance-environment": "benchmark host build",
     "scripts/generate-cli-reference": "generator build",
+    "scripts/generate-multi-node-campaign-apps": "generator build",
     "scripts/generate-ticketdesk-lifecycle-successor": "generator build",
     "scripts/handbook": "handbook build",
     "scripts/lib/ticketdesk_lifecycle_campaign_interference.py": "names cargo as a process, builds nothing",

@@ -1,0 +1,5 @@
+migration TicketDeskCampaign from 2 to 3 {
+  acknowledge role TicketDeskAuditor
+  acknowledge role TicketDeskOperator
+  acknowledge row_policy AuditNoteAccess
+}

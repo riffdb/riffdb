@@ -1,0 +1,187 @@
+{
+  "schema": "riffdb.application-source/v6",
+  "application": "ticketdesk-campaign",
+  "contract": {
+    "source": "riffdb/contract.riff",
+    "lineage": "TicketDeskCampaign",
+    "version": 2
+  },
+  "generation": {
+    "go": "generated/go/client.go",
+    "rust": "generated/rust/client.rs",
+    "typescript": "generated/typescript/client.ts",
+    "python": "generated/python/client.py",
+    "mcp": "generated/mcp/tools.json"
+  },
+  "migrations": [
+    {
+      "source": "riffdb/v1-to-v2.riffm",
+      "parent_bundle": "riffdb/parent.contract.bundle"
+    }
+  ],
+  "query_modules": [
+    {
+      "name": "ticketdesk_campaign",
+      "version": 2,
+      "queries": [
+        {
+          "name": "ReadAppendLog",
+          "source": "riffdb/queries/read_append_log.riffq"
+        },
+        {
+          "name": "ReadAppendLogPage",
+          "source": "riffdb/queries/read_append_log_page.riffq"
+        },
+        {
+          "name": "GetTicket",
+          "source": "riffdb/queries/get_ticket.riffq"
+        },
+        {
+          "name": "TicketQueue",
+          "source": "riffdb/queries/ticket_queue.riffq"
+        },
+        {
+          "name": "TicketPage",
+          "source": "riffdb/queries/ticket_page.riffq"
+        },
+        {
+          "name": "TicketActivityByOrg",
+          "source": "riffdb/queries/ticket_activity_summary.riffq"
+        },
+        {
+          "name": "TicketBoardColumnarAvailable",
+          "source": "riffdb/queries/ticket_board_columnar_available.riffq"
+        },
+        {
+          "name": "TicketBoardColumnarBounded",
+          "source": "riffdb/queries/ticket_board_columnar_bounded.riffq"
+        },
+        {
+          "name": "TicketBoardColumnarCausal",
+          "source": "riffdb/queries/ticket_board_columnar_causal.riffq"
+        },
+        {
+          "name": "SimilarTicketsCausal",
+          "source": "riffdb/queries/similar_tickets_causal.riffq"
+        },
+        {
+          "name": "SimilarTicketsBounded",
+          "source": "riffdb/queries/similar_tickets_bounded.riffq"
+        },
+        {
+          "name": "SimilarTicketsAvailable",
+          "source": "riffdb/queries/similar_tickets_available.riffq"
+        },
+        {
+          "name": "ListTicketsByOrg",
+          "source": "riffdb/queries/list_tickets_by_org.riffq"
+        },
+        {
+          "name": "ListAuditNotes",
+          "source": "riffdb/queries/list_audit_notes.riffq"
+        }
+      ]
+    }
+  ],
+  "reactive_modules": [
+    {
+      "name": "TicketActivity",
+      "version": 1,
+      "source": "riffdb/reactive/ticket_activity.riffr"
+    }
+  ],
+  "roles": [
+    {
+      "name": "TicketDeskCampaignSeeder",
+      "environment": "development",
+      "tenant_scope": "global",
+      "queries": [],
+      "commands": [
+        "CreateOrganization",
+        "CreateUser",
+        "CreateProject",
+        "CreateTicket",
+        "CreateAuditNote"
+      ],
+      "event_streams": [],
+      "watch_queries": [],
+      "agent_subscriptions": [],
+      "row_policies": [
+        "AuditNoteAccess"
+      ]
+    },
+    {
+      "name": "TicketDeskCampaignApplication",
+      "environment": "development",
+      "tenant_scope": "global",
+      "queries": [
+        "ReadAppendLog",
+        "ReadAppendLogPage",
+        "GetTicket",
+        "TicketQueue",
+        "TicketPage",
+        "TicketActivityByOrg",
+        "TicketBoardColumnarAvailable",
+        "TicketBoardColumnarBounded",
+        "TicketBoardColumnarCausal",
+        "SimilarTicketsCausal",
+        "SimilarTicketsBounded",
+        "SimilarTicketsAvailable",
+        "ListTicketsByOrg"
+      ],
+      "commands": [
+        "CreateTicket",
+        "UpdateTicket",
+        "EmbedTicket",
+        "CreateComment",
+        "AppendLogEntry",
+        "RecordConsumerEffect"
+      ],
+      "event_streams": [
+        "TicketEvents"
+      ],
+      "watch_queries": [
+        "TicketQueueWatch"
+      ],
+      "agent_subscriptions": [
+        "TriageTicket"
+      ],
+      "row_policies": []
+    },
+    {
+      "name": "TicketDeskCampaignMcp",
+      "environment": "development",
+      "tenant_scope": "global",
+      "queries": [
+        "GetTicket",
+        "TicketQueue",
+        "ReadAppendLog",
+        "SimilarTicketsAvailable"
+      ],
+      "commands": [
+        "AppendLogEntry",
+        "CreateComment"
+      ],
+      "event_streams": [],
+      "watch_queries": [],
+      "agent_subscriptions": [],
+      "row_policies": []
+    },
+    {
+      "name": "TicketDeskCampaignAuditor",
+      "environment": "development",
+      "tenant_scope": "global",
+      "queries": [
+        "ListAuditNotes"
+      ],
+      "commands": [],
+      "event_streams": [],
+      "watch_queries": [],
+      "agent_subscriptions": [],
+      "row_policies": [
+        "AuditNoteAccess"
+      ]
+    }
+  ],
+  "seed_inputs": []
+}

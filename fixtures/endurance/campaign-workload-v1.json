@@ -1,0 +1,147 @@
+{
+  "schema": "riffdb.multi-node-endurance-workload/v1",
+  "seed": 3850973,
+  "applications": {
+    "desk": {
+      "v1": "examples/ticketdesk/campaign",
+      "v2": "examples/ticketdesk/campaign-v2",
+      "v3": "examples/ticketdesk/campaign-v3",
+      "lineage": "TicketDeskCampaign",
+      "hot_keys": 16,
+      "cold_keys": 4096,
+      "read_tail_window": 64,
+      "max_read_tail_window": 256,
+      "grouped_projection": {
+        "name": "TicketActivitySummary",
+        "campaign_target_groups": 50000,
+        "shake_down_target_groups": 64
+      },
+      "columnar_projection": {
+        "name": "ticket_board_metrics"
+      },
+      "vector": {
+        "entity": "Ticket",
+        "field": "embedding",
+        "dimensions": 8,
+        "ann_threshold": 16,
+        "recall_target_bps": 9500,
+        "exact_tier_orgs": 1,
+        "graph_tier_orgs": 2,
+        "graph_tier_initial_rows_per_org": 32,
+        "write_share_bps": 1000,
+        "checkpoint_sample_queries": 16
+      },
+      "consumers": [
+        "desk-events-consumer",
+        "desk-contextual-triage"
+      ],
+      "outbox_destination": "durable_local"
+    },
+    "orders": {
+      "v1": "examples/orderdesk",
+      "v2": "examples/orderdesk/v2",
+      "lineage": "OrderDesk",
+      "skus": 64,
+      "initial_stock_per_sku": 100000,
+      "wallets": 64,
+      "initial_balance_per_wallet": 1000000,
+      "compensation_share_bps": 2000,
+      "no_effect_abort_share_bps": 1000,
+      "uncompensated_audit_share_bps": 500,
+      "conservation_laws": [
+        "stock_conservation",
+        "wallet_conservation"
+      ]
+    },
+    "wide": {
+      "v1": "examples/ticketdesk/wide",
+      "lineage": "WideProjection",
+      "projection": "WideBucketSummary"
+    }
+  },
+  "profiles": {
+    "campaign_a": {
+      "steady_commands_per_sec": 100,
+      "burst_commands_per_sec": 300,
+      "burst_duration_seconds": 600,
+      "burst_period_seconds": 3600,
+      "reads_per_sec": 400,
+      "follower_read_share_bps": 5000,
+      "max_in_flight": 32,
+      "composition_commands_per_sec": {
+        "desk": 65,
+        "orders_saga_starts": 8,
+        "hosted_mcp": 3,
+        "consumer_acks": 8
+      },
+      "language_drivers": {
+        "go": { "commands_per_sec": 5, "reads_per_sec": 10 },
+        "typescript": { "commands_per_sec": 5, "reads_per_sec": 10 },
+        "python": { "commands_per_sec": 5, "reads_per_sec": 10 }
+      },
+      "hosted_mcp": {
+        "capabilities": 3,
+        "sessions_per_capability": 8,
+        "session_lifetime_seconds": 900
+      }
+    },
+    "campaign_b": {
+      "steady_commands_per_sec": 25,
+      "burst_commands_per_sec": 75,
+      "burst_duration_seconds": 600,
+      "burst_period_seconds": 3600,
+      "reads_per_sec": 100,
+      "follower_read_share_bps": 5000,
+      "max_in_flight": 8
+    },
+    "shake_down_a": {
+      "steady_commands_per_sec": 10,
+      "burst_commands_per_sec": 30,
+      "burst_duration_seconds": 30,
+      "burst_period_seconds": 300,
+      "reads_per_sec": 40,
+      "follower_read_share_bps": 5000,
+      "max_in_flight": 16,
+      "composition_commands_per_sec": {
+        "desk": 6,
+        "orders_saga_starts": 1,
+        "hosted_mcp": 1,
+        "consumer_acks": 2
+      },
+      "language_drivers": {
+        "go": { "commands_per_sec": 2, "reads_per_sec": 4 },
+        "typescript": { "commands_per_sec": 2, "reads_per_sec": 4 },
+        "python": { "commands_per_sec": 2, "reads_per_sec": 4 }
+      },
+      "hosted_mcp": {
+        "capabilities": 3,
+        "sessions_per_capability": 2,
+        "session_lifetime_seconds": 900
+      }
+    },
+    "shake_down_b": {
+      "steady_commands_per_sec": 4,
+      "burst_commands_per_sec": 12,
+      "burst_duration_seconds": 30,
+      "burst_period_seconds": 300,
+      "reads_per_sec": 12,
+      "follower_read_share_bps": 5000,
+      "max_in_flight": 4
+    }
+  },
+  "memory_model": {
+    "replica_node": {
+      "fixed_base_bytes": 536870912,
+      "ann_cache_limit_bytes": 268435456,
+      "projection_and_cursor_budget_bytes": 268435456,
+      "retained_history_overhead_bytes_per_mib": 16384,
+      "max_rss_bytes": 12884901888
+    },
+    "load_node": {
+      "fixed_base_bytes": 536870912,
+      "ann_cache_limit_bytes": 268435456,
+      "driver_and_worker_budget_bytes": 2147483648,
+      "max_rss_bytes": 25769803776
+    }
+  }
+}

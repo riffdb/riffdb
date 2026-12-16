@@ -1,0 +1,24 @@
+query ListTicketsByOrg(
+    $organization_id: Ticket.organization_id,
+    $after: Cursor?,
+) {
+    many tickets from Ticket
+        where organization_id == $organization_id
+        order by ticket_id asc
+        take 256 after $after
+
+    return Found {
+        tickets: tickets {
+            organization_id
+            ticket_id
+            project_id
+            assignee_id
+            status
+            title
+            day_bucket
+            points
+            revision
+        }
+    }
+    outcomes Found
+}

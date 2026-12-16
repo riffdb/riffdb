@@ -1,0 +1,22 @@
+query QueryWideSummary(
+    $organization_id: WideBucketSummary.organization_id,
+    $after: Cursor?,
+) {
+    source projected WideBucketSummary
+    freshness available
+
+    many buckets from WideBucketSummary
+        where organization_id == $organization_id
+        order by bucket_id asc
+        take 256 after $after
+
+    return Found {
+        buckets: buckets {
+            organization_id
+            bucket_id
+            item_count
+            total_weight
+        }
+    }
+    outcomes Found
+}

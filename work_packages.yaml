@@ -39663,6 +39663,26 @@ work_packages:
   human_review_triggers:
   - A contract or language change is needed to express the workload.
   - A worker bypasses the driver host or retries outside the declared budget.
+  closure:
+    status: complete
+    completed_at: '2026-12-16'
+    requirements_satisfied: [END-005, END-006, REP-004]
+    evidence:
+      - tests/endurance_history/campaign_workload.rs (campaign_workload_manifest_and_role_policy_acknowledgement, four_language_campaign_workload_passes_history_oracle_on_local_cluster)
+      - fixtures/endurance/campaign-workload-v1.json
+      - scripts/generate-multi-node-campaign-apps
+      - examples/ticketdesk/campaign, campaign-v2, campaign-v3, wide
+      - examples/orderdesk, examples/orderdesk/v2
+      - examples/ticketdesk/src/campaign_workload/
+      - docs/performance/multi-node-endurance.md
+    decisions_taken:
+      - Per accepted ADR-0399, pre-1.0 releases refuse older stores instead of upgrading them, so no v0.2.5 client/contract pre-phase driver or store conversion path was built; the campaign workload starts cleanly on candidate stores and exercises candidate-to-candidate online migrations (desk v1->v2->v3 and orders v1->v2).
+      - Added six locked campaign applications (TicketDesk campaign v1/v2/v3, isolated over-bound projection app wide, and OrderDesk saga v1/v2) with four-language generated bindings checked by scripts/generate-multi-node-campaign-apps --check inside scripts/check-generated.
+      - Built open-loop workers across Rust, Go, TypeScript, and Python exercising TicketDesk append-log writes/reads, OrderDesk five-arm sagas with conservation checking, hosted MCP sessions (protocol 2025-11-25), durable consumers, contextual subscriptions, columnar and 384-d ANN reads under causal/available/bounded freshness on both primary and follower through riffdb-driverd standby and replica endpoints, and WP-972 continuous + complete history oracle verification.
+      - Fixed three server/service defects surfaced during local cluster qualification in standalone internal-tier commits prior to closing WP-973: concurrent Standard-follower materialization during projection tail replay (884bf9ffc), follower commit_metadata wiring for bounded-lag projected reads (752f7c032), and projection-qualified/scalar query parameter type materialization (30c67538).
+    hazards:
+      - The Python native extension in clients/python/runtime/src/riffdb_application/ may contain a stale untracked _native.abi3.so in local developer trees; tests/endurance_history/campaign_workload.rs stages a clean py-site excluding pre-existing *.so files and copies the freshly built target/debug/lib_native.so.
+      - Saga abandon and pinned-compensation paths remain deferred to WP-954 as noted in the package objective; OrderDesk covers all five currently supported saga arms and conservation invariants.
 - id: WP-974
   name: Multi-node endurance scenario set and shake-down profile
   tier: guarantee

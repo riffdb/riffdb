@@ -1,0 +1,410 @@
+contract TicketDeskCampaign version 2 {
+  enum TicketStatus { Open, InProgress, Closed }
+
+  entity Organization {
+    key (organization_id: uuid)
+    field name: string<64>
+    field created_at: timestamp
+  }
+
+  entity AppUser {
+    key (organization_id: uuid, user_id: uuid)
+    field email: string<128>
+    field display_name: string<64>
+    field created_at: timestamp
+    index by_organization (organization_id, user_id)
+    unique user_email (organization_id, email)
+    reference organization (organization_id) -> Organization(organization_id)
+  }
+
+  entity Project {
+    key (organization_id: uuid, project_id: uuid)
+    field name: string<64>
+    field created_at: timestamp
+    index by_organization (organization_id, project_id)
+    unique project_name (organization_id, name)
+    reference organization (organization_id) -> Organization(organization_id)
+  }
+
+  entity Ticket {
+    key (organization_id: uuid, ticket_id: uuid)
+    field project_id: uuid
+    field reporter_id: uuid
+    field assignee_id: uuid
+    field status: TicketStatus
+    field title: string<128>
+    field day_bucket: u64
+    field points: i64
+    field priority: i64
+    field created_at: timestamp
+    field updated_at: timestamp
+    field revision: u64
+    vector_field embedding(
+      8,
+      cosine,
+      (title),
+      staleness_slo 60,
+      model "ticketdesk-campaign-v1",
+      current_version "2026-12-01",
+      replay_age_seconds 86400,
+      replay_bytes 1073741824,
+      replay_backlog 100000,
+      ann_threshold 16,
+      recall_target_bps 9500
+    )
+    index by_project_status (organization_id, project_id, status, ticket_id)
+    index by_organization (organization_id, ticket_id)
+    reference project (organization_id, project_id) -> Project(organization_id, project_id)
+    reference reporter (organization_id, reporter_id) -> AppUser(organization_id, user_id)
+    reference assignee (organization_id, assignee_id) -> AppUser(organization_id, user_id)
+  }
+
+  entity Comment {
+    key (organization_id: uuid, ticket_id: uuid, comment_id: uuid)
+    field author_id: uuid
+    field body: string<256>
+    field created_at: timestamp
+    index by_ticket (organization_id, ticket_id, created_at, comment_id)
+    reference ticket (organization_id, ticket_id) -> Ticket(organization_id, ticket_id)
+    reference author (organization_id, author_id) -> AppUser(organization_id, user_id)
+  }
+
+  entity AuditNote {
+    key (organization_id: uuid, note_id: uuid)
+    field archived: bool
+    field summary: string<128>
+    field created_at: timestamp
+    index by_organization (organization_id, note_id)
+    reference organization (organization_id) -> Organization(organization_id)
+  }
+
+  // Per-key append-only log for the linearizable/causal history oracle (ADR-0385 decision 7 & 12).
+  entity AppendLog {
+    key (organization_id: uuid, log_id: uuid)
+    field length: u64
+  }
+
+  entity AppendElement {
+    key (organization_id: uuid, log_id: uuid, element_id: uuid)
+    field position: u64
+    field payload: string<128>
+    index by_position (organization_id, log_id, position)
+  }
+
+  // Idempotent consumer-effect ledger keyed by (organization_id, consumer_name, event_id).
+  entity ConsumerEffect {
+    key (organization_id: uuid, consumer_name: string<64>, event_id: string<128>)
+    field ticket_id: uuid
+    field applied_at: timestamp
+    index by_consumer (organization_id, consumer_name, event_id)
+  }
+
+  event TicketCreated {
+    partition_by (organization_id)
+    organization_id: uuid
+    ticket_id: uuid
+    project_id: uuid
+    reporter_id: uuid
+    assignee_id: uuid
+    title: string<128>
+    status: TicketStatus
+    day_bucket: u64
+    points: i64
+  }
+
+  event TicketUpdated {
+    partition_by (organization_id)
+    organization_id: uuid
+    ticket_id: uuid
+    assignee_id: uuid
+    day_bucket: u64
+    revision: u64
+    status: TicketStatus
+    points: i64
+  }
+
+  // Grouped count and sum keyed by organization, day, and assignee (ADR-0385 decision 7).
+  projection TicketActivitySummary {
+    source event TicketCreated
+    key (organization_id, day_bucket, assignee_id)
+    measure ticket_count = count()
+    measure total_points = sum(points)
+    frontier transactionally_ordered
+  }
+
+  // Scalar columnar view served on primary and followers (ADR-0385 decision 7).
+  columnar_projection ticket_board_metrics {
+    source entity Ticket
+    fields (project_id, reporter_id, assignee_id, status, title, day_bucket, points)
+  }
+
+  row policy AuditNoteAccess on AuditNote {
+    allow create when true
+    allow read when true
+  }
+
+  aggregate Organizations {
+    root Organization
+    partition_by organization_id
+    conflict_key (organization_id)
+  }
+
+  aggregate Users {
+    root AppUser
+    partition_by organization_id
+    conflict_key (organization_id, user_id)
+  }
+
+  aggregate Projects {
+    root Project
+    partition_by organization_id
+    conflict_key (organization_id, project_id)
+  }
+
+  aggregate Tickets {
+    root Ticket
+    child Comment
+    partition_by organization_id
+    conflict_key (organization_id, ticket_id)
+  }
+
+  aggregate AuditNotes {
+    root AuditNote
+    partition_by organization_id
+    conflict_key (organization_id, note_id)
+  }
+
+  aggregate AppendLogs {
+    root AppendLog
+    child AppendElement
+    partition_by organization_id
+    conflict_key (organization_id, log_id)
+  }
+
+  aggregate ConsumerEffects {
+    root ConsumerEffect
+    partition_by organization_id
+    conflict_key (organization_id, consumer_name, event_id)
+  }
+
+  command CreateOrganization {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input name: string<64>
+    idempotency_key idempotency_key
+    create Organization(organization_id) as organization
+      else OrganizationExists { organization_id: organization_id }
+    set organization.name = name
+    set organization.created_at = tx.time
+    return Created { organization: organization }
+  }
+
+  command CreateUser {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input user_id: uuid
+    input email: string<128>
+    input display_name: string<64>
+    idempotency_key idempotency_key
+    read Organization(organization_id) as organization
+      else OrganizationMissing { organization_id: organization_id }
+    create AppUser(organization_id, user_id) as user
+      else UserExists { user_id: user_id }
+    set user.email = email
+    set user.display_name = display_name
+    set user.created_at = tx.time
+    return Created { user: user }
+  }
+
+  command CreateProject {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input project_id: uuid
+    input name: string<64>
+    idempotency_key idempotency_key
+    read Organization(organization_id) as organization
+      else OrganizationMissing { organization_id: organization_id }
+    create Project(organization_id, project_id) as project
+      else ProjectExists { project_id: project_id }
+    set project.name = name
+    set project.created_at = tx.time
+    return Created { project: project }
+  }
+
+  command CreateTicket {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input ticket_id: uuid
+    input project_id: uuid
+    input reporter_id: uuid
+    input assignee_id: uuid
+    input title: string<128>
+    input status: TicketStatus
+    input day_bucket: u64
+    input points: i64
+    input embedding: vector<8>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
+    idempotency_key idempotency_key
+    read Project(organization_id, project_id) as project
+      else ProjectMissing { project_id: project_id }
+    read AppUser(organization_id, reporter_id) as reporter
+      else ReporterMissing { user_id: reporter_id }
+    read AppUser(organization_id, assignee_id) as assignee
+      else AssigneeMissing { user_id: assignee_id }
+    create Ticket(organization_id, ticket_id) as ticket
+      else TicketExists { ticket_id: ticket_id }
+    set ticket.project_id = project_id
+    set ticket.reporter_id = reporter_id
+    set ticket.assignee_id = assignee_id
+    set ticket.status = status
+    set ticket.title = title
+    set ticket.day_bucket = day_bucket
+    set ticket.points = points
+    set ticket.priority = 0
+    set ticket.created_at = tx.time
+    set ticket.updated_at = tx.time
+    set ticket.revision = 0
+    embed ticket.embedding = embedding
+      from (submitted_model, submitted_version)
+    emit TicketCreated {
+      organization_id: organization_id,
+      ticket_id: ticket_id,
+      project_id: project_id,
+      reporter_id: reporter_id,
+      assignee_id: assignee_id,
+      title: title,
+      status: status,
+      day_bucket: day_bucket,
+      points: points
+    }
+    return Created { ticket: ticket }
+  }
+
+  command UpdateTicket {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input ticket_id: uuid
+    input expected_revision: u64
+    input status: TicketStatus
+    input points: i64
+    idempotency_key idempotency_key
+    mutate Ticket(organization_id, ticket_id) as ticket
+      else TicketMissing { ticket_id: ticket_id }
+    require current: ticket.revision == expected_revision else Stale {}
+    set ticket.revision = ticket.revision + 1
+    set ticket.status = status
+    set ticket.points = points
+    set ticket.updated_at = tx.time
+    emit TicketUpdated {
+      organization_id: organization_id,
+      ticket_id: ticket_id,
+      assignee_id: ticket.assignee_id,
+      day_bucket: ticket.day_bucket,
+      revision: ticket.revision,
+      status: status,
+      points: points
+    }
+    return Updated { revision: ticket.revision, status: ticket.status }
+  }
+
+  command EmbedTicket {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input ticket_id: uuid
+    input embedding: vector<8>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
+    idempotency_key idempotency_key
+    mutate Ticket(organization_id, ticket_id) as ticket
+      else TicketMissing { ticket_id: ticket_id }
+    embed ticket.embedding = embedding
+      from (submitted_model, submitted_version)
+    overwrite ticket.updated_at = tx.time
+    return Embedded { ticket_id: ticket.ticket_id }
+  }
+
+  command CreateComment {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input comment_id: uuid
+    input ticket_id: uuid
+    input author_id: uuid
+    input body: string<256>
+    idempotency_key idempotency_key
+    read Ticket(organization_id, ticket_id) as ticket
+      else TicketMissing { ticket_id: ticket_id }
+    read AppUser(organization_id, author_id) as author
+      else AuthorMissing { user_id: author_id }
+    create Comment(organization_id, ticket_id, comment_id) as comment
+      else CommentExists { comment_id: comment_id }
+    set comment.author_id = author_id
+    set comment.body = body
+    set comment.created_at = tx.time
+    return Created { comment: comment }
+  }
+
+  command CreateAuditNote {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input note_id: uuid
+    input archived: bool
+    input summary: string<128>
+    idempotency_key idempotency_key
+    read Organization(organization_id) as organization
+      else OrganizationMissing { organization_id: organization_id }
+    create AuditNote(organization_id, note_id) as note
+      else NoteExists { note_id: note_id }
+    set note.archived = archived
+    set note.summary = summary
+    set note.created_at = tx.time
+    return Created { note: note }
+  }
+
+  command AppendLogEntry {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input log_id: uuid
+    input element_id: uuid
+    input payload: string<128>
+    idempotency_key idempotency_key
+    init_or_mutate AppendLog(organization_id, log_id) as log initialize {
+      length: 0,
+    }
+    create AppendElement(organization_id, log_id, element_id) as element
+      else ElementExists { element_id: element_id }
+    set element.position = log.length + 1
+    set element.payload = payload
+    set log.length = log.length + 1
+    return Appended { length: log.length, position: element.position }
+  }
+
+  command RecordConsumerEffect {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input consumer_name: string<64>
+    input event_id: string<128>
+    input ticket_id: uuid
+    idempotency_key idempotency_key
+    create ConsumerEffect(organization_id, consumer_name, event_id) as effect
+      else AlreadyApplied { event_id: event_id }
+    set effect.ticket_id = ticket_id
+    set effect.applied_at = tx.time
+    return Applied { event_id: effect.event_id }
+  }
+
+  role TicketDeskOperator {
+    commands (
+      CreateOrganization,
+      CreateUser,
+      CreateProject,
+      CreateTicket,
+      UpdateTicket,
+      EmbedTicket,
+      CreateComment,
+      CreateAuditNote,
+      AppendLogEntry,
+      RecordConsumerEffect
+    )
+  }
+}

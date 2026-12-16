@@ -1,0 +1,18 @@
+query ListAuditNotes(
+    $organization_id: AuditNote.organization_id,
+    $after: Cursor?,
+) {
+    many notes from AuditNote
+        where organization_id == $organization_id
+        order by note_id asc
+        take 256 after $after
+
+    return Found {
+        notes: notes {
+            note_id
+            archived
+            summary
+        }
+    }
+    outcomes Found
+}

@@ -1,0 +1,14 @@
+query ListOrders(
+    $organization_id: Order.organization_id,
+    $after: Cursor?,
+) {
+    many orders from Order
+        where organization_id == $organization_id
+        order by order_id asc
+        take 256 after $after
+
+    return Found {
+        orders: orders { order_id sku account_id quantity amount status }
+    }
+    outcomes Found
+}

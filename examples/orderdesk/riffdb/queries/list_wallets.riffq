@@ -1,0 +1,14 @@
+query ListWallets(
+    $organization_id: Wallet.organization_id,
+    $after: Cursor?,
+) {
+    many wallets from Wallet
+        where organization_id == $organization_id
+        order by account_id asc
+        take 256 after $after
+
+    return Found {
+        wallets: wallets { account_id balance }
+    }
+    outcomes Found
+}

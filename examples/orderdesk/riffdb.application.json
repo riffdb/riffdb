@@ -1,0 +1,82 @@
+{
+  "schema": "riffdb.application-source/v5",
+  "application": "orderdesk",
+  "contract": {
+    "source": "riffdb/contract.riff",
+    "lineage": "OrderDesk",
+    "version": 1
+  },
+  "generation": {
+    "go": "generated/go/client.go",
+    "rust": "generated/rust/client.rs",
+    "typescript": "generated/typescript/client.ts",
+    "python": "generated/python/client.py",
+    "mcp": "generated/mcp/tools.json"
+  },
+  "migrations": [],
+  "query_modules": [
+    {
+      "name": "orderdesk",
+      "version": 1,
+      "queries": [
+        {
+          "name": "ListInventory",
+          "source": "riffdb/queries/list_inventory.riffq"
+        },
+        {
+          "name": "ListWallets",
+          "source": "riffdb/queries/list_wallets.riffq"
+        },
+        {
+          "name": "ListOrders",
+          "source": "riffdb/queries/list_orders.riffq"
+        },
+        {
+          "name": "GetOrder",
+          "source": "riffdb/queries/get_order.riffq"
+        }
+      ]
+    }
+  ],
+  "reactive_modules": [],
+  "roles": [
+    {
+      "name": "OrderDeskSeeder",
+      "environment": "development",
+      "tenant_scope": "global",
+      "queries": [],
+      "commands": [
+        "SeedInventory",
+        "SeedWallet"
+      ],
+      "event_streams": [],
+      "watch_queries": [],
+      "agent_subscriptions": []
+    },
+    {
+      "name": "OrderDeskApplication",
+      "environment": "development",
+      "tenant_scope": "global",
+      "queries": [
+        "ListInventory",
+        "ListWallets",
+        "ListOrders",
+        "GetOrder"
+      ],
+      "commands": [
+        "SetInventoryFrozen",
+        "ReserveInventory",
+        "ReleaseInventory",
+        "ChargeWallet",
+        "RefundWallet",
+        "ConfirmOrder",
+        "PlaceOrder",
+        "AuditPlaceOrder"
+      ],
+      "event_streams": [],
+      "watch_queries": [],
+      "agent_subscriptions": []
+    }
+  ],
+  "seed_inputs": []
+}

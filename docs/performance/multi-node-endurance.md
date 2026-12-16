@@ -1142,5 +1142,30 @@ profile A runs without voters or automatic failover, its followers are
 registered followers, and the kill targets a follower in profile A and the
 primary in profile B (a restart, not a failover).
 
-Still to build: the history phase driver; the `orderdesk` application and the
-TicketDesk additions; the scenario set.
+Built by WP-973 (`examples/ticketdesk/{campaign,campaign-v2,campaign-v3,wide}`,
+`examples/orderdesk`, `examples/orderdesk/v2`,
+`fixtures/endurance/campaign-workload-v1.json`,
+`scripts/generate-multi-node-campaign-apps`,
+`examples/ticketdesk/src/campaign_workload/`, and
+`tests/endurance_history/campaign_workload.rs`): the TicketDesk campaign
+application (append-log entity `TicketLogEntry`, grouped event projection
+`TicketActivitySummary`, columnar projection `ticket_board`, 384-dimension
+vector field `Ticket.embedding`, successor chain `campaign` → `campaign-v2` →
+`campaign-v3` including `AuditNoteAccess` role and `Note` row-policy
+narrowing), the isolated over-bound projection application `wide`, and the
+`orderdesk` saga application (v1 and v2 additive successor with five saga
+execution paths, inventory/ledger conservation law, and independent
+conservation verifier), all with locked four-language bindings verified by
+`scripts/check-generated`. Open-loop workers in Rust, Go, TypeScript, and
+Python drive both databases through `riffdb-driverd` (`standby_endpoints` and
+`read_replica_endpoints`) under fixed seeds, bounded in-flight ceilings, hourly
+bursts, and per-language progress frontiers, alongside the hosted MCP session
+driver, durable event consumer and contextual subscription probes, columnar and
+ANN (`causal`, `available`, `bounded`) primary/follower reads, quiescent
+checkpoint + sampled exact-cosine ANN recall and org-scope verification, and
+the WP-972 continuous and complete history oracle. Per ADR-0399, pre-1.0
+campaigns start from a fresh candidate store with no v0.2.5 upgrade driver.
+
+Still to build: the frozen 57-scenario catalog, four-lap schedule, and
+shake-down profile (WP-974); the remote campaign executor and qualification run
+(WP-975).

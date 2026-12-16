@@ -1,0 +1,13 @@
+query GetOrder(
+    $organization_id: Order.organization_id,
+    $order_id: Order.order_id,
+) {
+    one ord from Order
+        where organization_id == $organization_id && order_id == $order_id
+        else NotFound
+
+    return Found {
+        ord: ord { order_id sku account_id quantity amount status }
+    }
+    outcomes Found | NotFound
+}

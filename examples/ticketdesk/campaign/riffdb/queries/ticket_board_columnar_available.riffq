@@ -1,0 +1,25 @@
+query TicketBoardColumnarAvailable(
+    $organization_id: Ticket.organization_id,
+    $project_id: Ticket.project_id,
+) {
+    source projected ticket_board_metrics
+    freshness available
+
+    many tickets from Ticket
+        where organization_id == $organization_id && project_id == $project_id
+        order by ticket_id asc
+        take 100
+
+    return Found {
+        tickets: tickets {
+            ticket_id
+            project_id
+            assignee_id
+            status
+            title
+            day_bucket
+            points
+        }
+    }
+    outcomes Found
+}
