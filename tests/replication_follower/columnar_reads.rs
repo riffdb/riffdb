@@ -701,3 +701,346 @@ async fn independently_issued_token(head: u64) -> (riffdb_types::DatabaseId, Com
     stop(&mut primary);
     (lineage.database_id(), token)
 }
+
+// req: REP-004, PRJ-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_bounded_columnar_named_query_reads_commit_metadata_while_catching_up() {
+    const BOUNDED_CONTRACT: &str = r#"contract BoundedBoardDocuments version 1 {
+  entity Document {
+    key (organization_id: uuid, document_id: uuid)
+    field tag: string<32>
+    field title: string<128>
+    index by_organization (organization_id, document_id)
+  }
+
+  columnar_projection document_board {
+    source entity Document
+    fields (tag, title)
+  }
+
+  aggregate Documents {
+    root Document
+    partition_by organization_id
+    conflict_key (organization_id, document_id)
+  }
+
+  command CreateDocument {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input document_id: uuid
+    input tag: string<32>
+    input title: string<128>
+    idempotency_key idempotency_key
+    create Document(organization_id, document_id) as doc
+      else DocumentExists { document_id: document_id }
+    set doc.tag = tag
+    set doc.title = title
+    return Created { document_id: document_id }
+  }
+}
+"#;
+    const BOUNDED_QUERY: &str = r#"query BoundedDocuments(
+    $organization_id: Document.organization_id,
+    $tag: Document.tag,
+) {
+    source projected document_board
+    freshness bounded max_lag_ms 60000
+
+    many documents from Document
+        where organization_id == $organization_id && tag == $tag
+        order by document_id asc
+        take 64
+
+    return Found {
+        documents: documents {
+            document_id
+            tag
+            title
+        }
+    }
+    outcomes Found
+}
+"#;
+
+    const CAUSAL_QUERY: &str = r#"query CausalDocuments(
+    $organization_id: Document.organization_id,
+    $tag: Document.tag,
+) {
+    source projected document_board
+    freshness causal inherit_session_commit true max_wait_ms 5000
+
+    many documents from Document
+        where organization_id == $organization_id && tag == $tag
+        order by document_id asc
+        take 64
+
+    return Found {
+        documents: documents {
+            document_id
+            tag
+            title
+        }
+    }
+    outcomes Found
+}
+"#;
+
+    let fixture = Fixture::new();
+    let mut initial = fixture.start("primary", None);
+    stop(&mut initial);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+
+    let deployed = client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: request_id(90),
+                source: BOUNDED_CONTRACT.into(),
+                ..Default::default()
+            },
+            &admin,
+        )
+        .await
+        .unwrap();
+    let Some(v1::deploy_contract_response::Result::Activated(contract)) = deployed.result else {
+        panic!("contract not activated: {deployed:?}")
+    };
+    let module = client
+        .deploy_query_module(
+            app_v1::DeployQueryModuleRequest {
+                request_id: request_id(91),
+                contract: Some(app_v1::ContractSelector {
+                    lineage: "BoundedBoardDocuments".into(),
+                    version: 1,
+                    bundle_hash: contract.bundle_hash,
+                }),
+                module_name: "bounded_board".into(),
+                module_version: 1,
+                queries: vec![
+                    app_v1::NamedQuerySource {
+                        name: "BoundedDocuments".into(),
+                        source: BOUNDED_QUERY.into(),
+                    },
+                    app_v1::NamedQuerySource {
+                        name: "CausalDocuments".into(),
+                        source: CAUSAL_QUERY.into(),
+                    },
+                ],
+                expected_active: Some(
+                    app_v1::deploy_query_module_request::ExpectedActive::AbsentActive(true),
+                ),
+            },
+            &admin,
+        )
+        .await
+        .unwrap();
+    let module_hash: [u8; 32] = module.module.unwrap().module_hash.try_into().unwrap();
+    let bundle = riffdb_contract_compiler::compile_contract_source(BOUNDED_CONTRACT).unwrap();
+    let entity = &bundle.schema().entities()[0];
+    let permission = |permission| v1::CapabilityPermission {
+        permission: Some(permission),
+    };
+    let cap_resp = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
+                request_id: request_id(92),
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: capability_id(92).as_bytes().to_vec(),
+                principal_id: "bounded-columnar-reader".into(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec!["replication-process-test".into()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions: vec![
+                        permission(v1::capability_permission::Permission::InvokeCommand(
+                            v1::LineageScopedStableId {
+                                contract_lineage: "BoundedBoardDocuments".into(),
+                                stable_id: bundle.commands()[0].command_id().get(),
+                            },
+                        )),
+                        permission(v1::capability_permission::Permission::ReadEntity(
+                            v1::LineageScopedStableId {
+                                contract_lineage: "BoundedBoardDocuments".into(),
+                                stable_id: entity.id().get(),
+                            },
+                        )),
+                        permission(v1::capability_permission::Permission::ExecuteNamedQuery(
+                            v1::NamedQueryPermission {
+                                contract_lineage: "BoundedBoardDocuments".into(),
+                                query_module_hash: module_hash.to_vec(),
+                                query_name: "CausalDocuments".into(),
+                            },
+                        )),
+                        permission(v1::capability_permission::Permission::ExecuteNamedQuery(
+                            v1::NamedQueryPermission {
+                                contract_lineage: "BoundedBoardDocuments".into(),
+                                query_module_hash: module_hash.to_vec(),
+                                query_name: "BoundedDocuments".into(),
+                            },
+                        )),
+                        permission(
+                            v1::capability_permission::Permission::ApplicationRoleIdentity(
+                                vec![0x66; 32],
+                            ),
+                        ),
+                    ],
+                    field_visibility: vec![v1::EntityFieldVisibility {
+                        contract_lineage: "BoundedBoardDocuments".into(),
+                        entity_type_id: entity.id().get(),
+                        field_ids: {
+                            let mut ids: Vec<u32> = entity
+                                .record()
+                                .fields()
+                                .iter()
+                                .map(|f| f.id().get())
+                                .collect();
+                            ids.sort_unstable();
+                            ids
+                        },
+                        secret_field_ids: Vec::new(),
+                    }],
+                    max_scan_rows: 100,
+                    ..Default::default()
+                }),
+            },
+            &admin,
+        )
+        .await
+        .unwrap();
+    let Some(v1::create_capability_response::Result::Normal(normal)) = cap_resp.result else {
+        panic!("normal capability expected")
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created)) = normal.result else {
+        panic!("created capability expected")
+    };
+    let caller = CallMetadata::authenticated(BearerCredential::new(&created.token).unwrap());
+
+    let create_doc = |id: u8, title: &str| {
+        let mut fields = [
+            (
+                "idempotency_key",
+                v1::value::Kind::StringValue(format!("bounded-doc-{id}")),
+            ),
+            (
+                "organization_id",
+                v1::value::Kind::UuidValue(vec![0x11; 16]),
+            ),
+            ("document_id", v1::value::Kind::UuidValue(vec![id; 16])),
+            ("tag", v1::value::Kind::StringValue("hot".into())),
+            ("title", v1::value::Kind::StringValue(title.into())),
+        ]
+        .into_iter()
+        .map(|(name, kind)| v1::ValueField {
+            name: name.into(),
+            field_id: None,
+            value: Some(v1::Value { kind: Some(kind) }),
+        })
+        .collect::<Vec<_>>();
+        fields.sort_by(|left, right| left.name.cmp(&right.name));
+        v1::ExecuteCommandRequest {
+            request_id: request_id(100 + id),
+            command_name: "CreateDocument".into(),
+            expected_contract_version: Some(1),
+            input: Some(v1::Value {
+                kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord { fields })),
+            }),
+        }
+    };
+
+    let head = client
+        .execute(create_doc(1, "seed"), &caller)
+        .await
+        .unwrap()
+        .commit_sequence;
+    drop(client);
+    stop(&mut primary);
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let mut primary_queries = fixture.application_client().await;
+    let causal_query = NamedQuery::new(
+        ApplicationContract::Active,
+        "CausalDocuments",
+        Some(module_hash),
+        BTreeMap::from([
+            (
+                "organization_id".to_owned(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x11; 16])),
+            ),
+            ("tag".to_owned(), ApplicationValue::String("hot".to_owned())),
+        ]),
+        None,
+    )
+    .unwrap()
+    .with_options(QueryOptions::new().read_after_commit(head))
+    .unwrap();
+    let _ = primary_queries
+        .execute_named_query(causal_query.clone(), &caller)
+        .await
+        .unwrap();
+
+    fixture.configure_follower(lineage, &replication);
+    let mut follower = fixture.start("follower", Some("follower"));
+    let mut follower_queries = fixture.application_client_for("follower").await;
+    // Activate follower's local columnar view at `head`.
+    let _ = follower_queries
+        .execute_named_query(causal_query, &caller)
+        .await
+        .unwrap();
+
+    // Drive a burst of writes on primary while concurrently executing the
+    // RiffQL `freshness bounded max_lag_ms 60000` named query on the follower.
+    // Whenever the follower's columnar snapshot trails its live applied head,
+    // `trusted_columnar_commit_lag_ms` reads commit metadata; it MUST succeed
+    // rather than failing with `RDB-STORAGE-0101` (`StorageUnavailable`).
+    let mut follower_reader = fixture.application_client_for("follower").await;
+    let caller_reader = caller.clone();
+    let reader_task = tokio::spawn(async move {
+        let mut params = BTreeMap::new();
+        params.insert(
+            "organization_id".to_owned(),
+            ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x11; 16])),
+        );
+        params.insert("tag".to_owned(), ApplicationValue::String("hot".to_owned()));
+        let query = NamedQuery::new(
+            ApplicationContract::Active,
+            "BoundedDocuments",
+            Some(module_hash),
+            params,
+            None,
+        )
+        .unwrap();
+        for _ in 0..80 {
+            let outcome = follower_reader
+                .execute_named_query(query.clone(), &caller_reader)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("follower BoundedDocuments named query must not fail while catching up: {err:?}")
+                });
+            assert_eq!(outcome.outcome, "Found");
+            tokio::task::yield_now().await;
+        }
+    });
+
+    for id in 2..=64_u8 {
+        let _ = client
+            .execute(create_doc(id, &format!("doc-{id}")), &caller)
+            .await
+            .unwrap();
+    }
+    reader_task.await.unwrap();
+
+    drop(follower_queries);
+    drop(primary_queries);
+    drop(client);
+    stop(&mut follower);
+    stop(&mut primary);
+}
