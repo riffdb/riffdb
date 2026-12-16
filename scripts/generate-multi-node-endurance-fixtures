@@ -750,9 +750,9 @@ def make_shakedown_manifest(catalog_sha: str, commit_profile_a: str, *, subset: 
         ]
     else:
         phases = [
-            {"phase": "pre_measurement", "machines": 5, "minutes": 15},
-            {"phase": "profile_a", "machines": 5, "minutes": 35},
-            {"phase": "profile_b", "machines": 3, "minutes": 10},
+            {"phase": "pre_measurement", "machines": 5, "minutes": 10},
+            {"phase": "profile_a", "machines": 5, "minutes": 40},
+            {"phase": "profile_b", "machines": 3, "minutes": 15},
         ]
         ceiling = 300
         measured_a = 35

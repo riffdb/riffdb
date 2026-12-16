@@ -87,17 +87,17 @@
     {
       "phase": "pre_measurement",
       "machines": 5,
-      "minutes": 15
+      "minutes": 10
     },
     {
       "phase": "profile_a",
       "machines": 5,
-      "minutes": 35
+      "minutes": 40
     },
     {
       "phase": "profile_b",
       "machines": 3,
-      "minutes": 10
+      "minutes": 15
     }
   ],
   "ceiling_machine_minutes": 300,

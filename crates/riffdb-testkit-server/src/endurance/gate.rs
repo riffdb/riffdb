@@ -1725,7 +1725,14 @@ hold_id = "{hold}"
                         Box::pin(self.adopt_new_designee(Some(&old_primary), attempt)).await?
                 {
                     let before_w = self.counts.writes_ok;
-                    let _ = self.write().await;
+                    let write_deadline = Instant::now() + Duration::from_secs(15);
+                    while Instant::now() < write_deadline {
+                        let _ = self.write().await;
+                        if self.counts.writes_ok > before_w {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
                     evidence.push_str(&format!(" failover={new_primary}"));
                     witness = (self.counts.writes_ok > before_w)
                         .then(|| witness::SEVER_STALLED.to_owned());
@@ -1738,11 +1745,23 @@ hold_id = "{hold}"
                             .filter_map(|l| self.follower_of_link(l))
                             .collect::<Vec<_>>()
                     };
-                    let mut all = !followers.is_empty();
-                    for follower in followers {
-                        all &= self.stalled(&follower).await?;
+                    if !followers.is_empty() {
+                        let mut all = true;
+                        for follower in followers {
+                            all &= self.stalled(&follower).await?;
+                        }
+                        witness = all.then(|| witness::SEVER_STALLED.to_owned());
+                    } else {
+                        let client_targets: Vec<String> = links
+                            .iter()
+                            .filter_map(|l| l.strip_prefix("load-").map(str::to_owned))
+                            .collect();
+                        let mut all = !client_targets.is_empty();
+                        for target in client_targets {
+                            all &= self.unresponsive(&target).await;
+                        }
+                        witness = all.then(|| witness::SEVER_STALLED.to_owned());
                     }
-                    witness = all.then(|| witness::SEVER_STALLED.to_owned());
                 }
             }
             LocalMechanism::Heal(link) => {
