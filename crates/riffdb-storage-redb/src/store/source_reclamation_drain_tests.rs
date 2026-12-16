@@ -1680,3 +1680,53 @@ fn completed_failed_spare_preparation_can_retry_without_replacing_source_history
         *states.last().unwrap(),
     );
 }
+
+// req: PRJ-004, STO-032
+#[test]
+fn pre_drain_journal_off_lease_drains_large_standard_suffix_without_leaving_requests_set() {
+    use riffdb_storage_api::{ServiceAuditAppendRepository, ServiceAuditGroupAppend};
+
+    let (_scope, mut ports, states) = crate::changelog_v3_control_tests::fixture();
+    let base = states
+        .last()
+        .unwrap()
+        .tail()
+        .frontier()
+        .administration()
+        .map_or(0, |s| s.get());
+    for i in 1..=40_u64 {
+        let ServiceAuditGroupAppend::Submitted(submitted) = ports
+            .submit_service_audit_group(&[source_audit_intent(base + i)])
+            .unwrap()
+        else {
+            panic!("expected journaled service audit submission");
+        };
+        assert_eq!(submitted.wait().unwrap().len(), 1);
+    }
+    assert!(
+        !crate::store::changelog_source_control::drained_for_validation(&ports.shared).unwrap(),
+        "40 Standard-profile frames must sit in the journal suffix before pre-drain"
+    );
+    ports
+        .shared
+        .pre_drain_journal_off_lease_for_source(|| false)
+        .unwrap();
+    assert!(
+        crate::store::changelog_source_control::drained_for_validation(&ports.shared).unwrap(),
+        "off-lease pre-drain must materialize the >32-frame Standard suffix cleanly"
+    );
+    assert!(
+        !ports
+            .shared
+            .mutation_gate
+            .source_publication_requested()
+            .unwrap()
+    );
+    assert!(
+        !ports
+            .shared
+            .mutation_gate
+            .source_checkpoint_requested()
+            .unwrap()
+    );
+}

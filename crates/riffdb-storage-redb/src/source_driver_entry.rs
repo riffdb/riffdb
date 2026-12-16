@@ -142,11 +142,23 @@ impl RedbOperationalPorts {
         })
     }
 
-    /// On Standard profile, drains and checkpoints any pending journal suffix
-    /// under the Source lane so census and native source publication see an
-    /// up-to-date redb checkpoint root without spinning on `pending_journal`
-    /// or returning `AlreadyCurrent` behind uncheckpointed commits.
-    fn ensure_journal_drained_for_source_work(&self) -> Result<bool, StorageError> {
+    /// On Standard profile, pre-drains any large journal suffix via ADR-0417's
+    /// off-lease in-place checkpoint before taking the Source lane for any tiny
+    /// residual barrier drain, so census and native source publication see an
+    /// up-to-date redb checkpoint root without stalling writers behind an
+    /// unbounded synchronous barrier checkpoint.
+    fn ensure_journal_drained_for_source_work(
+        &self,
+        worker_control: &RedbJoinedMaintenanceWorkerControl,
+    ) -> Result<bool, StorageError> {
+        if crate::store::changelog_source_control::drained_for_validation(&self.shared)? {
+            return Ok(true);
+        }
+        self.shared
+            .pre_drain_journal_off_lease_for_source(|| worker_control.stop_requested())?;
+        if worker_control.stop_requested() {
+            return Ok(false);
+        }
         if crate::store::changelog_source_control::drained_for_validation(&self.shared)? {
             return Ok(true);
         }
@@ -180,7 +192,7 @@ impl RedbOperationalPorts {
         }
         // On Standard profile, ensure pending journal suffix is drained so
         // census sees a consistent checkpoint root.
-        if !self.ensure_journal_drained_for_source_work()? {
+        if !self.ensure_journal_drained_for_source_work(worker_control)? {
             return Ok(false);
         }
         let mut census = match SourceUsageCensus::start(self) {
@@ -246,7 +258,7 @@ impl RedbOperationalPorts {
         if !self.ensure_source_usage_census_ready(&worker_control)? {
             return Ok(SourcePublicationOutcome::BusyOrDeferred("census_not_ready"));
         }
-        if !self.ensure_journal_drained_for_source_work()? {
+        if !self.ensure_journal_drained_for_source_work(&worker_control)? {
             return Ok(SourcePublicationOutcome::BusyOrDeferred(
                 "pending_journal_drain_busy",
             ));

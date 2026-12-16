@@ -344,11 +344,27 @@ impl<'work> SourceCheckpointDriverBackend for NativeSourceCheckpointBackend<'wor
         for _ in 0..max_attempts {
             // Keep preparation 100% off-gate whenever the store is already
             // drained and uncontended so gate holds (and 19x D25 rest windows)
-            // stay minimal. Take the exclusive source lease across drain +
-            // fixed-metadata binding into `apply()` only when a Standard journal
-            // suffix needs draining or a prior off-gate prepare yielded to
-            // saturating writers (`retry_with_lease`). Every nanosecond held is
-            // charged to SourcePacing in `apply()` (or on retry/error drop).
+            // stay minimal. When a Standard journal suffix has buffered
+            // commits, pre-drain it off-lease via ADR-0417 in-place async
+            // checkpoints before taking the exclusive source lease for any tiny
+            // residual drain + fixed-metadata binding into `apply()`. Every
+            // nanosecond held on the lease is charged to SourcePacing in
+            // `apply()` (or on retry/error drop).
+            if actual.auto_drain
+                && !crate::store::changelog_source_control::drained_for_validation(
+                    &actual.ports.shared,
+                )?
+            {
+                actual
+                    .ports
+                    .shared
+                    .pre_drain_journal_off_lease_for_source(|| {
+                        actual.cancellation.load(Ordering::Acquire)
+                            || actual.worker_control.as_deref().is_some_and(
+                                crate::RedbJoinedMaintenanceWorkerControl::stop_requested,
+                            )
+                    })?;
+            }
             let needs_lease = actual.auto_drain
                 && (actual.retry_with_lease.load(Ordering::Acquire)
                     || !crate::store::changelog_source_control::drained_for_validation(

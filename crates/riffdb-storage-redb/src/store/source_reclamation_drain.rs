@@ -370,4 +370,108 @@ impl SharedRedb {
         }
         Ok(true)
     }
+
+    /// Pre-drains a large `Standard` journal suffix via ADR-0417's off-lease
+    /// in-place asynchronous checkpoint before a projection source publication
+    /// step takes the exclusive source lease, keeping writer-gate holds bounded
+    /// to at most a tiny residual suffix (a few frames) instead of materializing
+    /// hundreds of buffered commits synchronously on `mutation_gate`.
+    #[cfg(any(test, feature = "projection-source-driver"))]
+    pub(crate) fn pre_drain_journal_off_lease_for_source(
+        self: &Arc<Self>,
+        stop: impl Fn() -> bool,
+    ) -> Result<(), StorageError> {
+        const OFF_LEASE_TRANSITIONS: usize = 32;
+        const OFF_LEASE_BYTES: usize = 128 * 1024;
+        const MAX_ROUNDS: usize = 2;
+        const WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+        const WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
+        let clear_requests = |shared: &Self| {
+            let _ = shared.mutation_gate.clear_source_publication_request();
+            let _ = shared.mutation_gate.clear_source_checkpoint_request();
+        };
+
+        let wait_off_lease = |shared: &Self, stop: &dyn Fn() -> bool| -> Result<(), StorageError> {
+            let deadline = std::time::Instant::now() + WAIT_BUDGET;
+            while !stop() && std::time::Instant::now() < deadline {
+                let slice_deadline = (std::time::Instant::now() + WAIT_SLICE).min(deadline);
+                let completion = shared
+                    .journal_checkpoint
+                    .lock()
+                    .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+                    .as_ref()
+                    .and_then(|checkpoint| checkpoint.completion.clone());
+                let Some(completion) = completion else {
+                    break;
+                };
+                completion.wait_until(slice_deadline);
+            }
+            Ok(())
+        };
+
+        let mut started_any = false;
+        for _ in 0..MAX_ROUNDS {
+            if stop()
+                || self.write_fenced.load(Ordering::Acquire)
+                || !self.is_source_mode()
+                || crate::store::changelog_source_control::drained_for_validation(self)?
+            {
+                break;
+            }
+            let Some(lease) = self.mutation_gate.acquire_source()? else {
+                break;
+            };
+            if self.async_checkpoint_in_flight()? {
+                self.poll_async_checkpoint_locked(false)?;
+            }
+            if self.source_checkpoint_publication_pending()? {
+                drop(lease);
+                wait_off_lease(self, &stop)?;
+                continue;
+            }
+            self.publish_pending_journal_prefix()?;
+            let (transitions, bytes) = {
+                let runtime_guard = self
+                    .journal_runtime
+                    .lock()
+                    .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+                match runtime_guard.as_ref() {
+                    Some(runtime) => (runtime.suffix_transitions, runtime.suffix_bytes),
+                    None => (0, 0),
+                }
+            };
+            if transitions <= OFF_LEASE_TRANSITIONS && bytes <= OFF_LEASE_BYTES {
+                clear_requests(self);
+                drop(lease);
+                return Ok(());
+            }
+            self.mutation_gate.note_source_publication_request()?;
+            let start_result = self.maybe_start_async_checkpoint();
+            if start_result.is_err() {
+                clear_requests(self);
+                drop(lease);
+                return start_result;
+            }
+            started_any = true;
+            drop(lease);
+            wait_off_lease(self, &stop)?;
+        }
+
+        if started_any
+            && !stop()
+            && !self.write_fenced.load(Ordering::Acquire)
+            && self.is_source_mode()
+            && let Some(lease) = self.mutation_gate.acquire_source()?
+        {
+            if self.async_checkpoint_in_flight()? {
+                let _ = self.poll_async_checkpoint_locked(false);
+            }
+            clear_requests(self);
+            drop(lease);
+        } else {
+            clear_requests(self);
+        }
+        Ok(())
+    }
 }
