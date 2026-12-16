@@ -244,7 +244,7 @@ fn validate_administration_stream_access(
 
 fn read_administration_record_readonly(
     ports: &RedbOperationalPorts,
-    transaction: &redb::ReadTransaction,
+    transaction: &RedbReadAccess,
     sequence: AdministrationSequence,
 ) -> Result<StoredAdministrationAuditRecordV1, StorageError> {
     let table = transaction.open_table(AUDIT).map_err(table_error)?;
@@ -262,8 +262,11 @@ fn read_administration_record_readonly(
                 .map(decoded_value)
         })
         .transpose()?;
+    // Resolve derived command audits through this reader's own pinned snapshot
+    // so concurrent online retention (which materializes AUDIT rows and deletes
+    // COMMAND_LOCATORS in one transaction) cannot tear two snapshots apart.
     let derived = ports
-        .indexed_command_audit(sequence)?
+        .indexed_command_audit_at_access(transaction, sequence)?
         .map(StoredAdministrationAuditRecordV1::Service);
     let record = match (physical, derived) {
         (Some(physical), Some(derived)) if physical == derived => physical,
@@ -412,7 +415,7 @@ where
 /// probe so the two can never disagree about which streams are admissible.
 fn validate_administration_tail_readonly(
     ports: &RedbOperationalPorts,
-    transaction: &redb::ReadTransaction,
+    transaction: &RedbReadAccess,
 ) -> Result<AdministrationSequenceAllocator, StorageError> {
     let allocator = read_administration_allocator_readonly(transaction)?;
     let audit = transaction.open_table(AUDIT).map_err(table_error)?;
@@ -456,7 +459,7 @@ fn validate_administration_tail_readonly(
             }
             None => (None, false),
         };
-    let derived = match ports.indexed_command_audit(expected_last)? {
+    let derived = match ports.indexed_command_audit_at_access(transaction, expected_last)? {
         Some(indexed) => Some(indexed),
         None => {
             let commits = transaction.open_table(COMMITS).map_err(table_error)?;
@@ -490,7 +493,7 @@ fn validate_administration_tail_readonly(
 
 fn validate_administration_stream_readonly(
     ports: &RedbOperationalPorts,
-    transaction: &redb::ReadTransaction,
+    transaction: &RedbReadAccess,
 ) -> Result<(), StorageError> {
     let allocator = read_administration_allocator_readonly(transaction)?;
     let mut current = AdministrationSequence::first();

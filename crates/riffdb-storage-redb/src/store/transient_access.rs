@@ -46,6 +46,7 @@ impl RedbOperationalPorts {
         command_locator_read::command_at(&access, self.locator_scope(), sequence)
     }
 
+    #[cfg(test)]
     pub(crate) fn indexed_command_audit(
         &self,
         sequence: AdministrationSequence,

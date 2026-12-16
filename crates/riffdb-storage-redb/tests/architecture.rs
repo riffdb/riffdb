@@ -1765,7 +1765,9 @@ fn administration_writes_preserve_a_startup_proof_without_history_rescans() {
         .expect("read-only tail validator end")
         .0;
     assert!(readonly_tail.contains(".last()"));
-    assert!(readonly_tail.contains("ports.indexed_command_audit(expected_last)"));
+    assert!(
+        readonly_tail.contains("ports.indexed_command_audit_at_access(transaction,expected_last)")
+    );
     assert!(!readonly_tail.contains(".iter()"));
 
     let full_read = administration

@@ -800,3 +800,85 @@ fn a_finished_journal_checkpoint_releases_a_waiting_retention_lane() {
     let after = lane.wait_for_journal_checkpoint(seen, std::time::Duration::from_secs(5));
     assert!(after > seen, "the installed checkpoint releases the lane");
 }
+
+// req: STO-031, MIG-021
+/// Regression: `CatalogRepository::read_active_catalog` (used by the online
+/// migration driver's `reconstruct_online_plan`) and
+/// `QueryModuleRepository::read_active_query_module` must read physical `AUDIT`
+/// rows and derived `COMMAND_LOCATORS` from the exact same pinned snapshot so
+/// concurrent online retention pruning (which materializes pruned service
+/// audits into `AUDIT` while deleting their locator rows) never tears two
+/// snapshots into a false `CorruptData` / `ArtifactMismatch` failure.
+#[test]
+fn read_active_catalog_never_tears_across_concurrent_online_retention_prunes() {
+    use riffdb_storage_api::{CatalogRepository, QueryModuleRepository};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let path = TestDatabasePath::new("online-retention-catalog-read-no-tear");
+    prepare_command_database(&path.0);
+    let total_groups: u64 = 48;
+    let ports = open_operational_completed_fixture(
+        RedbStore::open(&path.0).expect("open segmented source"),
+    );
+    for group in 0..total_groups {
+        let batch = (1..=GROUP)
+            .map(|ordinal| command_fixture_at(group * GROUP + ordinal))
+            .collect::<Vec<_>>();
+        commit_command_group(&ports, &batch);
+    }
+    drop(ports);
+    let database = Database::open(&path.0).expect("open delivery fixture");
+    for sequence in 1..=GROUP * total_groups {
+        retention_deliver_outbox_status_at(&database, sequence);
+    }
+    drop(database);
+
+    let ports =
+        open_operational_completed_fixture(RedbStore::open(&path.0).expect("open live store"));
+    let shared = ports.shared_ports();
+    let active = shared
+        .read_active_catalog()
+        .expect("baseline active catalog")
+        .expect("active catalog pointer");
+    let lineage = active.lineage().clone();
+    let version = active.contract_version();
+    let bundle_hash = active.bundle_hash();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop);
+    let reader_ports = shared.clone();
+    let reader = std::thread::spawn(move || -> Result<usize, riffdb_storage_api::StorageError> {
+        let mut reads = 0usize;
+        while !reader_stop.load(Ordering::Acquire) {
+            let ptr = reader_ports.read_active_catalog()?;
+            assert_eq!(ptr.as_ref().map(|p| p.bundle_hash()), Some(bundle_hash));
+            let _ = reader_ports.read_active_query_module(&lineage, version, bundle_hash)?;
+            reads += 1;
+        }
+        Ok(reads)
+    });
+
+    let retain = sequences(GROUP);
+    let mut advanced_steps = 0usize;
+    while let OnlineRetentionStep::Advanced { .. } = ports
+        .online_retention_step(retain, sequences(GROUP))
+        .expect("online retention step")
+    {
+        advanced_steps += 1;
+    }
+    assert!(
+        advanced_steps >= 40,
+        "expected many prune steps to overlap concurrent catalog reads, got {advanced_steps}"
+    );
+
+    stop.store(true, Ordering::Release);
+    let reads = reader
+        .join()
+        .expect("reader thread panicked")
+        .expect("concurrent read_active_catalog / read_active_query_module must never tear into CorruptData during online retention");
+    assert!(
+        reads > 0,
+        "reader must have executed concurrent catalog reads"
+    );
+}
