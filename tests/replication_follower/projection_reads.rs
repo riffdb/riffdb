@@ -493,3 +493,72 @@ async fn follower_serves_aggregate_projection_rows_equal_to_the_primary_at_its_a
     stop(&mut follower);
     stop(&mut primary);
 }
+
+// req: REP-004
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standard_follower_sustains_burst_projection_tail_under_async_materialization() {
+    let projection = projection();
+    let fixture = Fixture::new();
+    let mut initial = fixture.start("primary", None);
+    stop(&mut initial);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    let caller = deploy_and_authorize(&mut client, &admin, &projection).await;
+
+    // Attach follower under production-default `Standard` commit profile
+    // BEFORE a sustained burst of commits arrives so the background
+    // materializer advances the checkpoint concurrently with
+    // `FollowerProjectionTail::replay`.
+    fixture.configure_follower(lineage, &replication);
+    let mut follower = fixture.start("follower", Some("follower"));
+    let mut reader = fixture.client("follower").await;
+
+    let mut events = Vec::new();
+    let mut head = 0;
+    for idx in 1..=64_u64 {
+        let id = ((idx - 1) % 8) + 1;
+        let command = if idx <= 8 { "SaveRow" } else { "UpdateRow" };
+        let value = i64::try_from(idx).unwrap();
+        head = save(&mut client, &caller, command, idx as u8, id, value).await;
+        events.push((id, value));
+    }
+
+    let on_primary = read_all(
+        &mut client,
+        &caller,
+        &projection,
+        head,
+        PRIMARY_WAIT,
+        "primary",
+    )
+    .await;
+    assert_eq!(on_primary, recompute(&events));
+
+    follower_applied(&mut reader, &admin, head).await;
+    let on_follower = read_all(
+        &mut reader,
+        &caller,
+        &projection,
+        head,
+        Duration::ZERO,
+        "follower",
+    )
+    .await;
+    assert_eq!(
+        on_follower, on_primary,
+        "Standard follower projection rows must match primary after burst"
+    );
+    let status = follower_lifecycle(&mut reader, &caller, &projection).await;
+    assert_eq!(
+        status.lifecycle,
+        v1::ProjectionLifecycle::Ready as i32,
+        "{status:?}"
+    );
+
+    drop(reader);
+    drop(client);
+    stop(&mut follower);
+    stop(&mut primary);
+}

@@ -125,53 +125,71 @@ impl FollowerProjectionTail {
                 self.catalog_loads += 1;
             }
         }
-        let head = owner
-            .materialized_history()?
-            .tail()
-            .frontier()
-            .application()
-            .map_or(
-                FrontierPosition::BeforeFirst,
-                FrontierPosition::AppliedThrough,
-            );
+        let read_materialized_head =
+            |owner: &RedbFollowerApplier| -> Result<FrontierPosition, StorageError> {
+                Ok(owner
+                    .materialized_history()?
+                    .tail()
+                    .frontier()
+                    .application()
+                    .map_or(
+                        FrontierPosition::BeforeFirst,
+                        FrontierPosition::AppliedThrough,
+                    ))
+            };
+        let mut head = read_materialized_head(owner)?;
         let mut advanced = Vec::new();
-        #[expect(
-            clippy::mutable_key_type,
-            reason = "Projection identity compares immutable lineage text, projection ID and plan hash; accounting is nonsemantic."
-        )]
-        let controls = catalog_follower_controls(self.catalog.as_ref(), head)?;
-        for control in controls.into_values() {
-            check_cancel(cancellation)?;
-            let resolved = self
-                .catalog
-                .as_ref()
-                .ok_or_else(corrupt)?
-                .resolve_projection(control.identity())
-                .map_err(|_| corrupt())?;
-            let schema = resolved.checked_group_schema().map_err(|_| corrupt())?;
-            let identity = control.identity().clone();
-            let mut applied = false;
-            for position in [control.published(), control.candidate()]
-                .into_iter()
-                .flatten()
-            {
-                loop {
-                    check_cancel(cancellation)?;
-                    if replay_projection_commit(
-                        owner, &resolved, &schema, &control, position, head,
-                    )? {
-                        break;
-                    }
-                    applied = true;
-                    #[cfg(test)]
-                    {
-                        self.replay_steps += 1;
+        loop {
+            #[expect(
+                clippy::mutable_key_type,
+                reason = "Projection identity compares immutable lineage text, projection ID and plan hash; accounting is nonsemantic."
+            )]
+            let controls = catalog_follower_controls(self.catalog.as_ref(), head)?;
+            for control in controls.into_values() {
+                check_cancel(cancellation)?;
+                let resolved = self
+                    .catalog
+                    .as_ref()
+                    .ok_or_else(corrupt)?
+                    .resolve_projection(control.identity())
+                    .map_err(|_| corrupt())?;
+                let schema = resolved.checked_group_schema().map_err(|_| corrupt())?;
+                let identity = control.identity().clone();
+                let mut applied = false;
+                for position in [control.published(), control.candidate()]
+                    .into_iter()
+                    .flatten()
+                {
+                    loop {
+                        check_cancel(cancellation)?;
+                        if replay_projection_commit(
+                            owner, &resolved, &schema, &control, position, head,
+                        )? {
+                            break;
+                        }
+                        applied = true;
+                        #[cfg(test)]
+                        {
+                            self.replay_steps += 1;
+                        }
                     }
                 }
+                if applied && !advanced.contains(&identity) {
+                    advanced.push(identity);
+                }
             }
-            if applied {
-                advanced.push(identity);
+            // On `Standard` followers (ADR-0422), the background materializer
+            // may have committed additional frames from the fixed follower
+            // journal while the pass above ran. Catch up until the materialized
+            // head stops advancing (bounded by the follower journal tail).
+            let latest_head = read_materialized_head(owner)?;
+            if latest_head < head {
+                return Err(corrupt());
             }
+            if latest_head == head {
+                break;
+            }
+            head = latest_head;
         }
         check_cancel(cancellation)?;
         self.failed = false;

@@ -448,7 +448,12 @@ fn replay_projection_commit<R: ProjectionReplayStorage>(
         ),
     };
     let page = owner.scan_commits(request)?;
-    if page.inclusive_upper() != head || page.records().len() != 1 {
+    // On `Standard` followers (ADR-0422), the background materializer may
+    // advance the redb checkpoint concurrently while the follower projection
+    // tail replays up to `head`. Any regression (`< head`) is corruption;
+    // forward progress (`>= head`) is valid because `next <= head` and
+    // `commit.commit_sequence() == next` proves contiguous replay.
+    if page.inclusive_upper() < head || page.records().len() != 1 {
         return Err(corrupt());
     }
     let commit = page.records().first().ok_or_else(corrupt)?.value();
