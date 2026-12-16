@@ -252,7 +252,16 @@ pub async fn change_cluster_settled(
     let deadline = Instant::now() + timeout;
     loop {
         match change_cluster(client, admin, change.clone()).await {
-            Ok(Ok(status)) => return Ok(status),
+            Ok(Ok(status)) => {
+                if let v1::change_cluster_request::Change::SwitchoverTo(target_id) = change
+                    && status.designated_node_id != target_id
+                    && Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                return Ok(status);
+            }
             Ok(Err(refusal))
                 if Instant::now() < deadline
                     && matches!(
