@@ -34,7 +34,7 @@ const SOURCE_ROWS: TableDefinition<&[u8], &[u8]> =
 /// 128-row / 4 MiB pages, then atomically commits `GenerationSourceBaseV1` and
 /// the updated control record (`ADR-0324` D12, `ADR-0392` D3/D5).
 pub(super) fn seed_candidate_from_authoritative_source(
-    ports: &RedbOperationalPorts,
+    ports: &impl DerivedSidecarHost,
     schema: &CheckedProjectionSchema,
     expected: &StoredProjectionControlV1,
 ) -> Result<ProjectionSeedResult, StorageError> {
@@ -48,7 +48,7 @@ pub(super) fn seed_candidate_from_authoritative_source(
         return Ok(ProjectionSeedResult::StateChanged);
     }
     let generation = candidate.generation();
-    let budget = ports.shared.database.source_working_budget();
+    let budget = ports.source_working_budget();
 
     // 1. Read selected published source metadata and pin it against D10 collection.
     let primary = ports.begin_composite_read()?;
@@ -58,11 +58,13 @@ pub(super) fn seed_candidate_from_authoritative_source(
     };
     let locator = object.descriptor().reference().locator();
     let incarnation = locator.allocation_history_incarnation();
-    let _closure_pin = ports.shared.source_pins.pin_generation_closure(
-        incarnation,
-        object.descriptor().applied_through().get(),
-        Some(locator),
-    );
+    let _closure_pin = ports.source_pins().map(|pins| {
+        pins.pin_generation_closure(
+            incarnation,
+            object.descriptor().applied_through().get(),
+            Some(locator),
+        )
+    });
 
     // 2. Independently verify complete source integrity (count, bytes, row root)
     //    in bounded streaming passes before trusting any row to seed the cache.
@@ -203,7 +205,7 @@ pub(super) fn seed_candidate_from_authoritative_source(
 }
 
 fn clear_unpublished_generation_rows(
-    ports: &RedbOperationalPorts,
+    ports: &impl DerivedSidecarHost,
     identity: &ProjectionIdentity,
     generation: ProjectionGeneration,
     expected: &StoredProjectionControlV1,
@@ -250,7 +252,7 @@ fn clear_unpublished_generation_rows(
 /// generations of `identity` (neither `published` nor `candidate`, D16/D17).
 /// Returns `Ok(true)` when no retired generation data remains.
 pub(super) fn collect_retired_projection_generations(
-    ports: &RedbOperationalPorts,
+    ports: &impl DerivedSidecarHost,
     identity: &ProjectionIdentity,
 ) -> Result<bool, StorageError> {
     let access = ports.begin_derived_write()?;
@@ -367,7 +369,7 @@ fn delete_prefix_chunk(
 /// Reads and verifies the `GenerationSourceBaseV1` bound to `(schema, generation)`
 /// plus its retained authoritative source object integrity (`ADR-0324` D14).
 pub(super) fn read_generation_source_base(
-    ports: &RedbOperationalPorts,
+    ports: &impl DerivedSidecarHost,
     schema: &CheckedProjectionSchema,
     generation: ProjectionGeneration,
 ) -> Result<Option<GenerationSourceBaseV1>, StorageError> {
@@ -385,7 +387,7 @@ pub(super) fn read_generation_source_base(
     let Some(frontier) = control.frontier_for(generation) else {
         return Ok(None);
     };
-    let budget = ports.shared.database.source_working_budget();
+    let budget = ports.source_working_budget();
     let Some(base) = source_base::read_read(
         &derived.transaction,
         schema.identity(),
@@ -400,9 +402,8 @@ pub(super) fn read_generation_source_base(
     drop(derived);
 
     let _pin = ports
-        .shared
-        .source_pins
-        .pin_source_object(base.reference().locator());
+        .source_pins()
+        .map(|pins| pins.pin_source_object(base.reference().locator()));
     let primary = ports.begin_composite_read()?;
     let Some(object) = read_retained_source_for_base(primary.deref(), &base, budget)? else {
         return Err(storage_error(StorageErrorKind::HistoryPruned));
@@ -414,7 +415,7 @@ pub(super) fn read_generation_source_base(
 /// Reads only the persisted `applied_through` frontier of `GenerationSourceBaseV1`
 /// from `<db>.derived` without scanning or hashing the authoritative source rows.
 pub(super) fn read_generation_source_base_frontier(
-    ports: &RedbOperationalPorts,
+    ports: &impl DerivedSidecarHost,
     schema: &CheckedProjectionSchema,
     generation: ProjectionGeneration,
 ) -> Result<Option<CommitSequence>, StorageError> {
@@ -432,7 +433,7 @@ pub(super) fn read_generation_source_base_frontier(
     let Some(frontier) = control.frontier_for(generation) else {
         return Ok(None);
     };
-    let budget = ports.shared.database.source_working_budget();
+    let budget = ports.source_working_budget();
     let Some(base) = source_base::read_read(
         &derived.transaction,
         schema.identity(),
@@ -448,7 +449,7 @@ pub(super) fn read_generation_source_base_frontier(
 
 /// Point-reads one group row from the authoritative source bound to `(schema, generation)`.
 pub(super) fn read_generation_source_row(
-    ports: &RedbOperationalPorts,
+    ports: &impl DerivedSidecarHost,
     schema: &CheckedProjectionSchema,
     generation: ProjectionGeneration,
     key: &ProjectionGroupKey,
@@ -470,7 +471,7 @@ pub(super) fn read_generation_source_row(
     let Some(frontier) = control.frontier_for(generation) else {
         return Ok(None);
     };
-    let budget = ports.shared.database.source_working_budget();
+    let budget = ports.source_working_budget();
     let Some(base) = source_base::read_read(
         &derived.transaction,
         schema.identity(),
@@ -485,7 +486,9 @@ pub(super) fn read_generation_source_row(
     drop(derived);
 
     let locator = base.reference().locator();
-    let _pin = ports.shared.source_pins.pin_source_object(locator);
+    let _pin = ports
+        .source_pins()
+        .map(|pins| pins.pin_source_object(locator));
     let primary = ports.begin_composite_read()?;
     let Some(object) = read_retained_source_for_base(primary.deref(), &base, budget)? else {
         return Err(storage_error(StorageErrorKind::HistoryPruned));
@@ -541,7 +544,7 @@ pub(super) fn read_generation_source_row(
 /// Scans one bounded page (`<= 128` rows / `<= 4 MiB`) of canonical rows from
 /// the authoritative source bound to `(schema, generation)` for streaming D14 validation.
 pub(super) fn scan_generation_source_rows_page(
-    ports: &RedbOperationalPorts,
+    ports: &impl DerivedSidecarHost,
     schema: &CheckedProjectionSchema,
     generation: ProjectionGeneration,
     after_raw_key: Option<&[u8]>,
@@ -560,7 +563,7 @@ pub(super) fn scan_generation_source_rows_page(
     let Some(frontier) = control.frontier_for(generation) else {
         return Ok(ProjectionSourceSeedRowPageV1::empty());
     };
-    let budget = ports.shared.database.source_working_budget();
+    let budget = ports.source_working_budget();
     let Some(base) = source_base::read_read(
         &derived.transaction,
         schema.identity(),
@@ -575,9 +578,8 @@ pub(super) fn scan_generation_source_rows_page(
     drop(derived);
 
     let _pin = ports
-        .shared
-        .source_pins
-        .pin_source_object(base.reference().locator());
+        .source_pins()
+        .map(|pins| pins.pin_source_object(base.reference().locator()));
     let primary = ports.begin_composite_read()?;
     let Some(object) = read_retained_source_for_base(primary.deref(), &base, budget)? else {
         return Err(storage_error(StorageErrorKind::HistoryPruned));
@@ -616,11 +618,11 @@ pub(super) fn scan_generation_source_rows_page(
 /// Reads the `applied_through` frontier of the selected published authoritative
 /// source for `identity`, if any.
 pub(super) fn read_selected_source_applied_through(
-    ports: &RedbOperationalPorts,
+    ports: &impl DerivedSidecarHost,
     identity: &ProjectionIdentity,
 ) -> Result<Option<CommitSequence>, StorageError> {
     let primary = ports.begin_composite_read()?;
-    let budget = ports.shared.database.source_working_budget();
+    let budget = ports.source_working_budget();
     Ok(read_selected_source(primary.deref(), identity, budget)?
         .map(|(_, object)| object.descriptor().applied_through()))
 }

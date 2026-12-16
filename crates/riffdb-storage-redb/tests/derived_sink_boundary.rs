@@ -385,10 +385,14 @@ fn no_derived_state_path_acquires_the_primary_mutation_gate() {
     let visited = walk(
         &[
             "apply_projection",
+            "apply_projection_on",
             "apply_projection_batch",
+            "apply_projection_batch_on",
             "apply_derived_batch",
             "resolve",
             "transition_projection_control",
+            "transition_projection_control_on",
+            "seed_candidate_from_authoritative_source_on",
         ],
         &functions,
     )
@@ -399,11 +403,11 @@ fn no_derived_state_path_acquires_the_primary_mutation_gate() {
     );
     assert_no_gate(&visited);
     let apply = functions
-        .get("apply_projection")
-        .expect("apply_projection owner")
+        .get("apply_projection_on")
+        .expect("apply_projection_on owner")
         .iter()
         .find(|body| body.contains("begin_derived_write"))
-        .expect("operational apply_projection body");
+        .expect("operational apply_projection_on body");
     let batch = functions
         .get("apply_derived_batch")
         .expect("batch apply owner")
@@ -423,16 +427,21 @@ fn no_derived_state_path_acquires_the_primary_mutation_gate() {
 #[test]
 fn only_an_unpublished_store_may_apply_derived_state_under_the_gate() {
     let functions = all_functions();
-    let rebuild = functions
+    let rebuild_bodies = functions
         .get("rebuild_projection_commit")
-        .expect("rebuild_projection_commit")
-        .iter()
-        .find(|body| body.contains("mutation_gate"))
-        .expect("follower rebuild takes the gate");
+        .expect("rebuild_projection_commit");
     assert!(
-        rebuild.contains("cannot_serve_command_commit"),
-        "gated derived apply must check the handle cannot serve a command commit"
+        !rebuild_bodies.is_empty(),
+        "follower and bootstrap rebuild_projection_commit bodies must exist"
     );
+    for body in rebuild_bodies {
+        assert!(
+            !body.contains("mutation_gate")
+                && !body.contains("self.shared.database.begin_write(")
+                && !body.contains("self.database.begin_write("),
+            "ADR-0392 decision 10: follower and bootstrap derived writes must stay in `<db>.derived` and never touch the authoritative file or primary mutation gate"
+        );
+    }
     assert!(
         source_contains("store.rs", "open_mode != OpenMode::Source"),
         "operational ports must refuse a non-source handle"
@@ -448,10 +457,11 @@ fn only_an_unpublished_store_may_apply_derived_state_under_the_gate() {
             "apply_derived_batch",
             "resolve",
             "transition_projection_control",
+            "rebuild_projection_commit",
         ],
         &functions,
     )
-    .expect("operational apply graph must resolve");
+    .expect("derived apply graph must resolve");
     assert_no_gate(&visited);
 }
 

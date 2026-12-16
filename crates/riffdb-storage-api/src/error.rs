@@ -27,6 +27,9 @@ pub enum StorageErrorKind {
     /// A request-scoped identity conflicted with an existing durable lifecycle
     /// (for example, a duplicate `request_id` on an audit transition).
     RequestConflict,
+    /// Required pruned authoritative history has no covering exact projection
+    /// source (`ADR-0324` D22, `ADR-0392` D7/D15).
+    SourceUnavailable,
 }
 
 impl StorageErrorKind {
@@ -43,6 +46,7 @@ impl StorageErrorKind {
             Self::SequenceExhausted => "storage sequence is exhausted",
             Self::HistoryPruned => "requested history has been pruned",
             Self::RequestConflict => "request identity conflicts with an existing lifecycle",
+            Self::SourceUnavailable => "required authoritative projection source is unavailable",
         }
     }
 
@@ -60,6 +64,7 @@ impl StorageErrorKind {
             Self::SequenceExhausted => "sequence_exhausted",
             Self::HistoryPruned => "history_pruned",
             Self::RequestConflict => "request_conflict",
+            Self::SourceUnavailable => "source_unavailable",
         }
     }
 }

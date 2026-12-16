@@ -188,6 +188,9 @@ mod tests {
         drop(candidate);
         let follower = redb::Database::open(directory.join("candidate/follower.redb")).unwrap();
         let follower_read = follower.begin_read().unwrap();
+        let follower_derived =
+            redb::Database::open(directory.join("candidate/follower.redb.derived")).unwrap();
+        let follower_derived_read = follower_derived.begin_read().unwrap();
         let source_read = ports
             .shared
             .derived_database()
@@ -206,7 +209,11 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
-            assert_eq!(values(&follower_read), values(&source_read));
+            assert!(
+                values(&follower_read).is_empty(),
+                "ADR-0392 D10: authoritative candidate file holds no derived projection rows"
+            );
+            assert_eq!(values(&follower_derived_read), values(&source_read));
         }
     }
 

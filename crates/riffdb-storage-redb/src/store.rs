@@ -81,8 +81,8 @@ mod export_ledger;
 mod follower;
 pub(crate) use follower::validate_open as validate_follower_open;
 pub use follower::{
-    RedbFollowerApplier, RedbFollowerProjectionRecovery, RedbFollowerRecoveryCatalogSession,
-    RedbFollowerStore,
+    RedbFollowerApplier, RedbFollowerProjectionPorts, RedbFollowerProjectionRecovery,
+    RedbFollowerRecoveryCatalogSession, RedbFollowerStore,
 };
 
 #[derive(Clone, Eq, PartialEq)]
@@ -778,8 +778,9 @@ impl SharedRedb {
     }
 
     pub(crate) fn derived_database(&self) -> Result<&Database, StorageError> {
+        let owns_sidecar = self.is_source_mode() || self.is_follower_mode();
         if let Some(database) = self.derived.get() {
-            if self.is_source_mode()
+            if owns_sidecar
                 && !self.derived_in_memory
                 && !self.derived_binding_written.load(Ordering::Acquire)
             {
@@ -808,7 +809,7 @@ impl SharedRedb {
             .lock()
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         if let Some(database) = self.derived.get() {
-            if self.is_source_mode()
+            if owns_sidecar
                 && !self.derived_in_memory
                 && !self.derived_binding_written.load(Ordering::Acquire)
                 && let Some(binding) =
@@ -821,7 +822,7 @@ impl SharedRedb {
         }
         let mut pairing = self.database.begin_ordinary_derived_construction()?;
         let opened = RedbStore::open_derived_database(&self.path, self.derived_in_memory)?;
-        if self.is_source_mode()
+        if owns_sidecar
             && !self.derived_in_memory
             && let Some(binding) = crate::derived::binding::read_primary_binding(&self.database)?
         {
@@ -881,7 +882,7 @@ impl SharedRedb {
         } else {
             let mut pairing = self.database.begin_ordinary_derived_construction()?;
             let database = RedbStore::open_derived_database(&self.path, self.derived_in_memory)?;
-            if self.is_source_mode()
+            if (self.is_source_mode() || self.is_follower_mode())
                 && !self.derived_in_memory
                 && !self.derived_binding_written.load(Ordering::Acquire)
                 && let Some(binding) =
@@ -895,6 +896,34 @@ impl SharedRedb {
             owner
         };
         Ok(engine)
+    }
+
+    pub(crate) fn begin_derived_read(
+        &self,
+    ) -> Result<crate::derived::DerivedReadAccess, StorageError> {
+        let engine = match self.derived.get() {
+            Some(engine) => engine.clone(),
+            None => self.captured_derived_engine()?,
+        };
+        crate::derived::DerivedReadAccess::capture(engine)
+    }
+
+    /// Write transaction over the derived-state sidecar. Never acquires the
+    /// primary mutation gate or opens a primary write transaction.
+    pub(crate) fn begin_derived_write(
+        self: &Arc<Self>,
+    ) -> Result<DerivedWriteAccess, StorageError> {
+        let mut transaction = self
+            .derived_database()?
+            .begin_write()
+            .map_err(transaction_error)?;
+        transaction
+            .set_durability(Durability::Immediate)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        Ok(DerivedWriteAccess {
+            shared: Some(Arc::clone(self)),
+            transaction: Some(Box::new(transaction)),
+        })
     }
 
     pub(crate) fn before_test_commit(
@@ -1818,11 +1847,22 @@ pub(crate) struct RedbWriteAccess {
 /// transaction. Failpoints still observe `RedbTestOperation` so crash tests
 /// retain their existing before/after-commit edges.
 pub(crate) struct DerivedWriteAccess {
-    shared: Arc<SharedRedb>,
+    shared: Option<Arc<SharedRedb>>,
     transaction: Option<Box<WriteTransaction>>,
 }
 
 impl DerivedWriteAccess {
+    pub(crate) fn standalone(database: &Database) -> Result<Self, StorageError> {
+        let mut transaction = database.begin_write().map_err(transaction_error)?;
+        transaction
+            .set_durability(Durability::Immediate)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        Ok(Self {
+            shared: None,
+            transaction: Some(Box::new(transaction)),
+        })
+    }
+
     pub(crate) fn transaction(&self) -> Result<&WriteTransaction, StorageError> {
         self.transaction
             .as_deref()
@@ -1830,13 +1870,21 @@ impl DerivedWriteAccess {
     }
 
     pub(crate) fn commit_for(mut self, operation: RedbTestOperation) -> Result<(), StorageError> {
-        self.shared.before_test_commit(operation)?;
+        if let Some(shared) = &self.shared {
+            shared.before_test_commit(operation)?;
+        }
         let sidecar = self
             .transaction
             .take()
             .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
         match sidecar.commit() {
-            Ok(()) => self.shared.after_test_commit(operation),
+            Ok(()) => {
+                if let Some(shared) = &self.shared {
+                    shared.after_test_commit(operation)
+                } else {
+                    Ok(())
+                }
+            }
             Err(error) => Err(commit_error(error)),
         }
     }
@@ -2818,7 +2866,10 @@ impl RedbStore {
         )
     }
 
-    fn open_derived_database(path: &Path, memory: bool) -> Result<Database, StorageError> {
+    pub(crate) fn open_derived_database(
+        path: &Path,
+        memory: bool,
+    ) -> Result<Database, StorageError> {
         let mut sidecar_builder = Builder::new();
         let sidecar_cache = REDB_CACHE_SIZE_BYTES;
         sidecar_builder.set_cache_size(sidecar_cache);
@@ -3521,28 +3572,13 @@ impl RedbOperationalPorts {
     pub(crate) fn begin_derived_read(
         &self,
     ) -> Result<crate::derived::DerivedReadAccess, StorageError> {
-        let engine = match self.shared.derived.get() {
-            Some(engine) => engine.clone(),
-            None => self.shared.captured_derived_engine()?,
-        };
-        crate::derived::DerivedReadAccess::capture(engine)
+        self.shared.begin_derived_read()
     }
 
     /// Write transaction over the derived-state sidecar. Does not acquire the
     /// primary mutation gate or the primary store's write transaction.
     pub(crate) fn begin_derived_write(&self) -> Result<DerivedWriteAccess, StorageError> {
-        let mut transaction = self
-            .shared
-            .derived_database()?
-            .begin_write()
-            .map_err(transaction_error)?;
-        transaction
-            .set_durability(Durability::Immediate)
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        Ok(DerivedWriteAccess {
-            shared: Arc::clone(&self.shared),
-            transaction: Some(Box::new(transaction)),
-        })
+        self.shared.begin_derived_write()
     }
 
     #[cfg(any(test, feature = "test-fixtures", feature = "benchmark-support"))]

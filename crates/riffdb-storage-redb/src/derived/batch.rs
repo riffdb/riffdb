@@ -47,7 +47,7 @@ impl ProjectionApplySnapshotReader for CapturedBase {
 }
 
 pub(super) fn capture(
-    ports: &RedbOperationalPorts,
+    ports: &impl DerivedSidecarHost,
     identity: &ProjectionIdentity,
 ) -> Result<Box<dyn ProjectionBatchSnapshot>, StorageError> {
     let access = ports.begin_derived_read()?;
@@ -63,7 +63,7 @@ pub(super) fn capture(
 }
 
 pub(super) fn apply_derived_batch(
-    ports: &RedbOperationalPorts,
+    ports: &impl DerivedSidecarHost,
     batch: &ProjectionApplyBatchV1,
 ) -> Result<ProjectionApplyBatchResult, StorageError> {
     // Reconstruct the checked boundary, including exact canonical member hashes.
@@ -127,7 +127,7 @@ pub(super) fn apply_derived_batch(
             first.identity(),
             first.generation(),
             retained,
-            ports.shared.database.source_working_budget(),
+            ports.source_working_budget(),
         )?
     } else {
         None
@@ -339,7 +339,7 @@ pub(super) fn apply_derived_batch(
 }
 
 pub(super) fn resolve(
-    ports: &RedbOperationalPorts,
+    ports: &impl DerivedSidecarHost,
     batch: &ProjectionApplyBatchV1,
 ) -> Result<ProjectionApplyBatchResult, StorageError> {
     // Like columnar selection reconciliation, use one current engine read root;
@@ -369,7 +369,7 @@ pub(super) fn resolve(
         first.identity(),
         first.generation(),
         frontier,
-        access._engine.source_working_budget(),
+        ports.source_working_budget(),
     )?;
     if let Some(base) = &base
         && batch

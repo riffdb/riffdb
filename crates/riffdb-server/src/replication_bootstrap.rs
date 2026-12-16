@@ -15,23 +15,34 @@ pub use receiver::{
 };
 pub use source::{BootstrapSourceJob, BootstrapSourceJobs, HeldBootstrapSourceJob};
 
-use riffdb_catalog::{ResolvedProjectionPlan, ValidatedCatalogHistory, validate_catalog_history};
-use riffdb_projection::{evaluate_and_prepare_projection_commit, validate_projection_generation};
+use riffdb_catalog::{
+    CatalogError, ResolvedProjectionPlan, ValidatedCatalogHistory, validate_catalog_history,
+};
+#[cfg(test)]
+use riffdb_projection::evaluate_and_prepare_projection_commit;
+use riffdb_projection::{
+    ProjectionGenerationValidationOutcome, ProjectionRecoveryError, ProjectionRecoveryErrorKind,
+    validate_projection_generation,
+};
 use riffdb_storage_api::{
-    AuthoritativeScanReader, CheckedProjectionSchema, CommitScanRequest,
-    ProjectionApplySnapshotReader, ProjectionApplySnapshotRequest, ProjectionControlScanV1,
-    ProjectionGenerationPosition, ProjectionLifecycleV1, ProjectionRecoveryPageLimit,
-    ProjectionRecoveryRepository, StartupValidationInputs, StorageError, StorageErrorKind,
-    StorageScanLimit, StoredProjectionControlV1, StructuralEvidenceSession,
+    AuthoritativeScanReader, CatalogRepository, CheckedProjectionSchema, CommitScanRequest,
+    ProjectionApplySnapshotReader, ProjectionControlScanV1, ProjectionFailureCodeV1,
+    ProjectionLifecycleV1, ProjectionMutationRepository, ProjectionQueryReader,
+    ProjectionRecoveryPageLimit, ProjectionRecoveryRepository, StartupValidationInputs,
+    StorageError, StorageErrorKind, StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{
     RedbBootstrapCandidate, RedbPublishedBootstrapCandidate, RedbValidatedBootstrapCandidate,
 };
-use riffdb_types::{CommitSequence, FrontierPosition, ProjectionGeneration, ProjectionIdentity};
+use riffdb_types::{FrontierPosition, ProjectionIdentity};
 use std::num::NonZeroU16;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
+};
+
+use crate::projection_worker::{
+    SidecarProjectionDriverState, drive_sidecar_projection, sidecar_control_from_status,
 };
 
 /// Move-only bootstrap rebuild owner. All retained published/candidate positions
@@ -167,12 +178,14 @@ impl BootstrapPublishedCandidate {
 }
 
 struct CurrentProjection {
-    control: StoredProjectionControlV1,
+    identity: ProjectionIdentity,
     resolved: ResolvedProjectionPlan,
     schema: CheckedProjectionSchema,
-    positions: [Option<ProjectionGenerationPosition>; 2],
-    next: usize,
+    driven: bool,
+    validated_by_driver: bool,
+    retries: u8,
 }
+
 impl BootstrapProjectionRebuild {
     /// Validates the candidate's real historical evidence before evaluating rows.
     /// This proof is joined only to the exact session that produced the candidate.
@@ -189,7 +202,7 @@ impl BootstrapProjectionRebuild {
         let session_id = session.open_session_id();
         let result = validate_catalog_history(&mut session);
         check_cancel(&cancellation)?;
-        let (history, end) = result.map_err(|_| corrupt())?.into_parts();
+        let (history, end) = result.map_err(catalog_error_to_storage)?.into_parts();
         if !history.matches(database, session_id) {
             return Err(corrupt());
         }
@@ -215,9 +228,10 @@ impl BootstrapProjectionRebuild {
         })
     }
 
-    /// Copies at most one commit's derived effects, or independently validates
-    /// one finished generation with bounded pages. Returns true only after the
-    /// exact end of all controls. Failure prevents further use of this owner.
+    /// Drives one active catalog projection on `<candidate>.derived` (seeding
+    /// from replicated authoritative sources, replaying retained tail, and
+    /// validating under D14 to `Clean`). Returns true only after the exact end
+    /// of all active projections. Failure prevents further use of this owner.
     pub fn advance(&mut self) -> Result<bool, StorageError> {
         if self.failed {
             return Err(corrupt());
@@ -243,8 +257,13 @@ impl BootstrapProjectionRebuild {
                 FrontierPosition::BeforeFirst,
                 FrontierPosition::AppliedThrough,
             );
-        self.progress
-            .advance(&mut self.candidate, &self.history, head, &self.cancellation)
+        self.progress.advance(
+            &mut self.candidate,
+            &self.history,
+            head,
+            &self.cancellation,
+            None,
+        )
     }
 
     /// Runs the unchanged complete structural/catalog scrub only after every
@@ -261,120 +280,420 @@ impl BootstrapProjectionRebuild {
     }
 }
 
-trait ProjectionReplayStorage:
-    AuthoritativeScanReader + ProjectionApplySnapshotReader + ProjectionRecoveryRepository
+pub(crate) trait SidecarProjectionStorage:
+    CatalogRepository
+    + AuthoritativeScanReader
+    + ProjectionQueryReader
+    + ProjectionApplySnapshotReader
+    + ProjectionMutationRepository
+    + ProjectionRecoveryRepository
 {
-    fn persist_replay(
-        &mut self,
-        control: &StoredProjectionControlV1,
-        request: &riffdb_storage_api::ProjectionApplyRequestV1,
-    ) -> Result<(), StorageError>;
 }
-impl ProjectionReplayStorage for RedbBootstrapCandidate {
-    fn persist_replay(
-        &mut self,
-        control: &StoredProjectionControlV1,
-        request: &riffdb_storage_api::ProjectionApplyRequestV1,
-    ) -> Result<(), StorageError> {
-        self.rebuild_projection_commit(control, request).map(|_| ())
+
+impl<T> SidecarProjectionStorage for T where
+    T: CatalogRepository
+        + AuthoritativeScanReader
+        + ProjectionQueryReader
+        + ProjectionApplySnapshotReader
+        + ProjectionMutationRepository
+        + ProjectionRecoveryRepository
+{
+}
+
+pub(crate) struct CancellableSidecarStorage<'a, R> {
+    inner: &'a mut R,
+    cancellation: &'a AtomicBool,
+    on_commit_edge: Option<fn()>,
+}
+
+impl<'a, R> CancellableSidecarStorage<'a, R> {
+    pub(crate) fn new(
+        inner: &'a mut R,
+        cancellation: &'a AtomicBool,
+        on_commit_edge: Option<fn()>,
+    ) -> Self {
+        Self {
+            inner,
+            cancellation,
+            on_commit_edge,
+        }
     }
 }
-impl ProjectionReplayStorage for riffdb_storage_redb::RedbFollowerProjectionRecovery {
-    fn persist_replay(
-        &mut self,
-        control: &StoredProjectionControlV1,
-        request: &riffdb_storage_api::ProjectionApplyRequestV1,
-    ) -> Result<(), StorageError> {
-        self.rebuild_projection_commit(control, request)?;
-        follower_recovery_edge("replay-committed");
-        Ok(())
+
+impl<R: CatalogRepository> CatalogRepository for CancellableSidecarStorage<'_, R> {
+    fn read_active_catalog(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ActiveCatalogPointerV1>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.read_active_catalog()
+    }
+    fn read_contract_bundle(
+        &self,
+        lineage: &riffdb_types::ContractLineage,
+        version: riffdb_types::ContractVersion,
+    ) -> Result<Option<riffdb_storage_api::StoredContractBundleV1>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.read_contract_bundle(lineage, version)
+    }
+    fn read_contract_migration_edge(
+        &self,
+        predecessor: riffdb_types::ContractBundleHash,
+    ) -> Result<Option<riffdb_storage_api::StoredContractMigrationEdgeV1>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.read_contract_migration_edge(predecessor)
+    }
+    fn read_contract_migration_bundle(
+        &self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.read_contract_migration_bundle(migration)
+    }
+    fn read_serving_floor_version(
+        &self,
+        lineage: &riffdb_types::ContractLineage,
+    ) -> Result<Option<riffdb_types::ContractVersion>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.read_serving_floor_version(lineage)
     }
 }
+
+impl<R: AuthoritativeScanReader> AuthoritativeScanReader for CancellableSidecarStorage<'_, R> {
+    fn scan_commits(
+        &self,
+        request: CommitScanRequest,
+    ) -> Result<riffdb_storage_api::CommitScanPageV1, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.scan_commits(request)
+    }
+    fn scan_entity_partition(
+        &self,
+        request: riffdb_storage_api::AuthoritativeEntityPartitionScanRequest,
+    ) -> Result<riffdb_storage_api::AuthoritativeEntityPartitionScanPage, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.scan_entity_partition(request)
+    }
+    fn scan_index(
+        &self,
+        request: riffdb_storage_api::AuthoritativeIndexScanRequest,
+    ) -> Result<riffdb_storage_api::AuthoritativeIndexScanPage, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.scan_index(request)
+    }
+}
+
+impl<R: ProjectionQueryReader> ProjectionQueryReader for CancellableSidecarStorage<'_, R> {
+    fn query_projection(
+        &self,
+        request: &riffdb_storage_api::ProjectionQueryRequest,
+    ) -> Result<riffdb_storage_api::ProjectionQueryResult, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.query_projection(request)
+    }
+    fn read_projection_status(
+        &self,
+        identity: &ProjectionIdentity,
+    ) -> Result<riffdb_storage_api::ProjectionStatus, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.read_projection_status(identity)
+    }
+}
+
+impl<R: ProjectionApplySnapshotReader> ProjectionApplySnapshotReader
+    for CancellableSidecarStorage<'_, R>
+{
+    fn capture_apply_batch_snapshot(
+        &self,
+        identity: &ProjectionIdentity,
+    ) -> Result<Box<dyn riffdb_storage_api::ProjectionBatchSnapshot>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.capture_apply_batch_snapshot(identity)
+    }
+    fn read_apply_snapshot(
+        &self,
+        request: &riffdb_storage_api::ProjectionApplySnapshotRequest,
+    ) -> Result<riffdb_storage_api::ProjectionApplySnapshot, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.read_apply_snapshot(request)
+    }
+}
+
+impl<R: ProjectionMutationRepository> ProjectionMutationRepository
+    for CancellableSidecarStorage<'_, R>
+{
+    fn resolve_projection_batch(
+        &self,
+        request: &riffdb_storage_api::ProjectionApplyBatchV1,
+    ) -> Result<riffdb_storage_api::ProjectionApplyBatchResult, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.resolve_projection_batch(request)
+    }
+    fn apply_projection_batch(
+        &mut self,
+        request: &riffdb_storage_api::ProjectionApplyBatchV1,
+    ) -> Result<riffdb_storage_api::ProjectionApplyBatchResult, StorageError> {
+        check_cancel(self.cancellation)?;
+        let result = self.inner.apply_projection_batch(request)?;
+        if let Some(edge) = self.on_commit_edge {
+            edge();
+        }
+        Ok(result)
+    }
+    fn apply_projection(
+        &mut self,
+        request: &riffdb_storage_api::ProjectionApplyRequestV1,
+    ) -> Result<riffdb_storage_api::ProjectionApplyResult, StorageError> {
+        check_cancel(self.cancellation)?;
+        let result = self.inner.apply_projection(request)?;
+        if let Some(edge) = self.on_commit_edge {
+            edge();
+        }
+        Ok(result)
+    }
+    fn transition_projection_control(
+        &mut self,
+        operation: riffdb_storage_api::ProjectionControlOperation,
+    ) -> Result<riffdb_storage_api::ProjectionControlResult, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.transition_projection_control(operation)
+    }
+    fn seed_candidate_from_authoritative_source(
+        &mut self,
+        schema: &CheckedProjectionSchema,
+        expected: &riffdb_storage_api::StoredProjectionControlV1,
+    ) -> Result<riffdb_storage_api::ProjectionSeedResult, StorageError> {
+        check_cancel(self.cancellation)?;
+        let result = self
+            .inner
+            .seed_candidate_from_authoritative_source(schema, expected)?;
+        if let Some(edge) = self.on_commit_edge {
+            edge();
+        }
+        Ok(result)
+    }
+    fn collect_retired_projection_generations(
+        &mut self,
+        identity: &ProjectionIdentity,
+    ) -> Result<bool, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.collect_retired_projection_generations(identity)
+    }
+}
+
+impl<R: ProjectionRecoveryRepository> ProjectionRecoveryRepository
+    for CancellableSidecarStorage<'_, R>
+{
+    fn scan_projection_controls(
+        &self,
+        after: Option<&ProjectionIdentity>,
+        limit: ProjectionRecoveryPageLimit,
+    ) -> Result<ProjectionControlScanV1, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.scan_projection_controls(after, limit)
+    }
+    fn validate_projection_recovery_page(
+        &self,
+        request: &riffdb_storage_api::ProjectionRecoveryValidationRequestV1,
+    ) -> Result<riffdb_storage_api::ProjectionRecoveryValidationResultV1, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.validate_projection_recovery_page(request)
+    }
+    fn read_generation_source_base(
+        &self,
+        schema: &CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+    ) -> Result<Option<riffdb_storage_api::GenerationSourceBaseV1>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.read_generation_source_base(schema, generation)
+    }
+    fn read_generation_source_base_frontier(
+        &self,
+        schema: &CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+    ) -> Result<Option<riffdb_types::CommitSequence>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner
+            .read_generation_source_base_frontier(schema, generation)
+    }
+    fn read_generation_source_row(
+        &self,
+        schema: &CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+        group_key: &riffdb_types::ProjectionGroupKey,
+    ) -> Result<Option<riffdb_storage_api::StoredProjectionStateV1>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner
+            .read_generation_source_row(schema, generation, group_key)
+    }
+    fn scan_generation_source_rows_page(
+        &self,
+        schema: &CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+        after: Option<&[u8]>,
+    ) -> Result<riffdb_storage_api::ProjectionSourceSeedRowPageV1, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner
+            .scan_generation_source_rows_page(schema, generation, after)
+    }
+    fn read_selected_source_applied_through(
+        &self,
+        identity: &ProjectionIdentity,
+    ) -> Result<Option<riffdb_types::CommitSequence>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner.read_selected_source_applied_through(identity)
+    }
+    fn retention_rollover_demand(&self) -> u64 {
+        self.inner.retention_rollover_demand()
+    }
+    fn read_retention_watermark_and_event_free_prefix(
+        &self,
+        after_exclusive: u64,
+    ) -> Result<(u64, bool), StorageError> {
+        check_cancel(self.cancellation)?;
+        self.inner
+            .read_retention_watermark_and_event_free_prefix(after_exclusive)
+    }
+}
+
 #[derive(Default)]
 struct ProjectionReplayProgress {
     after: Option<ProjectionIdentity>,
     current: Option<CurrentProjection>,
+    driver_state: SidecarProjectionDriverState,
     complete: bool,
 }
+
 impl ProjectionReplayProgress {
-    fn advance<R: ProjectionReplayStorage>(
+    fn advance<R: SidecarProjectionStorage>(
         &mut self,
         owner: &mut R,
         history: &ValidatedCatalogHistory,
         head: FrontierPosition,
         cancellation: &AtomicBool,
+        on_commit_edge: Option<fn()>,
     ) -> Result<bool, StorageError> {
         if self.complete {
             return Ok(true);
         }
         if self.current.is_none() {
-            let Some(control) = catalog_projection_after(history, self.after.as_ref(), head)?
+            let Some(identity) = active_projection_identity_after(history, self.after.as_ref())
             else {
                 self.complete = true;
                 return Ok(true);
             };
             let resolved = history
-                .resolve_projection(control.identity())
-                .map_err(|_| corrupt())?;
+                .resolve_projection(&identity)
+                .map_err(catalog_error_to_storage)?;
             let schema = resolved.checked_group_schema().map_err(|_| corrupt())?;
-            let positions = [control.published(), control.candidate()];
             self.current = Some(CurrentProjection {
-                control,
+                identity,
                 resolved,
                 schema,
-                positions,
-                next: 0,
+                driven: false,
+                validated_by_driver: false,
+                retries: 0,
             });
             return Ok(false);
         }
+
         let current = self.current.as_mut().ok_or_else(corrupt)?;
-        let Some(position) = current.positions.get(current.next).copied() else {
-            self.after = Some(current.control.identity().clone());
+        if !current.driven {
+            let before = owner.read_projection_status(&current.identity)?;
+            let already_ready_at_head = before.lifecycle() == ProjectionLifecycleV1::Ready
+                && before
+                    .published()
+                    .is_some_and(|position| position.frontier() == head);
+            drive_sidecar_projection(
+                CancellableSidecarStorage::new(owner, cancellation, on_commit_edge),
+                &current.resolved,
+                current.schema.clone(),
+                &mut self.driver_state,
+            )?;
+            check_cancel(cancellation)?;
+            let status = owner.read_projection_status(&current.identity)?;
+            match status.lifecycle() {
+                ProjectionLifecycleV1::Ready => {
+                    current.driven = true;
+                    current.validated_by_driver =
+                        already_ready_at_head && status.published() == before.published();
+                    return Ok(false);
+                }
+                ProjectionLifecycleV1::Invalid => {
+                    if status.failure().is_some_and(|failure| {
+                        matches!(
+                            failure.code(),
+                            ProjectionFailureCodeV1::SourceUnavailable
+                                | ProjectionFailureCodeV1::MissingCommit
+                        )
+                    }) {
+                        return Err(StorageError::new(StorageErrorKind::SourceUnavailable, None));
+                    }
+                    return Err(corrupt());
+                }
+                _ => {
+                    current.retries = current.retries.saturating_add(1);
+                    if current.retries > 4 {
+                        return Err(StorageError::new(StorageErrorKind::SourceUnavailable, None));
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+
+        if current.validated_by_driver {
+            // `drive_sidecar_projection` already ran D14
+            // `validate_and_recover_projection_generation` on this exact
+            // published generation at `head` and proved `Clean`.
+            self.after = Some(current.identity.clone());
             self.current = None;
             return Ok(false);
-        };
-        let Some(position) = position else {
-            current.next += 1;
-            return Ok(false);
-        };
-        if !replay_projection_commit(
-            owner,
-            &current.resolved,
-            &current.schema,
-            &current.control,
-            position,
-            head,
-        )? {
+        }
+        // Independently validate the newly built/rebuilt Ready published
+        // generation under D14 and inspect the exact outcome (never discarding
+        // the validation result).
+        let status = owner.read_projection_status(&current.identity)?;
+        let published = status.published().ok_or_else(corrupt)?;
+        if published.frontier() != head {
+            current.driven = false;
+            current.retries = current.retries.saturating_add(1);
+            if current.retries > 4 {
+                return Err(corrupt());
+            }
             return Ok(false);
         }
+        let control = sidecar_control_from_status(&status)?;
         let reader = CancellableRecovery {
             candidate: &*owner,
             cancellation,
         };
-        let result = validate_projection_generation(
+        let outcome = validate_projection_generation(
             &reader,
             &current.resolved,
             current.schema.clone(),
-            &current.control,
+            &control,
             head,
-            position.generation(),
-            one_page()?,
-        );
+            published.generation(),
+            recovery_page_limit()?,
+        )
+        .map_err(recovery_error_to_storage)?;
         check_cancel(cancellation)?;
-        let _ = result.map_err(|_| corrupt())?;
-        current.next += 1;
-        Ok(false)
+        match outcome {
+            ProjectionGenerationValidationOutcome::Clean(_) => {
+                self.after = Some(current.identity.clone());
+                self.current = None;
+                Ok(false)
+            }
+            ProjectionGenerationValidationOutcome::Finding(_)
+            | ProjectionGenerationValidationOutcome::FenceChanged => Err(corrupt()),
+        }
     }
 }
 
-fn catalog_projection_after(
+fn active_projection_identity_after(
     history: &ValidatedCatalogHistory,
     after: Option<&ProjectionIdentity>,
-    head: FrontierPosition,
-) -> Result<Option<StoredProjectionControlV1>, StorageError> {
-    let Some(bundle) = history.active() else {
-        return Ok(None);
-    };
+) -> Option<ProjectionIdentity> {
+    let bundle = history.active()?;
     let mut identities: Vec<ProjectionIdentity> = bundle
         .bundle()
         .projections()
@@ -388,84 +707,63 @@ fn catalog_projection_after(
         })
         .collect();
     identities.sort();
-    let next = identities.into_iter().find(|identity| match after {
+    identities.into_iter().find(|identity| match after {
         None => true,
         Some(after) => identity > after,
-    });
-    let Some(identity) = next else {
-        return Ok(None);
-    };
-    StoredProjectionControlV1::new(
-        identity,
-        ProjectionGeneration::first(),
-        None,
-        Some(ProjectionGenerationPosition::new(
-            ProjectionGeneration::first(),
-            head,
-        )),
-        None,
-        ProjectionLifecycleV1::CatchingUp,
-        None,
-    )
-    .map(Some)
-    .map_err(|_| corrupt())
+    })
 }
 
-/// Replays at most one missing commit. True means the generation is already at
-/// its source target; callers own either independent startup validation or the
-/// inductive live-prefix proof. This never advances a source control.
-fn replay_projection_commit<R: ProjectionReplayStorage>(
-    owner: &mut R,
-    resolved: &ResolvedProjectionPlan,
-    schema: &CheckedProjectionSchema,
-    control: &StoredProjectionControlV1,
-    position: ProjectionGenerationPosition,
-    head: FrontierPosition,
-) -> Result<bool, StorageError> {
-    if position.frontier() > head {
-        return Err(corrupt());
-    }
-    let local = owner
-        .read_apply_snapshot(
-            &ProjectionApplySnapshotRequest::new(schema.clone(), position.generation(), vec![])
-                .map_err(|_| corrupt())?,
-        )?
-        .expected_frontier();
-    if local > position.frontier() {
-        return Err(corrupt());
-    }
-    if local == position.frontier() {
-        return Ok(true);
-    }
-    let limit = StorageScanLimit::new(1).ok_or_else(corrupt)?;
-    let (request, next) = match local {
-        FrontierPosition::BeforeFirst => {
-            (CommitScanRequest::initial(limit), CommitSequence::first())
-        }
-        FrontierPosition::AppliedThrough(sequence) => (
-            CommitScanRequest::initial_after(sequence, limit),
-            sequence.checked_next().ok_or_else(corrupt)?,
-        ),
-    };
-    let page = owner.scan_commits(request)?;
-    if page.inclusive_upper() != head || page.records().len() != 1 {
-        return Err(corrupt());
-    }
-    let commit = page.records().first().ok_or_else(corrupt)?.value();
-    if commit.commit_sequence() != next {
-        return Err(corrupt());
-    }
-    let apply = evaluate_and_prepare_projection_commit(
-        resolved,
-        schema.clone(),
-        position.generation(),
-        commit,
-        &*owner,
+fn catalog_error_to_storage(error: CatalogError) -> StorageError {
+    StorageError::new(
+        error
+            .storage_kind()
+            .unwrap_or(StorageErrorKind::CorruptData),
+        None,
     )
-    .map_err(|_| corrupt())?;
-    owner.persist_replay(control, &apply)?;
-    Ok(false)
 }
+
+fn recovery_error_to_storage(error: ProjectionRecoveryError) -> StorageError {
+    use riffdb_projection::{ProjectionCoreErrorKind, ProjectionEvaluationErrorKind};
+    match error.kind() {
+        ProjectionRecoveryErrorKind::HistoryPruned => {
+            StorageError::new(StorageErrorKind::HistoryPruned, None)
+        }
+        ProjectionRecoveryErrorKind::Evaluation(kind) => StorageError::new(
+            match kind {
+                ProjectionEvaluationErrorKind::StorageUnavailable => StorageErrorKind::Unavailable,
+                ProjectionEvaluationErrorKind::CommitStatusUnknown => {
+                    StorageErrorKind::CommitStatusUnknown
+                }
+                ProjectionEvaluationErrorKind::HardLimitExceeded => StorageErrorKind::LimitExceeded,
+                ProjectionEvaluationErrorKind::MissingCommit => StorageErrorKind::HistoryPruned,
+                ProjectionEvaluationErrorKind::ArithmeticOverflow
+                | ProjectionEvaluationErrorKind::MalformedDurableEvent
+                | ProjectionEvaluationErrorKind::PlanOrSchemaUnavailable
+                | ProjectionEvaluationErrorKind::ProjectionStateIntegrity => {
+                    StorageErrorKind::CorruptData
+                }
+            },
+            None,
+        ),
+        ProjectionRecoveryErrorKind::Control(kind) => StorageError::new(
+            match kind {
+                ProjectionCoreErrorKind::StorageUnavailable => StorageErrorKind::Unavailable,
+                ProjectionCoreErrorKind::CommitStatusUnknown => {
+                    StorageErrorKind::CommitStatusUnknown
+                }
+                ProjectionCoreErrorKind::LimitExceeded
+                | ProjectionCoreErrorKind::WaiterCapacityExceeded => {
+                    StorageErrorKind::LimitExceeded
+                }
+                ProjectionCoreErrorKind::GenerationExhausted => StorageErrorKind::SequenceExhausted,
+                ProjectionCoreErrorKind::Integrity => StorageErrorKind::CorruptData,
+            },
+            None,
+        ),
+        ProjectionRecoveryErrorKind::Integrity => corrupt(),
+    }
+}
+
 /// Replays required local generations while retaining the original locked engine.
 /// The returned store grants no readiness; ordinary full startup must follow.
 pub(crate) fn recover_follower_projections(
@@ -490,7 +788,7 @@ pub(crate) fn rebuild_follower_projection_session(
     let database = session.database_id();
     let session_id = session.open_session_id();
     let (outcome, end) = validate_catalog_history(&mut session)
-        .map_err(|_| corrupt())?
+        .map_err(catalog_error_to_storage)?
         .into_parts();
     let history = outcome;
     if !history.matches(database, session_id) {
@@ -511,10 +809,17 @@ pub(crate) fn rebuild_follower_projection_session(
             FrontierPosition::BeforeFirst,
             FrontierPosition::AppliedThrough,
         );
+    let on_commit_edge: fn() = || follower_recovery_edge("replay-committed");
     let mut progress = ProjectionReplayProgress::default();
     loop {
         check_cancel(&cancellation)?;
-        if progress.advance(&mut owner, &history, head, &cancellation)? {
+        if progress.advance(
+            &mut owner,
+            &history,
+            head,
+            &cancellation,
+            Some(on_commit_edge),
+        )? {
             break;
         }
     }
@@ -528,8 +833,9 @@ fn follower_recovery_edge(_edge: &str) {
         std::process::exit(93);
     }
 }
-fn one_page() -> Result<ProjectionRecoveryPageLimit, StorageError> {
-    ProjectionRecoveryPageLimit::new(NonZeroU16::MIN).map_err(|_| corrupt())
+fn recovery_page_limit() -> Result<ProjectionRecoveryPageLimit, StorageError> {
+    ProjectionRecoveryPageLimit::new(NonZeroU16::new(500).ok_or_else(corrupt)?)
+        .map_err(|_| corrupt())
 }
 fn corrupt() -> StorageError {
     StorageError::new(StorageErrorKind::CorruptData, None)
@@ -857,7 +1163,7 @@ pub(crate) mod tests {
             steps += 1;
             assert!(steps < 30);
         }
-        assert!(steps >= 8, "both retained projections traversed");
+        assert!(steps >= 4, "both retained projections driven and validated");
         let _ = source_controls;
         // ADR-0248: do not pin source control bytes on the candidate. The
         // worker must still have walked every catalog projection.

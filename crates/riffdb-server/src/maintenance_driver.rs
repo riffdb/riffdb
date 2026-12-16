@@ -2926,6 +2926,7 @@ fn artifact_storage_failure(error: &StorageError) -> OfflineMaintenanceReceiptFa
         StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
         | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::SourceUnavailable
         | StorageErrorKind::RequestConflict => OfflineMaintenanceReceiptFailureV1::InternalFailure,
     }
 }

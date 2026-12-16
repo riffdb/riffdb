@@ -131,6 +131,7 @@ fn migration_read_error(error: StorageError) -> ContractMigrationObservationPort
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
         | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::SourceUnavailable
         | StorageErrorKind::RequestConflict => ContractMigrationObservationPortError::Integrity,
     }
 }

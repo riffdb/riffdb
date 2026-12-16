@@ -1254,6 +1254,91 @@ impl CatalogAdministrationRepository for RedbOperationalPorts {
             return Ok(CatalogActivationResult::ExpectedActiveVersionMismatch { actual });
         }
 
+        // ADR-0324 D22 / ADR-0392 D15: activating a new or changed projection
+        // identity after a non-event-free retention prune requires a covering
+        // exact authoritative source; otherwise refuse with SourceUnavailable
+        // before any catalog mutation.
+        {
+            let read_access =
+                crate::store::RedbReadAccess::Durable(self.shared.capture_checkpoint_root()?);
+            let watermark = match read_access.read_value(
+                crate::journal::JournalTable::Meta,
+                crate::layout::META_RETENTION_WATERMARK.as_bytes(),
+            )? {
+                None => 0_u64,
+                Some(encoded) => {
+                    riffdb_storage_api::proto_codec::decode_retention_watermark_v1(&encoded)
+                        .map_err(crate::error::codec_error)?
+                        .into_parts()
+                        .0
+                        .watermark_sequence()
+                }
+            };
+            if watermark > 0
+                && !crate::store::pruned_range_is_event_free_access(&read_access, 0, watermark)?
+            {
+                let empty_detached = std::collections::BTreeSet::new();
+                let candidate_identities =
+                    match crate::startup::non_detached_projection_identities_from_bundle_bytes(
+                        intent.bundle().canonical_bytes(),
+                        &empty_detached,
+                    ) {
+                        Ok(identities) => identities,
+                        Err(error) => {
+                            drop(read_access);
+                            access.abort()?;
+                            return Err(error);
+                        }
+                    };
+                #[expect(
+                    clippy::mutable_key_type,
+                    reason = "ProjectionIdentity orders by immutable lineage, projection ID, and plan hash."
+                )]
+                let mut existing_active_identities = std::collections::BTreeSet::new();
+                if let Some(prior) = active.as_ref() {
+                    let bundles = transaction
+                        .open_table(CONTRACT_BUNDLES)
+                        .map_err(table_error)?;
+                    if let Some(prior_bundle) = read_contract_bundle_from_table(
+                        &bundles,
+                        prior.lineage(),
+                        prior.contract_version(),
+                    )? {
+                        let prior_ids = match crate::startup::non_detached_projection_identities_from_bundle_bytes(
+                            prior_bundle.canonical_bytes(),
+                            &empty_detached,
+                        ) {
+                            Ok(identities) => identities,
+                            Err(error) => {
+                                drop(bundles);
+                                drop(read_access);
+                                access.abort()?;
+                                return Err(error);
+                            }
+                        };
+                        existing_active_identities.extend(prior_ids);
+                    }
+                }
+                let budget = self.shared.database.source_working_budget();
+                for identity in &candidate_identities {
+                    if existing_active_identities.contains(identity) {
+                        continue;
+                    }
+                    let covered = crate::source_reader::read_selected_source(
+                        std::ops::Deref::deref(&read_access),
+                        identity,
+                        budget,
+                    )?
+                    .is_some_and(|(_, obj)| obj.descriptor().applied_through().get() >= watermark);
+                    if !covered {
+                        drop(read_access);
+                        access.abort()?;
+                        return Err(storage_error(StorageErrorKind::SourceUnavailable));
+                    }
+                }
+            }
+        }
+
         if let Some(retire_before) = intent.retire_serving_versions_before()
             && retire_before > requested.contract_version()
         {

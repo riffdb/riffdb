@@ -3926,6 +3926,7 @@ fn map_start_read_error(
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
         | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::SourceUnavailable
         | StorageErrorKind::RequestConflict => {
             controller.lifecycle.fail_closed(operation_id);
             OfflineMaintenanceStartPortError::Integrity
@@ -3954,6 +3955,7 @@ fn map_receipt_create_error(
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
         | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::SourceUnavailable
         | StorageErrorKind::RequestConflict => {
             controller.lifecycle.fail_closed(operation_id);
             OfflineMaintenanceStartPortError::Integrity
@@ -3975,6 +3977,7 @@ fn map_observation_error(error: StorageError) -> OfflineMaintenanceObservationPo
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
         | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::SourceUnavailable
         | StorageErrorKind::RequestConflict => OfflineMaintenanceObservationPortError::Integrity,
     }
 }

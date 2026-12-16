@@ -243,9 +243,19 @@ impl RedbPreparedArchiveRestore {
                     crate::checkpoint_root::CheckpointRoot::new(read, 0)?
                         .retain_engine_and_history(database.clone(), None),
                 );
-                Ok(crate::RedbOwnedSnapshot::from_read_access(
+                let mut snapshot = crate::RedbOwnedSnapshot::from_read_access(
                     crate::store::RedbReadAccess::Durable(root),
-                ))
+                );
+                let derived_path =
+                    crate::store::derived_store_path(replayed.staged_database_file());
+                if derived_path.exists() {
+                    let derived_db = std::sync::Arc::new(
+                        redb::ReadOnlyDatabase::open(&derived_path).map_err(unavailable)?,
+                    );
+                    let derived_read = derived_db.begin_read().map_err(unavailable)?;
+                    snapshot = snapshot.with_readonly_derived(derived_read, derived_db);
+                }
+                Ok(snapshot)
             }
         }
     }

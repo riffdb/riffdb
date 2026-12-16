@@ -1288,26 +1288,22 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
         projection
             .matches("self.shared.database.begin_write()")
             .count(),
-        1
+        0
     );
     assert_eq!(
         projection
             .matches("self.shared.commit_with_source_footprint(")
             .count(),
-        1
+        0
     );
     assert!(!projection.contains("commit_durable("));
     let rebuild = compact_function(&projection_source, "rebuild_projection_commit");
     let fuse = rebuild.find("self.failed=true").unwrap();
-    let lease = rebuild
-        .find("self.shared.mutation_gate.acquire()?")
-        .unwrap();
-    let begin_write = rebuild.find("self.shared.database.begin_write()").unwrap();
-    assert!(fuse < lease && lease < begin_write);
-    assert!(rebuild.contains("self.shared.commit_with_source_footprint(write,crate::source_continuation::SourceContinuationFootprint::unknown(),)?"));
+    let begin_derived_write = rebuild.find("self.shared.begin_derived_write()?").unwrap();
+    assert!(fuse < begin_derived_write);
     assert!(
         rebuild
-            .find("self.shared.commit_with_source_footprint(")
+            .find("access.commit_for(RedbTestOperation::ProjectionMutation)?")
             .unwrap()
             < rebuild.find("self.failed=false").unwrap()
     );
@@ -1315,13 +1311,7 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
         projection
             .matches("shared.mutation_gate.acquire()?")
             .count(),
-        1
-    );
-    assert_eq!(
-        projection
-            .matches("set_durability(Durability::Immediate)")
-            .count(),
-        1
+        0
     );
     assert_eq!(projection.matches(".commit()").count(), 0);
     assert!(!projection.contains("RedbOperationalPorts"));

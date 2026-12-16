@@ -41926,6 +41926,59 @@ work_packages:
   - A prune frame is refused or replication stalls because of follower projection state.
   - A validation verdict is discarded or a recovery error is collapsed into corruption.
   - Any verify-first item in ADR-0392 Consequences proves false.
+  closure:
+    status: complete
+    completed_at: '2026-12-15'
+    summary: >-
+      Implemented ADR-0392 Decisions 10, 11, 12, 13, and 15 across storage-api,
+      storage-redb, commit, auth, projection, query-executor, service, and
+      server. Moved all follower and bootstrap projection generations and local
+      controls into `<db>.derived` with `sidecar_binding/v1` and open-time D9/D10
+      validation/discard; added pre-prune receipt-level splitting and D19 rollover
+      with D20 discard fallback before closure-breaking prune/source-GC frames on
+      both Hardened and Standard followers (never refusing a prune frame); moved
+      ordinary follower projection catch-up onto a dedicated background
+      `FollowerProjectionWorker` over `RedbFollowerProjectionPorts` with atomic
+      `ProjectionRefreshPublisher` so acknowledgements are decoupled from
+      projection replay on both profiles while preserving synchronous replay
+      before acknowledging `C` on all ADR-0380 generation swaps; fixed Standard
+      follower V3 source table inventory, archive-restore `.derived` stage
+      inventory and read-only authorization snapshot attachment, and concurrent
+      head-advance `publish_candidate` retry; preserved inherited sources across
+      backup/restore with allocator reset to `Next(1)`; added
+      `StorageErrorKind::SourceUnavailable` and D22 pre-activation guard refusing
+      new unsourced projections after a non-event-free prune before any catalog
+      mutation; and checked every follower/bootstrap validation outcome to `Clean`
+      while preserving distinct recovery error kinds.
+    verification: >-
+      All four WP-993 public-boundary proofs passed:
+      `hardened_follower_restarts_after_a_replicated_retention_prune` and
+      `standard_follower_restarts_after_a_replicated_retention_prune` in
+      `tests/projection_validation_retention.rs`, plus
+      `follower_rolls_over_before_applying_a_closure_breaking_prune`,
+      `a_fresh_follower_bootstraps_from_a_pruned_primary`, and
+      `a_stalled_follower_projection_never_delays_acknowledgement_outside_the_generation_swap`
+      in `tests/projection_sources_v3/follower_wp993.rs` (alongside updated WP-992
+      proof `a_pruned_store_reports_each_projection_and_holds_retention_for_the_unsourced`).
+      Regression suites passed: `riffdb-storage-redb` (`derived::tests` 84/84,
+      `derived_sink_boundary` 3/3, `source_usage_architecture_tests` 3/3),
+      `riffdb-storage-api`, `riffdb-projection`, `riffdb-server --lib replication_`
+      (134/134), `replication_archive_restore` (13/13),
+      `online_migration_cutover_matrix` (80/80), `projection_reads` (1/1),
+      `cargo fmt --all -- --check`, `cargo check -p riffdb-storage-redb
+      --no-default-features`, `cargo clippy --workspace --all-targets
+      --all-features -- -D warnings`, `cargo deny check licenses bans sources`,
+      and governance scripts (`check-allowed-paths`, `check-requirement-coverage`,
+      `check-dead-code-allowances`, `check-production-prints`,
+      `check-file-size-guard`, `check-shipped-binary-features`, and
+      `check-adr-obligations` with 496/499 proven and only WP-994's 3 open
+      obligations remaining).
+    decisions_taken:
+    - Generalized `DerivedSidecarHost` and `RedbFollowerProjectionPorts` so primary, follower, and bootstrap share the exact same `<db>.derived` sidecar mutation/seeding engine without acquiring `mutation_gate` or writing the authoritative `.redb` file.
+    - Added receipt-level pre-prune splitting in both `store_follower.rs` (Hardened, preserving frame-hash chaining) and `store_follower_journal.rs` (Standard, deferring journal anchor advancement until the final suffix commit) so covering `ProjectionSourcePublish` receipts packed in the same frame as `RetentionPrune` commit before D19 rollover runs.
+    - Made `try_rollover_identity` fall back to D20 discard whenever a covering source's `applied_through` is behind `head` so no uncovered `published` generation remains active across a closure-breaking prune/GC commit.
+    - Attached `Attempt::on_withdraw` and `WorkerFuseGuard` to `FollowerReceiver` and stopped `FollowerProjectionWorker` asynchronously before every ADR-0380 generation swap so predecessor `Arc<SharedRedb>` handles are always released prior to `applier.close()`, swap/reopen, terminal failure, or async cancellation.
+    - Added `publish_candidate_allowing_head_advance` in `projection_worker.rs` so a concurrent commit between `apply_generation` and `publish_candidate` loops cleanly without triggering a full D14 re-validation of the generation.
 
 - id: WP-994
   name: Promotion over inherited sources, re-attachment under ADR-0387, and columnar and vector coverage

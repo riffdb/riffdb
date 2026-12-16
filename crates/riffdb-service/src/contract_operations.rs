@@ -1724,6 +1724,10 @@ async fn finish_control_plane_execution_failure(
             )
             .into(),
         ),
+        ControlPlaneExecutionErrorKind::SourceUnavailable => (
+            ServiceAuditPhaseV1::Failed,
+            deploy_application_failure(ApplicationErrorCode::HistoryPruned),
+        ),
         ControlPlaneExecutionErrorKind::StorageUnavailable
         | ControlPlaneExecutionErrorKind::StorageCapacity(_)
         | ControlPlaneExecutionErrorKind::CoordinatorStopped

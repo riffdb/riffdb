@@ -226,10 +226,94 @@ impl CapabilityReader for FollowerReadSnapshots {
     // certify that no newer capability revision has become visible.
 }
 pub(super) struct Publication {
-    projections: Option<ProjectionPublication>,
+    state: Arc<std::sync::Mutex<PublicationState>>,
     sender: watch::Sender<Option<Arc<FollowerReadView>>>,
     durable: watch::Sender<Option<DurableJournalObservation>>,
     source_stalled: Arc<AtomicBool>,
+}
+
+struct PublicationState {
+    projections: Option<ProjectionPublication>,
+}
+
+/// Thread-safe handle allowing the background follower projection worker
+/// (`ADR-0392` decision 12) to publish refreshed `<db>.derived` read snapshots
+/// and wake projection waiters without touching `Custody<RedbFollowerApplier>`.
+#[derive(Clone)]
+pub(super) struct ProjectionRefreshPublisher {
+    state: Arc<std::sync::Mutex<PublicationState>>,
+    sender: watch::Sender<Option<Arc<FollowerReadView>>>,
+}
+
+impl ProjectionRefreshPublisher {
+    /// Atomically publishes a refreshed `<db>.derived` read view for the
+    /// currently published authoritative history, never advancing `history` ahead
+    /// of `FollowerReceiver` and never resurrecting a withdrawn publication.
+    /// Returns `Ok(true)` if published, or `Ok(false)` if skipped because the
+    /// receiver withdrew or already published a different authoritative history.
+    pub(super) fn publish_projection_refresh(
+        &self,
+        mut view: FollowerReadView,
+        changed: &[riffdb_types::ProjectionIdentity],
+    ) -> Result<bool, StorageError> {
+        let Ok(mut state) = self.state.lock() else {
+            return Err(unavailable());
+        };
+        let Some(previous) = self.sender.borrow().clone() else {
+            // Respect silent-at-`C` / withdrawn publication: never publish
+            // ahead of the receiver's own initial authoritative publication.
+            return Ok(false);
+        };
+        if previous.history != view.history {
+            // Authoritative `history` advancement is owned exclusively by
+            // `FollowerReceiver`; retry once the worker observes the receiver's
+            // current published history.
+            return Ok(false);
+        }
+        if changed.is_empty() {
+            return Ok(false);
+        }
+        if view.source_head.is_none() {
+            view.source_head = previous.source_head;
+        }
+        if let Some(projections) = &mut state.projections {
+            let pointer = view.catalog().map(|catalog| catalog.pointer().clone());
+            if pointer != projections.pointer {
+                let registry =
+                    crate::projection_adapter::active_projection_registry(view.snapshot())
+                        .map_err(|_| unavailable())?;
+                projections
+                    .notifier
+                    .synchronize_registry(&registry)
+                    .map_err(|_| unavailable())?;
+                projections.registry = registry;
+                projections.pointer = pointer;
+            }
+        }
+        let target_history = view.history;
+        let replacement = Arc::new(view);
+        let published = self.sender.send_if_modified(|slot| match slot.as_ref() {
+            Some(current) if current.history == target_history => {
+                *slot = Some(Arc::clone(&replacement));
+                true
+            }
+            _ => false,
+        });
+        if !published {
+            return Ok(false);
+        }
+        if let Some(projections) = &state.projections {
+            for identity in changed {
+                if projections.registry.get(identity).is_some() {
+                    projections
+                        .notifier
+                        .notify(identity)
+                        .map_err(|_| unavailable())?;
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Records the follower's durable history and its validated source head
@@ -292,8 +376,16 @@ impl Publication {
         Self {
             sender,
             durable,
-            projections: None,
+            state: Arc::new(std::sync::Mutex::new(PublicationState {
+                projections: None,
+            })),
             source_stalled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    pub(super) fn projection_refresh_publisher(&self) -> ProjectionRefreshPublisher {
+        ProjectionRefreshPublisher {
+            state: Arc::clone(&self.state),
+            sender: self.sender.clone(),
         }
     }
     pub(super) fn readers(&self) -> FollowerReadSnapshots {
@@ -312,17 +404,22 @@ impl Publication {
         DurableHistoryRecorder(self.durable.clone())
     }
     pub(super) fn attempt(&self) -> Attempt {
-        Attempt {
-            sender: self.sender.clone(),
-            projections: self
+        let projections = self.state.lock().ok().and_then(|state| {
+            state
                 .projections
                 .as_ref()
-                .map(|p| (p.notifier.clone(), p.empty.clone())),
+                .map(|p| (p.notifier.clone(), p.empty.clone()))
+        });
+        Attempt {
+            sender: self.sender.clone(),
+            projections,
+            on_withdraw: None,
             armed: true,
         }
     }
     pub(super) fn projection_notifier(&mut self) -> Result<ProjectionNotifier, StorageError> {
-        if let Some(published) = &self.projections {
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if let Some(published) = &state.projections {
             return Ok(published.notifier.clone());
         }
         let empty = ProjectionSchemaRegistry::new(Vec::new()).map_err(|_| unavailable())?;
@@ -330,7 +427,7 @@ impl Publication {
             let registry = crate::projection_adapter::active_projection_registry(view.snapshot())
                 .map_err(|_| unavailable())?;
             let notifier = ProjectionNotifier::from_registry(&registry);
-            self.projections = Some(ProjectionPublication {
+            state.projections = Some(ProjectionPublication {
                 notifier: notifier.clone(),
                 registry,
                 empty,
@@ -344,7 +441,7 @@ impl Publication {
         // published view once `C` is held.
         let notifier = ProjectionNotifier::from_registry(&empty);
         let registry = ProjectionSchemaRegistry::new(Vec::new()).map_err(|_| unavailable())?;
-        self.projections = Some(ProjectionPublication {
+        state.projections = Some(ProjectionPublication {
             notifier: notifier.clone(),
             registry,
             empty,
@@ -357,16 +454,20 @@ impl Publication {
         view: FollowerReadView,
         changed: &[riffdb_types::ProjectionIdentity],
     ) -> Result<(), StorageError> {
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
         let previous = self.sender.borrow().clone();
         if let Some(previous) = previous {
             if !succeeds(previous.history, view.history) {
                 return Err(StorageError::new(StorageErrorKind::CorruptData, None));
             }
-            if previous.history == view.history {
+            if previous.history == view.history
+                && previous.source_head == view.source_head
+                && changed.is_empty()
+            {
                 return Ok(());
             }
         }
-        if let Some(projections) = &mut self.projections {
+        if let Some(projections) = &mut state.projections {
             let pointer = view.catalog().map(|catalog| catalog.pointer().clone());
             if pointer != projections.pointer {
                 let registry =
@@ -384,7 +485,7 @@ impl Publication {
         self.durable_recorder()
             .record_from_published(view.history, view.source_head);
         drop(self.sender.send_replace(Some(Arc::new(view))));
-        if let Some(projections) = &self.projections {
+        if let Some(projections) = &state.projections {
             for identity in changed {
                 if projections.registry.get(identity).is_some() {
                     projections
@@ -399,7 +500,9 @@ impl Publication {
     pub(super) fn withdraw(&self) {
         drop(self.sender.send_replace(None));
         self.durable.send_replace(None);
-        if let Some(p) = &self.projections {
+        if let Ok(state) = self.state.lock()
+            && let Some(p) = &state.projections
+        {
             let _ = p.notifier.synchronize_registry(&p.empty);
         }
     }
@@ -420,9 +523,14 @@ struct ProjectionPublication {
 pub(super) struct Attempt {
     projections: Option<(ProjectionNotifier, ProjectionSchemaRegistry)>,
     sender: watch::Sender<Option<Arc<FollowerReadView>>>,
+    on_withdraw: Option<Box<dyn FnOnce() + Send>>,
     armed: bool,
 }
 impl Attempt {
+    pub(super) fn on_withdraw(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        self.on_withdraw = Some(Box::new(hook));
+        self
+    }
     pub(super) fn complete(&mut self) {
         self.armed = false;
     }
@@ -433,6 +541,9 @@ impl Drop for Attempt {
             drop(self.sender.send_replace(None));
             if let Some((notifier, empty)) = &self.projections {
                 let _ = notifier.synchronize_registry(empty);
+            }
+            if let Some(hook) = self.on_withdraw.take() {
+                hook();
             }
         }
     }

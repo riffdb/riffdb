@@ -2,13 +2,14 @@
 //! custody; this core never commits, changes a source control, or assigns a sequence.
 use crate::{
     codec::{decode_projection_apply_v1, encode_projection_apply_v1, encode_projection_state_v1},
+    command_authority::commit_at_access,
     derived::{
-        projection_post_image, read_commit, read_projection_control, read_projection_marker,
+        projection_post_image, read_projection_control, read_projection_marker,
         read_projection_state,
     },
     error::storage_error,
     keys::{encode_projection_apply_key, encode_projection_group_key},
-    layout::{COMMITS, EVENTS, PROJECTION_APPLIED, PROJECTION_FRONTIER, PROJECTION_STATE},
+    layout::{PROJECTION_APPLIED, PROJECTION_FRONTIER, PROJECTION_STATE},
     store::RedbReadAccess,
 };
 use redb::{ReadableTable, WriteTransaction};
@@ -29,6 +30,7 @@ pub(crate) enum ProjectionReplayStage {
 }
 
 pub(crate) fn stage_projection_replay(
+    primary: &RedbReadAccess,
     write: &WriteTransaction,
     expected: &StoredProjectionControlV1,
     request: &ProjectionApplyRequestV1,
@@ -49,12 +51,7 @@ pub(crate) fn stage_projection_replay(
         .frontier_for(request.generation())
         .ok_or_else(corrupt)?;
     if FrontierPosition::AppliedThrough(request.sequence()) > target
-        || read_commit(
-            &write.open_table(COMMITS).map_err(invalid)?,
-            &write.open_table(EVENTS).map_err(invalid)?,
-            request.sequence(),
-        )?
-        .is_none()
+        || commit_at_access(primary, request.sequence())?.is_none()
     {
         return Err(corrupt());
     }

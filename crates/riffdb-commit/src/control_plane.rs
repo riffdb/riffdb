@@ -801,6 +801,9 @@ pub enum ControlPlaneExecutionErrorKind {
     /// Storage refused the transition before durability for capacity
     /// (`ADR-0420` decision 8).
     StorageCapacity(riffdb_storage_api::StorageCapacityRefusal),
+    /// Required pruned authoritative history has no covering exact projection
+    /// source (`ADR-0324` D22, `ADR-0392` D15).
+    SourceUnavailable,
 }
 
 impl ControlPlaneExecutionErrorKind {
@@ -814,6 +817,7 @@ impl ControlPlaneExecutionErrorKind {
             Self::CoordinatorStopped => "command coordinator stopped",
             Self::CoordinatorFenced => "command coordinator fenced authoritative writes",
             Self::StorageCapacity(_) => "control-plane storage refused the write for capacity",
+            Self::SourceUnavailable => "required authoritative projection source is unavailable",
         }
     }
 }
@@ -1804,6 +1808,10 @@ fn classify_write_error(
         },
         StorageErrorKind::LimitExceeded => ControlPlaneExecutionError {
             kind: ControlPlaneExecutionErrorKind::ResourceLimit,
+            detail: ControlPlaneExecutionErrorDetail::Storage(error),
+        },
+        StorageErrorKind::SourceUnavailable => ControlPlaneExecutionError {
+            kind: ControlPlaneExecutionErrorKind::SourceUnavailable,
             detail: ControlPlaneExecutionErrorDetail::Storage(error),
         },
         StorageErrorKind::CommitStatusUnknown => {

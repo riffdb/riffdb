@@ -4155,6 +4155,7 @@ const fn storage_fault(error: &StorageError) -> QueryBackendFault {
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
         | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::SourceUnavailable
         | StorageErrorKind::RequestConflict => QueryBackendFault::Integrity,
     }
 }

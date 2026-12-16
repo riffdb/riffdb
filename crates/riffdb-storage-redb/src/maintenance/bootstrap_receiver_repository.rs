@@ -31,6 +31,7 @@ const CANDIDATE_FILES: &[&str] = &[
     "follower.redb",
     "follower.redb.riffdb-format-v1",
     "follower.redb.riffdb-format-v2",
+    "follower.redb.derived",
     "follower.redb.riffdb-format-v1.staging",
     "follower.redb.riffdb-format-v2.staging",
 ];
@@ -195,7 +196,11 @@ impl RedbBootstrapReceiverRepository {
                 .directory
                 .child_directory(OsStr::new(CANDIDATE))?
                 .ok_or_else(corrupt)?;
-            exact_files(&directory, &CANDIDATE_FILES[..4])?;
+            exact_files_with_optional(
+                &directory,
+                &CANDIDATE_FILES[..4],
+                &["follower.redb.derived"],
+            )?;
             self.inner.directory.sync()?;
             return RedbBootstrapMaterializer::open_cancellable(&path, input, cancellation);
         }
@@ -312,12 +317,26 @@ impl ReceiverRepositoryInner {
     }
 }
 fn exact_files(directory: &PinnedDirectory, names: &[&str]) -> Result<(), StorageError> {
+    exact_files_with_optional(directory, names, &[])
+}
+
+fn exact_files_with_optional(
+    directory: &PinnedDirectory,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<(), StorageError> {
     directory.verify_private()?;
-    let entries = directory.bounded_entries(names.len())?;
-    if entries.len() != names.len()
-        || entries.iter().any(|(name, is_dir)| {
-            *is_dir || !names.iter().any(|allowed| name == OsStr::new(allowed))
-        })
+    let entries = directory.bounded_entries(required.len() + optional.len())?;
+    if entries.iter().any(|(name, is_dir)| {
+        *is_dir
+            || (!required.iter().any(|allowed| name == OsStr::new(allowed))
+                && !optional.iter().any(|allowed| name == OsStr::new(allowed)))
+    }) {
+        return Err(corrupt());
+    }
+    if required
+        .iter()
+        .any(|req| !entries.iter().any(|(name, _)| name == OsStr::new(req)))
     {
         return Err(corrupt());
     }

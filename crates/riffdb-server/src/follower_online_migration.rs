@@ -235,6 +235,12 @@ pub(crate) struct FollowerOnlineMigrationTracker {
     refused_operation: Option<ContractMigrationOperationId>,
 }
 
+impl FollowerOnlineMigrationTracker {
+    pub(crate) fn has_active_stage(&self) -> bool {
+        self.active.is_some()
+    }
+}
+
 /// Outcome of preparing a proposed `C` frame on a caught-up follower
 /// (`ADR-0380` decision 8).
 pub(crate) enum FollowerPrepareOutcome {

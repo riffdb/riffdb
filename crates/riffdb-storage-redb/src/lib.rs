@@ -711,8 +711,9 @@ pub use store::fixture_store_instance_id;
 pub use store::{REPAIR_PROGRESS_SENTINEL, reset_last_repair_progress_for_tests};
 pub use store::{
     RedbCommitProfile, RedbDormantPorts, RedbDurabilityEpoch, RedbFollowerApplier,
-    RedbFollowerProjectionRecovery, RedbFollowerRecoveryCatalogSession, RedbFollowerStore,
-    RedbHoldAdvanceOffers, RedbOperationalPorts, RedbStore, last_repair_progress_basis_points,
+    RedbFollowerProjectionPorts, RedbFollowerProjectionRecovery,
+    RedbFollowerRecoveryCatalogSession, RedbFollowerStore, RedbHoldAdvanceOffers,
+    RedbOperationalPorts, RedbStore, last_repair_progress_basis_points,
 };
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]

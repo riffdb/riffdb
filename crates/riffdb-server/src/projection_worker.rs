@@ -450,9 +450,7 @@ where
                     ApplyProgress::WaitingForSource => return Ok(()),
                     ApplyProgress::CaughtUp => {}
                 }
-                let _ = controller
-                    .publish_candidate(&identity)
-                    .map_err(ProjectionWorkerError::Projection)?;
+                publish_candidate_allowing_head_advance(&mut controller, &identity)?;
             }
             ProjectionLifecycleV1::Ready => {
                 let _ = controller
@@ -561,9 +559,7 @@ where
                     ApplyProgress::WaitingForSource => return Ok(()),
                     ApplyProgress::CaughtUp => {}
                 }
-                let _ = controller
-                    .publish_candidate(&identity)
-                    .map_err(ProjectionWorkerError::Projection)?;
+                publish_candidate_allowing_head_advance(&mut controller, &identity)?;
             }
             ProjectionLifecycleV1::Degraded => {
                 state.validated.remove(&identity);
@@ -594,9 +590,155 @@ where
     Err(ProjectionWorkerError::TransitionLimit)
 }
 
+/// Reusable state for driving follower, bootstrap, or archive-restore projections
+/// on `<db>.derived` through the same source-aware state machine as the primary
+/// projection worker (`ADR-0392` decisions 10–13, 15).
+#[derive(Default)]
+pub(crate) struct SidecarProjectionDriverState {
+    inner: ProjectionWorkerState,
+}
+
+/// Drives one projection identity on `<db>.derived` (seeding from replicated
+/// authoritative sources, replaying retained tail, validating under D14, and
+/// recovering under D20), preserving typed storage error kinds without
+/// collapsing them into corruption.
+pub(crate) fn drive_sidecar_projection<R>(
+    storage: R,
+    resolved: &ResolvedProjectionPlan,
+    schema: CheckedProjectionSchema,
+    state: &mut SidecarProjectionDriverState,
+) -> Result<(), StorageError>
+where
+    R: AuthoritativeScanReader
+        + ProjectionQueryReader
+        + ProjectionMutationRepository
+        + riffdb_storage_api::ProjectionApplySnapshotReader
+        + riffdb_storage_api::ProjectionRecoveryRepository
+        + CatalogRepository,
+{
+    let registry = ProjectionSchemaRegistry::new(vec![schema.clone()])
+        .map_err(|error| map_projection_worker_error(ProjectionWorkerError::Projection(error)))?;
+    let notifier = ProjectionNotifier::from_registry(&registry);
+    drive_projection(storage, notifier, resolved, schema, &mut state.inner)
+        .map_err(map_projection_worker_error)
+}
+
+pub(crate) fn sidecar_control_from_status(
+    status: &riffdb_storage_api::ProjectionStatus,
+) -> Result<StoredProjectionControlV1, StorageError> {
+    control_from_status(status).map_err(map_projection_worker_error)
+}
+
+fn map_projection_worker_error(error: ProjectionWorkerError) -> StorageError {
+    use riffdb_projection::ProjectionRecoveryErrorKind;
+    use riffdb_storage_api::StorageErrorKind;
+
+    match error {
+        ProjectionWorkerError::Storage(error) => error,
+        ProjectionWorkerError::Catalog(error) => StorageError::new(
+            error
+                .storage_kind()
+                .unwrap_or(StorageErrorKind::CorruptData),
+            None,
+        ),
+        ProjectionWorkerError::Projection(error) => map_projection_core_error_kind(error.kind()),
+        ProjectionWorkerError::Evaluation(error) => {
+            map_projection_evaluation_error_kind(error.kind())
+        }
+        ProjectionWorkerError::Recovery(error) => match error.kind() {
+            ProjectionRecoveryErrorKind::HistoryPruned => {
+                StorageError::new(StorageErrorKind::HistoryPruned, None)
+            }
+            ProjectionRecoveryErrorKind::Evaluation(kind) => {
+                map_projection_evaluation_error_kind(kind)
+            }
+            ProjectionRecoveryErrorKind::Control(kind) => map_projection_core_error_kind(kind),
+            ProjectionRecoveryErrorKind::Integrity => {
+                StorageError::new(StorageErrorKind::CorruptData, None)
+            }
+        },
+        ProjectionWorkerError::TransitionLimit => {
+            StorageError::new(StorageErrorKind::Unavailable, None)
+        }
+        ProjectionWorkerError::Integrity => StorageError::new(StorageErrorKind::CorruptData, None),
+    }
+}
+
+fn map_projection_core_error_kind(kind: ProjectionCoreErrorKind) -> StorageError {
+    use riffdb_storage_api::StorageErrorKind;
+    StorageError::new(
+        match kind {
+            ProjectionCoreErrorKind::StorageUnavailable => StorageErrorKind::Unavailable,
+            ProjectionCoreErrorKind::CommitStatusUnknown => StorageErrorKind::CommitStatusUnknown,
+            ProjectionCoreErrorKind::LimitExceeded
+            | ProjectionCoreErrorKind::WaiterCapacityExceeded => StorageErrorKind::LimitExceeded,
+            ProjectionCoreErrorKind::GenerationExhausted => StorageErrorKind::SequenceExhausted,
+            ProjectionCoreErrorKind::Integrity => StorageErrorKind::CorruptData,
+        },
+        None,
+    )
+}
+
+fn map_projection_evaluation_error_kind(
+    kind: riffdb_projection::ProjectionEvaluationErrorKind,
+) -> StorageError {
+    use riffdb_projection::ProjectionEvaluationErrorKind;
+    use riffdb_storage_api::StorageErrorKind;
+    StorageError::new(
+        match kind {
+            ProjectionEvaluationErrorKind::StorageUnavailable => StorageErrorKind::Unavailable,
+            ProjectionEvaluationErrorKind::CommitStatusUnknown => {
+                StorageErrorKind::CommitStatusUnknown
+            }
+            ProjectionEvaluationErrorKind::HardLimitExceeded => StorageErrorKind::LimitExceeded,
+            ProjectionEvaluationErrorKind::MissingCommit => StorageErrorKind::HistoryPruned,
+            ProjectionEvaluationErrorKind::ArithmeticOverflow
+            | ProjectionEvaluationErrorKind::MalformedDurableEvent
+            | ProjectionEvaluationErrorKind::PlanOrSchemaUnavailable
+            | ProjectionEvaluationErrorKind::ProjectionStateIntegrity => {
+                StorageErrorKind::CorruptData
+            }
+        },
+        None,
+    )
+}
+
 enum ValidationProgress {
     Clean,
     StateChanged,
+}
+
+fn publish_candidate_allowing_head_advance<R>(
+    controller: &mut ProjectionController<R>,
+    identity: &ProjectionIdentity,
+) -> Result<(), ProjectionWorkerError>
+where
+    R: ProjectionQueryReader + ProjectionMutationRepository,
+{
+    match controller.publish_candidate(identity) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ProjectionCoreErrorKind::Integrity => {
+            // A concurrent authoritative commit between `apply_generation` and
+            // `publish_candidate` leaves `candidate.frontier() < authoritative_head`,
+            // which storage rejects with `InvariantViolation`. Treat that race
+            // as normal catch-up progress instead of integrity failure so the
+            // next iteration applies the new commit without forcing a full
+            // D14 re-validation of the entire generation.
+            let latest = controller
+                .repository()
+                .read_projection_status(identity)
+                .map_err(ProjectionWorkerError::Storage)?;
+            if latest
+                .candidate()
+                .is_some_and(|candidate| candidate.frontier() < latest.authoritative_head())
+            {
+                Ok(())
+            } else {
+                Err(ProjectionWorkerError::Projection(error))
+            }
+        }
+        Err(error) => Err(ProjectionWorkerError::Projection(error)),
+    }
 }
 
 fn validate_retained_generations<R>(
@@ -1008,13 +1150,15 @@ where
                     .read_retention_watermark_and_event_free_prefix(after_exclusive)
                     .map_err(ProjectionWorkerError::Storage)?;
                 let covered_by_source = selected.is_some_and(|seq| seq.get() >= watermark);
-                if frontier == FrontierPosition::BeforeFirst
-                    && watermark > 0
-                    && (event_free_gap || covered_by_source)
-                {
+                if frontier == FrontierPosition::BeforeFirst && watermark > 0 && covered_by_source {
+                    // A covering authoritative source is already durable; loop
+                    // immediately so the catch-up pass seeds from it without
+                    // going idle.
+                    return Ok(ApplyProgress::StateChanged);
+                }
+                if frontier == FrontierPosition::BeforeFirst && watermark > 0 && event_free_gap {
                     // ADR-0392 D7: zero-event pruned range (source_worker will
-                    // publish an exact source) or covering source just appeared;
-                    // yield so the next pass seeds from the authoritative source.
+                    // publish an exact source); yield until the source arrives.
                     return Ok(ApplyProgress::WaitingForSource);
                 }
                 if watermark > 0 && !event_free_gap && !covered_by_source {

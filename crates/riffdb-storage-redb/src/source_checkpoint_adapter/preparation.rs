@@ -319,18 +319,29 @@ where
                 {
                     return Err(SourceDriverError::InputChanged);
                 }
-                if prior_locator.allocation_history_incarnation()
-                    != locator.allocation_history_incarnation()
-                    || descriptor.captured_source().lineage() != history.lineage()
+                let prior_incarnation = prior_locator.allocation_history_incarnation();
+                let current_incarnation = locator.allocation_history_incarnation();
+                let same_incarnation = prior_incarnation == current_incarnation;
+                if prior_incarnation > current_incarnation {
+                    return Err(SourceDriverError::SourceUnavailable);
+                }
+                let prior_lineage = descriptor.captured_source().lineage();
+                if same_incarnation {
+                    if prior_lineage != history.lineage() {
+                        return Err(SourceDriverError::SourceUnavailable);
+                    }
+                    if prior_locator.ordinal() >= locator.ordinal() {
+                        return Err(SourceDriverError::InputChanged);
+                    }
+                } else if prior_lineage.database_id() != history.lineage().database_id()
+                    || prior_lineage.catalog_digest() != history.lineage().catalog_digest()
+                    || prior_lineage.history_incarnation() != prior_incarnation
                 {
                     return Err(SourceDriverError::SourceUnavailable);
                 }
-                if prior_locator.ordinal() >= locator.ordinal() {
-                    return Err(SourceDriverError::InputChanged);
-                }
                 let publication = root.publication_binding();
                 let observed = history.tail();
-                if publication.sequence > observed.sequence()
+                if (same_incarnation && publication.sequence > observed.sequence())
                     || publication.covered_frontier.application()
                         > observed.frontier().application()
                     || publication.covered_frontier.administration()
@@ -338,12 +349,9 @@ where
                 {
                     return Err(SourceDriverError::InputChanged);
                 }
-                // This first live producer supports the genuine Fresh origin.
-                // Inherited/cut checkpoints require their actual catalog-owner
-                // ancestry resolver; no old locator is silently reinterpreted.
                 let expected_origin = riffdb_storage_api::projection_source_origin_commitment_v1(
                     prior_locator.database_id(),
-                    prior_locator.allocation_history_incarnation(),
+                    prior_incarnation,
                     origin,
                 )
                 .map_err(|_| SourceDriverError::InputChanged)?;

@@ -830,7 +830,9 @@ fn offline_prune_releases_derived_engine_before_its_status_readback() {
     )
     .unwrap();
     assert_projection(&ports.query_projection(&query).unwrap(), 3, &[1000]);
-    drop(ports);
+    // ADR-0392 D7: offline retention holds back pruning past a non-detached
+    // projection until a covering V3 authoritative source is published.
+    crate::source_worker::run_one_source_pass_for_test(ports, database.path());
     let maintenance = riffdb_storage_redb::RedbOfflineRetention::bind(database.path());
     let first_attempt = maintenance.prune_to(1);
     // One read-only inspection after the original operation returns. This is

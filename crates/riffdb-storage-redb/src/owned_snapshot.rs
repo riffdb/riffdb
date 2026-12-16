@@ -74,6 +74,7 @@ pub struct RedbOwnedSnapshot {
     _derived_engine: Option<
         riffdb_types::OwnedCapacitySharedV1<crate::engine_owner::EngineOwner<redb::Database>>,
     >,
+    _derived_readonly: Option<std::sync::Arc<redb::ReadOnlyDatabase>>,
     source_pins: Option<std::sync::Arc<crate::derived_source_pin::DerivedSourcePins>>,
     shared: Option<std::sync::Weak<crate::store::SharedRedb>>,
     // Field order releases every read before the final retained lease/engine.
@@ -155,6 +156,7 @@ impl RedbOwnedSnapshot {
             access,
             derived: None,
             _derived_engine: None,
+            _derived_readonly: None,
             source_pins: None,
             shared: None,
             validated_custody: None,
@@ -185,6 +187,30 @@ impl RedbOwnedSnapshot {
 
     pub(crate) fn derived_transaction(&self) -> Option<&redb::ReadTransaction> {
         self.derived.as_deref()
+    }
+
+    pub(crate) fn with_derived(
+        mut self,
+        derived: redb::ReadTransaction,
+        engine: riffdb_types::OwnedCapacitySharedV1<
+            crate::engine_owner::EngineOwner<redb::Database>,
+        >,
+    ) -> Self {
+        self.derived = Some(std::sync::Arc::new(derived));
+        self._derived_engine = Some(engine);
+        self._derived_readonly = None;
+        self
+    }
+
+    pub(crate) fn with_readonly_derived(
+        mut self,
+        derived: redb::ReadTransaction,
+        engine: std::sync::Arc<redb::ReadOnlyDatabase>,
+    ) -> Self {
+        self.derived = Some(std::sync::Arc::new(derived));
+        self._derived_engine = None;
+        self._derived_readonly = Some(engine);
+        self
     }
 
     pub(crate) fn with_source_pins(
@@ -247,6 +273,7 @@ impl OwnedSnapshotReader for RedbOperationalPorts {
             access,
             derived: Some(std::sync::Arc::new(derived)),
             _derived_engine: Some(engine),
+            _derived_readonly: None,
             source_pins: Some(std::sync::Arc::clone(&self.shared.derived_source_pins)),
             shared: Some(std::sync::Arc::downgrade(&self.shared)),
             validated_custody: None,

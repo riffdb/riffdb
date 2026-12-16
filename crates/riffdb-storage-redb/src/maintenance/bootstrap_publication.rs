@@ -274,6 +274,7 @@ impl RedbValidatedBootstrapCandidate {
             // sidecars).
             retire_primary_sidecars(&parent, path)?;
         }
+        publish_candidate_derived_sidecar(&self.owner, &parent, path, &suffix)?;
         let published = RedbPublishedBootstrapCandidate {
             database,
             candidate: self,
@@ -411,6 +412,7 @@ fn retire_primary_sidecars(parent: &PinnedDirectory, path: &Path) -> Result<(), 
         crate::journal::sealing_journal_path(path),
         crate::journal::recycled_journal_path(path),
         crate::journal::preparing_spare_journal_path(path),
+        crate::store::derived_store_path(path),
     ] {
         names.push(sidecar.file_name().ok_or_else(corrupt)?.to_os_string());
     }
@@ -423,6 +425,56 @@ fn retire_primary_sidecars(parent: &PinnedDirectory, path: &Path) -> Result<(), 
     crate::maintenance::store::online_migration_store::discard_deposed_primary_stage_files_beside(
         path,
     )?;
+    parent.sync()
+}
+
+/// Publishes `<candidate>.derived` to `<target>.derived` if the candidate built
+/// derived projection state, or removes any stale `<target>.derived` otherwise
+/// (`ADR-0392` decision 10).
+fn publish_candidate_derived_sidecar(
+    owner: &ConstructionOwner,
+    parent: &PinnedDirectory,
+    target_path: &Path,
+    suffix: &str,
+) -> Result<(), StorageError> {
+    let candidate_derived_path = crate::store::derived_store_path(&owner.path);
+    let candidate_derived_name = candidate_derived_path
+        .file_name()
+        .ok_or_else(corrupt)?
+        .to_os_string();
+    let target_derived_path = crate::store::derived_store_path(target_path);
+    let target_derived_name = target_derived_path
+        .file_name()
+        .ok_or_else(corrupt)?
+        .to_os_string();
+    if owner
+        .directory
+        .regular_file_length(&candidate_derived_name)?
+        .is_none()
+    {
+        let _ = parent.remove_file_if_present(&target_derived_name)?;
+        parent.sync()?;
+        return Ok(());
+    }
+    let derived_file = owner
+        .directory
+        .open_file(&candidate_derived_name)?
+        .into_std();
+    make_private(&derived_file)?;
+    derived_file.sync_all().map_err(unavailable)?;
+    let derived_temporary = OsString::from(format!(".riffdb-bootstrap-{suffix}.redb.derived"));
+    if parent.regular_file_matches(&target_derived_name, &derived_file)? {
+        let _ = parent.remove_file_if_present(&derived_temporary)?;
+    } else {
+        ensure_link(
+            &owner.directory,
+            &candidate_derived_name,
+            parent,
+            &derived_temporary,
+            &derived_file,
+        )?;
+        parent.rename(&derived_temporary, &target_derived_name)?;
+    }
     parent.sync()
 }
 

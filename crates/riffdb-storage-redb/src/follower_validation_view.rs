@@ -181,8 +181,9 @@ pub(crate) fn table_inventory_read(
 ) -> Result<BTreeSet<&'static str>, StorageError> {
     let mut existing = BTreeSet::new();
     for handle in transaction.list_tables().map_err(precommit_storage_error)? {
-        if let Some(known) = N::ALL
-            .iter()
+        if let Some(known) = riffdb_storage_api::AuthoritativeStateCatalogV3
+            .namespaces()
+            .filter(|namespace| !namespace.is_retired_locator_table())
             .map(|namespace| namespace.table())
             .find(|table| *table == handle.name())
         {

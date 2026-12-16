@@ -97,16 +97,25 @@ impl CheckedCurrentSourceOriginV1 {
         descriptor: &riffdb_storage_api::ProjectionSourceDescriptorV1,
     ) -> Result<bool, StorageError> {
         let locator = descriptor.reference().locator();
-        if locator.allocation_history_incarnation() != self.lineage.history_incarnation() {
-            // Inheritance/cut requires its real closed owner, never ID rewriting.
+        let current_incarnation = self.lineage.history_incarnation();
+        let source_incarnation = locator.allocation_history_incarnation();
+        if source_incarnation > current_incarnation {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
-        if descriptor.captured_source().lineage() != self.lineage {
+        let captured = descriptor.captured_source().lineage();
+        if source_incarnation == current_incarnation {
+            if captured != self.lineage {
+                return Err(value_error(()));
+            }
+        } else if captured.database_id() != self.lineage.database_id()
+            || captured.catalog_digest() != self.lineage.catalog_digest()
+            || captured.history_incarnation() != source_incarnation
+        {
             return Err(value_error(()));
         }
         riffdb_storage_api::projection_source_origin_commitment_v1(
             locator.database_id(),
-            locator.allocation_history_incarnation(),
+            source_incarnation,
             self.reference,
         )
         .map(|digest| digest == descriptor.reference().origin())

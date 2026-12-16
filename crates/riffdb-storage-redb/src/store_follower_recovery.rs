@@ -192,7 +192,69 @@ impl StructuralEvidenceSession for RedbFollowerRecoveryCatalogSession {
     }
 }
 
+impl riffdb_storage_api::CatalogRepository for RedbFollowerProjectionRecovery {
+    fn read_active_catalog(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ActiveCatalogPointerV1>, StorageError> {
+        self.check_live()?;
+        self.applier.read_active_catalog()
+    }
+    fn read_contract_bundle(
+        &self,
+        lineage: &ContractLineage,
+        version: ContractVersion,
+    ) -> Result<Option<riffdb_storage_api::StoredContractBundleV1>, StorageError> {
+        self.check_live()?;
+        self.applier.read_contract_bundle(lineage, version)
+    }
+    fn read_contract_migration_edge(
+        &self,
+        predecessor: ContractBundleHash,
+    ) -> Result<Option<riffdb_storage_api::StoredContractMigrationEdgeV1>, StorageError> {
+        self.check_live()?;
+        self.applier.read_contract_migration_edge(predecessor)
+    }
+    fn read_contract_migration_bundle(
+        &self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.check_live()?;
+        self.applier.read_contract_migration_bundle(migration)
+    }
+    fn read_serving_floor_version(
+        &self,
+        lineage: &ContractLineage,
+    ) -> Result<Option<ContractVersion>, StorageError> {
+        self.check_live()?;
+        self.applier.read_serving_floor_version(lineage)
+    }
+}
+
+impl riffdb_storage_api::ProjectionQueryReader for RedbFollowerProjectionRecovery {
+    fn query_projection(
+        &self,
+        request: &riffdb_storage_api::ProjectionQueryRequest,
+    ) -> Result<riffdb_storage_api::ProjectionQueryResult, StorageError> {
+        self.check_live()?;
+        self.applier.query_projection(request)
+    }
+    fn read_projection_status(
+        &self,
+        identity: &ProjectionIdentity,
+    ) -> Result<riffdb_storage_api::ProjectionStatus, StorageError> {
+        self.check_live()?;
+        self.applier.read_projection_status(identity)
+    }
+}
+
 impl ProjectionApplySnapshotReader for RedbFollowerProjectionRecovery {
+    fn capture_apply_batch_snapshot(
+        &self,
+        identity: &ProjectionIdentity,
+    ) -> Result<Box<dyn riffdb_storage_api::ProjectionBatchSnapshot>, StorageError> {
+        self.check_live()?;
+        self.applier.capture_apply_batch_snapshot(identity)
+    }
     fn read_apply_snapshot(
         &self,
         request: &ProjectionApplySnapshotRequest,
@@ -201,6 +263,67 @@ impl ProjectionApplySnapshotReader for RedbFollowerProjectionRecovery {
         self.applier.read_apply_snapshot(request)
     }
 }
+
+impl riffdb_storage_api::ProjectionMutationRepository for RedbFollowerProjectionRecovery {
+    fn resolve_projection_batch(
+        &self,
+        request: &riffdb_storage_api::ProjectionApplyBatchV1,
+    ) -> Result<riffdb_storage_api::ProjectionApplyBatchResult, StorageError> {
+        self.check_live()?;
+        self.applier.resolve_projection_batch(request)
+    }
+    fn apply_projection_batch(
+        &mut self,
+        request: &riffdb_storage_api::ProjectionApplyBatchV1,
+    ) -> Result<riffdb_storage_api::ProjectionApplyBatchResult, StorageError> {
+        self.check_live()?;
+        let result = self.applier.apply_projection_batch(request)?;
+        self.check_live()?;
+        Ok(result)
+    }
+    fn apply_projection(
+        &mut self,
+        request: &ProjectionApplyRequestV1,
+    ) -> Result<riffdb_storage_api::ProjectionApplyResult, StorageError> {
+        self.check_live()?;
+        let result = self.applier.apply_projection(request)?;
+        self.check_live()?;
+        Ok(result)
+    }
+    fn transition_projection_control(
+        &mut self,
+        operation: riffdb_storage_api::ProjectionControlOperation,
+    ) -> Result<riffdb_storage_api::ProjectionControlResult, StorageError> {
+        self.check_live()?;
+        let result = self.applier.transition_projection_control(operation)?;
+        self.check_live()?;
+        Ok(result)
+    }
+    fn seed_candidate_from_authoritative_source(
+        &mut self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        expected: &StoredProjectionControlV1,
+    ) -> Result<riffdb_storage_api::ProjectionSeedResult, StorageError> {
+        self.check_live()?;
+        let result = self
+            .applier
+            .seed_candidate_from_authoritative_source(schema, expected)?;
+        self.check_live()?;
+        Ok(result)
+    }
+    fn collect_retired_projection_generations(
+        &mut self,
+        identity: &ProjectionIdentity,
+    ) -> Result<bool, StorageError> {
+        self.check_live()?;
+        let result = self
+            .applier
+            .collect_retired_projection_generations(identity)?;
+        self.check_live()?;
+        Ok(result)
+    }
+}
+
 impl AuthoritativeScanReader for RedbFollowerProjectionRecovery {
     fn scan_entity_partition(
         &self,
@@ -236,5 +359,57 @@ impl ProjectionRecoveryRepository for RedbFollowerProjectionRecovery {
     ) -> Result<ProjectionRecoveryValidationResultV1, StorageError> {
         self.check_live()?;
         self.applier.validate_projection_recovery_page(request)
+    }
+    fn read_generation_source_base(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+    ) -> Result<Option<riffdb_storage_api::GenerationSourceBaseV1>, StorageError> {
+        self.check_live()?;
+        self.applier.read_generation_source_base(schema, generation)
+    }
+    fn read_generation_source_base_frontier(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+    ) -> Result<Option<riffdb_types::CommitSequence>, StorageError> {
+        self.check_live()?;
+        self.applier
+            .read_generation_source_base_frontier(schema, generation)
+    }
+    fn read_generation_source_row(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+        key: &riffdb_types::ProjectionGroupKey,
+    ) -> Result<Option<riffdb_storage_api::StoredProjectionStateV1>, StorageError> {
+        self.check_live()?;
+        self.applier
+            .read_generation_source_row(schema, generation, key)
+    }
+    fn scan_generation_source_rows_page(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+        after_raw_key: Option<&[u8]>,
+    ) -> Result<riffdb_storage_api::ProjectionSourceSeedRowPageV1, StorageError> {
+        self.check_live()?;
+        self.applier
+            .scan_generation_source_rows_page(schema, generation, after_raw_key)
+    }
+    fn read_selected_source_applied_through(
+        &self,
+        identity: &ProjectionIdentity,
+    ) -> Result<Option<riffdb_types::CommitSequence>, StorageError> {
+        self.check_live()?;
+        self.applier.read_selected_source_applied_through(identity)
+    }
+    fn read_retention_watermark_and_event_free_prefix(
+        &self,
+        after_exclusive: u64,
+    ) -> Result<(u64, bool), StorageError> {
+        self.check_live()?;
+        self.applier
+            .read_retention_watermark_and_event_free_prefix(after_exclusive)
     }
 }

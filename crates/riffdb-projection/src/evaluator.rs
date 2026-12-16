@@ -728,7 +728,9 @@ pub(crate) fn map_storage_error(error: StorageError) -> ProjectionEvaluationErro
         StorageErrorKind::Unavailable => ProjectionEvaluationErrorKind::StorageUnavailable,
         StorageErrorKind::CommitStatusUnknown => ProjectionEvaluationErrorKind::CommitStatusUnknown,
         StorageErrorKind::LimitExceeded => ProjectionEvaluationErrorKind::HardLimitExceeded,
-        StorageErrorKind::HistoryPruned => ProjectionEvaluationErrorKind::MissingCommit,
+        StorageErrorKind::HistoryPruned | StorageErrorKind::SourceUnavailable => {
+            ProjectionEvaluationErrorKind::MissingCommit
+        }
         StorageErrorKind::CorruptData
         | StorageErrorKind::IncompatibleFormat
         | StorageErrorKind::InvariantViolation

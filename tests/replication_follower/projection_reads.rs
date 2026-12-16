@@ -460,12 +460,15 @@ async fn follower_serves_aggregate_projection_rows_equal_to_the_primary_at_its_a
     .await;
     assert_eq!(on_primary, recompute(&events));
     follower_applied(&mut reader, &admin, head).await;
+    // ADR-0392 decision 12: follower acknowledgement and applied-frontier
+    // visibility are independent of projection replay on tailing frames; wait
+    // server-side via `QueryProjection` for the background worker to catch up.
     let on_follower = read_all(
         &mut reader,
         &caller,
         &projection,
         head,
-        Duration::ZERO,
+        PRIMARY_WAIT,
         "follower",
     )
     .await;

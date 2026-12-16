@@ -604,6 +604,7 @@ async fn continuous_receiver_cancelled_blocking_apply_retains_the_sole_writer_un
         .await
         .unwrap();
     let owner = receiver.owner.take().unwrap();
+    drop(receiver);
     let owner = run_step(owner, |mut applier, _| {
         applier.acknowledge_durable_position()?;
         Ok(applier)

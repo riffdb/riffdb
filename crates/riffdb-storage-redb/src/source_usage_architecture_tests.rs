@@ -1040,7 +1040,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // and sidecar-only `META_SIDECAR_BINDING` write inside `<db>.derived` on
         // first open/capture; no primary source-table write recipe changed.
         "store.rs",
-        "9ff1cccc38502ae844c2f3dc255385bcad6eda0d8c4dcd111b265b385a24ad1e",
+        "79f0de39db0c6c0c7c1dcaf2375428dc749ece800be7032d6808beb862d03483",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's

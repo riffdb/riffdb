@@ -5,6 +5,7 @@
 pub(super) mod journal;
 #[path = "store_follower_projection.rs"]
 mod projection;
+pub use projection::RedbFollowerProjectionPorts;
 #[path = "store_follower_recovery.rs"]
 mod recovery;
 pub use recovery::{RedbFollowerProjectionRecovery, RedbFollowerRecoveryCatalogSession};
@@ -206,6 +207,15 @@ impl RedbFollowerStore {
             journal::recover_follower_durability_journal(&store.shared)?;
             store.cache_verified_retention_watermark()?;
             store.shared.open_deferred_rows()?;
+        }
+        // ADR-0392 D9/D10: validate or discard the follower's `<db>.derived`
+        // sidecar after journal recovery and watermark verification.
+        if store.shared.open_mode == OpenMode::Follower && !store.shared.derived_in_memory {
+            crate::derived::binding::validate_or_discard_sidecar_on_open(
+                &store.shared.path,
+                &store.shared.database,
+                store.shared.retention_watermark.load(Ordering::Acquire),
+            )?;
         }
         *store
             .shared
@@ -820,6 +830,63 @@ impl RedbFollowerApplier {
     ) -> Result<ChangelogHistoryPointV3, StorageError> {
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
         let decoded = Self::decode_batch(frames)?;
+        if let Some(first_prune_idx) = decoded.iter().position(|(frame, _)| {
+            crate::derived::follower_prune::receipts_contain_prune_or_gc(frame.receipts())
+        }) && first_prune_idx > 0
+        {
+            self.apply_hardened_inner(&frames[..first_prune_idx])?;
+            return self.apply_hardened_inner(&frames[first_prune_idx..]);
+        }
+        if let Some((first_frame, first_checksum)) = decoded.first()
+            && let Some(receipt_idx) =
+                crate::derived::follower_prune::first_prune_or_gc_receipt_index(
+                    first_frame.receipts(),
+                )
+            && receipt_idx > 0
+            && first_frame.binding().prior_frame_hash() == self.prior_frame_hash
+        {
+            let binding = first_frame.binding();
+            let real_first_checksum = *first_checksum;
+            let prefix_frame =
+                ChangelogFrameV3::new(binding, first_frame.receipts()[..receipt_idx].to_vec())
+                    .map_err(|_| corrupt())?;
+            let prefix_bytes = prefix_frame.encode().map_err(|_| corrupt())?;
+            self.apply_hardened_inner(&[prefix_bytes.as_slice()])?;
+            let suffix_binding = riffdb_storage_api::ChangelogFrameBindingV3::new(
+                binding.database_id(),
+                binding.history_incarnation(),
+                binding.leadership_epoch(),
+                binding.catalog_digest(),
+                self.prior_frame_hash,
+            )
+            .map_err(|_| corrupt())?;
+            let suffix_frame = ChangelogFrameV3::new(
+                suffix_binding,
+                first_frame.receipts()[receipt_idx..].to_vec(),
+            )
+            .map_err(|_| corrupt())?;
+            let suffix_bytes = suffix_frame.encode().map_err(|_| corrupt())?;
+            let suffix_covered = self.apply_hardened_inner(&[suffix_bytes.as_slice()])?;
+            self.prior_frame_hash = real_first_checksum;
+            self.last_frame_hash = Some(real_first_checksum);
+            return if frames.len() > 1 {
+                self.apply_hardened_inner(&frames[1..])
+            } else {
+                Ok(suffix_covered)
+            };
+        }
+        let mut prune_intent = crate::derived::follower_prune::ReplicatedPruneIntent::default();
+        for (frame, _) in &decoded {
+            for receipt in frame.receipts() {
+                prune_intent.observe_receipt(receipt);
+            }
+        }
+        if prune_intent.is_prune_or_gc() {
+            crate::derived::follower_prune::prepare_sidecar_for_replicated_prune(
+                &self.shared,
+                &prune_intent,
+            );
+        }
         let _lease = self.shared.mutation_gate.acquire()?;
         let mut write = self
             .shared
@@ -997,6 +1064,9 @@ impl RedbFollowerApplier {
             source_usage,
         )?;
         crash_edge("committed");
+        if prune_intent.is_prune_or_gc() {
+            crate::derived::follower_prune::follower_prune_edge("follower-prune-applied");
+        }
         note_durable_transaction(covered);
         self.prior_frame_hash = prior_frame_hash;
         self.last_frame_hash = Some(prior_frame_hash);

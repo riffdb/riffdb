@@ -222,16 +222,28 @@ impl RedbOwnedSnapshot {
             let markers = tables
                 .open_table(crate::layout::PROJECTION_APPLIED)
                 .map_err(table_error)?;
+            let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
             for position in [control.published(), control.candidate()]
                 .into_iter()
                 .flatten()
             {
-                if crate::projection_replay::local_frontier(
-                    &markers,
+                let seeded_at_frontier = crate::derived::source_base::read_read(
+                    tables,
                     identity,
                     position.generation(),
                     position.frontier(),
-                )? != position.frontier()
+                    &budget,
+                )?
+                .is_some_and(|base| {
+                    FrontierPosition::AppliedThrough(base.applied_through()) == position.frontier()
+                });
+                if !seeded_at_frontier
+                    && crate::projection_replay::local_frontier(
+                        &markers,
+                        identity,
+                        position.generation(),
+                        position.frontier(),
+                    )? != position.frontier()
                 {
                     return Err(storage_error(StorageErrorKind::Unavailable));
                 }

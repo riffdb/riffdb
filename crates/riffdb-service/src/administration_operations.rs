@@ -1559,6 +1559,7 @@ fn bootstrap_execution_failure(
             PublicError::storage_unavailable().into()
         }
         ControlPlaneExecutionErrorKind::AuthorizationDenied
+        | ControlPlaneExecutionErrorKind::SourceUnavailable
         | ControlPlaneExecutionErrorKind::CoordinatorStopped => {
             PublicError::storage_unavailable().into()
         }
@@ -1643,6 +1644,7 @@ async fn finish_control_plane_execution(
             )
         }
         ControlPlaneExecutionErrorKind::StorageUnavailable
+        | ControlPlaneExecutionErrorKind::SourceUnavailable
         | ControlPlaneExecutionErrorKind::CoordinatorStopped
         | ControlPlaneExecutionErrorKind::CoordinatorFenced => (
             ServiceAuditPhaseV1::Failed,

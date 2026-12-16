@@ -1119,6 +1119,13 @@ fn follower_checkpoint_loop(shared: Arc<SharedRedb>, state: Arc<FollowerJournalS
                 .collect()
         };
 
+        let mut batch_snapshot = batch_snapshot;
+        if let Some(first_prune_idx) = batch_snapshot.iter().position(|(_, receipts, _, _, _)| {
+            crate::derived::follower_prune::receipts_contain_prune_or_gc(receipts)
+        }) && first_prune_idx > 0
+        {
+            batch_snapshot.truncate(first_prune_idx);
+        }
         let count = batch_snapshot.len();
         let result = materialize_follower_checkpoint_batch(&shared, &batch_snapshot);
 
@@ -1180,7 +1187,7 @@ fn follower_checkpoint_loop(shared: Arc<SharedRedb>, state: Arc<FollowerJournalS
 }
 
 fn materialize_follower_checkpoint_batch(
-    shared: &SharedRedb,
+    shared: &Arc<SharedRedb>,
     batch: &[(
         u64,
         Vec<AuthoritativeTransactionV3>,
@@ -1189,8 +1196,78 @@ fn materialize_follower_checkpoint_batch(
         u64,
     )],
 ) -> Result<(ChangelogHistoryStateV3, u64), StorageError> {
+    materialize_follower_checkpoint_batch_inner(shared, batch, true)
+}
+
+fn materialize_follower_checkpoint_batch_inner(
+    shared: &Arc<SharedRedb>,
+    batch: &[(
+        u64,
+        Vec<AuthoritativeTransactionV3>,
+        ChangelogHistoryStateV3,
+        FramePlacement,
+        u64,
+    )],
+    advance_anchor: bool,
+) -> Result<(ChangelogHistoryStateV3, u64), StorageError> {
     #[cfg(feature = "test-fixtures")]
     crate::capacity_fixture::hold_checkpoint_while_requested();
+
+    // If the first frame packs non-prune receipts (such as a covering
+    // `ProjectionSourcePublish`) ahead of a prune/GC receipt, commit the
+    // prefix receipts to redb first WITHOUT advancing the journal anchor header
+    // so `prepare_sidecar_for_replicated_prune` observes the covering source
+    // already committed in redb while keeping crash recovery exact (`ADR-0392` D11).
+    if let Some((frame_id, receipts, expected_cov, placement, extent_generation)) = batch.first()
+        && let Some(receipt_idx) =
+            crate::derived::follower_prune::first_prune_or_gc_receipt_index(receipts)
+        && receipt_idx > 0
+    {
+        let corrupt = || storage_error(StorageErrorKind::CorruptData);
+        let read = shared.database.begin_read().map_err(transaction_error)?;
+        let mut prefix_history =
+            crate::changelog_v3_roots::read_checkpoint_roots(&read)?.ok_or_else(corrupt)?;
+        drop(read);
+        for receipt in &receipts[..receipt_idx] {
+            prefix_history = if receipt.attribution() == ChangelogAttributionV3::EpochStep {
+                let step =
+                    super::super::changelog_source_control::epoch_step::step_of_receipt(receipt)?;
+                prefix_history
+                    .advance_epoch_step(receipt, &step)
+                    .map_err(value_error)?
+            } else {
+                prefix_history.advance(receipt).map_err(value_error)?
+            };
+        }
+        let prefix_batch = [(
+            *frame_id,
+            receipts[..receipt_idx].to_vec(),
+            prefix_history,
+            *placement,
+            *extent_generation,
+        )];
+        materialize_follower_checkpoint_batch_inner(shared, &prefix_batch, false)?;
+        let mut suffix_batch = Vec::with_capacity(batch.len());
+        suffix_batch.push((
+            *frame_id,
+            receipts[receipt_idx..].to_vec(),
+            *expected_cov,
+            *placement,
+            *extent_generation,
+        ));
+        suffix_batch.extend_from_slice(&batch[1..]);
+        return materialize_follower_checkpoint_batch_inner(shared, &suffix_batch, advance_anchor);
+    }
+
+    let mut prune_intent = crate::derived::follower_prune::ReplicatedPruneIntent::default();
+    for (_, receipts, _, _, _) in batch {
+        for receipt in receipts {
+            prune_intent.observe_receipt(receipt);
+        }
+    }
+    if prune_intent.is_prune_or_gc() {
+        crate::derived::follower_prune::prepare_sidecar_for_replicated_prune(shared, &prune_intent);
+    }
 
     let corrupt = || storage_error(StorageErrorKind::CorruptData);
     let _lease = shared.mutation_gate.acquire()?;
@@ -1298,32 +1375,38 @@ fn materialize_follower_checkpoint_batch(
         crate::source_continuation::SourceContinuationFootprint::unknown(),
         source_usage,
     )?;
+    if prune_intent.is_prune_or_gc() {
+        crate::derived::follower_prune::follower_prune_edge("follower-prune-applied");
+    }
 
     // OBL-0422-1 kill step 6: after redb commit, before header write.
     reach_in_place_anchor_point(InPlaceAnchorPoint::BeforeHeader, InPlaceTrigger::Scheduled);
 
     // Advance the active extent's anchor header to the last frame of this batch
-    // (also exercises OBL-0422-1 kill step 7: TornHeader).
+    // (also exercises OBL-0422-1 kill step 7: TornHeader), skipping anchor
+    // advancement on intermediate pre-prune receipt-prefix commits.
     let (last_frame_id, _, _, last_placement, last_generation) =
         batch.last().ok_or_else(corrupt)?;
-    let cut_header = JournalFileHeader::with_frontiers(
-        successor.lineage().database_id(),
-        covered.frontier().application(),
-        covered.frontier().administration(),
-        last_placement.frame_hash,
-    );
-    let cut = InPlaceCut {
-        header: cut_header,
-        generation: *last_generation,
-        last_frame: *last_placement,
-        trigger: InPlaceTrigger::Scheduled,
-    };
-    advance_journal_anchor_to_cut_with_media(
-        shared.journal_media.as_ref(),
-        &journal_path(&shared.path),
-        &cut,
-    )
-    .map_err(journal_io_error)?;
+    if advance_anchor {
+        let cut_header = JournalFileHeader::with_frontiers(
+            successor.lineage().database_id(),
+            covered.frontier().application(),
+            covered.frontier().administration(),
+            last_placement.frame_hash,
+        );
+        let cut = InPlaceCut {
+            header: cut_header,
+            generation: *last_generation,
+            last_frame: *last_placement,
+            trigger: InPlaceTrigger::Scheduled,
+        };
+        advance_journal_anchor_to_cut_with_media(
+            shared.journal_media.as_ref(),
+            &journal_path(&shared.path),
+            &cut,
+        )
+        .map_err(journal_io_error)?;
+    }
 
     Ok((successor, *last_frame_id))
 }

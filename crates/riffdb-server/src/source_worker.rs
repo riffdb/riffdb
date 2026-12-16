@@ -232,6 +232,25 @@ impl RunningSourceWorker {
     }
 }
 
+/// Test-only helper: executes one synchronous source-worker publication pass
+/// over `ports` without spawning a background thread or sleeping.
+#[cfg(test)]
+pub(crate) fn run_one_source_pass_for_test(
+    ports: riffdb_storage_redb::RedbOperationalPorts,
+    database_path: &Path,
+) {
+    let storage = ports.shared_ports();
+    let staging_parent =
+        prepare_private_staging_parent(database_path).expect("prepare source staging parent");
+    let control = Arc::new(SourceWorkerControl::new());
+    let status = SourceWorkerStatus::new();
+    let mut state = SourceWorkerLoopState::default();
+    let _ = run_source_worker_pass(&storage, &staging_parent, &control, &status, &mut state);
+    drop(storage);
+    drop(ports);
+    cleanup_staging_dir(&staging_parent);
+}
+
 impl Drop for RunningSourceWorker {
     fn drop(&mut self) {
         self.shutdown();

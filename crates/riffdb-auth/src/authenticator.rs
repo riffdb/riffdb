@@ -586,6 +586,7 @@ where
                     | StorageErrorKind::LimitExceeded
                     | StorageErrorKind::SequenceExhausted
                     | StorageErrorKind::HistoryPruned
+                    | StorageErrorKind::SourceUnavailable
                     | StorageErrorKind::RequestConflict => {
                         AuthenticationDefect::RepositoryUnavailable
                     }

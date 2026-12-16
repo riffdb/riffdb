@@ -2052,7 +2052,8 @@ fn map_query_module_storage(error: StorageError) -> QueryModuleReadError {
         StorageErrorKind::Unavailable
         | StorageErrorKind::CommitStatusUnknown
         | StorageErrorKind::LimitExceeded
-        | StorageErrorKind::HistoryPruned => QueryModuleReadError::Unavailable,
+        | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::SourceUnavailable => QueryModuleReadError::Unavailable,
     }
 }
 
@@ -2070,7 +2071,8 @@ fn map_reactive_module_storage(error: StorageError) -> ReactiveModuleReadError {
         StorageErrorKind::Unavailable
         | StorageErrorKind::CommitStatusUnknown
         | StorageErrorKind::LimitExceeded
-        | StorageErrorKind::HistoryPruned => ReactiveModuleReadError::Unavailable,
+        | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::SourceUnavailable => ReactiveModuleReadError::Unavailable,
     }
 }
 
@@ -2137,7 +2139,9 @@ fn map_storage_kind(kind: StorageErrorKind) -> AuthoritativeReadError {
         | StorageErrorKind::RequestConflict => AuthoritativeReadError::Integrity,
         // Retired-history reads surface the typed pruned outcome
         // (RDB-HISTORY-0102), never a corruption classification.
-        StorageErrorKind::HistoryPruned => AuthoritativeReadError::HistoryPruned,
+        StorageErrorKind::HistoryPruned | StorageErrorKind::SourceUnavailable => {
+            AuthoritativeReadError::HistoryPruned
+        }
     }
 }
 

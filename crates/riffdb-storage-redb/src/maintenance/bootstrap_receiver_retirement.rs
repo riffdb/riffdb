@@ -132,6 +132,7 @@ impl Scratch {
         // The v2 marker goes before the fence that precedes it (CVT-013).
         const CANDIDATE_ORDER: &[&str] = &[
             "follower.redb",
+            "follower.redb.derived",
             "follower.redb.riffdb-format-v2",
             "follower.redb.riffdb-format-v1",
             "construction.lock",
@@ -198,6 +199,7 @@ impl Scratch {
             self.directory.remove_file_if_present(OsStr::new(name))?;
             crash_edge(match *name {
                 "follower.redb" => "retiring-candidate-file",
+                "follower.redb.derived" => "retiring-candidate-derived",
                 "follower.redb.riffdb-format-v2" => "retiring-candidate-marker",
                 "follower.redb.riffdb-format-v1" => "retiring-candidate-fence",
                 "construction.lock" => "retiring-candidate-lock",
@@ -208,6 +210,7 @@ impl Scratch {
             self.directory.sync()?;
             crash_edge(match *name {
                 "follower.redb" => "retired-candidate-file",
+                "follower.redb.derived" => "retired-candidate-derived",
                 "follower.redb.riffdb-format-v2" => "retired-candidate-marker",
                 "follower.redb.riffdb-format-v1" => "retired-candidate-fence",
                 "construction.lock" => "retired-candidate-lock",

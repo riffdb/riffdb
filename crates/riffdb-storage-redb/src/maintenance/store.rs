@@ -3889,6 +3889,11 @@ fn validate_stage_inventory(stage_directory: &Path) -> Result<(), StorageError> 
             .file_name()
             .ok_or_else(invariant)?
             .to_os_string();
+    let derived_name =
+        crate::store::derived_store_path(Path::new(crate::backup::DATABASE_ARTIFACT_FILE_NAME))
+            .file_name()
+            .ok_or_else(invariant)?
+            .to_os_string();
     let mut expected = BTreeSet::from([
         OsString::from(crate::backup::DATABASE_ARTIFACT_FILE_NAME),
         format_marker_name,
@@ -3897,14 +3902,13 @@ fn validate_stage_inventory(stage_directory: &Path) -> Result<(), StorageError> 
     let mut seen = BTreeSet::new();
     for entry in fs::read_dir(stage_directory).map_err(io_unavailable)? {
         let entry = entry.map_err(io_unavailable)?;
-        if !entry.file_type().map_err(io_unavailable)?.is_file()
-            || !expected.remove(&entry.file_name())
-            || !seen.insert(entry.file_name())
-        {
+        let name = entry.file_name();
+        let allowed = expected.remove(&name) || name == derived_name;
+        if !entry.file_type().map_err(io_unavailable)?.is_file() || !allowed || !seen.insert(name) {
             return Err(corrupt());
         }
     }
-    if !expected.is_empty() || seen.len() != 3 {
+    if !expected.is_empty() || !(3..=4).contains(&seen.len()) {
         return Err(corrupt());
     }
     Ok(())

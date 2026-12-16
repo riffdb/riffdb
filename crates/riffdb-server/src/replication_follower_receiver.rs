@@ -1,4 +1,6 @@
 //! Bounded continuous receive/apply custody, below the application boundary.
+#[path = "replication_follower_projection_worker.rs"]
+mod projection_worker;
 #[path = "replication_follower_reads.rs"]
 mod reads;
 pub use reads::{FollowerReadSnapshots, FollowerReadView};
@@ -228,6 +230,11 @@ impl BootstrapReceiverJobs {
 /// existing durable owner for exact retry, while still returning the refusal.
 /// Neither durable progress nor this owner grants application serving readiness.
 pub struct FollowerReceiver {
+    /// Dedicated background follower projection worker (`ADR-0392` decision 12).
+    /// Declared BEFORE `owner` so it drops and releases its `Arc<SharedRedb>`
+    /// before the applier closes. Wrapped in a mutex so terminal failures and
+    /// async cancellation stop it via `Attempt::on_withdraw` immediately.
+    projection_worker: Arc<std::sync::Mutex<Option<projection_worker::FollowerProjectionWorker>>>,
     owner: Option<Custody<RedbFollowerApplier>>,
     startup_inputs: StartupValidationInputs,
     online_migration: Option<crate::follower_online_migration::FollowerOnlineMigrationTracker>,
@@ -360,6 +367,7 @@ impl FollowerReceiver {
         ),
         StorageError,
     > {
+        let mut worker_guard = WorkerFuseGuard::new(&self.projection_worker);
         let mut owner = self.owner.take().ok_or_else(unavailable)?;
         owner.deadline = seam_ports::now() + LIFETIME;
         let returned = run_step(owner, |applier, cancellation| {
@@ -370,6 +378,7 @@ impl FollowerReceiver {
         .await?;
         let (owner, captured) = returned.separate();
         self.owner = Some(owner);
+        worker_guard.disarm();
         Ok(captured)
     }
 
@@ -392,6 +401,15 @@ impl FollowerReceiver {
         let notify_waker = Arc::clone(&materialized_notify);
         applier.set_materialized_waker(Arc::new(move || notify_waker.notify_one()));
         let published_materialized_version = applier.materialized_version();
+        let reads = reads::Publication::new();
+        let projection_worker = Arc::new(std::sync::Mutex::new(
+            applier.projection_ports().ok().map(|ports| {
+                projection_worker::FollowerProjectionWorker::spawn(
+                    ports,
+                    reads.projection_refresh_publisher(),
+                )
+            }),
+        ));
         let owner = Custody {
             value: applier,
             repository,
@@ -400,6 +418,7 @@ impl FollowerReceiver {
             deadline,
         };
         Self {
+            projection_worker,
             owner: Some(owner),
             startup_inputs,
             online_migration: Some(
@@ -429,11 +448,44 @@ impl FollowerReceiver {
             fork_anchor_offered: false,
             applied_header_epoch: None,
             projection: Some(FollowerProjectionTail::default()),
-            reads: reads::Publication::new(),
+            reads,
             materialized_notify,
             published_materialized_version,
             pending_projection_changes: None,
             pending_cleared_silent_marker: false,
+        }
+    }
+
+    fn wake_projection_worker(&self, catalog_changed: bool) {
+        if let Ok(guard) = self.projection_worker.lock()
+            && let Some(worker) = guard.as_ref()
+        {
+            worker.wake(catalog_changed);
+        }
+    }
+
+    async fn stop_projection_worker_async(&mut self) {
+        let taken = self
+            .projection_worker
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(worker) = taken {
+            worker.stop_async().await;
+        }
+    }
+
+    async fn rebind_projection_worker_async(
+        &mut self,
+        ports: riffdb_storage_redb::RedbFollowerProjectionPorts,
+    ) {
+        self.stop_projection_worker_async().await;
+        let fresh = projection_worker::FollowerProjectionWorker::spawn(
+            ports,
+            self.reads.projection_refresh_publisher(),
+        );
+        if let Ok(mut guard) = self.projection_worker.lock() {
+            *guard = Some(fresh);
         }
     }
 
@@ -588,7 +640,10 @@ impl FollowerReceiver {
     /// Seeds a read-only publication from the fully validated startup owner.
     /// No application writer, mutable root, or readiness claim is released.
     pub async fn prepare_readers(&mut self) -> Result<FollowerReadSnapshots, StorageError> {
-        let mut attempt = self.reads.attempt();
+        let mut attempt = self
+            .reads
+            .attempt()
+            .on_withdraw(worker_fuse_hook(&self.projection_worker));
         let mut owner = self.owner.take().ok_or_else(unavailable)?;
         check_cancel(&owner.cancellation)?;
         owner.deadline = seam_ports::now() + LIFETIME;
@@ -633,6 +688,7 @@ impl FollowerReceiver {
         self.prepared_marker = prepared_marker;
         if let Some(view) = view {
             self.reads.publish(view, &[])?;
+            self.wake_projection_worker(true);
         } else {
             // Silent-at-`C` (`ADR-0380` decision 14): record durable history
             // for frontier reports while keeping read views unpublished so
@@ -666,7 +722,10 @@ impl FollowerReceiver {
     ) -> Result<Option<Point>, Failure> {
         #[cfg(feature = "test-fixtures")]
         self.release_held_publication().map_err(storage)?;
-        let mut publication_attempt = self.reads.attempt();
+        let mut publication_attempt = self
+            .reads
+            .attempt()
+            .on_withdraw(worker_fuse_hook(&self.projection_worker));
         // Ownership leaves self before every possible wait. A cancelled caller
         // cannot regain an applier whose blocking operation may still be running.
         let mut owner = self.owner.take().ok_or_else(busy)?;
@@ -677,6 +736,10 @@ impl FollowerReceiver {
         // drive one bounded backfill slice per step (refreshing `owner.deadline`
         // each step) before accepting any new stream frames.
         if let Some((pending_bytes, pending_head)) = self.pending_cutover.take() {
+            // Stop predecessor projection worker before a potential ADR-0380
+            // generation swap so its `Arc<SharedRedb>` is released prior to
+            // `applier.close()` and successor reopen.
+            self.stop_projection_worker_async().await;
             let mut projection = self.projection.take().ok_or_else(busy)?;
             let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
             let startup_inputs = self.startup_inputs.clone();
@@ -716,8 +779,12 @@ impl FollowerReceiver {
                                 cancellation,
                             )?
                         } else {
-                            projection.replay(&mut applier, changes, cancellation)?
+                            if changes.is_catalog_changed() {
+                                projection.invalidate_catalog();
+                            }
+                            Vec::new()
                         };
+                        let worker_ports = applier.projection_ports()?;
                         // The apply recorded the local acknowledgement.
                         if applied != covered {
                             return Err(corrupt());
@@ -728,8 +795,16 @@ impl FollowerReceiver {
                         Ok((
                             applier,
                             (
-                                Some((applied, swapped_generation, view, changed, version)),
+                                Some((
+                                    applied,
+                                    swapped_generation,
+                                    view,
+                                    changed,
+                                    version,
+                                    changes.is_catalog_changed(),
+                                )),
                                 None,
+                                worker_ports,
                                 projection,
                                 online_migration,
                             ),
@@ -739,26 +814,29 @@ impl FollowerReceiver {
                         applier,
                         prefix_applied: _,
                         pending_cutover_bytes,
-                    } => Ok((
-                        {
-                            durable.record(applier.journal_tail_history()?, pending_head);
-                            applier
-                        },
-                        (
-                            None,
-                            Some((pending_cutover_bytes, pending_head)),
-                            projection,
-                            online_migration,
-                        ),
-                    )),
+                    } => {
+                        durable.record(applier.journal_tail_history()?, pending_head);
+                        let worker_ports = applier.projection_ports()?;
+                        Ok((
+                            applier,
+                            (
+                                None,
+                                Some((pending_cutover_bytes, pending_head)),
+                                worker_ports,
+                                projection,
+                                online_migration,
+                            ),
+                        ))
+                    }
                 }
             })
             .await
             .map_err(storage)?;
-            let (mut owner, (completed, still_pending, projection, online_migration)) =
+            let (mut owner, (completed, still_pending, worker_ports, projection, online_migration)) =
                 returned.separate();
             self.projection = Some(projection);
             self.online_migration = Some(online_migration);
+            self.rebind_projection_worker_async(worker_ports).await;
             if let Some(pending) = still_pending {
                 self.pending_cutover = Some(pending);
                 // The unread stream is simply retained.
@@ -767,7 +845,7 @@ impl FollowerReceiver {
                 publication_attempt.complete();
                 return Ok(None);
             }
-            let (applied, swapped_generation, view, changed, version) =
+            let (applied, swapped_generation, view, changed, version, catalog_changed) =
                 completed.ok_or_else(|| storage(corrupt()))?;
             self.published_materialized_version = version;
             self.pending_projection_changes = None;
@@ -785,6 +863,9 @@ impl FollowerReceiver {
             }
             let applied_lineage = view.history().lineage();
             self.reads.publish(view, &changed).map_err(storage)?;
+            if !swapped_generation {
+                self.wake_projection_worker(catalog_changed);
+            }
             self.follow_applied_lineage(applied_lineage);
             self.source_head = pending_head;
             self.owner = Some(owner);
@@ -1060,6 +1141,7 @@ impl FollowerReceiver {
                 // lock, commits `C` on its stage, renames, reopens, replays
                 // projections on the successor, deletes the marker, publishes
                 // reads, and only then acknowledges `C` on the next open.
+                self.stop_projection_worker_async().await;
                 owner.deadline = seam_ports::now() + LIFETIME;
                 let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
                 let mut projection = self.projection.take().ok_or_else(busy)?;
@@ -1077,10 +1159,18 @@ impl FollowerReceiver {
                         cancellation,
                     )? {
                         Outcome::NotPrepared(applier) => {
-                            Ok((applier, (None, projection, online_migration, false)))
+                            let worker_ports = applier.projection_ports()?;
+                            Ok((
+                                applier,
+                                (None, worker_ports, projection, online_migration, false),
+                            ))
                         }
                         Outcome::VoteFenced(applier) => {
-                            Ok((applier, (None, projection, online_migration, true)))
+                            let worker_ports = applier.projection_ports()?;
+                            Ok((
+                                applier,
+                                (None, worker_ports, projection, online_migration, true),
+                            ))
                         }
                         Outcome::Activated {
                             mut applier,
@@ -1101,6 +1191,7 @@ impl FollowerReceiver {
                             )?;
                             let view = projection.capture_read_view(&applier)?;
                             let version = applier.materialized_version();
+                            let worker_ports = applier.projection_ports()?;
                             riffdb_storage_redb::discard_follower_prepared_marker(
                                 applier.database_path(),
                                 operation_id,
@@ -1115,6 +1206,7 @@ impl FollowerReceiver {
                                         changed,
                                         version,
                                     )),
+                                    worker_ports,
                                     projection,
                                     online_migration,
                                     false,
@@ -1125,10 +1217,11 @@ impl FollowerReceiver {
                 })
                 .await
                 .map_err(storage)?;
-                let (owner, (activated, projection, online_migration, fenced)) =
+                let (owner, (activated, worker_ports, projection, online_migration, fenced)) =
                     returned.separate();
                 self.projection = Some(projection);
                 self.online_migration = Some(online_migration);
+                self.rebind_projection_worker_async(worker_ports).await;
                 if let Some((covered, applied_lineage, view, changed, version)) = activated {
                     self.published_materialized_version = version;
                     self.pending_projection_changes = None;
@@ -1288,7 +1381,19 @@ impl FollowerReceiver {
             .await
         };
         // A received batch gets its own bounded storage step, without
-        // extending that connection's network lifetime.
+        // extending that connection's network lifetime. If an online migration
+        // stage is active or this single-frame batch carries a cutover, stop
+        // the predecessor projection worker before `run_step` so `applier.close()`
+        // and successor reopen never race with a live predecessor `SharedRedb`.
+        let stop_worker_for_step = self
+            .online_migration
+            .as_ref()
+            .is_some_and(|migration| migration.has_active_stage())
+            || self.prepared_marker.is_some()
+            || single_frame_carries_cutover(&batch);
+        if stop_worker_for_step {
+            self.stop_projection_worker_async().await;
+        }
         owner.deadline = seam_ports::now() + LIFETIME;
         let mut projection = self.projection.take().ok_or_else(busy)?;
         let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
@@ -1390,41 +1495,62 @@ impl FollowerReceiver {
                     let materialized_advanced = swapped_generation
                         || current_version != published_materialized_version;
                     let any_cleared_silent = cleared_silent_marker || prior_cleared_silent;
-                    let (published_view, next_version, next_pending, next_cleared_silent) =
-                        if offline_in_flight || still_silent {
-                            (None, published_materialized_version, None, false)
-                        } else if materialized_advanced {
-                            // Materialization committed into redb: replay
-                            // projections and publish the materialized read view
-                            // (ADR-0422 decision 5).
-                            let changed = if swapped_generation || any_cleared_silent {
+                    let (
+                        published_view,
+                        next_version,
+                        next_pending,
+                        next_cleared_silent,
+                        wake_projection,
+                    ) = if offline_in_flight || still_silent {
+                        (None, published_materialized_version, None, false, None)
+                    } else if materialized_advanced {
+                        // ADR-0392 decision 12: ordinary follower frames never
+                        // run projection replay on the acknowledgement path;
+                        // only the ADR-0380 decision 10 generation swap replays
+                        // projections synchronously before acknowledging `C`.
+                        let (changed, wake_projection) =
+                            if swapped_generation || any_cleared_silent {
                                 projection = FollowerProjectionTail::default();
-                                projection.replay(
+                                let changed = projection.replay(
                                     &mut applier,
                                     crate::replication_bootstrap::projection_tail::ProjectionTailChanges::catalog_changed(),
                                     cancellation,
-                                )?
+                                )?;
+                                (changed, None)
                             } else {
-                                projection.replay(&mut applier, changes, cancellation)?
+                                if changes.is_catalog_changed() {
+                                    projection.invalidate_catalog();
+                                }
+                                (Vec::new(), Some(changes.is_catalog_changed()))
                             };
-                            let mut view = projection.capture_read_view(&applier)?;
-                            view.source_head = source_head;
-                            let post_version = applier.materialized_version();
-                            let still_lagging = applier.materialized_position()? != applied;
-                            let remaining = still_lagging.then_some(changes);
-                            (Some((view, changed)), post_version, remaining, false)
-                        } else {
-                            // ADR-0422 decisions 1 and 5: batch is synced in the
-                            // follower journal while the in-place checkpoint
-                            // catches up asynchronously; acknowledge immediately
-                            // without blocking on materialization or reads.
-                            (
-                                None,
-                                published_materialized_version,
-                                Some(changes),
-                                any_cleared_silent,
-                            )
-                        };
+                        let mut view = projection.capture_read_view(&applier)?;
+                        view.source_head = source_head;
+                        let post_version = applier.materialized_version();
+                        let still_lagging = applier.materialized_position()? != applied;
+                        let remaining = still_lagging.then_some(changes);
+                        (
+                            Some((view, changed)),
+                            post_version,
+                            remaining,
+                            false,
+                            wake_projection,
+                        )
+                    } else {
+                        // ADR-0422 decisions 1 and 5: batch is synced in the
+                        // follower journal while the in-place checkpoint
+                        // catches up asynchronously; acknowledge immediately
+                        // without blocking on materialization or reads.
+                        (
+                            None,
+                            published_materialized_version,
+                            Some(changes),
+                            any_cleared_silent,
+                            None,
+                        )
+                    };
+                    let worker_ports = (swapped_generation || stop_worker_for_step)
+                        .then(|| applier.projection_ports())
+                        .transpose()?;
                     let now_ready = online_migration.stage_ready_operation_id(applied);
                     Ok((
                         applier,
@@ -1440,8 +1566,10 @@ impl FollowerReceiver {
                                 next_version,
                                 next_pending,
                                 next_cleared_silent,
+                                wake_projection,
                             )),
                             None,
+                            worker_ports,
                             projection,
                             online_migration,
                             (applied_frames, source_head, leftover),
@@ -1464,11 +1592,15 @@ impl FollowerReceiver {
                     } else {
                         None
                     };
+                    let worker_ports = stop_worker_for_step
+                        .then(|| applier.projection_ports())
+                        .transpose()?;
                     Ok((
                         applier,
                         (
                             None,
                             Some((pending_cutover_bytes, prefix_view)),
+                            worker_ports,
                             projection,
                             online_migration,
                             (applied_frames, source_head, leftover),
@@ -1484,6 +1616,7 @@ impl FollowerReceiver {
             (
                 completed,
                 pending_cutover,
+                worker_ports,
                 projection,
                 online_migration,
                 (frames, source_head, leftover),
@@ -1491,6 +1624,9 @@ impl FollowerReceiver {
         ) = returned.separate();
         self.projection = Some(projection);
         self.online_migration = Some(online_migration);
+        if let Some(ports) = worker_ports {
+            self.rebind_projection_worker_async(ports).await;
+        }
         // Frames a batch left keep their order ahead of anything taken since.
         for frame in leftover.into_iter().rev() {
             stream
@@ -1523,6 +1659,7 @@ impl FollowerReceiver {
             next_version,
             next_pending,
             next_cleared_silent,
+            wake_projection,
         ) = completed.ok_or_else(|| storage(corrupt()))?;
         self.published_materialized_version = next_version;
         self.pending_projection_changes = next_pending;
@@ -1561,6 +1698,9 @@ impl FollowerReceiver {
         }
         if let Some((view, changed)) = published_view {
             self.publish_received(view, changed).map_err(storage)?;
+        }
+        if let Some(catalog_changed) = wake_projection {
+            self.wake_projection_worker(catalog_changed);
         }
         self.follow_applied_lineage(applied_lineage);
         self.source_head = source_head;
@@ -1761,39 +1901,45 @@ impl FollowerReceiver {
         let mut projection = self.projection.take().ok_or_else(unavailable)?;
         let source_head = self.source_head;
         owner.deadline = seam_ports::now() + LIFETIME;
-        let returned = run_step(owner, move |mut applier, cancellation| {
-            let changed = if cleared_silent {
-                projection = FollowerProjectionTail::default();
-                projection.replay(
-                    &mut applier,
-                    crate::replication_bootstrap::projection_tail::ProjectionTailChanges::catalog_changed(),
-                    cancellation,
-                )?
-            } else {
-                projection.replay(&mut applier, changes, cancellation)?
-            };
+        let returned = run_step(owner, move |applier, _| {
+            if cleared_silent || changes.is_catalog_changed() {
+                projection.invalidate_catalog();
+            }
             let mut view = projection.capture_read_view(&applier)?;
             view.source_head = source_head;
             let version = applier.materialized_version();
             let still_lagging =
                 applier.materialized_position()? != applier.journal_tail_position()?;
-            Ok((applier, (projection, view, changed, version, still_lagging)))
+            Ok((
+                applier,
+                (
+                    projection,
+                    view,
+                    version,
+                    still_lagging,
+                    cleared_silent || changes.is_catalog_changed(),
+                ),
+            ))
         })
         .await?;
-        let (owner, (projection, view, changed, version, still_lagging)) = returned.separate();
+        let (owner, (projection, view, version, still_lagging, catalog_changed)) =
+            returned.separate();
         self.projection = Some(projection);
         self.published_materialized_version = version;
         if still_lagging {
             self.pending_projection_changes = Some(changes);
         }
-        self.publish_received(view, changed)?;
+        self.publish_received(view, Vec::new())?;
+        self.wake_projection_worker(catalog_changed);
         Ok(owner)
     }
 
     /// Test-only helper: waits for the Standard follower journal to materialize
-    /// into redb and publishes the resulting materialized read view.
+    /// into redb, publishes the resulting authoritative read view, and waits for
+    /// the background follower projection worker to catch up.
     #[cfg(test)]
     pub(crate) async fn drain_and_publish_for_test(&mut self) -> Result<(), StorageError> {
+        let mut worker_guard = WorkerFuseGuard::new(&self.projection_worker);
         let mut owner = self.owner.take().ok_or_else(unavailable)?;
         owner.deadline = seam_ports::now() + LIFETIME;
         let returned = run_step(owner, |mut applier, _| {
@@ -1804,6 +1950,13 @@ impl FollowerReceiver {
         let (owner, ()) = returned.separate();
         let owner = self.publish_materialized_if_advanced(owner).await?;
         self.owner = Some(owner);
+        worker_guard.disarm();
+        self.wake_projection_worker(false);
+        if let Ok(guard) = self.projection_worker.lock()
+            && let Some(worker) = guard.as_ref()
+        {
+            worker.wait_idle();
+        }
         Ok(())
     }
 
@@ -2009,6 +2162,7 @@ impl FollowerReceiver {
     /// Drains the owned applier outside the async runtime, without writing the
     /// source CLEAN lifecycle. Cancellation retains capacity until close ends.
     pub async fn close(mut self) -> Result<(), StorageError> {
+        self.stop_projection_worker_async().await;
         self.reads.withdraw();
         let mut owner = self.owner.take().ok_or_else(unavailable)?;
         self.stream.take();
@@ -2016,6 +2170,64 @@ impl FollowerReceiver {
         run_step(owner, |applier, _| applier.close()).await?;
         Ok(())
     }
+}
+
+fn worker_fuse_hook(
+    slot: &Arc<std::sync::Mutex<Option<projection_worker::FollowerProjectionWorker>>>,
+) -> impl FnOnce() + Send + 'static {
+    let slot = Arc::clone(slot);
+    move || {
+        let taken = slot.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut worker) = taken {
+            worker.stop_and_join();
+        }
+    }
+}
+
+struct WorkerFuseGuard {
+    slot: Arc<std::sync::Mutex<Option<projection_worker::FollowerProjectionWorker>>>,
+    armed: bool,
+}
+
+impl WorkerFuseGuard {
+    fn new(
+        slot: &Arc<std::sync::Mutex<Option<projection_worker::FollowerProjectionWorker>>>,
+    ) -> Self {
+        Self {
+            slot: Arc::clone(slot),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WorkerFuseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let taken = self.slot.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(mut worker) = taken {
+                worker.stop_and_join();
+            }
+        }
+    }
+}
+
+fn single_frame_carries_cutover(batch: &[riffdb_service::ReplicationFrame]) -> bool {
+    let [single] = batch else {
+        return false;
+    };
+    let Ok(frame) = ChangelogFrameV3::decode(single) else {
+        return false;
+    };
+    frame.receipts().iter().any(|receipt| {
+        matches!(
+            receipt.attribution(),
+            ChangelogAttributionV3::ContractMigrationCutover
+        )
+    })
 }
 /// Decodes `batch` in order and keeps the frames applied together: the
 /// first, then each further frame until one is applied alone or would exceed

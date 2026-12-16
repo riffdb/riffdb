@@ -3094,6 +3094,7 @@ async fn deploy_module(
                     .into()
                 }
                 ControlPlaneExecutionErrorKind::StorageUnavailable
+                | ControlPlaneExecutionErrorKind::SourceUnavailable
                 | ControlPlaneExecutionErrorKind::StorageCapacity(_)
                 | ControlPlaneExecutionErrorKind::CoordinatorStopped
                 | ControlPlaneExecutionErrorKind::CoordinatorFenced => {
@@ -3271,6 +3272,7 @@ async fn deploy_reactive_module(
                     .into()
                 }
                 ControlPlaneExecutionErrorKind::StorageUnavailable
+                | ControlPlaneExecutionErrorKind::SourceUnavailable
                 | ControlPlaneExecutionErrorKind::StorageCapacity(_)
                 | ControlPlaneExecutionErrorKind::CoordinatorStopped
                 | ControlPlaneExecutionErrorKind::CoordinatorFenced => {

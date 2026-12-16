@@ -2,6 +2,7 @@
 
 mod batch;
 pub(crate) mod binding;
+pub(crate) mod follower_prune;
 mod outbox_claim_group;
 mod outbox_success_and_claim;
 mod outbox_success_group;
@@ -689,9 +690,37 @@ where
 // An ordinary derived read retains its actual database/control domain even
 // after every operational/shared ports owner has physically retired. No raw
 // read, table, range, guard, callback, Clone or Deref escapes this boundary.
+pub(crate) trait DerivedSidecarHost {
+    fn begin_composite_read(&self) -> Result<RedbReadAccess, StorageError>;
+    fn begin_derived_read(&self) -> Result<DerivedReadAccess, StorageError>;
+    fn begin_derived_write(&self) -> Result<crate::store::DerivedWriteAccess, StorageError>;
+    fn source_working_budget(&self) -> &riffdb_types::ProjectionSourceWorkingBudgetV1;
+    fn source_pins(&self) -> Option<&crate::source_pins::SourcePins>;
+}
+
+impl DerivedSidecarHost for RedbOperationalPorts {
+    fn begin_composite_read(&self) -> Result<RedbReadAccess, StorageError> {
+        RedbOperationalPorts::begin_composite_read(self)
+    }
+    fn begin_derived_read(&self) -> Result<DerivedReadAccess, StorageError> {
+        RedbOperationalPorts::begin_derived_read(self)
+    }
+    fn begin_derived_write(&self) -> Result<crate::store::DerivedWriteAccess, StorageError> {
+        RedbOperationalPorts::begin_derived_write(self)
+    }
+    fn source_working_budget(&self) -> &riffdb_types::ProjectionSourceWorkingBudgetV1 {
+        self.shared.database.source_working_budget()
+    }
+    fn source_pins(&self) -> Option<&crate::source_pins::SourcePins> {
+        Some(&self.shared.source_pins)
+    }
+}
+
 pub(crate) struct DerivedReadAccess {
     pub(crate) transaction: redb::ReadTransaction,
-    _engine: riffdb_types::OwnedCapacitySharedV1<crate::engine_owner::EngineOwner<redb::Database>>,
+    _engine: Option<
+        riffdb_types::OwnedCapacitySharedV1<crate::engine_owner::EngineOwner<redb::Database>>,
+    >,
 }
 impl DerivedReadAccess {
     pub(crate) fn capture(
@@ -704,7 +733,14 @@ impl DerivedReadAccess {
         let transaction = engine.begin_read().map_err(transaction_error)?;
         Ok(Self {
             transaction,
-            _engine: engine,
+            _engine: Some(engine),
+        })
+    }
+    pub(crate) fn standalone(database: &redb::Database) -> Result<Self, StorageError> {
+        let transaction = database.begin_read().map_err(transaction_error)?;
+        Ok(Self {
+            transaction,
+            _engine: None,
         })
     }
     pub(crate) fn read_apply_snapshot(
@@ -737,17 +773,43 @@ impl DerivedReadAccess {
         }
         snapshot.finish().map_err(stored_value_error)
     }
+
+    /// Reads an apply snapshot from `<db>.derived`, falling back to marker-based
+    /// replay progress when no `PROJECTION_FRONTIER` control row has been
+    /// persisted in the sidecar yet (used by legacy derived-only replay on
+    /// followers and bootstrap candidates).
+    pub(crate) fn read_apply_snapshot_with_replay_fallback(
+        &self,
+        request: &ProjectionApplySnapshotRequest,
+    ) -> Result<ProjectionApplySnapshot, StorageError> {
+        let controls = self
+            .transaction
+            .open_table(PROJECTION_FRONTIER)
+            .map_err(table_error)?;
+        let has_control =
+            read_projection_control(&controls, request.schema().identity())?.is_some();
+        drop(controls);
+        if has_control {
+            self.read_apply_snapshot(request)
+        } else {
+            crate::projection_replay::read_projection_replay_snapshot_from(
+                &self.transaction,
+                request,
+            )
+        }
+    }
+
     pub(crate) fn query_projection(
         &self,
         request: &ProjectionQueryRequest,
         primary_head: Option<FrontierPosition>,
     ) -> Result<ProjectionQueryResult, StorageError> {
-        query_projection_from_with_budget(
-            &self.transaction,
-            request,
-            primary_head,
-            Some(self._engine.source_working_budget()),
-        )
+        let fallback_budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+        let budget = self
+            ._engine
+            .as_ref()
+            .map_or(&fallback_budget, |engine| engine.source_working_budget());
+        query_projection_from_with_budget(&self.transaction, request, primary_head, Some(budget))
     }
     pub(crate) fn read_projection_status(
         &self,
@@ -811,301 +873,14 @@ impl ProjectionMutationRepository for RedbOperationalPorts {
         &mut self,
         request: &ProjectionApplyRequestV1,
     ) -> Result<ProjectionApplyResult, StorageError> {
-        let canonical = ProjectionApplyRequestV1::new(
-            request.schema().clone(),
-            request.generation(),
-            request.sequence(),
-            request.expected_frontier(),
-            request.row_updates().to_vec(),
-        )
-        .map_err(request_value_error)?;
-        if canonical.apply_hash() != request.apply_hash() {
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
-        }
-
-        let access = self.begin_derived_write()?;
-        let primary = self.begin_composite_read()?;
-        let transaction = access.transaction()?;
-        let has_base =
-            source_base::exists_write(transaction, request.identity(), request.generation())?;
-        // Preserve the old unseeded lookup/head/refusal ordering. A stored Base
-        // alone changes only the need to refuse its prefix BEFORE primary
-        // history lookup: commits<=F may legitimately have been pruned.
-        let commit_present = if has_base {
-            None
-        } else {
-            Some(commit_at_access(&primary, request.sequence())?.is_some())
-        };
-        let primary_head = overlay_head(&primary)?;
-        if commit_present == Some(false) {
-            access.abort()?;
-            return Err(corrupt());
-        }
-        let current_control = {
-            let controls = transaction
-                .open_table(PROJECTION_FRONTIER)
-                .map_err(table_error)?;
-            read_projection_control(&controls, request.identity())?
-        };
-        let Some(current_control) = current_control else {
-            access.abort()?;
-            return Ok(ProjectionApplyResult::StateChanged);
-        };
-        let base = if has_base {
-            let frontier = current_control
-                .frontier_for(request.generation())
-                .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
-            source_base::read_write(
-                transaction,
-                request.identity(),
-                request.generation(),
-                frontier,
-                self.shared.database.source_working_budget(),
-            )?
-        } else {
-            None
-        };
-        if let Some(seed) = &base {
-            if control_disagrees_with_head(&current_control, primary_head) {
-                drop(base);
-                discard_projection_identity(transaction, request.identity())?;
-                access.commit_for(RedbTestOperation::ProjectionMutation)?;
-                return Ok(ProjectionApplyResult::StateChanged);
-            }
-            if request.sequence() <= seed.applied_through() {
-                let applied_through = seed.applied_through();
-                drop(base);
-                access.abort()?;
-                return Ok(ProjectionApplyResult::NotAppliedInGeneration { applied_through });
-            }
-            if commit_at_access(&primary, request.sequence())?.is_none() {
-                access.abort()?;
-                return Err(corrupt());
-            }
-        }
-        if control_disagrees_with_head(&current_control, primary_head) {
-            discard_projection_identity(transaction, request.identity())?;
-            access.commit_for(RedbTestOperation::ProjectionMutation)?;
-            return Ok(ProjectionApplyResult::StateChanged);
-        }
-        let retained = current_control
-            .frontier_for(request.generation())
-            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-        let marker_key = ProjectionApplyKey::new(
-            request.identity().clone(),
-            request.generation(),
-            request.sequence(),
-        );
-
-        if sequence_is_at_or_before(request.sequence(), retained) {
-            let marker = {
-                let markers = transaction
-                    .open_table(PROJECTION_APPLIED)
-                    .map_err(table_error)?;
-                read_projection_marker(&markers, &marker_key)?.ok_or_else(corrupt)?
-            };
-            if marker.canonical_hash() != request.apply_hash() {
-                return Err(corrupt());
-            }
-            access.abort()?;
-            return Ok(ProjectionApplyResult::AlreadyApplied(marker));
-        }
-        let base_seq = base.as_ref().map_or(0, |b| b.applied_through().get());
-        drop(base);
-        if request.sequence().get().saturating_sub(base_seq)
-            > riffdb_storage_api::MAX_PROJECTION_GENERATION_TAIL
-        {
-            access.abort()?;
-            return Err(storage_error(StorageErrorKind::LimitExceeded));
-        }
-        if !current_control.permits_application(request.generation())
-            || retained != request.expected_frontier()
-        {
-            access.abort()?;
-            return Ok(ProjectionApplyResult::StateChanged);
-        }
-        {
-            let markers = transaction
-                .open_table(PROJECTION_APPLIED)
-                .map_err(table_error)?;
-            if read_projection_marker(&markers, &marker_key)?.is_some() {
-                return Err(corrupt());
-            }
-        }
-
-        let mut prepared_rows = Vec::with_capacity(request.row_updates().len());
-        {
-            let rows = transaction
-                .open_table(PROJECTION_STATE)
-                .map_err(table_error)?;
-            for update in request.row_updates() {
-                let current = read_projection_state(&rows, request.schema(), update.key())?;
-                let prior_matches = match (update.prior(), current.as_ref()) {
-                    (ProjectionRowPrior::Absent, None) => true,
-                    (ProjectionRowPrior::Present(expected), Some(current)) => {
-                        current.last_changed_sequence() == expected
-                    }
-                    (
-                        ProjectionRowPrior::Absent | ProjectionRowPrior::Present(_),
-                        None | Some(_),
-                    ) => false,
-                };
-                if !prior_matches {
-                    drop(rows);
-                    access.abort()?;
-                    return Ok(ProjectionApplyResult::StateChanged);
-                }
-                let post_image = projection_post_image(request, update)?;
-                let encoded = encode_projection_state_v1(&post_image)?;
-                prepared_rows.push(PreparedProjectionRow {
-                    key: update.key().clone(),
-                    current,
-                    encoded,
-                });
-            }
-        }
-        let control = current_control
-            .after_apply(
-                request.generation(),
-                request.expected_frontier(),
-                request.sequence(),
-            )
-            .map_err(request_value_error)?;
-        let marker = StoredProjectionApplyV1::new(marker_key.clone(), request.apply_hash());
-        let encoded_marker = encode_projection_apply_v1(&marker)?;
-        let encoded_control = encode_projection_control_v1(&control)?;
-        let encoded_bytes = prepared_rows.iter().try_fold(
-            encoded_marker
-                .encoded_content_charge()
-                .get()
-                .checked_add(encoded_control.encoded_content_charge().get())
-                .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?,
-            |bytes, row| {
-                bytes
-                    .checked_add(row.encoded.encoded_content_charge().get())
-                    .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))
-            },
-        )?;
-        if encoded_bytes > MAX_PROJECTION_WRITE_SET_BYTES {
-            return Err(storage_error(StorageErrorKind::LimitExceeded));
-        }
-
-        {
-            let mut rows = transaction
-                .open_table(PROJECTION_STATE)
-                .map_err(table_error)?;
-            for row in &prepared_rows {
-                let key = encode_projection_group_key(&row.key);
-                let previous = rows
-                    .insert(key, row.encoded.as_bytes())
-                    .map_err(precommit_storage_error)?;
-                match (&row.current, previous.as_ref()) {
-                    (None, None) => {}
-                    (Some(expected), Some(previous)) => {
-                        let observed =
-                            decode_projection_state_v1(previous.value(), request.schema())?
-                                .into_parts()
-                                .0;
-                        if &observed != expected || observed.key() != &row.key {
-                            return Err(corrupt());
-                        }
-                    }
-                    (None | Some(_), None | Some(_)) => {
-                        return Err(storage_error(StorageErrorKind::InvariantViolation));
-                    }
-                }
-            }
-        }
-        {
-            let mut markers = transaction
-                .open_table(PROJECTION_APPLIED)
-                .map_err(table_error)?;
-            let key = encode_projection_apply_key(&marker_key);
-            if markers
-                .insert(key, encoded_marker.as_bytes())
-                .map_err(precommit_storage_error)?
-                .is_some()
-            {
-                return Err(storage_error(StorageErrorKind::InvariantViolation));
-            }
-        }
-        {
-            let key = ProjectionFrontierKey::new(request.identity().clone());
-            let encoded_key = encode_projection_frontier_key(&key);
-            let mut controls = transaction
-                .open_table(PROJECTION_FRONTIER)
-                .map_err(table_error)?;
-            let previous = controls
-                .insert(encoded_key, encoded_control.as_bytes())
-                .map_err(precommit_storage_error)?
-                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-            let observed = decode_projection_control_v1(previous.value())?
-                .into_parts()
-                .0;
-            if observed != current_control {
-                return Err(corrupt());
-            }
-        }
-        access.commit_for(RedbTestOperation::ProjectionMutation)?;
-        Ok(ProjectionApplyResult::Applied { marker, control })
+        apply_projection_on(self, request)
     }
 
     fn transition_projection_control(
         &mut self,
         operation: ProjectionControlOperation,
     ) -> Result<ProjectionControlResult, StorageError> {
-        let identity = projection_operation_identity(&operation).clone();
-        let access = self.begin_derived_write()?;
-        let primary = self.begin_composite_read()?;
-        let head = overlay_head(&primary)?;
-        let transaction = access.transaction()?;
-        let current = {
-            let controls = transaction
-                .open_table(PROJECTION_FRONTIER)
-                .map_err(table_error)?;
-            read_projection_control(&controls, &identity)?
-        };
-        if current
-            .as_ref()
-            .is_some_and(|control| control_disagrees_with_head(control, head))
-        {
-            discard_projection_identity(transaction, &identity)?;
-            access.commit_for(RedbTestOperation::ProjectionMutation)?;
-            return Ok(ProjectionControlResult::StateChanged);
-        }
-        let result = evaluate_projection_control_operation(current.as_ref(), &operation, head)
-            .map_err(request_value_error)?;
-        let ProjectionControlResult::Updated(updated) = result else {
-            access.abort()?;
-            return Ok(result);
-        };
-        let encoded = encode_projection_control_v1(&updated)?;
-        {
-            let key = ProjectionFrontierKey::new(identity);
-            let encoded_key = encode_projection_frontier_key(&key);
-            let mut controls = transaction
-                .open_table(PROJECTION_FRONTIER)
-                .map_err(table_error)?;
-            let previous = controls
-                .insert(encoded_key, encoded.as_bytes())
-                .map_err(precommit_storage_error)?;
-            match (current.as_ref(), previous.as_ref()) {
-                (None, None) => {}
-                (Some(expected), Some(previous)) => {
-                    let observed = decode_projection_control_v1(previous.value())?
-                        .into_parts()
-                        .0;
-                    if &observed != expected {
-                        return Err(corrupt());
-                    }
-                }
-                (None | Some(_), None | Some(_)) => {
-                    return Err(storage_error(StorageErrorKind::InvariantViolation));
-                }
-            }
-        }
-        access.commit_for(RedbTestOperation::ProjectionMutation)?;
-        Ok(ProjectionControlResult::Updated(updated))
+        transition_projection_control_on(self, operation)
     }
 
     fn seed_candidate_from_authoritative_source(
@@ -1122,6 +897,406 @@ impl ProjectionMutationRepository for RedbOperationalPorts {
     ) -> Result<bool, StorageError> {
         seeder::collect_retired_projection_generations(self, identity)
     }
+}
+
+pub(crate) fn capture_apply_batch_snapshot_on(
+    ports: &impl DerivedSidecarHost,
+    identity: &ProjectionIdentity,
+) -> Result<Box<dyn riffdb_storage_api::ProjectionBatchSnapshot>, StorageError> {
+    batch::capture(ports, identity)
+}
+
+pub(crate) fn resolve_projection_batch_on(
+    ports: &impl DerivedSidecarHost,
+    request: &riffdb_storage_api::ProjectionApplyBatchV1,
+) -> Result<riffdb_storage_api::ProjectionApplyBatchResult, StorageError> {
+    batch::resolve(ports, request)
+}
+
+pub(crate) fn apply_projection_batch_on(
+    ports: &impl DerivedSidecarHost,
+    request: &riffdb_storage_api::ProjectionApplyBatchV1,
+) -> Result<riffdb_storage_api::ProjectionApplyBatchResult, StorageError> {
+    batch::apply_derived_batch(ports, request)
+}
+
+pub(crate) fn seed_candidate_from_authoritative_source_on(
+    ports: &impl DerivedSidecarHost,
+    schema: &riffdb_storage_api::CheckedProjectionSchema,
+    expected: &StoredProjectionControlV1,
+) -> Result<riffdb_storage_api::ProjectionSeedResult, StorageError> {
+    seeder::seed_candidate_from_authoritative_source(ports, schema, expected)
+}
+
+pub(crate) fn collect_retired_projection_generations_on(
+    ports: &impl DerivedSidecarHost,
+    identity: &ProjectionIdentity,
+) -> Result<bool, StorageError> {
+    seeder::collect_retired_projection_generations(ports, identity)
+}
+
+pub(crate) fn read_generation_source_base_on(
+    ports: &impl DerivedSidecarHost,
+    schema: &riffdb_storage_api::CheckedProjectionSchema,
+    generation: ProjectionGeneration,
+) -> Result<Option<riffdb_storage_api::GenerationSourceBaseV1>, StorageError> {
+    seeder::read_generation_source_base(ports, schema, generation)
+}
+
+pub(crate) fn read_generation_source_base_frontier_on(
+    ports: &impl DerivedSidecarHost,
+    schema: &riffdb_storage_api::CheckedProjectionSchema,
+    generation: ProjectionGeneration,
+) -> Result<Option<CommitSequence>, StorageError> {
+    seeder::read_generation_source_base_frontier(ports, schema, generation)
+}
+
+pub(crate) fn read_generation_source_row_on(
+    ports: &impl DerivedSidecarHost,
+    schema: &riffdb_storage_api::CheckedProjectionSchema,
+    generation: ProjectionGeneration,
+    key: &ProjectionGroupKey,
+) -> Result<Option<StoredProjectionStateV1>, StorageError> {
+    seeder::read_generation_source_row(ports, schema, generation, key)
+}
+
+pub(crate) fn scan_generation_source_rows_page_on(
+    ports: &impl DerivedSidecarHost,
+    schema: &riffdb_storage_api::CheckedProjectionSchema,
+    generation: ProjectionGeneration,
+    after_raw_key: Option<&[u8]>,
+) -> Result<riffdb_storage_api::ProjectionSourceSeedRowPageV1, StorageError> {
+    seeder::scan_generation_source_rows_page(ports, schema, generation, after_raw_key)
+}
+
+pub(crate) fn read_selected_source_applied_through_on(
+    ports: &impl DerivedSidecarHost,
+    identity: &ProjectionIdentity,
+) -> Result<Option<CommitSequence>, StorageError> {
+    seeder::read_selected_source_applied_through(ports, identity)
+}
+
+pub(crate) fn read_retention_watermark_and_event_free_prefix_on(
+    ports: &impl DerivedSidecarHost,
+    after_exclusive: u64,
+) -> Result<(u64, bool), StorageError> {
+    let access = ports.begin_composite_read()?;
+    let watermark = match access.read_value(
+        JournalTable::Meta,
+        crate::layout::META_RETENTION_WATERMARK.as_bytes(),
+    )? {
+        None => 0_u64,
+        Some(encoded) => riffdb_storage_api::proto_codec::decode_retention_watermark_v1(&encoded)
+            .map_err(crate::error::codec_error)?
+            .into_parts()
+            .0
+            .watermark_sequence(),
+    };
+    if watermark == 0 {
+        return Ok((0, false));
+    }
+    let event_free =
+        crate::store::pruned_range_is_event_free_access(&access, after_exclusive, watermark)?;
+    Ok((watermark, event_free))
+}
+
+pub(crate) fn apply_projection_on(
+    ports: &impl DerivedSidecarHost,
+    request: &ProjectionApplyRequestV1,
+) -> Result<ProjectionApplyResult, StorageError> {
+    let canonical = ProjectionApplyRequestV1::new(
+        request.schema().clone(),
+        request.generation(),
+        request.sequence(),
+        request.expected_frontier(),
+        request.row_updates().to_vec(),
+    )
+    .map_err(request_value_error)?;
+    if canonical.apply_hash() != request.apply_hash() {
+        return Err(storage_error(StorageErrorKind::InvariantViolation));
+    }
+
+    let access = ports.begin_derived_write()?;
+    let primary = ports.begin_composite_read()?;
+    let transaction = access.transaction()?;
+    let has_base =
+        source_base::exists_write(transaction, request.identity(), request.generation())?;
+    // Preserve the old unseeded lookup/head/refusal ordering. A stored Base
+    // alone changes only the need to refuse its prefix BEFORE primary
+    // history lookup: commits<=F may legitimately have been pruned.
+    let commit_present = if has_base {
+        None
+    } else {
+        Some(commit_at_access(&primary, request.sequence())?.is_some())
+    };
+    let primary_head = overlay_head(&primary)?;
+    if commit_present == Some(false) {
+        access.abort()?;
+        return Err(corrupt());
+    }
+    let current_control = {
+        let controls = transaction
+            .open_table(PROJECTION_FRONTIER)
+            .map_err(table_error)?;
+        read_projection_control(&controls, request.identity())?
+    };
+    let Some(current_control) = current_control else {
+        access.abort()?;
+        return Ok(ProjectionApplyResult::StateChanged);
+    };
+    let base = if has_base {
+        let frontier = current_control
+            .frontier_for(request.generation())
+            .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
+        source_base::read_write(
+            transaction,
+            request.identity(),
+            request.generation(),
+            frontier,
+            ports.source_working_budget(),
+        )?
+    } else {
+        None
+    };
+    if let Some(seed) = &base {
+        if control_disagrees_with_head(&current_control, primary_head) {
+            drop(base);
+            discard_projection_identity(transaction, request.identity())?;
+            access.commit_for(RedbTestOperation::ProjectionMutation)?;
+            return Ok(ProjectionApplyResult::StateChanged);
+        }
+        if request.sequence() <= seed.applied_through() {
+            let applied_through = seed.applied_through();
+            drop(base);
+            access.abort()?;
+            return Ok(ProjectionApplyResult::NotAppliedInGeneration { applied_through });
+        }
+        if commit_at_access(&primary, request.sequence())?.is_none() {
+            access.abort()?;
+            return Err(corrupt());
+        }
+    }
+    if control_disagrees_with_head(&current_control, primary_head) {
+        discard_projection_identity(transaction, request.identity())?;
+        access.commit_for(RedbTestOperation::ProjectionMutation)?;
+        return Ok(ProjectionApplyResult::StateChanged);
+    }
+    let retained = current_control
+        .frontier_for(request.generation())
+        .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+    let marker_key = ProjectionApplyKey::new(
+        request.identity().clone(),
+        request.generation(),
+        request.sequence(),
+    );
+
+    if sequence_is_at_or_before(request.sequence(), retained) {
+        let marker = {
+            let markers = transaction
+                .open_table(PROJECTION_APPLIED)
+                .map_err(table_error)?;
+            read_projection_marker(&markers, &marker_key)?.ok_or_else(corrupt)?
+        };
+        if marker.canonical_hash() != request.apply_hash() {
+            return Err(corrupt());
+        }
+        access.abort()?;
+        return Ok(ProjectionApplyResult::AlreadyApplied(marker));
+    }
+    let base_seq = base.as_ref().map_or(0, |b| b.applied_through().get());
+    drop(base);
+    if request.sequence().get().saturating_sub(base_seq)
+        > riffdb_storage_api::MAX_PROJECTION_GENERATION_TAIL
+    {
+        access.abort()?;
+        return Err(storage_error(StorageErrorKind::LimitExceeded));
+    }
+    if !current_control.permits_application(request.generation())
+        || retained != request.expected_frontier()
+    {
+        access.abort()?;
+        return Ok(ProjectionApplyResult::StateChanged);
+    }
+    {
+        let markers = transaction
+            .open_table(PROJECTION_APPLIED)
+            .map_err(table_error)?;
+        if read_projection_marker(&markers, &marker_key)?.is_some() {
+            return Err(corrupt());
+        }
+    }
+
+    let mut prepared_rows = Vec::with_capacity(request.row_updates().len());
+    {
+        let rows = transaction
+            .open_table(PROJECTION_STATE)
+            .map_err(table_error)?;
+        for update in request.row_updates() {
+            let current = read_projection_state(&rows, request.schema(), update.key())?;
+            let prior_matches = match (update.prior(), current.as_ref()) {
+                (ProjectionRowPrior::Absent, None) => true,
+                (ProjectionRowPrior::Present(expected), Some(current)) => {
+                    current.last_changed_sequence() == expected
+                }
+                (ProjectionRowPrior::Absent | ProjectionRowPrior::Present(_), None | Some(_)) => {
+                    false
+                }
+            };
+            if !prior_matches {
+                drop(rows);
+                access.abort()?;
+                return Ok(ProjectionApplyResult::StateChanged);
+            }
+            let post_image = projection_post_image(request, update)?;
+            let encoded = encode_projection_state_v1(&post_image)?;
+            prepared_rows.push(PreparedProjectionRow {
+                key: update.key().clone(),
+                current,
+                encoded,
+            });
+        }
+    }
+    let control = current_control
+        .after_apply(
+            request.generation(),
+            request.expected_frontier(),
+            request.sequence(),
+        )
+        .map_err(request_value_error)?;
+    let marker = StoredProjectionApplyV1::new(marker_key.clone(), request.apply_hash());
+    let encoded_marker = encode_projection_apply_v1(&marker)?;
+    let encoded_control = encode_projection_control_v1(&control)?;
+    let encoded_bytes = prepared_rows.iter().try_fold(
+        encoded_marker
+            .encoded_content_charge()
+            .get()
+            .checked_add(encoded_control.encoded_content_charge().get())
+            .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?,
+        |bytes, row| {
+            bytes
+                .checked_add(row.encoded.encoded_content_charge().get())
+                .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))
+        },
+    )?;
+    if encoded_bytes > MAX_PROJECTION_WRITE_SET_BYTES {
+        return Err(storage_error(StorageErrorKind::LimitExceeded));
+    }
+
+    {
+        let mut rows = transaction
+            .open_table(PROJECTION_STATE)
+            .map_err(table_error)?;
+        for row in &prepared_rows {
+            let key = encode_projection_group_key(&row.key);
+            let previous = rows
+                .insert(key, row.encoded.as_bytes())
+                .map_err(precommit_storage_error)?;
+            match (&row.current, previous.as_ref()) {
+                (None, None) => {}
+                (Some(expected), Some(previous)) => {
+                    let observed = decode_projection_state_v1(previous.value(), request.schema())?
+                        .into_parts()
+                        .0;
+                    if &observed != expected || observed.key() != &row.key {
+                        return Err(corrupt());
+                    }
+                }
+                (None | Some(_), None | Some(_)) => {
+                    return Err(storage_error(StorageErrorKind::InvariantViolation));
+                }
+            }
+        }
+    }
+    {
+        let mut markers = transaction
+            .open_table(PROJECTION_APPLIED)
+            .map_err(table_error)?;
+        let key = encode_projection_apply_key(&marker_key);
+        if markers
+            .insert(key, encoded_marker.as_bytes())
+            .map_err(precommit_storage_error)?
+            .is_some()
+        {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+    }
+    {
+        let key = ProjectionFrontierKey::new(request.identity().clone());
+        let encoded_key = encode_projection_frontier_key(&key);
+        let mut controls = transaction
+            .open_table(PROJECTION_FRONTIER)
+            .map_err(table_error)?;
+        let previous = controls
+            .insert(encoded_key, encoded_control.as_bytes())
+            .map_err(precommit_storage_error)?
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        let observed = decode_projection_control_v1(previous.value())?
+            .into_parts()
+            .0;
+        if observed != current_control {
+            return Err(corrupt());
+        }
+    }
+    access.commit_for(RedbTestOperation::ProjectionMutation)?;
+    Ok(ProjectionApplyResult::Applied { marker, control })
+}
+
+pub(crate) fn transition_projection_control_on(
+    ports: &impl DerivedSidecarHost,
+    operation: ProjectionControlOperation,
+) -> Result<ProjectionControlResult, StorageError> {
+    let identity = projection_operation_identity(&operation).clone();
+    let access = ports.begin_derived_write()?;
+    let primary = ports.begin_composite_read()?;
+    let head = overlay_head(&primary)?;
+    let transaction = access.transaction()?;
+    let current = {
+        let controls = transaction
+            .open_table(PROJECTION_FRONTIER)
+            .map_err(table_error)?;
+        read_projection_control(&controls, &identity)?
+    };
+    if current
+        .as_ref()
+        .is_some_and(|control| control_disagrees_with_head(control, head))
+    {
+        discard_projection_identity(transaction, &identity)?;
+        access.commit_for(RedbTestOperation::ProjectionMutation)?;
+        return Ok(ProjectionControlResult::StateChanged);
+    }
+    let result = evaluate_projection_control_operation(current.as_ref(), &operation, head)
+        .map_err(request_value_error)?;
+    let ProjectionControlResult::Updated(updated) = result else {
+        access.abort()?;
+        return Ok(result);
+    };
+    let encoded = encode_projection_control_v1(&updated)?;
+    {
+        let key = ProjectionFrontierKey::new(identity);
+        let encoded_key = encode_projection_frontier_key(&key);
+        let mut controls = transaction
+            .open_table(PROJECTION_FRONTIER)
+            .map_err(table_error)?;
+        let previous = controls
+            .insert(encoded_key, encoded.as_bytes())
+            .map_err(precommit_storage_error)?;
+        match (current.as_ref(), previous.as_ref()) {
+            (None, None) => {}
+            (Some(expected), Some(previous)) => {
+                let observed = decode_projection_control_v1(previous.value())?
+                    .into_parts()
+                    .0;
+                if &observed != expected {
+                    return Err(corrupt());
+                }
+            }
+            (None | Some(_), None | Some(_)) => {
+                return Err(storage_error(StorageErrorKind::InvariantViolation));
+            }
+        }
+    }
+    access.commit_for(RedbTestOperation::ProjectionMutation)?;
+    Ok(ProjectionControlResult::Updated(updated))
 }
 
 struct PreparedProjectionRow {
@@ -1175,7 +1350,8 @@ pub(crate) fn query_projection_from(
     request: &ProjectionQueryRequest,
     primary_head: Option<FrontierPosition>,
 ) -> Result<ProjectionQueryResult, StorageError> {
-    query_projection_from_with_budget(transaction, request, primary_head, None)
+    let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+    query_projection_from_with_budget(transaction, request, primary_head, Some(&budget))
 }
 
 fn query_projection_from_with_budget(
@@ -1184,9 +1360,17 @@ fn query_projection_from_with_budget(
     primary_head: Option<FrontierPosition>,
     budget: Option<&riffdb_types::ProjectionSourceWorkingBudgetV1>,
 ) -> Result<ProjectionQueryResult, StorageError> {
-    let controls = transaction
-        .open_table(PROJECTION_FRONTIER)
-        .map_err(table_error)?;
+    let controls = match transaction.open_table(PROJECTION_FRONTIER) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Ok(ProjectionQueryResult::Degraded {
+                generation: None,
+                current: FrontierPosition::BeforeFirst,
+                reason: ProjectionUnavailableReason::Building,
+            });
+        }
+        Err(error) => return Err(table_error(error)),
+    };
     let Some(control) = read_projection_control(&controls, request.selector().identity())? else {
         return Ok(ProjectionQueryResult::Degraded {
             generation: None,
@@ -1204,85 +1388,42 @@ fn query_projection_from_with_budget(
     query_projection_with_control(transaction, request, &control, budget)
 }
 
-/// ADR-0248 decisions 1 and 3: a follower's projection control is derived from
-/// the active catalog and its own durable frontier, and is never persisted or
-/// replicated. The follower tail replays generation one of every active
-/// catalog projection, one contiguous commit at a time, before it publishes a
-/// read view, so the last local apply marker is that projection's own
-/// frontier. It is Ready exactly when that frontier reaches the applied head
-/// pinned by this read, and CatchingUp at its local frontier otherwise, so an
-/// identity the tail no longer replays never reads as Ready past its last
-/// marker. Callers resolve `identity` against the active catalog first.
-fn follower_projection_control(
-    transaction: &redb::ReadTransaction,
-    identity: &ProjectionIdentity,
-    head: FrontierPosition,
-) -> Result<StoredProjectionControlV1, StorageError> {
-    // Follower replay never writes a FRONTIER row (projection_replay.rs), so
-    // one here is not this follower's own control: refuse it.
-    if read_projection_control(
-        &transaction
-            .open_table(PROJECTION_FRONTIER)
-            .map_err(table_error)?,
-        identity,
-    )?
-    .is_some()
-    {
-        return Err(corrupt());
-    }
-    let generation = ProjectionGeneration::first();
-    let local = crate::projection_replay::local_frontier(
-        &transaction
-            .open_table(PROJECTION_APPLIED)
-            .map_err(table_error)?,
-        identity,
-        generation,
-        head,
-    )?;
-    let at = |frontier| riffdb_storage_api::ProjectionGenerationPosition::new(generation, frontier);
-    let control = if local == head {
-        StoredProjectionControlV1::new(
-            identity.clone(),
-            generation,
-            Some(at(head)),
-            None,
-            Some(riffdb_storage_api::PublishedApplyModeV1::Enabled),
-            ProjectionLifecycleV1::Ready,
-            None,
-        )
-    } else {
-        StoredProjectionControlV1::new(
-            identity.clone(),
-            generation,
-            None,
-            Some(at(local)),
-            None,
-            ProjectionLifecycleV1::CatchingUp,
-            None,
-        )
-    };
-    control.map_err(|_| corrupt())
-}
-
-/// Serves one follower projection page from the follower's own derived
-/// control at `head`, the applied frontier of the same immutable pin.
+/// Serves one follower projection page from the follower's `<db>.derived`
+/// sidecar controls at `head` (`ADR-0392` decision 10).
 pub(crate) fn query_follower_projection_from(
     transaction: &redb::ReadTransaction,
     request: &ProjectionQueryRequest,
     head: FrontierPosition,
 ) -> Result<ProjectionQueryResult, StorageError> {
-    let control = follower_projection_control(transaction, request.selector().identity(), head)?;
-    query_projection_with_control(transaction, request, &control, None)
+    let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+    query_projection_from_with_budget(transaction, request, Some(head), Some(&budget))
 }
 
-/// Follower projection status from the same derived control as its reads.
+/// Follower projection status from the follower's `<db>.derived` sidecar
+/// controls (`ADR-0392` decision 10).
 pub(crate) fn read_follower_projection_status_from(
     transaction: &redb::ReadTransaction,
     identity: &ProjectionIdentity,
     head: FrontierPosition,
 ) -> Result<ProjectionStatus, StorageError> {
-    let control = follower_projection_control(transaction, identity, head)?;
-    Ok(ProjectionStatus::from_control(&control, head))
+    let controls = match transaction.open_table(PROJECTION_FRONTIER) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Ok(ProjectionStatus::uninitialized(identity.clone(), head));
+        }
+        Err(error) => return Err(table_error(error)),
+    };
+    let control = read_projection_control(&controls, identity)?;
+    if control
+        .as_ref()
+        .is_some_and(|control| control_disagrees_with_head(control, head))
+    {
+        return Ok(ProjectionStatus::uninitialized(identity.clone(), head));
+    }
+    Ok(control.map_or_else(
+        || ProjectionStatus::uninitialized(identity.clone(), head),
+        |control| ProjectionStatus::from_control(&control, head),
+    ))
 }
 
 fn query_projection_with_control(
@@ -1480,36 +1621,9 @@ impl ProjectionRecoveryRepository for RedbOperationalPorts {
         &self,
         after_exclusive: u64,
     ) -> Result<(u64, bool), StorageError> {
-        let access = self.begin_composite_read()?;
-        let watermark = match access.read_value(
-            JournalTable::Meta,
-            crate::layout::META_RETENTION_WATERMARK.as_bytes(),
-        )? {
-            None => 0_u64,
-            Some(encoded) => {
-                riffdb_storage_api::proto_codec::decode_retention_watermark_v1(&encoded)
-                    .map_err(crate::error::codec_error)?
-                    .into_parts()
-                    .0
-                    .watermark_sequence()
-            }
-        };
-        if watermark == 0 {
-            return Ok((0, false));
-        }
-        let event_free =
-            crate::store::pruned_range_is_event_free_access(&access, after_exclusive, watermark)?;
-        Ok((watermark, event_free))
+        read_retention_watermark_and_event_free_prefix_on(self, after_exclusive)
     }
 }
-pub(crate) fn scan_projection_controls_at(
-    transaction: &crate::store::RedbReadAccess,
-    after: Option<&ProjectionIdentity>,
-    limit: ProjectionRecoveryPageLimit,
-) -> Result<ProjectionControlScanV1, StorageError> {
-    scan_projection_controls_from(transaction.deref(), after, limit)
-}
-
 fn scan_projection_controls_from(
     transaction: &redb::ReadTransaction,
     after: Option<&ProjectionIdentity>,
@@ -1556,13 +1670,6 @@ fn scan_projection_controls_from(
         result.push(decoded);
     }
     ProjectionControlScanV1::page(result, has_more).map_err(stored_value_error)
-}
-
-pub(crate) fn validate_projection_recovery_page_at(
-    transaction: &crate::store::RedbReadAccess,
-    request: &ProjectionRecoveryValidationRequestV1,
-) -> Result<ProjectionRecoveryValidationResultV1, StorageError> {
-    validate_projection_recovery_page_from(transaction, transaction.deref(), request)
 }
 
 fn validate_projection_recovery_page_from(

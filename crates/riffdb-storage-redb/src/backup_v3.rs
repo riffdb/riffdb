@@ -7,13 +7,13 @@ use crate::{
     error::{codec_error, precommit_storage_error, storage_error, table_error},
     layout::{META, META_HISTORY_INCARNATION},
 };
-use redb::{ReadableTable, ReadableTableMetadata, WriteTransaction};
+use redb::{ReadableTable, WriteTransaction};
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3, AuthoritativeStateCatalogV3,
-    AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3, ChangelogAttributionV3,
-    ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
-    ChangelogTransactionAllocator, NativeTransitionEnvelopeBytesV1, ReplicationAuthorityClassV1,
-    ReplicationFollowerStateV3, ReplicationTransferV1, SourceInheritanceAdministrationPartsV1,
+    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV3, AuthoritativeTransactionBindingV3,
+    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogHistoryPointV3,
+    ChangelogHistoryStateV3, ChangelogLineageV3, ChangelogTransactionAllocator,
+    NativeTransitionEnvelopeBytesV1, ReplicationAuthorityClassV1, ReplicationFollowerStateV3,
+    ReplicationTransferV1, SourceInheritanceAdministrationPartsV1,
     SourceInheritanceAdministrationV1, SourceInheritanceCauseV1,
     SourceInheritancePredecessorScalarsV1, StorageError, StorageErrorKind, proto_codec::*,
 };
@@ -241,36 +241,13 @@ impl PreparedRestoreAnchor {
                 read(crate::layout::META_RETENTION_WATERMARK)?,
             )
         };
-        // ADR-0326 decisions 12 and 16: the witness list is empty, a valid base
-        // is never silently dropped, and no source candidate, object, row or
-        // maintenance record resumes across an incarnation. Any populated
-        // source namespace refuses before a write. An absent table is empty and
-        // is not created here.
-        {
-            let present = transaction
-                .list_tables()
-                .map_err(precommit_storage_error)?
-                .map(|handle| redb::TableHandle::name(&handle).to_owned())
-                .collect::<Vec<_>>();
-            for namespace in [
-                AuthoritativeNamespaceV3::ProjectionSourceRows,
-                AuthoritativeNamespaceV3::ProjectionSourceObjects,
-                AuthoritativeNamespaceV3::ProjectionSourceRoots,
-                AuthoritativeNamespaceV3::ProjectionSourceMaintenance,
-            ] {
-                if !present.iter().any(|name| name == namespace.table()) {
-                    continue;
-                }
-                let table = transaction
-                    .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
-                        namespace.table(),
-                    ))
-                    .map_err(table_error)?;
-                if !table.is_empty().map_err(precommit_storage_error)? {
-                    return Err(storage_error(StorageErrorKind::Unavailable));
-                }
-            }
-        }
+        // ADR-0324 D21 / ADR-0392 D13: restore preserves populated authoritative
+        // projection source namespaces (`ProjectionSourceRows`,
+        // `ProjectionSourceObjects`, `ProjectionSourceRoots`,
+        // `ProjectionSourceMaintenance`) verbatim without rewriting inherited
+        // source IDs, while the inheritance anchor below resets the new
+        // incarnation's `ProjectionSourceAllocator` to `Next(1)`. Unfinished
+        // prior-incarnation `Copying` candidates are reclaimed by D10 on open.
         let original_origin = {
             let audit = transaction
                 .open_table(crate::layout::AUDIT)

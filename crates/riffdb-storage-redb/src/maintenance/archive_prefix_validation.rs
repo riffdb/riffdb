@@ -271,9 +271,17 @@ impl RedbValidatedPrivateArchiveRestore {
             crate::checkpoint_root::CheckpointRoot::new(read, 0)?
                 .retain_engine_and_history(database.clone(), None),
         );
-        Ok(crate::RedbOwnedSnapshot::from_read_access(
-            crate::store::RedbReadAccess::Durable(root),
-        ))
+        let mut snapshot =
+            crate::RedbOwnedSnapshot::from_read_access(crate::store::RedbReadAccess::Durable(root));
+        let derived_path = crate::store::derived_store_path(self.staged_database_file());
+        if derived_path.exists() {
+            let derived_db = std::sync::Arc::new(
+                redb::ReadOnlyDatabase::open(&derived_path).map_err(unavailable)?,
+            );
+            let derived_read = derived_db.begin_read().map_err(unavailable)?;
+            snapshot = snapshot.with_readonly_derived(derived_read, derived_db);
+        }
+        Ok(snapshot)
     }
     /// Revalidates the private cut after staged authorization releases all
     /// snapshots. The resulting seal still needs a matching durable V3 receipt.

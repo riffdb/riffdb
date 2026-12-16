@@ -239,7 +239,8 @@ pub(crate) fn validate_or_discard_sidecar_on_open(
         if !binding_ok {
             SidecarInspectionAction::DiscardWhole
         } else {
-            inspect_sidecar_controls(&read, application_head, retention_watermark)?
+            let primary_read = primary.begin_read().map_err(transaction_error)?;
+            inspect_sidecar_controls(&primary_read, &read, application_head, retention_watermark)?
         }
     };
 
@@ -257,6 +258,7 @@ pub(crate) fn validate_or_discard_sidecar_on_open(
 }
 
 fn inspect_sidecar_controls(
+    primary_read: &redb::ReadTransaction,
     read: &redb::ReadTransaction,
     application_head: FrontierPosition,
     retention_watermark: u64,
@@ -268,6 +270,11 @@ fn inspect_sidecar_controls(
         }
         Err(error) => return Err(table_error(error)),
     };
+    let source_objects = primary_read
+        .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+            riffdb_storage_api::AuthoritativeNamespaceV3::ProjectionSourceObjects.table(),
+        ))
+        .ok();
     let budget = ProjectionSourceWorkingBudgetV1::new();
     let mut stale_identities = Vec::new();
     for entry in controls.iter().map_err(precommit_storage_error)? {
@@ -291,26 +298,34 @@ fn inspect_sidecar_controls(
         if any_ahead {
             return Ok(SidecarInspectionAction::DiscardWhole);
         }
-        if retention_watermark > 0 {
-            let lacks_base_closure = [control.published(), control.candidate()]
-                .into_iter()
-                .flatten()
-                .filter(|position| position.frontier() != FrontierPosition::BeforeFirst)
-                .any(|position| {
-                    match source_base::read_read(
-                        read,
-                        control.identity(),
-                        position.generation(),
-                        position.frontier(),
-                        &budget,
-                    ) {
-                        Ok(Some(base)) => base.applied_through().get() < retention_watermark,
-                        Ok(None) | Err(_) => true,
+        let lacks_base_closure = [control.published(), control.candidate()]
+            .into_iter()
+            .flatten()
+            .filter(|position| position.frontier() != FrontierPosition::BeforeFirst)
+            .any(|position| {
+                match source_base::read_read(
+                    read,
+                    control.identity(),
+                    position.generation(),
+                    position.frontier(),
+                    &budget,
+                ) {
+                    Ok(Some(base)) => {
+                        let missing_object = source_objects.as_ref().is_none_or(|table| {
+                            let key =
+                                crate::source_keys::source_object_key(base.reference().locator());
+                            !matches!(table.get(key.as_slice()), Ok(Some(_)))
+                        });
+                        missing_object
+                            || (retention_watermark > 0
+                                && base.applied_through().get() < retention_watermark)
                     }
-                });
-            if lacks_base_closure {
-                stale_identities.push(control.identity().clone());
-            }
+                    Ok(None) => retention_watermark > 0,
+                    Err(_) => retention_watermark > 0,
+                }
+            });
+        if lacks_base_closure {
+            stale_identities.push(control.identity().clone());
         }
     }
     if stale_identities.is_empty() {
@@ -326,7 +341,7 @@ enum SidecarInspectionAction {
     DiscardIdentities(Vec<ProjectionIdentity>),
 }
 
-fn discard_sidecar_identities(
+pub(super) fn discard_sidecar_identities(
     derived: &Database,
     identities: &[ProjectionIdentity],
 ) -> Result<(), StorageError> {

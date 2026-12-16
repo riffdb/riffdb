@@ -12,6 +12,9 @@
 #[path = "replication_follower/support.rs"]
 mod support;
 
+#[path = "projection_sources_v3/follower_wp993.rs"]
+mod follower_wp993;
+
 use riffdb_client_rust::generated::legal_spend::{
     AllocateBudget, Amount, CONTRACT_LINEAGE, CreateBudget,
 };
@@ -1403,11 +1406,24 @@ async fn a_pruned_store_reports_each_projection_and_holds_retention_for_the_unso
     }
 
     // ── Part 2: Unsourced projection over pruned event-bearing history ────────
+    // Construct a store where Projection 1 has a covering authoritative source
+    // across a pruned event-bearing range while Projection 2 has none (modeling
+    // a pre-sources pruned store without violating ADR-0392 D22's refusal of
+    // adding a brand-new projection after pruning).
     {
         let fixture = Fixture::new();
         let mut init = start_daemon(&fixture, "primary", Profile::Hardened);
         stop(&mut init);
         let (_, admin, _) = seed_primary(&fixture.database("primary"));
+        let base_config = fs::read_to_string(fixture.config("primary")).unwrap();
+
+        // Step 1: Hold retention at sequence 1 while enabling retention so
+        // `source_worker` publishes Projection 1's authoritative source while
+        // `watermark == 0`.
+        let hold_id = "pre-sources-setup-hold";
+        RedbOfflineRetention::bind(fixture.database("primary"))
+            .add_hold(hold_id, 1, "publish-p1-source-before-prune")
+            .unwrap();
         configure_retention(&fixture, "primary", 3, 256);
 
         let mut primary = start_daemon(&fixture, "primary", Profile::Hardened);
@@ -1423,18 +1439,78 @@ async fn a_pruned_store_reports_each_projection_and_holds_retention_for_the_unso
         }
         let expected_p1 = query_projection_ready(&mut client, &writer, 1, head).await;
         assert_eq!(expected_p1.len(), 1);
-        let pruned_wm =
-            wait_for_watermark_above(&fixture.database("primary"), 4, &mut client, &writer).await;
-        assert!(pruned_wm >= 4);
+        drop(client);
+        // Bounded check loop so slow CI/parallel load never flakes waiting for
+        // `source_worker`'s initial publication while `watermark == 0`.
+        let mut p1_published = false;
+        for attempt in 0..20 {
+            if attempt > 0 {
+                primary = start_daemon(&fixture, "primary", Profile::Hardened);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stop(&mut primary);
+            if max_published_source_root_ordinal(&fixture.database("primary")) >= 1 {
+                p1_published = true;
+                break;
+            }
+        }
+        assert!(
+            p1_published,
+            "Projection 1 must have a published authoritative source before deploying v2"
+        );
 
-        // Deploy v2 adding Projection 2 (`BudgetNoteCount`, id=2) after
-        // event-bearing commits 2..=pruned_wm have already been pruned.
-        // Projection 1 keeps its covering authoritative source; Projection 2 has none.
+        // Step 2: Disable retention and source worker, then deploy v2 while
+        // `watermark == 0` (allowed by D22) so Projection 2 exists in the active
+        // catalog with NO authoritative source.
+        fs::write(fixture.config("primary"), &base_config).unwrap();
+        let mut primary = start_daemon_with_env(
+            &fixture,
+            "primary",
+            Profile::Hardened,
+            &[("RIFFDB_TEST_DISABLE_SOURCE_WORKER", "1")],
+        );
+        let mut client = fixture.client("primary").await;
         deploy_contract_version(&mut client, &admin, &budget_v2_two_projections, Some(1)).await;
+        drop(client);
+        stop(&mut primary);
+
+        // Step 3: Offline: release hold, detach Projection 2, remove unseeded
+        // `<db>.derived`, prune event-bearing commits 1..=4 (covered by
+        // Projection 1's source), and reattach Projection 2.
+        let retention = RedbOfflineRetention::bind(fixture.database("primary"));
+        retention.remove_hold(hold_id).unwrap();
+        retention
+            .detach_projection(
+                riffdb_types::ProjectionId::new(2).unwrap(),
+                "pre-sources-pruned-setup",
+                riffdb_types::Timestamp::new(1_780_000_010, 0).unwrap(),
+            )
+            .unwrap();
+        let sidecar = sidecar_path(&fixture.database("primary"));
+        if sidecar.exists() {
+            fs::remove_file(&sidecar).unwrap();
+        }
+        let pruned_wm = retention.prune_to(4).unwrap().watermark_sequence;
+        assert_eq!(pruned_wm, 4);
+        retention
+            .reattach_projection(
+                riffdb_types::ProjectionId::new(2).unwrap(),
+                "pre-sources-pruned-reattach",
+                riffdb_types::Timestamp::new(1_780_000_011, 0).unwrap(),
+            )
+            .unwrap();
+
+        // Re-enable retention and restart: Projection 1 rebuilds from its source
+        // and serves Ready; Projection 2 has no source over pruned event-bearing
+        // commits 2..=4 and must report Invalid(SourceUnavailable, at_sequence = 5)
+        // while holding retention at 4.
+        configure_retention(&fixture, "primary", 3, 256);
+        let mut primary = start_daemon(&fixture, "primary", Profile::Hardened);
+        let mut client = fixture.client("primary").await;
 
         // Wait for Projection 2 status to settle as Invalid(SourceUnavailable, at_sequence = retained_point).
-        // Online retention may advance between `pruned_wm` and v2 deployment; once v2
-        // activates, Projection 2 holds retention at `held_wm` (`retained_point - 1`).
+        // Online retention stays held at `held_wm` (`retained_point - 1`) because
+        // Projection 2 lacks source closure over the pruned event-bearing range.
         let started = Instant::now();
         let expected_retained_point = loop {
             let status_resp = client

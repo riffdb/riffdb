@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use riffdb_storage_api::StorageErrorKind;
 
-const KINDS: [StorageErrorKind; 9] = [
+const KINDS: [StorageErrorKind; 10] = [
     StorageErrorKind::Unavailable,
     StorageErrorKind::CommitStatusUnknown,
     StorageErrorKind::CorruptData,
@@ -17,6 +17,7 @@ const KINDS: [StorageErrorKind; 9] = [
     StorageErrorKind::SequenceExhausted,
     StorageErrorKind::HistoryPruned,
     StorageErrorKind::RequestConflict,
+    StorageErrorKind::SourceUnavailable,
 ];
 
 /// The published code of each kind. The exhaustive match makes a new kind
@@ -32,6 +33,7 @@ const fn pinned(kind: StorageErrorKind) -> &'static str {
         StorageErrorKind::SequenceExhausted => "sequence_exhausted",
         StorageErrorKind::HistoryPruned => "history_pruned",
         StorageErrorKind::RequestConflict => "request_conflict",
+        StorageErrorKind::SourceUnavailable => "source_unavailable",
     }
 }
 

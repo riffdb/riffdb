@@ -35,7 +35,6 @@ fn setup(path: &std::path::Path) -> (ChangelogHistoryStateV3, StoredProjectionCo
         None,
     )
     .unwrap();
-    install_control(&ports, schema.identity(), &control);
     install_recorded_control_on_primary(&ports, schema.identity(), &control);
     let history = crate::changelog_v3_roots::validate_retained_history(
         &ports.shared.database.begin_read().unwrap(),
@@ -231,7 +230,7 @@ fn follower_projection_replay_is_durable_idempotent_and_preserves_source_authori
             .unwrap(),
         first
     );
-    assert_eq!(applier.local_commit_epoch_for_test(), 1);
+    assert_eq!(applier.local_commit_epoch_for_test(), 0);
     assert_eq!(applier.materialized_history().unwrap(), history);
     let (successor_history, successor) = applier.capture_read_snapshot().unwrap();
     assert_eq!(successor_history, original_history);
@@ -251,7 +250,7 @@ fn follower_projection_replay_is_durable_idempotent_and_preserves_source_authori
         .unwrap();
     observe(&applier, 2, 3);
     assert_eq!(applier.materialized_history().unwrap(), history);
-    assert_eq!(applier.local_commit_epoch_for_test(), 1);
+    assert_eq!(applier.local_commit_epoch_for_test(), 0);
     drop(applier);
     assert_eq!(authority(&path.0), before);
 }
@@ -409,7 +408,7 @@ fn follower_projection_crashes_keep_rows_and_markers_atomic_without_authoritativ
         applier
             .rebuild_projection_commit(&control, &request(1, 1))
             .unwrap();
-        assert_eq!(applier.local_commit_epoch_for_test(), u64::from(!committed));
+        assert_eq!(applier.local_commit_epoch_for_test(), 0);
         observe(&applier, 1, 1);
         drop(applier);
         assert_eq!(authority(&path.0), before, "{edge}");

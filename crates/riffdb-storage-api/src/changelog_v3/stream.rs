@@ -23,7 +23,9 @@ impl From<ChangelogCursorErrorV3> for ReplicationStreamErrorV3 {
             ChangelogCursorErrorV3::InvalidPosition
             | ChangelogCursorErrorV3::BootstrapNotPermitted => Self::InvalidPosition,
             ChangelogCursorErrorV3::Storage(error) => match error.kind() {
-                StorageErrorKind::HistoryPruned => Self::HistoryPruned,
+                StorageErrorKind::HistoryPruned | StorageErrorKind::SourceUnavailable => {
+                    Self::HistoryPruned
+                }
                 StorageErrorKind::IncompatibleFormat => Self::UnsupportedFormat,
                 StorageErrorKind::Unavailable | StorageErrorKind::CommitStatusUnknown => {
                     Self::Unavailable

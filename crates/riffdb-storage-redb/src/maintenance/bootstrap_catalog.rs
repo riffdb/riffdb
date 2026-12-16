@@ -87,6 +87,8 @@ impl RedbBootstrapCatalogSession {
         owner.verify()?;
         Ok(RedbBootstrapCandidate {
             database,
+            derived: std::sync::OnceLock::new(),
+            budget: riffdb_types::ProjectionSourceWorkingBudgetV1::new(),
             owner,
             transfer,
             failed: false,

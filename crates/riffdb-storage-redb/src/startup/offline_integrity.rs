@@ -530,6 +530,28 @@ pub(crate) fn non_detached_projection_identities_from_bundle_bytes(
     Ok(identities)
 }
 
+/// Decodes an active contract bundle and returns the checked projection schema
+/// for `identity`, or `Ok(None)` when `identity` is not in the active bundle.
+pub(crate) fn checked_projection_schema_from_bundle_bytes(
+    canonical_bytes: &[u8],
+    identity: &riffdb_types::ProjectionIdentity,
+) -> Result<Option<riffdb_storage_api::CheckedProjectionSchema>, StorageError> {
+    let validated =
+        riffdb_catalog::ValidatedContractBundle::decode(canonical_bytes).map_err(|_| corrupt())?;
+    let bundle = validated.bundle();
+    for projection in bundle.projections() {
+        let schema = bundle
+            .bound_projection_group_schema(projection.projection_id())
+            .ok_or_else(corrupt)?;
+        if schema.identity() == identity {
+            return Ok(Some(riffdb_storage_api::CheckedProjectionSchema::new(
+                schema,
+            )));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 #[path = "offline_logical_proof_tests.rs"]
 mod logical_proof_tests;

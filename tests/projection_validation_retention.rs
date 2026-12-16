@@ -94,11 +94,43 @@ impl Database {
         process
     }
 
-    async fn commit_prunable_prefix(&self, client: &mut RiffDbClient, writer: &CallMetadata) {
+    fn spawn_follower(&self) -> ChildProcessController {
+        let spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))
+            .unwrap()
+            .clear_environment()
+            .arg("--config")
+            .unwrap()
+            .arg(self.fixture.config("follower"))
+            .unwrap()
+            .arg("--mode")
+            .unwrap()
+            .arg("follower")
+            .unwrap()
+            .arg("--redb-commit-profile")
+            .unwrap()
+            .arg(self.profile.argument())
+            .unwrap();
+        ChildProcessController::spawn(&spec).unwrap()
+    }
+
+    fn start_follower(&self) -> ChildProcessController {
+        let process = self.spawn_follower();
+        let readiness = process.wait_for_readiness("riffdbd-", TIMEOUT).unwrap();
+        assert!(readiness.starts_with("riffdbd-ready-v1\t"), "{readiness}");
+        process
+    }
+
+    async fn commit_prunable_prefix(
+        &self,
+        client: &mut RiffDbClient,
+        writer: &CallMetadata,
+        round: u64,
+    ) {
+        let base_offset = round * 1_000_000;
         match self.profile {
             Profile::Hardened => {
                 for index in 0..8 {
-                    let _ = create(client, writer, index).await;
+                    let _ = create(client, writer, base_offset + index).await;
                 }
             }
             Profile::Standard => {
@@ -108,6 +140,7 @@ impl Database {
                     .parent()
                     .unwrap()
                     .to_path_buf();
+                let before_sealed = sealed_extent_count_in(&directory);
                 let mut lanes = tokio::task::JoinSet::new();
                 for lane in 0..12_u64 {
                     let mut client = self.fixture.client("primary").await;
@@ -115,8 +148,12 @@ impl Database {
                     let directory = directory.clone();
                     let _ = lanes.spawn(async move {
                         for index in 0..4_096_u64 {
-                            let _ = create(&mut client, &writer, lane * 10_000 + index).await;
-                            if index % 32 == 31 && sealed_extent_in(&directory) {
+                            let _ =
+                                create(&mut client, &writer, base_offset + lane * 10_000 + index)
+                                    .await;
+                            if index % 32 == 31
+                                && sealed_extent_count_in(&directory) > before_sealed
+                            {
                                 return;
                             }
                         }
@@ -130,14 +167,17 @@ impl Database {
     }
 }
 
-fn sealed_extent_in(directory: &std::path::Path) -> bool {
-    std::fs::read_dir(directory).unwrap().any(|entry| {
-        entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .contains(".riffjournal.sealed.")
-    })
+fn sealed_extent_count_in(directory: &std::path::Path) -> usize {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .filter(|entry| {
+            entry.as_ref().ok().is_some_and(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(".riffjournal.sealed.")
+            })
+        })
+        .count()
 }
 
 async fn deploy_and_authorize(client: &mut RiffDbClient, admin: &CallMetadata) -> CallMetadata {
@@ -184,6 +224,7 @@ async fn deploy_and_authorize(client: &mut RiffDbClient, admin: &CallMetadata) -
                         Permission::InvokeCommand(scoped(2)),
                         Permission::QueryProjection(scoped(1)),
                         Permission::ReadProjectionStatus(scoped(1)),
+                        Permission::ReadCommit(v1::Unit {}),
                         Permission::ScanCommits(v1::Unit {}),
                     ]
                     .into_iter()
@@ -298,10 +339,11 @@ async fn query(
 async fn served_at(client: &mut RiffDbClient, writer: &CallMetadata, sequence: u64, rows: usize) {
     let started = Instant::now();
     loop {
-        let published = status(client, writer)
-            .await
+        let current_status = status(client, writer).await;
+        let published = current_status
             .published
-            .and_then(|published| published.frontier)
+            .as_ref()
+            .and_then(|published| published.frontier.as_ref())
             .and_then(|frontier| frontier.position);
         if let Some(v1::frontier_position::Position::AppliedThrough(applied)) = published
             && applied >= sequence
@@ -310,7 +352,7 @@ async fn served_at(client: &mut RiffDbClient, writer: &CallMetadata, sequence: u
         }
         assert!(
             started.elapsed() < TIMEOUT,
-            "projection never applied through {sequence}: {published:?}"
+            "projection never applied through {sequence}: {current_status:?}"
         );
         tokio::time::sleep(STATUS_POLL_INTERVAL).await;
     }
@@ -347,6 +389,30 @@ async fn status(client: &mut RiffDbClient, writer: &CallMetadata) -> v1::Project
         panic!("projection status missing")
     };
     status
+}
+
+async fn commit_is_pruned(client: &mut RiffDbClient, writer: &CallMetadata, sequence: u64) -> bool {
+    match client
+        .get_commit(
+            v1::GetCommitRequest {
+                request_id: request_id(),
+                commit_sequence: sequence,
+                observed_history_incarnation: None,
+            },
+            writer,
+        )
+        .await
+    {
+        Ok(_) => false,
+        Err(error) => {
+            assert_eq!(
+                error.public_error().map(|error| error.kind()),
+                Some(PublicErrorKind::HistoryPruned),
+                "{error:?}"
+            );
+            true
+        }
+    }
 }
 
 async fn first_commit_is_pruned(client: &mut RiffDbClient, writer: &CallMetadata) -> bool {
@@ -405,7 +471,9 @@ async fn follower_applied(reader: &mut RiffDbClient, admin: &CallMetadata, seque
 
 /// The primary prunes while a follower is attached, and the prune reaches the
 /// follower as an ordinary changelog transaction. The follower must restart
-/// cleanly and validate its projection against the replicated authoritative source.
+/// cleanly after one and after several replicated prunes, serving Ready rows
+/// matching the primary from `<db>.derived` with zero projection rows in its
+/// authoritative `.redb` (`ADR-0392` decisions 10–12).
 async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
     let database = Database {
         fixture: Fixture::new(),
@@ -415,70 +483,184 @@ async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
     let mut process = database.start();
     stop(&mut process);
     let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    database.configure_retention(4, 256);
     let mut primary = database.start();
     let mut client = fixture.client("primary").await;
     let token = support::create_replication_capability(&mut client, &admin).await;
     fixture.configure_follower(lineage, &token);
     let writer = deploy_and_authorize(&mut client, &admin).await;
-    database.commit_prunable_prefix(&mut client, &writer).await;
+
+    // Attach the follower before the prunable prefix so it receives the full
+    // stream live on `profile`, then survives replicated prunes and restarts.
+    let mut follower = database.start_follower();
+    let mut reader = fixture.client("follower").await;
+
     let head = allocate_all(&mut client, &writer).await;
     served_at(&mut client, &writer, head, 1).await;
+    // Commit enough early transactions (> retained_sequences = 4) so
+    // `source_worker` publishes its initial authoritative source quickly before
+    // sealing a Standard journal extent.
+    for early in 0..8_u64 {
+        let _ = create(&mut client, &writer, 500_000 + early).await;
+    }
+    let early_head = allocate(&mut client, &writer, ALLOCATIONS).await;
+    served_at(&mut client, &writer, early_head, 1).await;
+    follower_applied(&mut reader, &admin, early_head).await;
+    served_at(&mut reader, &writer, early_head, 1).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    database
+        .commit_prunable_prefix(&mut client, &writer, 0)
+        .await;
 
-    let mut follower = fixture.start("follower", Some("follower"));
-    let mut reader = fixture.client("follower").await;
-    follower_applied(&mut reader, &admin, head).await;
-
-    // Restart primary with online retention enabled so commit 1 prunes with the
-    // follower attached and acknowledged.
-    drop(client);
-    stop(&mut primary);
-    database.configure_retention(4, 256);
-    let mut primary = database.start();
-    let mut client = fixture.client("primary").await;
+    // Cycle 1: Wait for primary to prune commit 1 with follower attached.
     let started = Instant::now();
     while !first_commit_is_pruned(&mut client, &writer).await {
-        assert!(started.elapsed() < TIMEOUT, "primary never pruned commit 1");
+        assert!(
+            started.elapsed() < Duration::from_secs(180),
+            "primary never pruned commit 1"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let next = allocate(&mut client, &writer, ALLOCATIONS).await;
-    assert_eq!(next, head + 1);
+    let next = allocate(&mut client, &writer, ALLOCATIONS + 1).await;
+    assert!(next > early_head);
     follower_applied(&mut reader, &admin, next).await;
+    served_at(&mut reader, &writer, next, 1).await;
     drop(reader);
     stop(&mut follower);
-    let follower_watermark =
+
+    let follower_watermark_1 =
         riffdb_storage_redb::RedbOfflineRetention::bind(fixture.database("follower"))
             .status()
             .map(|status| status.watermark_sequence)
             .unwrap();
-    assert!(follower_watermark >= 1, "the prune was not replicated");
+    assert!(
+        follower_watermark_1 >= 1,
+        "the first prune was not replicated"
+    );
+    assert_zero_authoritative_projection_rows(&fixture.database("follower"));
 
-    let mut follower = fixture.spawn("follower", Some("follower"));
-    let readiness = follower.wait_for_readiness("riffdbd-", TIMEOUT).unwrap();
+    // Restart follower after first replicated prune.
+    let restart_timeout = match profile {
+        Profile::Hardened => TIMEOUT,
+        Profile::Standard => Duration::from_secs(180),
+    };
+    let mut follower = database.spawn_follower();
+    let readiness = follower
+        .wait_for_readiness("riffdbd-", restart_timeout)
+        .unwrap();
     assert!(
         readiness.starts_with("riffdbd-ready-v1\t"),
-        "the follower refused to restart after a replicated prune: {readiness}"
+        "the follower refused to restart after first replicated prune: {readiness}"
     );
     let mut reader = fixture.client("follower").await;
-    let last = allocate(&mut client, &writer, ALLOCATIONS + 1).await;
-    follower_applied(&mut reader, &admin, last).await;
-    assert_ne!(
-        status(&mut reader, &writer).await.lifecycle,
-        v1::ProjectionLifecycle::Invalid as i32
+    served_at(&mut reader, &writer, next, 1).await;
+
+    // Cycle 2: Drive further commits and a second replicated prune cycle, then
+    // restart the follower again and verify Ready convergence and exact rows.
+    let mut latest = next;
+    for extra in 2..=9_u64 {
+        latest = allocate(&mut client, &writer, ALLOCATIONS + extra).await;
+    }
+    if matches!(profile, Profile::Standard) {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        database
+            .commit_prunable_prefix(&mut client, &writer, 1)
+            .await;
+    }
+    let started_2 = Instant::now();
+    let target_second_wm = follower_watermark_1 + 1;
+    while !commit_is_pruned(&mut client, &writer, target_second_wm).await {
+        assert!(
+            started_2.elapsed() < Duration::from_secs(240),
+            "primary never advanced retention past first watermark {follower_watermark_1}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_second = allocate(&mut client, &writer, ALLOCATIONS + 10).await;
+    assert!(after_second > latest);
+    follower_applied(&mut reader, &admin, after_second).await;
+    served_at(&mut reader, &writer, after_second, 1).await;
+    drop(reader);
+    stop(&mut follower);
+
+    let follower_watermark_2 =
+        riffdb_storage_redb::RedbOfflineRetention::bind(fixture.database("follower"))
+            .status()
+            .map(|status| status.watermark_sequence)
+            .unwrap();
+    assert!(
+        follower_watermark_2 > follower_watermark_1,
+        "second prune was not replicated ({follower_watermark_2} <= {follower_watermark_1})"
     );
+    assert_zero_authoritative_projection_rows(&fixture.database("follower"));
+
+    // Restart follower after several replicated prunes.
+    let mut follower = database.spawn_follower();
+    let readiness = follower
+        .wait_for_readiness("riffdbd-", restart_timeout)
+        .unwrap();
+    assert!(
+        readiness.starts_with("riffdbd-ready-v1\t"),
+        "the follower refused to restart after several replicated prunes: {readiness}"
+    );
+    let mut reader = fixture.client("follower").await;
+    let last = allocate(&mut client, &writer, ALLOCATIONS + 11).await;
+    follower_applied(&mut reader, &admin, last).await;
+    served_at(&mut reader, &writer, last, 1).await;
+    assert_eq!(
+        status(&mut reader, &writer).await.lifecycle,
+        v1::ProjectionLifecycle::Ready as i32
+    );
+    let primary_ready = query(&mut client, &writer, last).await;
+    let follower_ready = query(&mut reader, &writer, last).await;
+    match (primary_ready, follower_ready) {
+        (
+            v1::query_projection_response::Result::Ready(p),
+            v1::query_projection_response::Result::Ready(f),
+        ) => {
+            assert_eq!(
+                p.data.unwrap().items,
+                f.data.unwrap().items,
+                "follower projection rows must match primary exactly after replicated prunes"
+            );
+        }
+        other => panic!("expected Ready rows on both primary and follower: {other:?}"),
+    }
     drop(reader);
     drop(client);
     stop(&mut follower);
     stop(&mut primary);
 }
 
+fn assert_zero_authoritative_projection_rows(db_path: &std::path::Path) {
+    use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
+    let db = redb::Database::open(db_path).expect("open stopped follower db");
+    let read = db.begin_read().expect("read tx");
+    for table_name in [
+        "projection_state",
+        "projection_frontier",
+        "projection_applied",
+    ] {
+        let def: redb::TableDefinition<'_, &[u8], &[u8]> = redb::TableDefinition::new(table_name);
+        let table = read
+            .open_table(def)
+            .unwrap_or_else(|error| panic!("expected authoritative table `{table_name}`: {error}"));
+        assert_eq!(
+            table.len().unwrap(),
+            0,
+            "ADR-0392 D10: follower authoritative .redb table `{table_name}` must contain zero rows"
+        );
+    }
+}
+
+// req: PRJ-004, REC-003, REP-002
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "ADR-0392 WP-993: follower sidecar generations and post-prune restart"]
 async fn hardened_follower_restarts_after_a_replicated_retention_prune() {
     follower_restarts_after_a_replicated_prune(Profile::Hardened).await;
 }
 
+// req: PRJ-004, REC-003, REP-002
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "ADR-0392 WP-993: follower sidecar generations and post-prune restart (Standard twin)"]
 async fn standard_follower_restarts_after_a_replicated_retention_prune() {
     follower_restarts_after_a_replicated_prune(Profile::Standard).await;
 }

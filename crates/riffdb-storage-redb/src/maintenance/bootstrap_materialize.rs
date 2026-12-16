@@ -385,6 +385,8 @@ impl RedbBootstrapMaterializer {
         Ok(RedbBootstrapCandidate {
             catalog_session: None,
             database: self.database,
+            derived: std::sync::OnceLock::new(),
+            budget: riffdb_types::ProjectionSourceWorkingBudgetV1::new(),
             owner: self.owner,
             transfer: self.transfer,
             failed: false,
@@ -397,10 +399,35 @@ pub struct RedbBootstrapCandidate {
     catalog_session: Option<riffdb_storage_api::OpenSessionId>,
     failed: bool,
     database: Database,
+    derived: std::sync::OnceLock<Database>,
+    budget: riffdb_types::ProjectionSourceWorkingBudgetV1,
     owner: ConstructionOwner,
     transfer: RedbBootstrapMaterializationInput,
 }
 impl RedbBootstrapCandidate {
+    pub(crate) fn ensure_derived(&self) -> Result<&Database, StorageError> {
+        if self.failed {
+            return Err(corrupt());
+        }
+        self.ensure_derived_live()
+    }
+
+    pub(crate) fn ensure_derived_live(&self) -> Result<&Database, StorageError> {
+        self.owner.verify()?;
+        if let Some(derived) = self.derived.get() {
+            return Ok(derived);
+        }
+        let derived = crate::store::RedbStore::open_derived_database(&self.owner.path, false)?;
+        let lineage = self.transfer.manifest().fence().history().lineage();
+        let binding = riffdb_storage_api::StoredSidecarBindingV1::new(
+            lineage.database_id(),
+            lineage.history_incarnation(),
+        )
+        .map_err(|_| corrupt())?;
+        crate::derived::binding::ensure_sidecar_binding_written(&derived, binding)?;
+        let _ = self.derived.set(derived);
+        self.derived.get().ok_or_else(corrupt)
+    }
     /// Exact source fence and transfer manifest.
     #[must_use]
     pub fn manifest(&self) -> Manifest {
@@ -435,10 +462,12 @@ impl RedbBootstrapCandidate {
         }
         let Self {
             database,
+            derived,
             owner,
             transfer,
             ..
         } = self;
+        drop(derived);
         drop(database);
         let scrub = crate::startup::RedbOfflineIntegrityScrub::from_inputs(&owner.path, inputs);
         let scrub = match flag {
