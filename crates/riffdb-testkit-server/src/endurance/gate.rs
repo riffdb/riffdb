@@ -1822,9 +1822,19 @@ hold_id = "{hold}"
                 witness = if follower {
                     self.caught_up(&slot).await?
                 } else {
-                    let before = self.counts.writes_ok;
-                    self.write().await?;
-                    (self.counts.writes_ok > before).then(|| witness::PRIMARY_WRITES.to_owned())
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let mut wrote = false;
+                    while Instant::now() < deadline {
+                        if self.health(&slot).await.is_ok() {
+                            let before = self.counts.writes_ok;
+                            if self.write().await.is_ok() && self.counts.writes_ok > before {
+                                wrote = true;
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    wrote.then(|| witness::PRIMARY_WRITES.to_owned())
                 };
                 self.recovered(&slot, witness.is_some())?;
             }
@@ -2859,6 +2869,77 @@ async fn bring_up(
                 Duration::from_secs(60),
             )
             .await?;
+            // Per ADR-0387 annex 4.8, automatic failover only forks epochs that
+            // were designated under quorum + auto_failover. Because `cluster init`
+            // designated epoch 2 under Local policy, perform one lossless
+            // switchover round-trip onto a second voter and back to `primary`
+            // so the active designation epoch carries the quorum+auto_failover
+            // policy before measurement begins.
+            if policy.auto_failover
+                && let Some((second_voter, second_id)) = policy
+                    .voters
+                    .iter()
+                    .find(|v| *v != &primary)
+                    .and_then(|v| cluster.node_ids.get(v).copied().map(|id| (v.clone(), id)))
+            {
+                let _ = super::control_plane::change_cluster_settled(
+                    &mut admin_client,
+                    &cluster.operator,
+                    v1::change_cluster_request::Change::SwitchoverTo(second_id),
+                    Duration::from_secs(60),
+                )
+                .await?;
+                let _ = super::control_plane::wait_for_designee(
+                    std::slice::from_ref(&second_voter),
+                    |slot| {
+                        let secrets = cluster.secrets.clone();
+                        let addr = cluster.client_links.get(slot).copied();
+                        async move {
+                            let addr = addr.ok_or_else(|| other("missing client link"))?;
+                            let config = tls_config(&secrets, addr)?;
+                            RiffDbClient::connect_verified_tls(&config)
+                                .await
+                                .map_err(|e| client_error("connect", &e))
+                        }
+                    },
+                    &cluster.operator,
+                    Duration::from_secs(45),
+                )
+                .await?;
+                let mut second_client = cluster.client(&second_voter).await?;
+                let _ = super::control_plane::change_cluster_settled(
+                    &mut second_client,
+                    &cluster.operator,
+                    v1::change_cluster_request::Change::SwitchoverTo(primary_node_id),
+                    Duration::from_secs(60),
+                )
+                .await?;
+                let _ = super::control_plane::wait_for_designee(
+                    std::slice::from_ref(&primary),
+                    |slot| {
+                        let secrets = cluster.secrets.clone();
+                        let addr = cluster.client_links.get(slot).copied();
+                        async move {
+                            let addr = addr.ok_or_else(|| other("missing client link"))?;
+                            let config = tls_config(&secrets, addr)?;
+                            RiffDbClient::connect_verified_tls(&config)
+                                .await
+                                .map_err(|e| client_error("connect", &e))
+                        }
+                    },
+                    &cluster.operator,
+                    Duration::from_secs(45),
+                )
+                .await?;
+                // Commit one write in the quorum+auto_failover epoch and let
+                // voters catch up so every voter's frontier is in that epoch.
+                cluster.write().await?;
+                for voter in &policy.voters {
+                    if voter != &primary {
+                        let _ = cluster.caught_up(voter).await?;
+                    }
+                }
+            }
         }
         // Refresh lineage after control-plane designation (which advances leadership_epoch).
         let cp_health = cluster.health(&primary).await?;

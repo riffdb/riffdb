@@ -641,7 +641,11 @@ pub fn provision_gce_cluster(
         ));
     }
     std::fs::create_dir_all(&config.ops_dir)?;
-    ensure_internal_firewall(config, vpc_network)?;
+    let (network_name, subnet_name) = match vpc_network.split_once('/') {
+        Some((net, sub)) => (net, Some(sub)),
+        None => (vpc_network, None),
+    };
+    ensure_internal_firewall(config, network_name)?;
     let start_ts = Command::new("date")
         .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
         .stdin(Stdio::null())
@@ -667,14 +671,17 @@ pub fn provision_gce_cluster(
             format!("--project={}", config.project),
             format!("--zone={}", config.zone),
             format!("--machine-type={machine_type}"),
-            format!("--network={vpc_network}"),
-            "--tags=test-cluster".into(),
+            format!("--network={network_name}"),
+            "--tags=test-cluster,allow-public-ssh".into(),
             format!(
                 "--create-disk=auto-delete=yes,device-name={disk_resource},name={disk_resource},size=250GB,type={disk_type}"
             ),
             "--boot-disk-size=50GB".into(),
             format!("--boot-disk-type={disk_type}"),
         ];
+        if let Some(sub) = subnet_name {
+            args.push(format!("--subnet={sub}"));
+        }
         if let Some(family) = config.base_image.strip_prefix("family:") {
             args.push(format!("--image-family={family}"));
             args.push("--image-project=ubuntu-os-cloud".into());
