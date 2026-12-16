@@ -261,6 +261,7 @@ pub async fn change_cluster_settled(
                             | v1::ClusterRefusal::InProgress
                             | v1::ClusterRefusal::NotConfigured
                             | v1::ClusterRefusal::LearnerBehind
+                            | v1::ClusterRefusal::TargetBehind
                     ) => {}
             Ok(Err(refusal)) => {
                 return Err(other(format!("change_cluster refused: {refusal:?}")));

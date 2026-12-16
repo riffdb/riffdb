@@ -499,6 +499,8 @@ pub(super) struct Cluster {
     pub(super) cluster_mesh: Option<super::relay::PeerRelayMesh>,
     /// Active mesh pairs severed per schedule link id (for clean heal after primary moves).
     active_mesh_severs: BTreeMap<String, Vec<(u64, u64)>>,
+    /// Active mesh delays `(from_id, to_id, follower_slot)` per schedule link id.
+    active_mesh_delays: BTreeMap<String, (u64, u64, String)>,
     /// Monotonic generation counter for replacement member leaves in P3/P4.
     pub(super) rejoin_counter: u32,
     /// Cached gRPC clients per slot to avoid per-op TLS handshakes.
@@ -1382,21 +1384,54 @@ hold_id = "{hold}"
         }
     }
 
-    fn mesh_delay_link(&self, link: &str, millis: u64) -> io::Result<()> {
+    fn mesh_delay_link(&mut self, link: &str, millis: u64) -> io::Result<Option<String>> {
         let Some(mesh) = self.cluster_mesh.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
-        if let Some((from, to)) = self.link_endpoints(link)
-            && let (Some(&from_id), Some(&to_id)) =
-                (self.slot_mesh_ids.get(&from), self.slot_mesh_ids.get(&to))
-        {
-            mesh.delay_directed(from_id, to_id, millis)?;
+        if millis == 0 {
+            if let Some((from_id, to_id, follower)) = self.active_mesh_delays.remove(link) {
+                mesh.delay_directed(from_id, to_id, 0)?;
+                mesh.delay_directed(to_id, from_id, 0)?;
+                return Ok(Some(follower));
+            }
+            if let Some((from, to)) = self.link_endpoints(link)
+                && let (Some(&from_id), Some(&to_id)) =
+                    (self.slot_mesh_ids.get(&from), self.slot_mesh_ids.get(&to))
+            {
+                mesh.delay_directed(from_id, to_id, 0)?;
+                mesh.delay_directed(to_id, from_id, 0)?;
+            }
+            return Ok(None);
         }
-        Ok(())
+        let primary = self.policy.primary.clone();
+        if let Some((mut from, mut to)) = self.link_endpoints(link) {
+            if self.policy.control_plane && to == "a1" && primary != "a1" {
+                if from == primary {
+                    from = "a1".into();
+                }
+                to = primary.clone();
+            }
+            if let (Some(&from_id), Some(&to_id)) =
+                (self.slot_mesh_ids.get(&from), self.slot_mesh_ids.get(&to))
+            {
+                mesh.delay_directed(from_id, to_id, millis)?;
+                mesh.delay_directed(to_id, from_id, millis)?;
+                let follower = if to == primary && from != primary {
+                    from
+                } else {
+                    to
+                };
+                self.active_mesh_delays
+                    .insert(link.to_owned(), (from_id, to_id, follower.clone()));
+                return Ok(Some(follower));
+            }
+        }
+        Ok(None)
     }
 
     fn mesh_heal_all(&mut self) {
         self.active_mesh_severs.clear();
+        self.active_mesh_delays.clear();
         if let Some(mesh) = self.cluster_mesh.as_ref() {
             mesh.heal_all();
         }
@@ -1693,24 +1728,26 @@ hold_id = "{hold}"
             LocalMechanism::Delay(link, 0) => {
                 // A zero delay removes the link's delay: it heals.
                 self.relays.link(&link)?.delay(0)?;
-                self.mesh_delay_link(&link, 0)?;
+                let mesh_follower = self.mesh_delay_link(&link, 0)?;
                 self.delayed.remove(&link);
                 if self.promoted {
                     let before_writes = self.counts.writes_ok;
                     self.write().await?;
                     witness = (self.counts.writes_ok > before_writes)
                         .then(|| witness::PRIMARY_WRITES.to_owned());
-                } else if let Some(follower) = self.follower_of_link(&link) {
+                } else if let Some(follower) =
+                    mesh_follower.or_else(|| self.follower_of_link(&link))
+                {
                     witness = self.caught_up(&follower).await?;
                 }
                 self.recovered(&link, witness.is_some())?;
             }
             LocalMechanism::Delay(link, millis) => {
                 self.relays.link(&link)?.delay(millis)?;
-                self.mesh_delay_link(&link, millis)?;
+                let mesh_follower = self.mesh_delay_link(&link, millis)?;
                 self.delayed.insert(link.clone());
                 self.fault(&scheduled.id, &[link.as_str()], FaultClass::Other)?;
-                if let Some(follower) = self.follower_of_link(&link) {
+                if let Some(follower) = mesh_follower.or_else(|| self.follower_of_link(&link)) {
                     witness = self
                         .trailed(&follower)
                         .await?
@@ -2618,6 +2655,7 @@ async fn bring_up(
         member_certs: None,
         cluster_mesh: None,
         active_mesh_severs: BTreeMap::new(),
+        active_mesh_delays: BTreeMap::new(),
         rejoin_counter: 0,
         cached_clients: BTreeMap::new(),
         cached_app_clients: BTreeMap::new(),
