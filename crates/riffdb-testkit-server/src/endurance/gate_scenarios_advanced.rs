@@ -534,7 +534,7 @@ async fn advance_contract_version(
     .await?;
     cluster.module = module_hash;
     cluster.contract_version = to;
-    cluster.last_migration_operation_id = Some(op_id.clone());
+    cluster.last_migration_operation_id = Some((primary.clone(), op_id.clone()));
     let followers: Vec<String> = cluster
         .nodes
         .values()
@@ -1003,13 +1003,19 @@ async fn run_m8_pause_resume_abort(
     )
     .await?;
     let mig_meta = metadata(&mig_token)?;
-    // Query the most recent completed migration operation via pause/resume/abort
-    // control RPCs (unknown operation IDs fail closed with RDB-AUTH-0214) and
-    // verify clean follower restart continuity.
+    // Query a genuine local migration receipt on the current primary via
+    // pause/resume/abort control RPCs (unknown operation IDs fail closed with
+    // RDB-AUTH-0214). If failover moved the primary since the prior migration,
+    // advance one version on this primary first so it owns a local receipt.
     let target_op = match cluster.last_migration_operation_id.clone() {
-        Some(id) => id,
-        None => request_id()?,
+        Some((owner, id)) if owner == primary => id,
+        _ => {
+            let (_, id) = advance_contract_version(cluster, false).await?;
+            id
+        }
     };
+    let primary = cluster.policy.primary.clone();
+    let mut client = cluster.client(&primary).await?;
     let paused = client
         .pause_contract_migration(
             v1::PauseContractMigrationRequest {

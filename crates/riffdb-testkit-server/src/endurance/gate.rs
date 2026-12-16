@@ -489,7 +489,9 @@ pub(super) struct Cluster {
     /// Last successfully committed append `(idempotency_key, element_id, log_id, length)`.
     pub(super) last_committed_write: Option<(String, [u8; 16], u8, u64)>,
     /// Last migration operation id observed on this cluster.
-    pub(super) last_migration_operation_id: Option<Vec<u8>>,
+    /// Most recent migration `(primary_slot, operation_id)` so M8 exercises
+    /// pause/resume/abort against a real local receipt on the current primary.
+    pub(super) last_migration_operation_id: Option<(String, Vec<u8>)>,
     /// Control-plane node ids by slot when `policy.control_plane` is true.
     pub(super) node_ids: BTreeMap<String, u64>,
     /// Stable relay-mesh peer ids by slot (`1..=N`) for `cluster_mesh`.
