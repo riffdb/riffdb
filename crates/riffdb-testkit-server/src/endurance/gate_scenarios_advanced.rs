@@ -1786,15 +1786,28 @@ async fn run_b3_bootstrap_from_restored(
     runtime: &Runtime,
     attempt: &mut Attempt,
 ) -> io::Result<(Option<String>, String)> {
-    cluster.stop(slot, runtime, attempt)?;
-    cluster.start(slot, runtime, attempt)?;
+    let target_slot = if cluster.policy.control_plane && slot == cluster.policy.primary {
+        cluster
+            .nodes
+            .values()
+            .find(|n| n.follower && n.container.is_some())
+            .map(|n| n.slot.clone())
+            .unwrap_or_else(|| slot.to_owned())
+    } else {
+        slot.to_owned()
+    };
+    cluster.stop(&target_slot, runtime, attempt)?;
+    cluster.start(&target_slot, runtime, attempt)?;
     cluster.write().await?;
-    if cluster.caught_up(slot).await?.is_none() {
-        return Err(other(format!("b3 follower {slot} did not catch up")));
+    if cluster.caught_up(&target_slot).await?.is_none() {
+        return Err(other(format!("b3 follower {target_slot} did not catch up")));
     }
     Ok((
         Some(witness::RESTORED_FOLLOWER_BOOTSTRAPPED.to_owned()),
-        format!("b3 {slot} bootstrapped and caught up head={}", cluster.head),
+        format!(
+            "b3 {target_slot} bootstrapped and caught up head={}",
+            cluster.head
+        ),
     ))
 }
 

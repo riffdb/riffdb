@@ -878,13 +878,18 @@ hold_id = "{hold}"
         let input_digest = sha256_hex(format!("{log}|{}|{key}", hex(&element)).as_bytes());
         let request = self.append_request(element, log, &key)?;
         let primary = self.policy.primary.clone();
-        let mut client = self.cached_client(&primary).await?;
         let started = Instant::now();
         let invoke = monotonic_ns();
-        let result = client.execute(request, &self.caller).await;
-        if result.is_ok() {
-            self.cached_clients.insert(primary.clone(), client);
-        }
+        let result = match self.cached_client(&primary).await {
+            Ok(mut client) => {
+                let res = client.execute(request, &self.caller).await;
+                if res.is_ok() {
+                    self.cached_clients.insert(primary.clone(), client);
+                }
+                res.map_err(|e| error_code(&e))
+            }
+            Err(_) => Err(classify::NOT_SUBMITTED),
+        };
         let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let database = self.database.clone();
         self.recorder.finish(|returned| {
@@ -920,10 +925,9 @@ hold_id = "{hold}"
                     ));
                     write.position = appended_length(response);
                 }
-                Err(error) => {
-                    let code = error_code(error);
+                Err(code) => {
                     write.result = classify::class_of(code).unwrap_or(ResultClass::Unknown);
-                    write.error = Some(code.into());
+                    write.error = Some((*code).into());
                 }
             }
             Record::Write(write)
@@ -958,13 +962,23 @@ hold_id = "{hold}"
             ReadPolicy::Available | ReadPolicy::Bounded => QueryOptions::new(),
         };
         let query = log_query(log, options, self.module, "ReadLog")?;
-        let mut client = self.cached_app_client(slot).await?;
         let started = Instant::now();
         let invoke = monotonic_ns();
-        let result = client.execute_named_query(query, &self.caller).await;
-        if result.is_ok() {
-            self.cached_app_clients.insert(slot.to_owned(), client);
-        }
+        let result = match self.cached_app_client(slot).await {
+            Ok(mut client) => {
+                let res = client.execute_named_query(query, &self.caller).await;
+                if res.is_ok() {
+                    self.cached_app_clients.insert(slot.to_owned(), client);
+                }
+                res.map_err(|error| {
+                    error
+                        .semantic_error()
+                        .map_or(ApplicationErrorCode::OutcomeUnknown, |e| e.code())
+                        .as_str()
+                })
+            }
+            Err(_) => Err(classify::NOT_SUBMITTED),
+        };
         let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let op = format!("r{}", self.counts.reads_ok + self.counts.reads_failed);
         let database = self.database.clone();
@@ -995,15 +1009,9 @@ hold_id = "{hold}"
                     read.length = Some(length);
                     read.tail = tail;
                 }
-                (Err(error), _) => {
+                (Err(code), _) => {
                     read.result = ResultClass::Failed;
-                    read.error = Some(
-                        error
-                            .semantic_error()
-                            .map_or(ApplicationErrorCode::OutcomeUnknown, |e| e.code())
-                            .as_str()
-                            .into(),
-                    );
+                    read.error = Some((*code).into());
                 }
                 (Ok(_), None) => {
                     read.result = ResultClass::Failed;
@@ -1367,22 +1375,34 @@ hold_id = "{hold}"
         (false, isolated_followers)
     }
 
-    fn mesh_heal_link(&mut self, link: &str) {
-        let Some(mesh) = self.cluster_mesh.as_ref() else {
-            return;
-        };
+    fn mesh_heal_link(&mut self, link: &str) -> Option<String> {
+        let mesh = self.cluster_mesh.as_ref()?;
+        let primary = self.policy.primary.clone();
         if let Some(pairs) = self.active_mesh_severs.remove(link) {
+            let mut healed_follower = None;
             for (a, b) in pairs {
                 mesh.heal_pair(a, b);
+                for (slot, &id) in &self.slot_mesh_ids {
+                    if (id == a || id == b) && slot != &primary {
+                        healed_follower = Some(slot.clone());
+                    }
+                }
             }
-            return;
+            return healed_follower;
         }
         if let Some((from, to)) = self.link_endpoints(link)
             && let (Some(&from_id), Some(&to_id)) =
                 (self.slot_mesh_ids.get(&from), self.slot_mesh_ids.get(&to))
         {
             mesh.heal_pair(from_id, to_id);
+            if from != primary {
+                return Some(from);
+            }
+            if to != primary {
+                return Some(to);
+            }
         }
+        None
     }
 
     fn mesh_delay_link(&mut self, link: &str, millis: u64) -> io::Result<Option<String>> {
@@ -1698,9 +1718,9 @@ hold_id = "{hold}"
             LocalMechanism::Heal(link) => {
                 self.invalidate_all_clients();
                 self.relays.link(&link)?.heal();
-                self.mesh_heal_link(&link);
+                let mesh_follower = self.mesh_heal_link(&link);
                 self.severed.remove(&link);
-                if let Some(follower) = self.follower_of_link(&link) {
+                if let Some(follower) = mesh_follower.or_else(|| self.follower_of_link(&link)) {
                     witness = self.caught_up(&follower).await?;
                 } else {
                     let before_w = self.counts.writes_ok;
@@ -1823,30 +1843,51 @@ hold_id = "{hold}"
                                 .name,
                             "CONT",
                         )?;
-                        witness = self
-                            .health(&slot)
-                            .await
-                            .ok()
-                            .map(|_| witness::RESUMED.to_owned());
+                        let health_deadline = Instant::now() + Duration::from_secs(15);
+                        while Instant::now() < health_deadline {
+                            if self.health(&slot).await.is_ok() {
+                                witness = Some(witness::RESUMED.to_owned());
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
                         self.recovered(&slot, witness.is_some())?;
                     }
                 }
             }
             LocalMechanism::StallAsStop(slot, seconds) => {
+                let was_primary = slot == self.policy.primary;
                 let name = self
                     .node(&slot)?
                     .spec(&self.image, &self.secrets, &self.run)
                     .name;
                 runtime.signal(&name, "STOP")?;
-                self.fault(&scheduled.id, &[slot.as_str()], FaultClass::Other)?;
+                let class = if was_primary && self.policy.control_plane && self.policy.auto_failover
+                {
+                    FaultClass::Failover
+                } else {
+                    FaultClass::Other
+                };
+                self.fault(&scheduled.id, &[slot.as_str()], class)?;
                 // The stall's length is the fault itself.
                 tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
                 runtime.signal(&name, "CONT")?;
-                witness = self
-                    .health(&slot)
-                    .await
-                    .ok()
-                    .map(|_| witness::STALL_RESUMED.to_owned());
+                if was_primary
+                    && self.policy.control_plane
+                    && self.policy.auto_failover
+                    && let Some(new_primary) =
+                        Box::pin(self.adopt_new_designee(None, attempt)).await?
+                {
+                    evidence.push_str(&format!(" failover={new_primary}"));
+                }
+                let health_deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < health_deadline {
+                    if self.health(&slot).await.is_ok() {
+                        witness = Some(witness::STALL_RESUMED.to_owned());
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
                 self.recovered(&slot, witness.is_some())?;
             }
             LocalMechanism::Restart(slot) => {
