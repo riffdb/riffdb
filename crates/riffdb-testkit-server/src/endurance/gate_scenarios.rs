@@ -87,7 +87,7 @@ pub(super) const CONTRACT_V1_FOR_M6: &str = r#"contract HistoryAppend version 1 
 }
 "#;
 
-const CONTRACT_V2_FOR_M6: &str = r#"contract HistoryAppend version 2 {
+pub(super) const CONTRACT_V2_FOR_M6: &str = r#"contract HistoryAppend version 2 {
   entity AppendLog {
     key (organization_id: uuid, log_id: uuid)
     field length: u64
@@ -140,12 +140,6 @@ const CONTRACT_V2_FOR_M6: &str = r#"contract HistoryAppend version 2 {
 
     return Appended { length: log.length }
   }
-}
-"#;
-
-const MIGRATION_V1_TO_V2_UNACK: &str = "migration HistoryAppend from 1 to 2 {}\n";
-const MIGRATION_V1_TO_V2_ACK: &str = r#"migration HistoryAppend from 1 to 2 {
-  acknowledge row_policy AuditNoteAccess
 }
 "#;
 
@@ -334,55 +328,12 @@ async fn run_m6_policy_ack_migration(
 ) -> io::Result<(Option<String>, String)> {
     let from = cluster.contract_version;
     let to = from + 1;
-    let current_source = if from == 1 {
-        CONTRACT_V1_FOR_M6.to_owned()
-    } else {
-        super::gate_scenarios_advanced::additive_successor_contract(from, false)
-    };
-    let next_source = if from == 1 {
-        CONTRACT_V2_FOR_M6.to_owned()
-    } else {
-        super::gate_scenarios_advanced::additive_successor_contract(to, true)
-    };
-    let unack_source = if from == 1 {
-        MIGRATION_V1_TO_V2_UNACK.to_owned()
-    } else {
-        format!("migration HistoryAppend from {from} to {to} {{}}\n")
-    };
-    let ack_source = if from == 1 {
-        MIGRATION_V1_TO_V2_ACK.to_owned()
-    } else {
-        format!(
-            "migration HistoryAppend from {from} to {to} {{\n  acknowledge row_policy AuditNoteAccess\n}}\n"
-        )
-    };
-    let parent = riffdb_contract_compiler::compile_contract_source(&current_source)
-        .map_err(|_| other(format!("v{from} contract compile failed")))?;
-    let unack = riffdb_contract_compiler::compile_contract_migration_successor_with_source(
-        &next_source,
-        &unack_source,
-        &parent,
-    );
-    if unack.is_ok() {
-        return Err(other(
-            "role and row-policy change compiled without acknowledgement",
-        ));
-    }
-    let (candidate, migration) =
-        riffdb_contract_compiler::compile_contract_migration_successor_with_source(
-            &next_source,
-            &ack_source,
-            &parent,
-        )
-        .map_err(|e| {
-            other(format!(
-                "acknowledged v{to} migration compile failed: {e:?}"
-            ))
-        })?;
-    let candidate_bytes = candidate.canonical_bytes().to_vec();
-    let migration_bytes = migration.canonical_bytes().to_vec();
-    let migration_hash = migration.bundle_hash().as_bytes().to_vec();
-    let bundle_hash = candidate.bundle_hash().as_bytes().to_vec();
+    let compiled = super::gate_scenarios_advanced::compile_m6_narrowing_migration(from)?;
+    let candidate_bytes = compiled.candidate_bytes;
+    let migration_bytes = compiled.migration_bytes;
+    let migration_hash = compiled.migration_hash;
+    let bundle_hash = compiled.bundle_hash;
+    let next_source = compiled.next_source;
 
     let mut client = cluster.client(slot).await?;
     let migrator_token = create_capability(
@@ -539,7 +490,7 @@ async fn run_m6_policy_ack_migration(
     .await?;
     cluster.module = module_hash;
     cluster.contract_version = to;
-    cluster.policy_narrowed = true;
+    cluster.policy_narrowed_at = Some(to);
     cluster.write().await?;
     Ok((
         Some(witness::POLICY_ACK_REFUSED_THEN_APPLIED.to_owned()),

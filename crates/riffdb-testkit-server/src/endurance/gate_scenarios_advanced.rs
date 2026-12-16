@@ -136,9 +136,15 @@ fn record_history_step(
     }))
 }
 
-/// Helper: compiles an additive successor of `HistoryAppend` at `next_version`.
+/// Helper: compiles a genuine schema-evolving successor of `HistoryAppend` at
+/// `version` (`>= 2`), adding `field rev_{v}: u64` on `AuditNote` for each
+/// step `2..=version` so every `M1`..`M9` migration carries a real transform.
 pub(super) fn additive_successor_contract(version: u32, narrowed: bool) -> String {
     let read_predicate = if narrowed { "!archived" } else { "true" };
+    let mut rev_fields = String::new();
+    for v in 2..=version {
+        rev_fields.push_str(&format!("\n    field rev_{v}: u64"));
+    }
     format!(
         r#"contract HistoryAppend version {version} {{
   entity AppendLog {{
@@ -154,8 +160,7 @@ pub(super) fn additive_successor_contract(version: u32, narrowed: bool) -> Strin
 
   entity AuditNote {{
     key (organization_id: uuid, note_id: uuid)
-    field archived: bool
-    field note_tag: string<64>?
+    field archived: bool{rev_fields}
   }}
 
   row policy AuditNoteAccess on AuditNote {{
@@ -199,6 +204,137 @@ pub(super) fn additive_successor_contract(version: u32, narrowed: bool) -> Strin
     )
 }
 
+/// Compiled successor contract & migration artifacts ready for gRPC submission.
+pub(super) struct CompiledMigrationArtifacts {
+    pub candidate_bytes: Vec<u8>,
+    pub migration_bytes: Vec<u8>,
+    pub migration_hash: Vec<u8>,
+    pub bundle_hash: Vec<u8>,
+    pub next_source: String,
+}
+
+/// Deterministically replays the exact contract migration chain from `v1` up to
+/// `version` so the returned parent bundle carries the exact lineage ledger and
+/// `bundle_hash` currently active on the live server.
+fn compile_chain_to(
+    version: u32,
+    narrowed_at: Option<u32>,
+) -> io::Result<CompiledMigrationArtifacts> {
+    let mut parent = riffdb_contract_compiler::compile_contract_source(
+        super::gate_scenarios::CONTRACT_V1_FOR_M6,
+    )
+    .map_err(|e| other(format!("compile contract v1: {e:?}")))?;
+    let mut last_mig_bytes = Vec::new();
+    let mut last_mig_hash = Vec::new();
+    let mut last_src = super::gate_scenarios::CONTRACT_V1_FOR_M6.to_owned();
+    for step in 1..version {
+        let to = step + 1;
+        let narrowed = narrowed_at.is_some_and(|at| to >= at);
+        let is_m6_step = narrowed_at == Some(to);
+        let next_src = if to == 2 && is_m6_step {
+            super::gate_scenarios::CONTRACT_V2_FOR_M6.to_owned()
+        } else {
+            additive_successor_contract(to, narrowed)
+        };
+        let mig_src = if to == 2 && is_m6_step {
+            "migration HistoryAppend from 1 to 2 {\n  acknowledge row_policy AuditNoteAccess\n}\n"
+                .to_owned()
+        } else if is_m6_step {
+            format!(
+                "migration HistoryAppend from {step} to {to} {{\n  transform AuditNote {{ set rev_{to} = {to} }}\n  acknowledge row_policy AuditNoteAccess\n}}\n"
+            )
+        } else {
+            format!(
+                "migration HistoryAppend from {step} to {to} {{\n  transform AuditNote {{ set rev_{to} = {to} }}\n}}\n"
+            )
+        };
+        let (cand, mig) =
+            riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+                &next_src, &mig_src, &parent,
+            )
+            .map_err(|e| other(format!("compile migration {step}->{to}: {e:?}")))?;
+        last_mig_bytes = mig.canonical_bytes().to_vec();
+        last_mig_hash = mig.bundle_hash().as_bytes().to_vec();
+        last_src = next_src;
+        parent = cand;
+    }
+    Ok(CompiledMigrationArtifacts {
+        candidate_bytes: parent.canonical_bytes().to_vec(),
+        migration_bytes: last_mig_bytes,
+        migration_hash: last_mig_hash,
+        bundle_hash: parent.bundle_hash().as_bytes().to_vec(),
+        next_source: last_src,
+    })
+}
+
+/// Compiles M6's row-policy narrowing migration from `from` -> `from + 1`,
+/// asserting refusal without `acknowledge`.
+pub(super) fn compile_m6_narrowing_migration(from: u32) -> io::Result<CompiledMigrationArtifacts> {
+    let to = from + 1;
+    // Replay `v1 -> from` with no narrowing yet.
+    let mut parent = riffdb_contract_compiler::compile_contract_source(
+        super::gate_scenarios::CONTRACT_V1_FOR_M6,
+    )
+    .map_err(|e| other(format!("compile contract v1: {e:?}")))?;
+    for step in 1..from {
+        let next = step + 1;
+        let next_src = additive_successor_contract(next, false);
+        let mig_src = format!(
+            "migration HistoryAppend from {step} to {next} {{\n  transform AuditNote {{ set rev_{next} = {next} }}\n}}\n"
+        );
+        let (cand, _) = riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+            &next_src, &mig_src, &parent,
+        )
+        .map_err(|e| other(format!("compile migration {step}->{next}: {e:?}")))?;
+        parent = cand;
+    }
+    let next_src = if from == 1 {
+        super::gate_scenarios::CONTRACT_V2_FOR_M6.to_owned()
+    } else {
+        additive_successor_contract(to, true)
+    };
+    let unack_src = if from == 1 {
+        "migration HistoryAppend from 1 to 2 {}\n".to_owned()
+    } else {
+        format!(
+            "migration HistoryAppend from {from} to {to} {{\n  transform AuditNote {{ set rev_{to} = {to} }}\n}}\n"
+        )
+    };
+    let ack_src = if from == 1 {
+        "migration HistoryAppend from 1 to 2 {\n  acknowledge row_policy AuditNoteAccess\n}\n"
+            .to_owned()
+    } else {
+        format!(
+            "migration HistoryAppend from {from} to {to} {{\n  transform AuditNote {{ set rev_{to} = {to} }}\n  acknowledge row_policy AuditNoteAccess\n}}\n"
+        )
+    };
+    if riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+        &next_src, &unack_src, &parent,
+    )
+    .is_ok()
+    {
+        return Err(other(
+            "role and row-policy change compiled without acknowledgement",
+        ));
+    }
+    let (candidate, migration) =
+        riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+            &next_src, &ack_src, &parent,
+        )
+        .map_err(|e| {
+            other(format!(
+                "acknowledged v{to} migration compile failed: {e:?}"
+            ))
+        })?;
+    Ok(CompiledMigrationArtifacts {
+        candidate_bytes: candidate.canonical_bytes().to_vec(),
+        migration_bytes: migration.canonical_bytes().to_vec(),
+        migration_hash: migration.bundle_hash().as_bytes().to_vec(),
+        bundle_hash: candidate.bundle_hash().as_bytes().to_vec(),
+        next_source: next_src,
+    })
+}
+
 /// Applies an online or offline contract migration from `cluster.contract_version`
 /// to `cluster.contract_version + 1` and activates the matching query module.
 async fn advance_contract_version(
@@ -207,27 +343,12 @@ async fn advance_contract_version(
 ) -> io::Result<(u32, Vec<u8>)> {
     let from = cluster.contract_version;
     let to = from + 1;
-    let narrowed = cluster.policy_narrowed;
-    let current_contract = if from == 1 {
-        super::gate_scenarios::CONTRACT_V1_FOR_M6.to_owned()
-    } else {
-        additive_successor_contract(from, narrowed)
-    };
-    let next_contract = additive_successor_contract(to, narrowed);
-    let migration_source = format!("migration HistoryAppend from {from} to {to} {{}}\n");
-    let parent = riffdb_contract_compiler::compile_contract_source(&current_contract)
-        .map_err(|e| other(format!("compile contract v{from}: {e:?}")))?;
-    let (candidate, migration) =
-        riffdb_contract_compiler::compile_contract_migration_successor_with_source(
-            &next_contract,
-            &migration_source,
-            &parent,
-        )
-        .map_err(|e| other(format!("compile migration {from}->{to}: {e:?}")))?;
-    let candidate_bytes = candidate.canonical_bytes().to_vec();
-    let mig_bytes = migration.canonical_bytes().to_vec();
-    let migration_hash = migration.bundle_hash().as_bytes().to_vec();
-    let bundle_hash = candidate.bundle_hash().as_bytes().to_vec();
+    let compiled = compile_chain_to(to, cluster.policy_narrowed_at)?;
+    let candidate_bytes = compiled.candidate_bytes;
+    let mig_bytes = compiled.migration_bytes;
+    let migration_hash = compiled.migration_hash;
+    let bundle_hash = compiled.bundle_hash;
+    let next_contract = compiled.next_source;
 
     let primary = cluster.policy.primary.clone();
     let mut client = cluster.client(&primary).await?;
@@ -1753,4 +1874,61 @@ async fn run_k3_graceful_rolling_restart(
             followers.len() + 1
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_chain_m1_through_m9_compiles_cleanly() {
+        let mut parent = riffdb_contract_compiler::compile_contract_source(
+            super::super::gate_scenarios::CONTRACT_V1_FOR_M6,
+        )
+        .expect("v1 compiles");
+        // M1..M5: v1 -> v6 (un-narrowed)
+        for from in 1..6_u32 {
+            let to = from + 1;
+            let next_src = additive_successor_contract(to, false);
+            let mig_src = format!(
+                "migration HistoryAppend from {from} to {to} {{\n  transform AuditNote {{ set rev_{to} = {to} }}\n}}\n"
+            );
+            let (cand, _mig) =
+                riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+                    &next_src, &mig_src, &parent,
+                )
+                .unwrap_or_else(|e| panic!("migration {from}->{to} failed: {e:?}"));
+            parent = cand;
+        }
+        // M6: v6 -> v7 (narrowed: unack refused, ack accepted)
+        let m6_src = additive_successor_contract(7, true);
+        let unack = riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+            &m6_src,
+            "migration HistoryAppend from 6 to 7 {\n  transform AuditNote { set rev_7 = 7 }\n}\n",
+            &parent,
+        );
+        assert!(unack.is_err(), "M6 narrowing must fail without acknowledge");
+        let (cand, _mig) =
+            riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+                &m6_src,
+                "migration HistoryAppend from 6 to 7 {\n  transform AuditNote { set rev_7 = 7 }\n  acknowledge row_policy AuditNoteAccess\n}\n",
+                &parent,
+            )
+            .expect("M6 acknowledged migration compiles");
+        parent = cand;
+        // M7..M9: v7 -> v10 (narrowed)
+        for from in 7..10_u32 {
+            let to = from + 1;
+            let next_src = additive_successor_contract(to, true);
+            let mig_src = format!(
+                "migration HistoryAppend from {from} to {to} {{\n  transform AuditNote {{ set rev_{to} = {to} }}\n}}\n"
+            );
+            let (cand, _mig) =
+                riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+                    &next_src, &mig_src, &parent,
+                )
+                .unwrap_or_else(|e| panic!("migration {from}->{to} failed: {e:?}"));
+            parent = cand;
+        }
+    }
 }
