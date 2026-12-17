@@ -1152,6 +1152,12 @@ async fn run_p1_lossless_switchover(
     cluster.write().await?;
     let mut reattached = true;
     if cluster.policy.control_plane {
+        // Wait for every live follower (not just the former primary) to
+        // reattach to the new leadership epoch and apply through `cluster.head`
+        // before steady causal reads resume outside a fault window.
+        for follower in cluster.reachable_followers() {
+            let _ = cluster.wait_applied_health(&follower, cluster.head).await;
+        }
         reattached = cluster.caught_up(&old_primary).await?.is_some();
     }
     Ok((
@@ -1326,6 +1332,9 @@ async fn run_p3_replace_live_voter(
         }
     }
     cluster.write().await?;
+    for follower in cluster.reachable_followers() {
+        let _ = cluster.wait_applied_health(&follower, cluster.head).await;
+    }
     Ok((
         Some(witness::MEMBERSHIP_CHANGED_AND_RETIRED.to_owned()),
         format!("p3 replaced live voter head={}", cluster.head),
@@ -1403,6 +1412,9 @@ async fn run_p4_replace_dead_voter(
         }
     }
     cluster.write().await?;
+    for follower in cluster.reachable_followers() {
+        let _ = cluster.wait_applied_health(&follower, cluster.head).await;
+    }
     Ok((
         Some(witness::MEMBERSHIP_CHANGED_AND_RETIRED.to_owned()),
         format!("p4 replaced dead voter head={}", cluster.head),
@@ -1920,6 +1932,9 @@ async fn run_k3_graceful_rolling_restart(
     cluster.start(&old_primary, runtime, attempt)?;
     cluster.write().await?;
     let ok = if cluster.policy.control_plane {
+        for follower in cluster.reachable_followers() {
+            let _ = cluster.wait_applied_health(&follower, cluster.head).await;
+        }
         cluster.caught_up(&old_primary).await?.is_some()
     } else {
         cluster.health(&old_primary).await.is_ok()

@@ -1148,7 +1148,7 @@ hold_id = "{hold}"
     }
 
     /// Running followers whose link to the primary is not severed.
-    fn reachable_followers(&self) -> Vec<String> {
+    pub(super) fn reachable_followers(&self) -> Vec<String> {
         self.nodes
             .values()
             .filter(|n| n.follower && n.container.is_some() && !self.stopped.contains(&n.slot))
