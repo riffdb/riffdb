@@ -538,7 +538,8 @@ fn tls_config(secrets: &Path, address: SocketAddr) -> io::Result<TlsClientConfig
         CanonicalHttpsEndpoint::parse(&format!("https://{address}"))
             .map_err(|_| other("endpoint"))?,
         ProtectedFilePath::new(secrets.join("client-ca.pem")).map_err(|_| other("trust root"))?,
-        TlsServerIdentity::parse("127.0.0.1").map_err(|_| other("server identity"))?,
+        TlsServerIdentity::parse(&address.ip().to_string())
+            .map_err(|_| other("server identity"))?,
         Duration::from_secs(5),
         RPC_TIMEOUT,
         NonZeroU32::MIN,
@@ -791,7 +792,7 @@ quorum_ack_timeout_ms = 5000
 [server.replication_source]
 endpoint = "https://{relay}"
 trust_root = "{secrets_dir}/tls/ca.pem"
-server_name = "127.0.0.1"
+server_name = "{server_name}"
 credential_file = "{secrets_dir}/replication.token"
 database = "default"
 database_id = "{id}"
@@ -799,6 +800,7 @@ history_incarnation = {incarnation}
 leadership_epoch = {epoch}
 hold_id = "{hold}"
 "#,
+                    server_name = relay.ip(),
                     id = uuid_text(&lineage.database_id),
                     incarnation = lineage.incarnation,
                     epoch = lineage.epoch,
@@ -3155,12 +3157,14 @@ pub(super) async fn bring_up(
         cluster.stop(&primary, runtime, attempt)?;
         cluster.write_config(&primary, None, false)?;
         cluster.start(&primary, runtime, attempt)?;
-        let primary_endpoint = format!("https://{}", cluster.client_address(&primary)?);
+        let primary_addr = cluster.client_address(&primary)?;
+        let primary_endpoint = format!("https://{primary_addr}");
+        let primary_server_name = primary_addr.ip().to_string();
         let init_result = super::control_plane::run_riffdb_cli(
             &config.binaries.join("riffdb"),
             &primary_endpoint,
             &secrets_dir.join("client-ca.pem"),
-            "127.0.0.1",
+            &primary_server_name,
             &credential,
             "default",
             &["cluster", "init"],
@@ -3211,7 +3215,7 @@ pub(super) async fn bring_up(
                     &config.binaries.join("riffdb"),
                     &primary_endpoint,
                     &secrets_dir.join("client-ca.pem"),
-                    "127.0.0.1",
+                    &primary_server_name,
                     &credential,
                     "default",
                     &[

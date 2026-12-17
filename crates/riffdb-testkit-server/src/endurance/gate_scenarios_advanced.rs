@@ -800,11 +800,12 @@ async fn run_u3_verify_history_oracle(
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&export_cred, fs::Permissions::from_mode(0o600))?;
     }
+    let export_server_name = addr.ip().to_string();
     let export_start = run_riffdb_cli(
         &cluster.binaries.join("riffdb"),
         &format!("https://{addr}"),
         &cluster.secrets.join("client-ca.pem"),
-        "127.0.0.1",
+        &export_server_name,
         &export_cred,
         "default",
         &[
@@ -833,7 +834,7 @@ async fn run_u3_verify_history_oracle(
             &cluster.binaries.join("riffdb"),
             &format!("https://{addr}"),
             &cluster.secrets.join("client-ca.pem"),
-            "127.0.0.1",
+            &export_server_name,
             &export_cred,
             "default",
             &[
@@ -1208,7 +1209,9 @@ async fn readmit_replaced_slot(
         .copied()
         .ok_or_else(|| other("missing cluster relay port"))?;
     let primary = cluster.policy.primary.clone();
-    let primary_endpoint = format!("https://{}", cluster.client_address(&primary)?);
+    let primary_addr = cluster.client_address(&primary)?;
+    let primary_endpoint = format!("https://{primary_addr}");
+    let primary_server_name = primary_addr.ip().to_string();
     let join_path = node_root.join("config/join.json");
     let join_text = join_path.to_string_lossy().into_owned();
     let member_endpoint = format!("https://{}:{relay_port}", cluster.relay_bind_ip);
@@ -1218,7 +1221,7 @@ async fn readmit_replaced_slot(
             &cluster.binaries.join("riffdb"),
             &primary_endpoint,
             &cluster.secrets.join("client-ca.pem"),
-            "127.0.0.1",
+            &primary_server_name,
             &cluster.operator_credential_file,
             "default",
             &[

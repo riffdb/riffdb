@@ -811,6 +811,7 @@ fn run_operator_cli_raw(
 ) -> io::Result<std::process::Output> {
     let address = cluster.client_address(slot)?;
     let endpoint = format!("https://{address}");
+    let server_name = address.ip().to_string();
     let trust = cluster.secrets.join("client-ca.pem");
     let cred = &cluster.operator_credential_file;
     let mut cmd = Command::new(cluster.binaries.join("riffdb"));
@@ -822,7 +823,7 @@ fn run_operator_cli_raw(
         "--tls-trust-root",
         trust.to_str().ok_or_else(|| other("trust root path"))?,
         "--tls-server-name",
-        "127.0.0.1",
+        &server_name,
         "--credential-file",
         cred.to_str().ok_or_else(|| other("credential path"))?,
     ])

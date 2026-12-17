@@ -1105,27 +1105,35 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
         std::thread::sleep(Duration::from_secs(15));
     };
 
-    // Pack and download attempt/, ledger.json, worker-state.json, calibration-metrics.json, worker.log.
-    ssh_exec(
-        &config.cloud,
-        "test5",
-        "tar -C /var/lib/riffdb-data/worker/work -czf /var/lib/riffdb-data/worker/results.tar.gz attempt ledger.json worker-state.json $(test -f /var/lib/riffdb-data/worker/work/calibration-metrics.json && echo calibration-metrics.json) && \
-         cp /var/lib/riffdb-data/worker/worker.log /var/lib/riffdb-data/worker/work/worker.log",
-    )?;
-    let results_tar = config.cloud.ops_dir.join("results.tar.gz");
     let worker_log = config.cloud.ops_dir.join("worker.log");
-    super::cloud::scp_from_remote(
-        &config.cloud,
-        "test5",
-        "/var/lib/riffdb-data/worker/results.tar.gz",
-        &results_tar,
-    )?;
     let _ = super::cloud::scp_from_remote(
         &config.cloud,
         "test5",
         "/var/lib/riffdb-data/worker/worker.log",
         &worker_log,
     );
+    if worker_exit != 0 {
+        let log_tail = fs::read_to_string(&worker_log).unwrap_or_default();
+        guard.delete_all()?;
+        return Err(other(format!(
+            "cloud-worker exited with code {worker_exit}: {}",
+            log_tail.trim()
+        )));
+    }
+
+    // Pack and download attempt/, ledger.json, worker-state.json, calibration-metrics.json.
+    ssh_exec(
+        &config.cloud,
+        "test5",
+        "tar -C /var/lib/riffdb-data/worker/work -czf /var/lib/riffdb-data/worker/results.tar.gz attempt ledger.json worker-state.json $(test -f /var/lib/riffdb-data/worker/work/calibration-metrics.json && echo calibration-metrics.json)",
+    )?;
+    let results_tar = config.cloud.ops_dir.join("results.tar.gz");
+    super::cloud::scp_from_remote(
+        &config.cloud,
+        "test5",
+        "/var/lib/riffdb-data/worker/results.tar.gz",
+        &results_tar,
+    )?;
     let unpack_dir = config.cloud.ops_dir.join("work");
     let _ = fs::remove_dir_all(&unpack_dir);
     fs::create_dir_all(&unpack_dir)?;
@@ -1143,13 +1151,6 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
     // Delete all remaining VMs (test1, test2, test5) with --delete-disks=all BEFORE
     // exporting GCE provider operations so every deletion timestamp is in the export!
     guard.delete_all()?;
-
-    if worker_exit != 0 {
-        return Err(other(format!(
-            "cloud-worker exited with code {worker_exit}; see {}",
-            worker_log.display()
-        )));
-    }
 
     let state: WorkerState = load(&unpack_dir.join("worker-state.json"))?.document;
     let instances_vec: Vec<serde_json::Value> =
