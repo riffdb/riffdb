@@ -458,7 +458,7 @@ missing or invalid backup, unavailable startup sink, pruned history gap, changed
 lineage, or permanent integrity fault stops that collector with a redacted
 diagnostic without stopping primary writes; correct the cause and restart or
 re-seed from a fresh backup to resume. Shutdown joins all collectors before
-closing storage. The `0.2.x` release supports local filesystem sinks;
+closing storage. The `0.3.x` release supports local filesystem sinks;
 `operator_managed` encryption must be supplied outside RiffDB.
 See [Backup and Restore](backup-restore.md).
 

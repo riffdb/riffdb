@@ -99,7 +99,7 @@ These mechanisms are intentionally different:
   parent contract to an exact successor through a checked migration bundle. It
   does not rewrite the database physical format.
 - **Physical format change** has no upgrade before 1.0 (`ADR-0399`,
-  `AFC-005`). For the current 0.2.x series, a release whose durable format
+  `AFC-005`). For the current 0.3.x series, a release whose durable format
   differs refuses an earlier store with `RDB-FORMAT-0101` and action
   `create_new_database`. Keep the earlier binary to read the old data.
 - **Application export** is the supported path for data out of any store on

@@ -1,10 +1,10 @@
 {
   "schema": "riffdb.version-topology/v1",
-  "release": "0.2.5",
+  "release": "0.3.0",
   "policy_adr": "ADR-0124",
   "supported_release_window": {
-    "minimum": "0.2.5",
-    "maximum": "0.2.5"
+    "minimum": "0.3.0",
+    "maximum": "0.3.0"
   },
   "domains": [
     {
@@ -649,8 +649,8 @@
       "manifest_scalar_assertions": {
         "alpha_epoch": 2,
         "writer": 10,
-        "minimum_supported_source_release": "0.2.5",
-        "maximum_supported_source_release": "0.2.5"
+        "minimum_supported_source_release": "0.3.0",
+        "maximum_supported_source_release": "0.3.0"
       }
     },
     {

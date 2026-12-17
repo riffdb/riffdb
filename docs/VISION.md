@@ -64,7 +64,7 @@ distributed mode, not a weaker promise.
 Single-primary asynchronous and quorum-acknowledged follower replication and
 incarnation-fenced primary promotion with optional automatic failover are
 implemented today, while multi-node partitioned write placement and distributed
-consensus remain outside the `0.2.x` release series. The standing design test on
+consensus remain outside the `0.3.x` release series. The standing design test on
 every decision record — does this assume co-located storage or single-node
 memory — is what keeps distributed route placement open without requiring a
 semantic redesign.
