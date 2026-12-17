@@ -1183,10 +1183,18 @@ async fn readmit_replaced_slot(
     }
     let node_root = cluster.node(voter_slot)?.root.clone();
     let data_dir = node_root.join("data");
-    if data_dir.exists() {
-        let _ = fs::remove_dir_all(&data_dir);
+    if let Some(rt) = runtime
+        && rt.is_cloud()
+    {
+        let machine = cluster.node(voter_slot)?.machine.clone();
+        let remote_data = cluster.slot_remote_data_dir(rt, voter_slot)?;
+        rt.wipe_slot_data(&machine, &remote_data)?;
+    } else {
+        if data_dir.exists() {
+            let _ = fs::remove_dir_all(&data_dir);
+        }
+        fs::create_dir_all(&data_dir)?;
     }
-    fs::create_dir_all(&data_dir)?;
     cluster.rejoin_counter += 1;
     let generation = cluster.rejoin_counter;
     let new_identity = cluster
@@ -1203,7 +1211,7 @@ async fn readmit_replaced_slot(
     let primary_endpoint = format!("https://{}", cluster.client_address(&primary)?);
     let join_path = node_root.join("config/join.json");
     let join_text = join_path.to_string_lossy().into_owned();
-    let member_endpoint = format!("https://127.0.0.1:{relay_port}");
+    let member_endpoint = format!("https://{}:{relay_port}", cluster.relay_bind_ip);
     let deadline = Instant::now() + Duration::from_secs(45);
     let added = loop {
         match run_riffdb_cli(

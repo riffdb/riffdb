@@ -29,6 +29,7 @@ pub mod evidence;
 pub mod fault;
 pub mod freeze;
 pub mod gate;
+pub mod gate_cloud;
 mod gate_scenarios;
 mod gate_scenarios_advanced;
 pub mod host;

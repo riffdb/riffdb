@@ -27,7 +27,9 @@ use super::budget::Phase;
 use super::catalog::Catalog;
 use super::container::{Container, ContainerSpec, Runtime, directory_bytes, resident_bytes};
 use super::fault::{LocalMechanism, local_mechanism};
-use super::manifest::{Acknowledgement, Candidate, CommitProfile, Manifest, ProfilePolicy};
+use super::manifest::{
+    Acknowledgement, AttemptKind, Candidate, CommitProfile, Manifest, ProfilePolicy,
+};
 use super::observation::{OBSERVATION_SCHEMA, Observation};
 use super::receipt::{Role, Source, StopReason};
 use super::relay::Relays;
@@ -53,7 +55,7 @@ use riffdb_errors::ApplicationErrorCode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read as _};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -399,6 +401,9 @@ impl Node {
             secrets: secrets.to_path_buf(),
             data: self.root.join("data"),
             follower: self.start_as_follower,
+            machine: Some(self.machine.clone()),
+            mcp_port: None,
+            cloud_paths: None,
         }
     }
 }
@@ -514,6 +519,18 @@ pub(super) struct Cluster {
     cached_app_clients: BTreeMap<String, StableApplicationClient>,
     /// Companion single-node databases (`orders`, `wide`) for Profile A.
     pub(super) companions: Vec<CompanionDb>,
+    /// Maximum write operations per database (`MAX_OPERATIONS` on shake-down, `u64::MAX` on campaign).
+    pub(super) max_operations: u64,
+    /// Number of reads performed per workload step write (`1` on shake-down, `4` on campaign).
+    pub(super) reads_per_write: u32,
+    /// Whether this cluster runs on separate cloud VMs over SSH.
+    pub(super) cloud_mode: bool,
+    /// IP address the load host's relays bind on (`127.0.0.1` locally, `m5_ip` on cloud).
+    pub(super) relay_bind_ip: IpAddr,
+    /// Remote root directory for cloud VMs (`/var/lib/riffdb-data/<profile>`).
+    pub(super) cloud_profile_root: Option<PathBuf>,
+    /// Private VPC IP address by machine identifier (`m1`..`m5`).
+    pub(super) machine_ips: BTreeMap<String, IpAddr>,
 }
 
 fn tls_config(secrets: &Path, address: SocketAddr) -> io::Result<TlsClientConfig> {
@@ -547,6 +564,43 @@ impl Cluster {
             .get(&self.policy.primary)
             .copied()
             .or(self.mcp_port)
+    }
+
+    pub(super) fn remote_secrets_dir(&self, runtime: &Runtime) -> io::Result<PathBuf> {
+        if let Some(root) = &self.cloud_profile_root {
+            return Ok(root.join("secrets"));
+        }
+        let _ = runtime;
+        Ok(self.secrets.clone())
+    }
+
+    pub(super) fn slot_remote_data_dir(
+        &self,
+        runtime: &Runtime,
+        slot: &str,
+    ) -> io::Result<PathBuf> {
+        if let Some(root) = &self.cloud_profile_root {
+            return Ok(root.join(slot).join("data"));
+        }
+        let _ = runtime;
+        Ok(self.node(slot)?.root.join("data"))
+    }
+
+    fn slot_spec(&self, node: &Node) -> ContainerSpec {
+        let mut spec = node.spec(&self.image, &self.secrets, &self.run);
+        spec.mcp_port = self
+            .mcp_ports
+            .get(&node.slot)
+            .copied()
+            .or_else(|| (!node.follower).then_some(self.mcp_port).flatten());
+        if let Some(root) = &self.cloud_profile_root {
+            spec.cloud_paths = Some((
+                root.join(&node.slot).join("config"),
+                root.join("secrets"),
+                root.join(&node.slot).join("data"),
+            ));
+        }
+        spec
     }
 
     pub(super) fn invalidate_clients(&mut self, slot: &str) {
@@ -604,13 +658,44 @@ impl Cluster {
         lineage: Option<&Lineage>,
         setup: bool,
     ) -> io::Result<String> {
+        let (data_dir, secrets_dir, config_dir) = if let Some(root) = &self.cloud_profile_root {
+            (
+                root.join(&node.slot)
+                    .join("data")
+                    .to_string_lossy()
+                    .into_owned(),
+                root.join("secrets").to_string_lossy().into_owned(),
+                root.join(&node.slot)
+                    .join("config")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            (
+                "/var/lib/riffdb/data".to_owned(),
+                "/run/secrets".to_owned(),
+                "/etc/riffdb".to_owned(),
+            )
+        };
+        let listen_ip = if self.cloud_mode {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
+        let public_ip = if self.cloud_mode {
+            self.machine_ips
+                .get(&node.machine)
+                .map_or_else(|| "127.0.0.1".to_owned(), ToString::to_string)
+        } else {
+            "127.0.0.1".to_owned()
+        };
         let mut doc = format!(
             r#"[server]
-database = "/var/lib/riffdb/data/riffdb.redb"
+database = "{data_dir}/riffdb.redb"
 environment = "{ENVIRONMENT}"
 audience = "{AUDIENCE}"
-capability_keys = "/run/secrets/capability.keys"
-idempotency_keys = "/run/secrets/idempotency.keys"
+capability_keys = "{secrets_dir}/capability.keys"
+idempotency_keys = "{secrets_dir}/idempotency.keys"
 "#
         );
         if self.policy.commit_profile == CommitProfile::Hardened {
@@ -620,14 +705,14 @@ idempotency_keys = "/run/secrets/idempotency.keys"
             r#"
 [server.application_listener]
 mode = "direct_tls"
-listen = "127.0.0.1:{port}"
-public_endpoint = "https://127.0.0.1:{port}"
-certificate_chain = "/run/secrets/tls/server.pem"
-private_key = "/run/secrets/tls/server.key"
+listen = "{listen_ip}:{port}"
+public_endpoint = "https://{public_ip}:{port}"
+certificate_chain = "{secrets_dir}/tls/server.pem"
+private_key = "{secrets_dir}/tls/server.key"
 
 [maintenance]
-backup_root = "/var/lib/riffdb/data/backups"
-projections_root = "/var/lib/riffdb/data/projections"
+backup_root = "{data_dir}/backups"
+projections_root = "{data_dir}/projections"
 "#,
             port = node.port
         ));
@@ -660,22 +745,23 @@ listen = "127.0.0.1:{mcp_port}"
                 self.cluster_ports.get(&node.slot),
             ) && let Some((tls_identity, _, _)) = certs.slots.get(&node.slot)
             {
+                let relay_ip = self.relay_bind_ip;
                 doc.push_str(&format!(
                     r#"
 [server.replication.control_plane]
-listen = "127.0.0.1:{listen_port}"
-endpoint = "https://127.0.0.1:{relay_port}"
+listen = "{listen_ip}:{listen_port}"
+endpoint = "https://{relay_ip}:{relay_port}"
 tls_identity = "{tls_identity}"
-member_ca = "/run/secrets/member/ca.pem"
-certificate_chain = "/run/secrets/member/{slot}.pem"
-private_key = "/run/secrets/member/{slot}.key"
-credential_file = "/run/secrets/replication.token"
+member_ca = "{secrets_dir}/member/ca.pem"
+certificate_chain = "{secrets_dir}/member/{slot}.pem"
+private_key = "{secrets_dir}/member/{slot}.key"
+credential_file = "{secrets_dir}/replication.token"
 lease_duration_ms = 2000
 "#,
                     slot = node.slot
                 ));
                 if node.follower && node.root.join("config/join.json").exists() {
-                    doc.push_str("join_file = \"/etc/riffdb/join.json\"\n");
+                    doc.push_str(&format!("join_file = \"{config_dir}/join.json\"\n"));
                 }
             }
         } else if !self.policy.control_plane {
@@ -704,9 +790,9 @@ quorum_ack_timeout_ms = 5000
                     r#"
 [server.replication_source]
 endpoint = "https://{relay}"
-trust_root = "/run/secrets/tls/ca.pem"
+trust_root = "{secrets_dir}/tls/ca.pem"
 server_name = "127.0.0.1"
-credential_file = "/run/secrets/replication.token"
+credential_file = "{secrets_dir}/replication.token"
 database = "default"
 database_id = "{id}"
 history_incarnation = {incarnation}
@@ -744,14 +830,18 @@ hold_id = "{hold}"
             .get(slot)
             .ok_or_else(|| other("an unknown slot"))?;
         attempt.machine_created(&node.machine)?;
-        let spec = node.spec(&self.image, &self.secrets, &self.run);
+        let spec = self.slot_spec(node);
         let container_name = spec.name.clone();
+        let node_machine = node.machine.clone();
         let container = Container::start(runtime, spec)?;
         if let (Some(mesh), Some(&mesh_id)) =
             (self.cluster_mesh.as_ref(), self.slot_mesh_ids.get(slot))
-            && let Ok(pid) = runtime.pid(&container_name)
         {
-            mesh.register_pid(mesh_id, pid);
+            if runtime.is_cloud() {
+                mesh.register_ip(mesh_id, runtime.machine_ip(&node_machine));
+            } else if let Ok(pid) = runtime.pid(&container_name) {
+                mesh.register_pid(mesh_id, pid);
+            }
         }
         let node = self
             .nodes
@@ -876,7 +966,7 @@ hold_id = "{hold}"
 
     /// One recorded append at the primary.
     pub(super) async fn write(&mut self) -> io::Result<()> {
-        if self.next_element >= MAX_OPERATIONS {
+        if self.next_element >= self.max_operations {
             return Ok(());
         }
         let index = self.next_element;
@@ -1069,25 +1159,28 @@ hold_id = "{hold}"
             .collect()
     }
 
-    /// One workload step: an append, then a linearizable read at the
-    /// primary or a causal read at a reachable follower, plus one step on
-    /// every companion database declared for this profile.
-    async fn step(&mut self) -> io::Result<()> {
+    /// One workload step: an append, then `reads_per_write` linearizable/causal
+    /// reads, plus one step on every companion database declared for this profile.
+    pub(super) async fn step(&mut self) -> io::Result<()> {
         let primary_up = self
             .nodes
             .get(&self.policy.primary)
             .is_some_and(|n| n.container.is_some());
         if primary_up {
             self.write().await?;
-            let index = self.next_element;
-            let log = u8::try_from(index % u64::from(KEYS)).unwrap_or(0);
+            let base = self.next_element;
             let followers = self.reachable_followers();
-            if index.is_multiple_of(2) || followers.is_empty() || self.head == 0 {
-                let primary = self.policy.primary.clone();
-                self.read(&primary, ReadPolicy::Primary, log).await?;
-            } else {
-                let slot = followers[usize::try_from(index).unwrap_or(0) % followers.len()].clone();
-                self.read(&slot, ReadPolicy::Causal, log).await?;
+            for offset in 0..u64::from(self.reads_per_write) {
+                let idx = base.wrapping_add(offset);
+                let log = u8::try_from(idx % u64::from(KEYS)).unwrap_or(0);
+                if idx.is_multiple_of(2) || followers.is_empty() || self.head == 0 {
+                    let primary = self.policy.primary.clone();
+                    self.read(&primary, ReadPolicy::Primary, log).await?;
+                } else {
+                    let slot =
+                        followers[usize::try_from(idx).unwrap_or(0) % followers.len()].clone();
+                    self.read(&slot, ReadPolicy::Causal, log).await?;
+                }
             }
         }
         self.step_companions().await?;
@@ -1096,8 +1189,10 @@ hold_id = "{hold}"
 
     async fn step_companions(&mut self) -> io::Result<()> {
         let secrets = self.secrets.clone();
+        let max_ops = self.max_operations;
+        let reads_per_write = self.reads_per_write;
         for comp in &mut self.companions {
-            if comp.container.is_none() || comp.next_element >= MAX_OPERATIONS {
+            if comp.container.is_none() || comp.next_element >= max_ops {
                 continue;
             }
             let index = comp.next_element;
@@ -1195,76 +1290,80 @@ hold_id = "{hold}"
                 comp.head = comp.head.max(response.commit_sequence);
             }
 
-            // Companion linearizable read.
-            let query = log_query(
-                log,
-                QueryOptions::new().at_least_admission_head(),
-                comp.module,
-                "ReadLog",
-            )?;
-            let mut app_client = match comp.app_client.take() {
-                Some(c) => c,
-                None => {
-                    let cfg = tls_config(&secrets, addr)?;
-                    StableApplicationClient::connect_verified_tls(&cfg)
-                        .await
-                        .map_err(|e| client_error("companion app connect", &e))?
-                }
-            };
-            let r_invoke = monotonic_ns();
-            let r_res = app_client.execute_named_query(query, &comp.caller).await;
-            if r_res.is_ok() {
-                comp.app_client = Some(app_client);
-            }
-            let shape = r_res.as_ref().ok().map(read_shape).transpose()?;
-            let r_db = comp.database.clone();
-            let r_slot = comp.slot.clone();
-            let r_op = format!("r{}", comp.reads_ok);
-            comp.recorder.finish(|returned| {
-                let mut read = Read {
-                    op: r_op,
-                    attempt: 0,
-                    invoke_ns: r_invoke,
-                    return_ns: returned,
-                    node: r_slot,
-                    database: r_db,
-                    key: format!("log-{log:02x}"),
-                    policy: ReadPolicy::Primary,
-                    token_sequence: None,
-                    result: ResultClass::Ok,
-                    error: None,
-                    snapshot: None,
-                    contract_version: None,
-                    length: None,
-                    window: WINDOW,
-                    tail: Vec::new(),
+            // Companion linearizable reads (matches the profile's read:write ratio).
+            for r_offset in 0..u64::from(reads_per_write) {
+                let r_log =
+                    u8::try_from(index.wrapping_add(r_offset) % u64::from(KEYS)).unwrap_or(0);
+                let query = log_query(
+                    r_log,
+                    QueryOptions::new().at_least_admission_head(),
+                    comp.module,
+                    "ReadLog",
+                )?;
+                let mut app_client = match comp.app_client.take() {
+                    Some(c) => c,
+                    None => {
+                        let cfg = tls_config(&secrets, addr)?;
+                        StableApplicationClient::connect_verified_tls(&cfg)
+                            .await
+                            .map_err(|e| client_error("companion app connect", &e))?
+                    }
                 };
-                match (&r_res, shape) {
-                    (Ok(res), Some((length, tail))) => {
-                        read.snapshot = Some(res.application_head);
-                        read.contract_version = Some(res.identity.contract_version);
-                        read.length = Some(length);
-                        read.tail = tail;
-                    }
-                    (Err(error), _) => {
-                        read.result = ResultClass::Failed;
-                        read.error = Some(
-                            error
-                                .semantic_error()
-                                .map_or(ApplicationErrorCode::OutcomeUnknown, |e| e.code())
-                                .as_str()
-                                .into(),
-                        );
-                    }
-                    (Ok(_), None) => {
-                        read.result = ResultClass::Failed;
-                        read.error = Some(ApplicationErrorCode::OutcomeUnknown.as_str().into());
-                    }
+                let r_invoke = monotonic_ns();
+                let r_res = app_client.execute_named_query(query, &comp.caller).await;
+                if r_res.is_ok() {
+                    comp.app_client = Some(app_client);
                 }
-                Record::Read(read)
-            })?;
-            if r_res.is_ok() {
-                comp.reads_ok += 1;
+                let shape = r_res.as_ref().ok().map(read_shape).transpose()?;
+                let r_db = comp.database.clone();
+                let r_slot = comp.slot.clone();
+                let r_op = format!("r{}", comp.reads_ok);
+                comp.recorder.finish(|returned| {
+                    let mut read = Read {
+                        op: r_op,
+                        attempt: 0,
+                        invoke_ns: r_invoke,
+                        return_ns: returned,
+                        node: r_slot,
+                        database: r_db,
+                        key: format!("log-{r_log:02x}"),
+                        policy: ReadPolicy::Primary,
+                        token_sequence: None,
+                        result: ResultClass::Ok,
+                        error: None,
+                        snapshot: None,
+                        contract_version: None,
+                        length: None,
+                        window: WINDOW,
+                        tail: Vec::new(),
+                    };
+                    match (&r_res, shape) {
+                        (Ok(res), Some((length, tail))) => {
+                            read.snapshot = Some(res.application_head);
+                            read.contract_version = Some(res.identity.contract_version);
+                            read.length = Some(length);
+                            read.tail = tail;
+                        }
+                        (Err(error), _) => {
+                            read.result = ResultClass::Failed;
+                            read.error = Some(
+                                error
+                                    .semantic_error()
+                                    .map_or(ApplicationErrorCode::OutcomeUnknown, |e| e.code())
+                                    .as_str()
+                                    .into(),
+                            );
+                        }
+                        (Ok(_), None) => {
+                            read.result = ResultClass::Failed;
+                            read.error = Some(ApplicationErrorCode::OutcomeUnknown.as_str().into());
+                        }
+                    }
+                    Record::Read(read)
+                })?;
+                if r_res.is_ok() {
+                    comp.reads_ok += 1;
+                }
             }
         }
         Ok(())
@@ -1576,7 +1675,14 @@ hold_id = "{hold}"
     /// reachable follower catches up to the advanced head while the severed
     /// one still has not passed the cut.
     async fn stalled(&mut self, follower: &str) -> io::Result<bool> {
-        let cut = self.head;
+        // Refresh the baseline cut frontier from the actual primary and
+        // follower applied frontiers so any prior uncertain write that
+        // committed before the cut does not make `self.head` appear stale.
+        let primary = self.policy.primary.clone();
+        let primary_applied = self.applied(&primary).await.unwrap_or(0);
+        let follower_applied = self.applied(follower).await.unwrap_or(0);
+        let cut = self.head.max(primary_applied).max(follower_applied);
+        self.head = cut;
         for _ in 0..STALL_ROUNDS {
             self.write().await?;
             let applied = self.applied(follower).await?;
@@ -1644,7 +1750,7 @@ hold_id = "{hold}"
 
     /// Runs one scheduled action and returns its result.
     #[allow(clippy::too_many_lines, reason = "one arm per closed action kind")]
-    async fn execute(
+    pub(super) async fn execute(
         &mut self,
         scheduled: &ScheduledAction,
         catalog: &Catalog,
@@ -1725,7 +1831,7 @@ hold_id = "{hold}"
                         Box::pin(self.adopt_new_designee(Some(&old_primary), attempt)).await?
                 {
                     let before_w = self.counts.writes_ok;
-                    let write_deadline = Instant::now() + Duration::from_secs(15);
+                    let write_deadline = Instant::now() + Duration::from_secs(45);
                     while Instant::now() < write_deadline {
                         let _ = self.write().await;
                         if self.counts.writes_ok > before_w {
@@ -1910,38 +2016,65 @@ hold_id = "{hold}"
             }
             LocalMechanism::StallAsStop(slot, seconds) => {
                 let was_primary = slot == self.policy.primary;
-                let name = self
-                    .node(&slot)?
-                    .spec(&self.image, &self.secrets, &self.run)
-                    .name;
-                runtime.signal(&name, "STOP")?;
                 let class = if was_primary && self.policy.control_plane && self.policy.auto_failover
                 {
                     FaultClass::Failover
                 } else {
                     FaultClass::Other
                 };
-                self.fault(&scheduled.id, &[slot.as_str()], class)?;
-                // The stall's length is the fault itself.
-                tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
-                runtime.signal(&name, "CONT")?;
-                if was_primary
-                    && self.policy.control_plane
-                    && self.policy.auto_failover
-                    && let Some(new_primary) =
-                        Box::pin(self.adopt_new_designee(None, attempt)).await?
-                {
-                    evidence.push_str(&format!(" failover={new_primary}"));
-                }
-                let health_deadline = Instant::now() + Duration::from_secs(15);
-                while Instant::now() < health_deadline {
-                    if self.health(&slot).await.is_ok() {
-                        witness = Some(witness::STALL_RESUMED.to_owned());
-                        break;
+                if runtime.is_cloud() {
+                    let machine = self.node(&slot)?.machine.clone();
+                    self.fault(&scheduled.id, &[slot.as_str()], class)?;
+                    let rt = runtime.clone();
+                    let m_clone = machine.clone();
+                    tokio::task::spawn_blocking(move || rt.cloud_storage_stall(&m_clone, seconds))
+                        .await
+                        .map_err(|_| other("cloud storage stall task panicked"))??;
+                    if was_primary
+                        && self.policy.control_plane
+                        && self.policy.auto_failover
+                        && let Some(new_primary) =
+                            Box::pin(self.adopt_new_designee(None, attempt)).await?
+                    {
+                        evidence.push_str(&format!(" failover={new_primary}"));
                     }
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let health_deadline = Instant::now() + Duration::from_secs(30);
+                    while Instant::now() < health_deadline {
+                        if self.health(&slot).await.is_ok() {
+                            witness = Some(witness::STALL_RESUMED.to_owned());
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    self.recovered(&slot, witness.is_some())?;
+                } else {
+                    let name = self
+                        .node(&slot)?
+                        .spec(&self.image, &self.secrets, &self.run)
+                        .name;
+                    runtime.signal(&name, "STOP")?;
+                    self.fault(&scheduled.id, &[slot.as_str()], class)?;
+                    // The stall's length is the fault itself.
+                    tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
+                    runtime.signal(&name, "CONT")?;
+                    if was_primary
+                        && self.policy.control_plane
+                        && self.policy.auto_failover
+                        && let Some(new_primary) =
+                            Box::pin(self.adopt_new_designee(None, attempt)).await?
+                    {
+                        evidence.push_str(&format!(" failover={new_primary}"));
+                    }
+                    let health_deadline = Instant::now() + Duration::from_secs(15);
+                    while Instant::now() < health_deadline {
+                        if self.health(&slot).await.is_ok() {
+                            witness = Some(witness::STALL_RESUMED.to_owned());
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    self.recovered(&slot, witness.is_some())?;
                 }
-                self.recovered(&slot, witness.is_some())?;
             }
             LocalMechanism::Restart(slot) => {
                 let node = self
@@ -1987,8 +2120,33 @@ hold_id = "{hold}"
                 evidence.push_str(&format!("quiescent head={}", self.head));
             }
             LocalMechanism::Skip(reason) => {
-                outcome = Outcome::Skipped;
-                skipped = Some(reason);
+                if runtime.is_cloud()
+                    && let super::schedule::Action::ClockStep { slot, seconds } = &scheduled.action
+                {
+                    let slot = slot.clone();
+                    let seconds = *seconds;
+                    let machine = self.node(&slot)?.machine.clone();
+                    self.fault(&scheduled.id, &[slot.as_str()], FaultClass::Other)?;
+                    let rt = runtime.clone();
+                    let m_clone = machine.clone();
+                    tokio::task::spawn_blocking(move || rt.cloud_clock_step(&m_clone, seconds, 5))
+                        .await
+                        .map_err(|_| other("cloud clock step task panicked"))??;
+                    let ok = if slot == self.policy.primary {
+                        let before_w = self.counts.writes_ok;
+                        let _ = self.write().await;
+                        self.counts.writes_ok > before_w
+                    } else {
+                        self.caught_up(&slot).await?.is_some()
+                    };
+                    if ok {
+                        witness = Some(witness::CLOCK_STEPPED.to_owned());
+                    }
+                    self.recovered(&slot, ok)?;
+                } else {
+                    outcome = Outcome::Skipped;
+                    skipped = Some(reason);
+                }
             }
         }
         if witness.is_none() && outcome == Outcome::Ok {
@@ -2023,14 +2181,26 @@ hold_id = "{hold}"
         })
     }
 
-    async fn observe(&self, runtime: &Runtime, attempt: &mut Attempt) -> io::Result<()> {
+    pub(super) async fn observe(&self, runtime: &Runtime, attempt: &mut Attempt) -> io::Result<()> {
         for node in self.nodes.values() {
             let running = node.container.is_some();
             let name = node.spec(&self.image, &self.secrets, &self.run).name;
-            let rss_bytes = if running {
-                runtime.pid(&name).ok().and_then(resident_bytes)
+            let (rss_bytes, data_bytes, backup_bytes) = if runtime.is_cloud() {
+                let remote_data = self.slot_remote_data_dir(runtime, &node.slot)?;
+                let (rss, db, bk) = runtime.observe_cloud_slot(&node.machine, &name, &remote_data);
+                (if running { rss } else { None }, db, bk)
             } else {
-                None
+                let rss = if running {
+                    runtime.pid(&name).ok().and_then(resident_bytes)
+                } else {
+                    None
+                };
+                let data = node.root.join("data");
+                (
+                    rss,
+                    directory_bytes(&data, 100_000),
+                    directory_bytes(&data.join("backups"), 100_000),
+                )
             };
             let applied_sequence = if running && !self.stopped.contains(&node.slot) {
                 tokio::time::timeout(Duration::from_secs(3), self.applied(&node.slot))
@@ -2040,15 +2210,14 @@ hold_id = "{hold}"
             } else {
                 None
             };
-            let data = node.root.join("data");
             attempt.observe(&Observation {
                 schema: OBSERVATION_SCHEMA.into(),
                 slot: node.slot.clone(),
                 at_ms: now_ms(),
                 running,
                 rss_bytes,
-                data_bytes: directory_bytes(&data, 100_000),
-                backup_bytes: directory_bytes(&data.join("backups"), 100_000),
+                data_bytes,
+                backup_bytes,
                 applied_sequence,
                 restarts: node.restarts,
                 writes_ok: self.counts.writes_ok,
@@ -2063,40 +2232,65 @@ hold_id = "{hold}"
     }
 
     /// The final quiescent checkpoint: every log paged from every running
-    /// node at the head.
-    async fn checkpoint(&mut self) -> io::Result<()> {
+    /// node at the head, with all nodes paged in parallel so large 24h
+    /// checkpoints stay well inside `checkpoint_bound_seconds`.
+    pub(super) async fn checkpoint(&mut self) -> io::Result<()> {
         let followers = self.reachable_followers();
         for f in &followers {
             let _ = self.caught_up(f).await;
         }
         let started = monotonic_ns();
-        let mut logs = Vec::new();
-        let mut nodes = Vec::new();
         let slots = self
             .nodes
             .values()
             .filter(|n| n.container.is_some())
             .map(|n| n.slot.clone())
             .collect::<Vec<_>>();
-        for slot in &slots {
-            let mut client = self.application_client(slot).await?;
-            let mut digest = String::new();
-            let mut applied = self.head;
-            for log in 0..KEYS {
-                let (head, elements) =
-                    full_log(&mut client, &self.caller, self.module, log, self.head)
+        let mut join_set = tokio::task::JoinSet::new();
+        for slot in slots {
+            let addr = self.client_address(&slot)?;
+            let secrets = self.secrets.clone();
+            let caller = self.caller.clone();
+            let module = self.module;
+            let token = self.head;
+            join_set.spawn(async move {
+                let cfg = tls_config(&secrets, addr)?;
+                let mut client = StableApplicationClient::connect_verified_tls(&cfg)
+                    .await
+                    .map_err(|e| client_error("checkpoint connect", &e))?;
+                let mut digest = String::new();
+                let mut applied = token;
+                let mut slot_logs = Vec::new();
+                for log in 0..KEYS {
+                    let (head, elements) = full_log(&mut client, &caller, module, log, token)
                         .await
                         .map_err(|e| other(format!("{slot}: {e}")))?;
-                applied = head;
-                digest.push_str(&format!("{log}:{}\n", elements.join(",")));
+                    applied = head;
+                    digest.push_str(&format!("{log}:{}\n", elements.join(",")));
+                    slot_logs.push((log, elements));
+                }
+                let node_rec = CheckpointNode {
+                    node: slot.clone(),
+                    applied_sequence: applied,
+                    content_digest: sha256_hex(digest.as_bytes()),
+                    projections: Vec::new(),
+                };
+                Ok::<_, io::Error>((slot, node_rec, slot_logs))
+            });
+        }
+        let mut per_slot = BTreeMap::new();
+        while let Some(res) = join_set.join_next().await {
+            let (slot, node_rec, slot_logs) =
+                res.map_err(|_| other("checkpoint worker panicked"))??;
+            per_slot.insert(slot, (node_rec, slot_logs));
+        }
+        let mut logs = Vec::new();
+        let mut nodes = Vec::new();
+        for (slot, (node_rec, slot_logs)) in per_slot {
+            nodes.push(node_rec);
+            for (log, elements) in slot_logs {
                 logs.push((slot.clone(), log, elements));
             }
-            nodes.push(CheckpointNode {
-                node: slot.clone(),
-                applied_sequence: applied,
-                content_digest: sha256_hex(digest.as_bytes()),
-                projections: Vec::new(),
-            });
         }
         let database = self.database.clone();
         self.recorder.finish(|reached| {
@@ -2379,7 +2573,7 @@ pub(super) fn cli(binaries: &Path, args: &[&str]) -> io::Result<String> {
 }
 
 /// Writes the profile's shared secrets: digest keys and TLS material.
-fn secrets(binaries: &Path, dir: &Path) -> io::Result<()> {
+fn secrets(binaries: &Path, dir: &Path, extra_ips: &[IpAddr]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     protected(
         &dir.join("capability.keys"),
@@ -2391,19 +2585,22 @@ fn secrets(binaries: &Path, dir: &Path) -> io::Result<()> {
     )?;
     let tls = dir.join("tls");
     let tls_text = tls.to_string_lossy().into_owned();
-    cli(
-        binaries,
-        &[
-            "tls",
-            "issue",
-            "--out-dir",
-            &tls_text,
-            "--san-ip",
-            "127.0.0.1",
-            "--san-dns",
-            "localhost",
-        ],
-    )?;
+    let ip_strings: Vec<String> = extra_ips.iter().map(ToString::to_string).collect();
+    let mut args: Vec<&str> = vec![
+        "tls",
+        "issue",
+        "--out-dir",
+        &tls_text,
+        "--san-ip",
+        "127.0.0.1",
+        "--san-dns",
+        "localhost",
+    ];
+    for ip in &ip_strings {
+        args.push("--san-ip");
+        args.push(ip.as_str());
+    }
+    cli(binaries, &args)?;
     fs::set_permissions(&tls, fs::Permissions::from_mode(0o755))?;
     fs::set_permissions(tls.join("ca.pem"), fs::Permissions::from_mode(0o644))?;
     fs::set_permissions(tls.join("server.pem"), fs::Permissions::from_mode(0o644))?;
@@ -2434,7 +2631,7 @@ pub(super) async fn create_capability(
                     .to_vec(),
                 principal_id: principal.into(),
                 actor_kind: v1::ActorKind::Service as i32,
-                requested_lifetime_seconds: 86_400,
+                requested_lifetime_seconds: 259_200,
                 audiences: vec![AUDIENCE.into()],
                 grant: Some(grant),
                 rotates_capability_id: None,
@@ -2581,7 +2778,7 @@ pub(super) async fn application_caller(
 
 /// Builds, sets up, and starts one profile's cluster.
 #[allow(clippy::too_many_arguments, reason = "one profile's whole context")]
-async fn bring_up(
+pub(super) async fn bring_up(
     profile: ProfileId,
     database: &str,
     documents: &Documents,
@@ -2597,12 +2794,22 @@ async fn bring_up(
         .profile(profile)
         .ok_or_else(|| other("the manifest lacks the profile"))?
         .clone();
-    let root = config.work.join(format!(
+    let profile_dir_name = format!(
         "profile-{}",
         if profile == ProfileId::A { "a" } else { "b" }
-    ));
+    );
+    let root = config.work.join(&profile_dir_name);
     let secrets_dir = root.join("secrets");
-    secrets(&config.binaries, &secrets_dir)?;
+    let cloud_ips = runtime.cloud_ips();
+    secrets(&config.binaries, &secrets_dir, &cloud_ips)?;
+    let relay_bind_ip = runtime.relay_bind_ip();
+    let cloud_profile_root = runtime
+        .cloud_remote_root()
+        .map(|r| r.join(&profile_dir_name));
+    let mut machine_ips = BTreeMap::new();
+    for m in &documents.topology.machines {
+        machine_ips.insert(m.machine.clone(), runtime.machine_ip(&m.machine));
+    }
     let mut nodes = BTreeMap::new();
     for (index, slot) in documents
         .topology
@@ -2616,12 +2823,22 @@ async fn bring_up(
         }
         let mut hold = [0x70_u8; 16];
         hold[15] = u8::try_from(index + 1).unwrap_or(0xff);
+        let port = if runtime.is_cloud() {
+            let base: u16 = if profile == ProfileId::A {
+                17440
+            } else {
+                18440
+            };
+            base + u16::try_from(index).unwrap_or(0) * 10
+        } else {
+            free_port()?
+        };
         nodes.insert(
             slot.slot.clone(),
             Node {
                 slot: slot.slot.clone(),
                 machine: slot.machine.clone(),
-                port: free_port()?,
+                port,
                 root: node_root,
                 follower: slot.slot != policy.primary,
                 start_as_follower: slot.slot != policy.primary,
@@ -2638,7 +2855,12 @@ async fn bring_up(
         let Some(target) = nodes.get(&link.to) else {
             continue;
         };
-        let address = relays.add(&link.link, SocketAddr::from(([127, 0, 0, 1], target.port)))?;
+        let target_ip = runtime.machine_ip(&target.machine);
+        let address = relays.add_on(
+            &link.link,
+            relay_bind_ip,
+            SocketAddr::new(target_ip, target.port),
+        )?;
         match link.purpose {
             LinkPurpose::Client => {
                 client_links.insert(link.to.clone(), address);
@@ -2760,6 +2982,23 @@ async fn bring_up(
         cached_clients: BTreeMap::new(),
         cached_app_clients: BTreeMap::new(),
         companions: Vec::new(),
+        max_operations: if documents.manifest.kind == AttemptKind::ShakeDown {
+            MAX_OPERATIONS
+        } else {
+            u64::MAX
+        },
+        reads_per_write: if documents.manifest.kind == AttemptKind::ShakeDown {
+            1
+        } else {
+            policy
+                .min_reads_per_hour
+                .div_ceil(policy.min_commands_per_hour.max(1))
+                .max(1)
+        },
+        cloud_mode: runtime.is_cloud(),
+        relay_bind_ip,
+        cloud_profile_root,
+        machine_ips,
     };
     if policy.control_plane {
         let slot_names: Vec<String> = cluster.nodes.keys().cloned().collect();
@@ -2769,13 +3008,27 @@ async fn bring_up(
         )?;
         let mut mesh = super::relay::PeerRelayMesh::default();
         for (idx, slot) in slot_names.iter().enumerate() {
-            let listen_port = free_port()?;
+            let node_machine = cluster.node(slot)?.machine.clone();
+            let node_ip = runtime.machine_ip(&node_machine);
+            let listen_port = if runtime.is_cloud() {
+                let base: u16 = if profile == ProfileId::A {
+                    17540
+                } else {
+                    18540
+                };
+                base + u16::try_from(idx).unwrap_or(0) * 10
+            } else {
+                free_port()?
+            };
             let mesh_id = u64::try_from(idx + 1).unwrap_or(1);
             let relay_addr = mesh.add_node(
                 mesh_id,
-                SocketAddr::from(([127, 0, 0, 1], 0)),
-                SocketAddr::from(([127, 0, 0, 1], listen_port)),
+                SocketAddr::new(relay_bind_ip, 0),
+                SocketAddr::new(node_ip, listen_port),
             )?;
+            if runtime.is_cloud() {
+                mesh.register_ip(mesh_id, node_ip);
+            }
             cluster.slot_mesh_ids.insert(slot.clone(), mesh_id);
             cluster
                 .cluster_ports
@@ -2789,26 +3042,39 @@ async fn bring_up(
     cluster.write_config(&primary, None, true)?;
     cluster.start(&primary, runtime, attempt)?;
     let port = cluster.node(&primary)?.port;
-    let output = cli(
-        &config.binaries,
-        &[
-            "--output",
-            "json",
-            "--endpoint",
-            &format!("https://127.0.0.1:{port}"),
-            "--tls-trust-root",
-            &secrets_dir.join("client-ca.pem").to_string_lossy(),
-            "capability",
-            "bootstrap",
-            "--operator",
-            "--audience",
+    let output = if runtime.is_cloud() {
+        let primary_machine = cluster.node(&primary)?.machine.clone();
+        let remote_ca = cluster.remote_secrets_dir(runtime)?.join("client-ca.pem");
+        runtime.bootstrap_loopback(
+            &primary_machine,
+            port,
+            &remote_ca,
             AUDIENCE,
-            "--lifetime-seconds",
-            "86400",
-            "--bearer-output",
-            &credential.to_string_lossy(),
-        ],
-    )?;
+            "259200",
+            &credential,
+        )?
+    } else {
+        cli(
+            &config.binaries,
+            &[
+                "--output",
+                "json",
+                "--endpoint",
+                &format!("https://127.0.0.1:{port}"),
+                "--tls-trust-root",
+                &secrets_dir.join("client-ca.pem").to_string_lossy(),
+                "capability",
+                "bootstrap",
+                "--operator",
+                "--audience",
+                AUDIENCE,
+                "--lifetime-seconds",
+                "259200",
+                "--bearer-output",
+                &credential.to_string_lossy(),
+            ],
+        )?
+    };
     if !output.contains("\"created\"") {
         return Err(other("the operator bootstrap did not create a credential"));
     }
@@ -2938,7 +3204,7 @@ async fn bring_up(
                 .ok_or_else(|| other("missing member identity"))?;
             let join_path = cluster.node(slot)?.root.join("config/join.json");
             let join_text = join_path.to_string_lossy().into_owned();
-            let member_endpoint = format!("https://127.0.0.1:{relay_port}");
+            let member_endpoint = format!("https://{relay_bind_ip}:{relay_port}");
             let add_deadline = Instant::now() + Duration::from_secs(45);
             let added = loop {
                 match super::control_plane::run_riffdb_cli(
@@ -3159,13 +3425,21 @@ async fn bring_up(
             fs::create_dir_all(comp_root.join(sub))?;
         }
         let comp_port = free_port()?;
+        let (comp_data_dir, comp_secrets_dir) = if runtime.is_cloud() {
+            (
+                comp_root.join("data").to_string_lossy().into_owned(),
+                secrets_dir.to_string_lossy().into_owned(),
+            )
+        } else {
+            ("/var/lib/riffdb/data".to_owned(), "/run/secrets".to_owned())
+        };
         let mut comp_doc = format!(
             r#"[server]
-database = "/var/lib/riffdb/data/riffdb.redb"
+database = "{comp_data_dir}/riffdb.redb"
 environment = "{ENVIRONMENT}"
 audience = "{AUDIENCE}"
-capability_keys = "/run/secrets/capability.keys"
-idempotency_keys = "/run/secrets/idempotency.keys"
+capability_keys = "{comp_secrets_dir}/capability.keys"
+idempotency_keys = "{comp_secrets_dir}/idempotency.keys"
 "#
         );
         if policy.commit_profile == CommitProfile::Hardened {
@@ -3177,12 +3451,12 @@ idempotency_keys = "/run/secrets/idempotency.keys"
 mode = "direct_tls"
 listen = "127.0.0.1:{comp_port}"
 public_endpoint = "https://127.0.0.1:{comp_port}"
-certificate_chain = "/run/secrets/tls/server.pem"
-private_key = "/run/secrets/tls/server.key"
+certificate_chain = "{comp_secrets_dir}/tls/server.pem"
+private_key = "{comp_secrets_dir}/tls/server.key"
 
 [maintenance]
-backup_root = "/var/lib/riffdb/data/backups"
-projections_root = "/var/lib/riffdb/data/projections"
+backup_root = "{comp_data_dir}/backups"
+projections_root = "{comp_data_dir}/projections"
 "#
         ));
         fs::write(comp_root.join("config/riffdbd.toml"), comp_doc)?;
@@ -3193,6 +3467,9 @@ projections_root = "/var/lib/riffdb/data/projections"
             secrets: secrets_dir.clone(),
             data: comp_root.join("data"),
             follower: false,
+            machine: None,
+            mcp_port: None,
+            cloud_paths: None,
         };
         let container = Container::start(runtime, comp_spec)?;
         let comp_cred = comp_root.join("operator.credential");
@@ -3211,7 +3488,7 @@ projections_root = "/var/lib/riffdb/data/projections"
                 "--audience",
                 AUDIENCE,
                 "--lifetime-seconds",
-                "86400",
+                "259200",
                 "--bearer-output",
                 &comp_cred.to_string_lossy(),
             ],
@@ -3361,7 +3638,7 @@ async fn drive(
     }
 }
 
-async fn workload(
+pub(super) async fn workload(
     cluster: &mut Cluster,
     phase: Phase,
     documents: &Documents,
@@ -3383,9 +3660,16 @@ async fn workload(
         .cloned()
         .collect::<Vec<_>>();
     // The workload is paced: at most one step per tick, so each profile's
-    // history stays inside its evidence bound. Pacing is a rate, not a
-    // synchronisation; every fault waits on its own observed witness.
-    let mut pace = tokio::time::interval(STEP_INTERVAL);
+    // history stays inside its evidence bound while comfortably clearing
+    // campaign hourly command and read floors.
+    let step_interval = if documents.manifest.kind == AttemptKind::ShakeDown {
+        STEP_INTERVAL
+    } else if cluster.profile == ProfileId::A {
+        Duration::from_millis(65)
+    } else {
+        Duration::from_millis(180)
+    };
+    let mut pace = tokio::time::interval(step_interval);
     pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     for action in &actions {
         let due = Duration::from_secs(u64::from(action.at_second));

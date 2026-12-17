@@ -179,15 +179,25 @@ pub(super) async fn execute_operator(
             Box::pin(run_h3_mcp_session_lifecycles(cluster, effective_primary)).await
         }
         OperatorOp::OnlineBackupRestore => {
-            Box::pin(run_b1_online_backup_restore(cluster, effective_primary)).await
+            Box::pin(run_b1_online_backup_restore(
+                cluster,
+                effective_primary,
+                runtime,
+            ))
+            .await
         }
         OperatorOp::RefuseInvalidBackups => {
-            Box::pin(run_b4_refuse_invalid_backups(cluster, effective_primary)).await
+            Box::pin(run_b4_refuse_invalid_backups(
+                cluster,
+                effective_primary,
+                runtime,
+            ))
+            .await
         }
         OperatorOp::RetireBackupBound => {
             Box::pin(run_b5_retire_backup_bound(cluster, effective_primary)).await
         }
-        OperatorOp::CertAutoRenew => Box::pin(run_t1_cert_auto_renew(cluster, slot)).await,
+        OperatorOp::CertAutoRenew => Box::pin(run_t1_cert_auto_renew(cluster, slot, runtime)).await,
         OperatorOp::CertRenewedAfterRestart => {
             Box::pin(run_t2_cert_renewed_after_restart(
                 cluster, slot, runtime, attempt,
@@ -886,13 +896,26 @@ pub(super) fn extract_operation_id(json_out: &str) -> io::Result<String> {
 async fn run_b1_online_backup_restore(
     cluster: &mut Cluster,
     slot: &str,
+    runtime: &Runtime,
 ) -> io::Result<(Option<String>, String)> {
     let head_before = cluster.head;
     let out = run_operator_cli(cluster, slot, &["backup", "create", "shakedown-b1"])?;
     let op_id = extract_operation_id(&out)?;
     let receipt = wait_backup_operation(cluster, slot, &op_id).await?;
-    let backup_dir = cluster.node(slot)?.root.join("data/backups/shakedown-b1");
-    if !backup_dir.exists() {
+    let exists = if runtime.is_cloud() {
+        let machine = cluster.node(slot)?.machine.clone();
+        let backup_dir = cluster
+            .slot_remote_data_dir(runtime, slot)?
+            .join("backups/shakedown-b1");
+        runtime.remote_path_exists(&machine, &backup_dir)
+    } else {
+        cluster
+            .node(slot)?
+            .root
+            .join("data/backups/shakedown-b1")
+            .exists()
+    };
+    if !exists {
         return Err(other("online backup directory was not created"));
     }
     Ok((
@@ -909,31 +932,38 @@ async fn run_b1_online_backup_restore(
 async fn run_b4_refuse_invalid_backups(
     cluster: &mut Cluster,
     slot: &str,
+    runtime: &Runtime,
 ) -> io::Result<(Option<String>, String)> {
     let backups = cluster.node(slot)?.root.join("data/backups");
-    let source = backups.join("shakedown-b1");
     let corrupt_dir = backups.join("shakedown-b4-corrupt");
     let incomplete_dir = backups.join("shakedown-b4-incomplete");
-    let _ = fs::remove_dir_all(&corrupt_dir);
-    let _ = fs::remove_dir_all(&incomplete_dir);
-    fs::create_dir_all(&incomplete_dir)?;
-    copy_dir_recursive(&source, &corrupt_dir)?;
-    // Corrupt the backup manifest or database file bytes in the copied backup.
-    let mut corrupted = false;
-    for entry in fs::read_dir(&corrupt_dir)? {
-        let path = entry?.path();
-        if path.is_file() {
-            let mut bytes = fs::read(&path)?;
-            if let Some(first) = bytes.first_mut() {
-                *first ^= 0xff;
-                fs::write(&path, &bytes)?;
-                corrupted = true;
-                break;
+    if runtime.is_cloud() {
+        let machine = cluster.node(slot)?.machine.clone();
+        let remote_backups = cluster.slot_remote_data_dir(runtime, slot)?.join("backups");
+        runtime.prepare_b4_backups(&machine, &remote_backups)?;
+    } else {
+        let source = backups.join("shakedown-b1");
+        let _ = fs::remove_dir_all(&corrupt_dir);
+        let _ = fs::remove_dir_all(&incomplete_dir);
+        fs::create_dir_all(&incomplete_dir)?;
+        copy_dir_recursive(&source, &corrupt_dir)?;
+        // Corrupt the backup manifest or database file bytes in the copied backup.
+        let mut corrupted = false;
+        for entry in fs::read_dir(&corrupt_dir)? {
+            let path = entry?.path();
+            if path.is_file() {
+                let mut bytes = fs::read(&path)?;
+                if let Some(first) = bytes.first_mut() {
+                    *first ^= 0xff;
+                    fs::write(&path, &bytes)?;
+                    corrupted = true;
+                    break;
+                }
             }
         }
-    }
-    if !corrupted {
-        return Err(other("no file in backup copy to corrupt for B4"));
+        if !corrupted {
+            return Err(other("no file in backup copy to corrupt for B4"));
+        }
     }
     for name in ["shakedown-b4-corrupt", "shakedown-b4-incomplete"] {
         let output = run_operator_cli_raw(
@@ -962,8 +992,14 @@ async fn run_b4_refuse_invalid_backups(
             )));
         }
     }
-    let _ = fs::remove_dir_all(&corrupt_dir);
-    let _ = fs::remove_dir_all(&incomplete_dir);
+    if runtime.is_cloud() {
+        let machine = cluster.node(slot)?.machine.clone();
+        let remote_backups = cluster.slot_remote_data_dir(runtime, slot)?.join("backups");
+        runtime.cleanup_b4_backups(&machine, &remote_backups);
+    } else {
+        let _ = fs::remove_dir_all(&corrupt_dir);
+        let _ = fs::remove_dir_all(&incomplete_dir);
+    }
     // Verify the primary is still completely intact and serving reads/writes.
     cluster.write().await?;
     Ok((
@@ -1065,6 +1101,7 @@ fn run_openssl(args: &[&str]) -> io::Result<()> {
 async fn run_t1_cert_auto_renew(
     cluster: &mut Cluster,
     slot: &str,
+    runtime: &Runtime,
 ) -> io::Result<(Option<String>, String)> {
     let address = cluster.client_address(slot)?;
     let ca_pem = cluster.secrets.join("client-ca.pem");
@@ -1075,6 +1112,10 @@ async fn run_t1_cert_auto_renew(
     let new_csr = tls_dir.join("server.renew.csr");
     let new_pem = tls_dir.join("server.renew.pem");
     let srl = tls_dir.join("ca.srl");
+    let mut san = String::from("subjectAltName=IP:127.0.0.1,DNS:localhost");
+    for ip in runtime.cloud_ips() {
+        san.push_str(&format!(",IP:{ip}"));
+    }
     run_openssl(&[
         "ecparam",
         "-name",
@@ -1092,7 +1133,7 @@ async fn run_t1_cert_auto_renew(
         "-subj",
         "/CN=127.0.0.1",
         "-addext",
-        "subjectAltName=IP:127.0.0.1,DNS:localhost",
+        &san,
         "-out",
         new_csr.to_str().ok_or_else(|| other("csr path"))?,
     ])?;
@@ -1126,6 +1167,10 @@ async fn run_t1_cert_auto_renew(
     fs::rename(&new_key, tls_dir.join("server.key"))?;
     fs::rename(&new_pem, tls_dir.join("server.pem"))?;
     let _ = fs::remove_file(&new_csr);
+    if runtime.is_cloud() {
+        let remote_sec = cluster.remote_secrets_dir(runtime)?;
+        runtime.sync_secrets_all(&cluster.secrets, &remote_sec)?;
+    }
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut after = before.clone();

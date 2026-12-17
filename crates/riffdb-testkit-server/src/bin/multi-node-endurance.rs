@@ -32,6 +32,9 @@ use riffdb_testkit_server::endurance::freeze::{
     FreezeInputs, ReleaseCheckOptions, check_freeze as eval_freeze, verify_release_tag,
 };
 use riffdb_testkit_server::endurance::gate::{GateConfig, ShakeDownConfig, run, run_shake_down};
+use riffdb_testkit_server::endurance::gate_cloud::{
+    CloudOrchestratorConfig, CloudWorkerConfig, run_cloud_orchestrator, run_cloud_worker,
+};
 use riffdb_testkit_server::endurance::manifest::AttemptKind;
 use riffdb_testkit_server::endurance::provider::bind_gce_export;
 use riffdb_testkit_server::endurance::receipt::{Receipt, Source};
@@ -47,7 +50,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: multi-node-endurance <self-test|check-committed|check-evidence|validate|bind-provider|plan|exit-gate|shake-down|check-freeze|check-release|cloud-capacity-check|cloud-topology|bind-host-record> [options]"
+        "usage: multi-node-endurance <self-test|check-committed|check-evidence|validate|bind-provider|plan|exit-gate|shake-down|check-freeze|check-release|cloud-capacity-check|cloud-topology|bind-host-record|cloud-worker|cloud-run> [options]"
     );
     ExitCode::from(2)
 }
@@ -546,6 +549,93 @@ fn bind_host_record_cmd(named: &BTreeMap<String, String>) -> Result<ExitCode, St
     Ok(ExitCode::SUCCESS)
 }
 
+fn cloud_worker_cmd(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
+    let req = |k: &str| -> Result<String, String> {
+        named
+            .get(k)
+            .cloned()
+            .ok_or_else(|| format!("--{k} is required"))
+    };
+    let lock = read_bounded(&path(named, "cargo-lock")?).map_err(|e| e.to_string())?;
+    let cfg = CloudWorkerConfig {
+        gate: GateConfig {
+            repository: path(named, "work")?,
+            binaries: path(named, "binaries")?,
+            fixtures: path(named, "fixtures")?,
+            work: path(named, "work")?,
+            source: Source {
+                revision: req("revision")?,
+                clean: true,
+                cargo_lock_sha256: sha256_hex(&lock),
+            },
+        },
+        topology_path: path(named, "topology")?,
+        manifest: path(named, "manifest")?,
+        catalog: path(named, "catalog")?,
+        schedule: path(named, "schedule")?,
+        ssh_key: path(named, "ssh-key")?,
+        ssh_user: req("ssh-user")?,
+        remote_data_root: path(named, "remote-data-root")?,
+        hook_dir: path(named, "hook-dir")?,
+        closed_packages_file: path(named, "closed-packages")?,
+        shake_down_dir: named.get("shake-down").map(PathBuf::from),
+        require_build_revision: named.get("allow-unmatched-revision").is_none(),
+        run_calibration_probe: named.get("calibration-probe").is_some(),
+    };
+    let state = run_cloud_worker(&cfg).map_err(|e| e.to_string())?;
+    println!(
+        "cloud-worker completed attempt={} phases={} roles={}",
+        state.attempt,
+        state.phases.len(),
+        state.roles.len()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cloud_run_cmd(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
+    let req = |k: &str| -> Result<String, String> {
+        named
+            .get(k)
+            .cloned()
+            .ok_or_else(|| format!("--{k} is required"))
+    };
+    let cfg = CloudOrchestratorConfig {
+        cloud: CloudConfig {
+            project: req("project")?,
+            zone: req("zone")?,
+            base_image: req("base-image")?,
+            machine_series: named.get("series").cloned().unwrap_or_else(|| "c4d".into()),
+            preemptible: false,
+            ops_dir: path(named, "ops-dir")?,
+        },
+        vpc_network: named
+            .get("vpc-network")
+            .cloned()
+            .unwrap_or_else(|| "network/subnetwork".into()),
+        disk_type: named
+            .get("disk-type")
+            .cloned()
+            .unwrap_or_else(|| "hyperdisk-balanced".into()),
+        repository: path(named, "repository")?,
+        binaries: path(named, "binaries")?,
+        fixtures: path(named, "fixtures")?,
+        cargo_lock: path(named, "cargo-lock")?,
+        manifest: path(named, "manifest")?,
+        catalog: path(named, "catalog")?,
+        schedule: path(named, "schedule")?,
+        shake_down_dir: named.get("shake-down").map(PathBuf::from),
+        require_build_revision: named.get("allow-unmatched-revision").is_none(),
+        run_calibration_probe: named.get("calibration-probe").is_some(),
+    };
+    let verdict = run_cloud_orchestrator(&cfg).map_err(|e| e.to_string())?;
+    print_verdict(&verdict);
+    Ok(if verdict.class.is_some() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let Some((command, rest)) = args.split_first() else {
@@ -568,6 +658,8 @@ fn main() -> ExitCode {
         "cloud-capacity-check" => cloud_capacity_check(&named),
         "cloud-topology" => cloud_topology_cmd(&named),
         "bind-host-record" => bind_host_record_cmd(&named),
+        "cloud-worker" => cloud_worker_cmd(&named),
+        "cloud-run" => cloud_run_cmd(&named),
         _ => return usage(),
     };
     match result {

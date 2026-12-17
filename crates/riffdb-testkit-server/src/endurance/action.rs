@@ -61,6 +61,9 @@ pub mod witness {
     pub const RESUMED: &str = "the resumed daemon answered health";
     /// A stall: the daemon answered health after resuming.
     pub const STALL_RESUMED: &str = "the stalled daemon answered health after resuming";
+    /// A clock step: the node stepped its wall clock and resumed time synchronisation.
+    pub const CLOCK_STEPPED: &str =
+        "the node's wall clock stepped and time synchronisation resumed cleanly";
     /// A restart of the primary: it acknowledged a write.
     pub const PRIMARY_WRITES: &str = "the restarted primary acknowledged a write";
     /// History pre-phase completed within its bound.
@@ -195,6 +198,7 @@ pub mod witness {
         STOPPED,
         RESUMED,
         STALL_RESUMED,
+        CLOCK_STEPPED,
         PRIMARY_WRITES,
         HISTORY_PRE_PHASE_COMPLETE,
         OLDER_PEER_REFUSED,

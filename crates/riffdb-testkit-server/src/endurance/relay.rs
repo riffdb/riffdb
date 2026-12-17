@@ -295,16 +295,31 @@ pub struct Relays {
 }
 
 impl Relays {
-    /// Adds one link's relay.
+    /// Adds one link's relay bound to loopback (`127.0.0.1`).
     ///
     /// # Errors
     ///
     /// Fails if the link exists or the relay cannot start.
     pub fn add(&mut self, link: &str, target: SocketAddr) -> io::Result<SocketAddr> {
+        self.add_on(link, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), target)
+    }
+
+    /// Adds one link's relay bound to `bind_ip` (port `0` selects an ephemeral
+    /// port) and forwarding to `target`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the link exists or the relay cannot start.
+    pub fn add_on(
+        &mut self,
+        link: &str,
+        bind_ip: IpAddr,
+        target: SocketAddr,
+    ) -> io::Result<SocketAddr> {
         if self.links.contains_key(link) || self.links.len() >= super::topology::MAX_LINKS {
             return Err(super::invalid("the link exists or the relay set is full"));
         }
-        let relay = Relay::start(SocketAddr::from(([127, 0, 0, 1], 0)), target)?;
+        let relay = Relay::start(SocketAddr::new(bind_ip, 0), target)?;
         let listen = relay.listen();
         self.links.insert(link.to_owned(), relay);
         Ok(listen)

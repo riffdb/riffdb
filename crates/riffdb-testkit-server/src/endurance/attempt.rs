@@ -445,6 +445,24 @@ impl Attempt {
         self.stop
     }
 
+    /// The attempt's registered number in its ledger.
+    #[must_use]
+    pub const fn attempt_number(&self) -> u32 {
+        self.attempt
+    }
+
+    /// Recorded phases so far.
+    #[must_use]
+    pub fn recorded_phases(&self) -> &[PhaseRecord] {
+        &self.phases
+    }
+
+    /// Recorded role transitions so far.
+    #[must_use]
+    pub fn recorded_roles(&self) -> &[RoleChange] {
+        &self.roles
+    }
+
     /// Appends one action result.
     ///
     /// # Errors
@@ -640,6 +658,77 @@ impl Attempt {
             .map(|(m, l)| (m.clone(), (l.created_ms, l.deleted_ms)))
             .collect()
     }
+}
+
+/// Seals a cloud attempt directory produced by a remote `cloud-worker` on `m5`
+/// after the outer orchestrator deletes the cloud VMs and exports the provider
+/// operation records and independent host record (ADR-0386 d4, ADR-0385 d18).
+///
+/// # Errors
+///
+/// Fails if writing the provider summary or receipt fails, or the validator
+/// rejects the receipt.
+#[allow(clippy::too_many_arguments, reason = "one cloud seal boundary")]
+pub fn seal_cloud_directory(
+    dir: &Path,
+    ledger: &Path,
+    attempt: u32,
+    phases: Vec<PhaseRecord>,
+    roles: Vec<RoleChange>,
+    stop: Option<Stop>,
+    source: Source,
+    provider: ProviderSummary,
+    host_validity: Vec<HostValidity>,
+    host_record: Option<super::receipt::HostRecordBinding>,
+    repository: &Path,
+) -> io::Result<Verdict> {
+    let manifest: Loaded<Manifest> = load(&dir.join(files::MANIFEST))?;
+    let shake_down = dir.join(files::SHAKE_DOWN).join(files::RECEIPT);
+    let shake_down_receipt_sha256 = if fs::symlink_metadata(&shake_down).is_ok() {
+        Some(sha256_hex(&super::read_bounded(&shake_down)?))
+    } else {
+        None
+    };
+    write_durably(&dir.join(files::PROVIDER), &canonical_bytes(&provider)?)?;
+    let receipt = Receipt {
+        schema: RECEIPT_SCHEMA.into(),
+        kind: manifest.document.kind,
+        attempt,
+        source,
+        candidate: manifest.document.release_candidate,
+        bindings: Bindings {
+            manifest_sha256: String::new(),
+            catalog_sha256: String::new(),
+            schedule_sha256: String::new(),
+            topology_shape_sha256: String::new(),
+            provider_summary_sha256: String::new(),
+            action_results_sha256: String::new(),
+            observations_sha256: String::new(),
+            history_sha256: String::new(),
+        },
+        checker: crate::history::CHECKER.into(),
+        shake_down_receipt_sha256,
+        host_validity,
+        host_record,
+        phases,
+        roles,
+        history_phase: None,
+        measured: Vec::new(),
+        history: HistorySummary {
+            checker: crate::history::CHECKER.into(),
+            operations: 0,
+            passed: false,
+            counts: BTreeMap::new(),
+            first_violation: None,
+            excerpt: Vec::new(),
+        },
+        scenarios: Vec::new(),
+        stop,
+        classification: super::validate::Classification::Interrupted,
+        partial_cause: None,
+        findings: Vec::new(),
+    };
+    publish(dir, ledger, receipt, repository, attempt)
 }
 
 /// Binds every file of `dir` into `receipt`, derives its history summary,

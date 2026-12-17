@@ -15,7 +15,7 @@ use super::topology::{
     Shape, Slot, Topology, TopologyKind,
 };
 use super::{TOPOLOGY_SCHEMA, canonical_bytes, invalid, sha256_hex, write_durably};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ pub struct CloudConfig {
 }
 
 /// Result of ADR-0385 decision 6's closed-loop capacity probe.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CapacityProbeResult {
     /// Measured closed-loop committed commands per second.
     pub measured_ops_per_sec: u64,
@@ -671,7 +671,6 @@ pub fn provision_gce_cluster(
             format!("--project={}", config.project),
             format!("--zone={}", config.zone),
             format!("--machine-type={machine_type}"),
-            format!("--network={network_name}"),
             "--tags=test-cluster,allow-public-ssh".into(),
             format!(
                 "--create-disk=auto-delete=yes,device-name={disk_resource},name={disk_resource},size=250GB,type={disk_type}"
@@ -681,6 +680,8 @@ pub fn provision_gce_cluster(
         ];
         if let Some(sub) = subnet_name {
             args.push(format!("--subnet={sub}"));
+        } else {
+            args.push(format!("--network={network_name}"));
         }
         if let Some(family) = config.base_image.strip_prefix("family:") {
             args.push(format!("--image-family={family}"));
