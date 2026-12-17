@@ -57,13 +57,17 @@ pub(super) async fn execute_advanced_operator(
         OperatorOp::OverBoundPruneHold => {
             Box::pin(run_r5_over_bound_prune_hold(cluster, database)).await
         }
-        OperatorOp::MigrateTwoPhase => Box::pin(run_m1_migrate_two_phase(cluster)).await,
-        OperatorOp::PrepareCutover => Box::pin(run_prepare_cutover(cluster)).await,
-        OperatorOp::WithdrawAndRetryMigration => Box::pin(run_m4_withdraw_and_retry(cluster)).await,
+        OperatorOp::MigrateTwoPhase => Box::pin(run_m1_migrate_two_phase(cluster, attempt)).await,
+        OperatorOp::PrepareCutover => Box::pin(run_prepare_cutover(cluster, attempt)).await,
+        OperatorOp::WithdrawAndRetryMigration => {
+            Box::pin(run_m4_withdraw_and_retry(cluster, attempt)).await
+        }
         OperatorOp::PauseResumeAbortMigration => {
             Box::pin(run_m8_pause_resume_abort(cluster, runtime, attempt)).await
         }
-        OperatorOp::OfflineContractApply => Box::pin(run_m9_offline_contract_apply(cluster)).await,
+        OperatorOp::OfflineContractApply => {
+            Box::pin(run_m9_offline_contract_apply(cluster, attempt)).await
+        }
         OperatorOp::LosslessSwitchover => {
             Box::pin(run_p1_lossless_switchover(cluster, attempt)).await
         }
@@ -337,9 +341,14 @@ pub(super) fn compile_m6_narrowing_migration(from: u32) -> io::Result<CompiledMi
 
 /// Applies an online or offline contract migration from `cluster.contract_version`
 /// to `cluster.contract_version + 1` and activates the matching query module.
+#[allow(
+    clippy::too_many_lines,
+    reason = "migration apply, failover-aware polling, and query module activation"
+)]
 async fn advance_contract_version(
     cluster: &mut Cluster,
     offline: bool,
+    attempt: &mut Attempt,
 ) -> io::Result<(u32, Vec<u8>)> {
     let from = cluster.contract_version;
     let to = from + 1;
@@ -350,7 +359,7 @@ async fn advance_contract_version(
     let bundle_hash = compiled.bundle_hash;
     let next_contract = compiled.next_source;
 
-    let primary = cluster.policy.primary.clone();
+    let mut primary = cluster.policy.primary.clone();
     let mut client = cluster.client(&primary).await?;
     let mig_token = create_capability(
         &mut client,
@@ -373,11 +382,11 @@ async fn advance_contract_version(
             v1::ApplyContractMigrationRequest {
                 request_id: request_id()?,
                 operation_id: op_id.clone(),
-                candidate_bundle: candidate_bytes,
-                migration_bundle: mig_bytes,
+                candidate_bundle: candidate_bytes.clone(),
+                migration_bundle: mig_bytes.clone(),
                 confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
                     as i32,
-                confirmed_migration_hash: migration_hash,
+                confirmed_migration_hash: migration_hash.clone(),
                 offline,
             },
             &mig_meta,
@@ -397,8 +406,9 @@ async fn advance_contract_version(
             }
         }
         Err(_) if offline => {
-            // Offline apply may close the gRPC listener during cutover; poll
-            // until the primary reopens and reports Succeeded.
+            // Offline apply may close the gRPC listener or pause past a lease
+            // renewal during cutover; poll (and adopt any new designee) until
+            // the active primary reports Succeeded or AlreadyApplied.
         }
         Err(e) => {
             return Err(other(format!(
@@ -420,7 +430,38 @@ async fn advance_contract_version(
             .await;
         let poll = match poll_res {
             Ok(p) => p,
-            Err(_) if Instant::now() < deadline => {
+            Err(e) if Instant::now() < deadline => {
+                if cluster.policy.control_plane
+                    && error_code(&e) == "RDB-STORAGE-0101"
+                    && let Some(new_primary) =
+                        Box::pin(cluster.adopt_new_designee(None, attempt)).await?
+                    && new_primary != primary
+                {
+                    primary = new_primary;
+                    client = cluster.client(&primary).await?;
+                    let retry_res = client
+                        .apply_contract_migration(
+                            v1::ApplyContractMigrationRequest {
+                                request_id: request_id()?,
+                                operation_id: op_id.clone(),
+                                candidate_bundle: candidate_bytes.clone(),
+                                migration_bundle: mig_bytes.clone(),
+                                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                                    as i32,
+                                confirmed_migration_hash: migration_hash.clone(),
+                                offline,
+                            },
+                            &mig_meta,
+                        )
+                        .await;
+                    if let Ok(applied) = retry_res
+                        && applied.disposition
+                            == v1::ContractMigrationStartDisposition::AlreadyApplied as i32
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 if let Ok(reconnected) = cluster.client(&primary).await {
                     client = reconnected;
@@ -448,6 +489,29 @@ async fn advance_contract_version(
                     found.phase, found.failure
                 )));
             }
+        } else if offline && Instant::now() < deadline {
+            let retry_res = client
+                .apply_contract_migration(
+                    v1::ApplyContractMigrationRequest {
+                        request_id: request_id()?,
+                        operation_id: op_id.clone(),
+                        candidate_bundle: candidate_bytes.clone(),
+                        migration_bundle: mig_bytes.clone(),
+                        confirmation:
+                            v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                                as i32,
+                        confirmed_migration_hash: migration_hash.clone(),
+                        offline,
+                    },
+                    &mig_meta,
+                )
+                .await;
+            if let Ok(applied) = retry_res
+                && applied.disposition
+                    == v1::ContractMigrationStartDisposition::AlreadyApplied as i32
+            {
+                break;
+            }
         }
         if Instant::now() >= deadline {
             return Err(other(format!("migration {from}->{to} timed out")));
@@ -468,7 +532,7 @@ async fn advance_contract_version(
     let deadline = Instant::now() + Duration::from_secs(15);
     let module_resp = loop {
         let mut deploy_client = cluster.client(&primary).await?;
-        let attempt = deploy_client
+        let deploy_attempt = deploy_client
             .deploy_query_module(
                 app_v1::DeployQueryModuleRequest {
                     request_id: request_id()?,
@@ -494,11 +558,22 @@ async fn advance_contract_version(
                 &cluster.operator,
             )
             .await;
-        match attempt {
+        match deploy_attempt {
             Ok(resp) => break resp,
             Err(e) if Instant::now() < deadline => {
                 let code = error_code(&e);
-                if code == "RDB-UNCERTAIN-0101" || code == "RDB-UNAVAILABLE-0101" {
+                if code == "RDB-STORAGE-0101"
+                    && cluster.policy.control_plane
+                    && let Some(new_primary) =
+                        Box::pin(cluster.adopt_new_designee(None, attempt)).await?
+                    && new_primary != primary
+                {
+                    primary = new_primary;
+                }
+                if code == "RDB-UNCERTAIN-0101"
+                    || code == "RDB-UNAVAILABLE-0101"
+                    || code == "RDB-STORAGE-0101"
+                {
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     continue;
                 }
@@ -954,8 +1029,11 @@ async fn run_r5_over_bound_prune_hold(
 }
 
 /// M1: Two-phase online contract migration verifying prepared members before activation.
-async fn run_m1_migrate_two_phase(cluster: &mut Cluster) -> io::Result<(Option<String>, String)> {
-    let (to, _) = advance_contract_version(cluster, false).await?;
+async fn run_m1_migrate_two_phase(
+    cluster: &mut Cluster,
+    attempt: &mut Attempt,
+) -> io::Result<(Option<String>, String)> {
+    let (to, _) = advance_contract_version(cluster, false, attempt).await?;
     Ok((
         Some(witness::MIGRATION_PREPARED_ACTIVATED.to_owned()),
         format!("m1 two-phase cutover activated v{to}"),
@@ -964,8 +1042,11 @@ async fn run_m1_migrate_two_phase(cluster: &mut Cluster) -> io::Result<(Option<S
 
 /// M2 / M3 / M5 / M7: Prepares and observes a contract migration phase ahead of
 /// scheduled fault injection (kill/restart/failover).
-async fn run_prepare_cutover(cluster: &mut Cluster) -> io::Result<(Option<String>, String)> {
-    let (to, _) = advance_contract_version(cluster, false).await?;
+async fn run_prepare_cutover(
+    cluster: &mut Cluster,
+    attempt: &mut Attempt,
+) -> io::Result<(Option<String>, String)> {
+    let (to, _) = advance_contract_version(cluster, false, attempt).await?;
     Ok((
         Some(witness::MIGRATION_PHASE_OBSERVED.to_owned()),
         format!("prepare cutover observed v{to} head={}", cluster.head),
@@ -973,9 +1054,12 @@ async fn run_prepare_cutover(cluster: &mut Cluster) -> io::Result<(Option<String
 }
 
 /// M4: After partition heals, verifies predecessor continuity and activates retry migration.
-async fn run_m4_withdraw_and_retry(cluster: &mut Cluster) -> io::Result<(Option<String>, String)> {
+async fn run_m4_withdraw_and_retry(
+    cluster: &mut Cluster,
+    attempt: &mut Attempt,
+) -> io::Result<(Option<String>, String)> {
     cluster.write().await?;
-    let (to, _) = advance_contract_version(cluster, false).await?;
+    let (to, _) = advance_contract_version(cluster, false, attempt).await?;
     Ok((
         Some(witness::MIGRATION_WITHDRAWN_RETRIED.to_owned()),
         format!("m4 retry migration activated v{to}"),
@@ -1011,7 +1095,7 @@ async fn run_m8_pause_resume_abort(
     let target_op = match cluster.last_migration_operation_id.clone() {
         Some((owner, id)) if owner == primary => id,
         _ => {
-            let (_, id) = advance_contract_version(cluster, false).await?;
+            let (_, id) = advance_contract_version(cluster, false, attempt).await?;
             id
         }
     };
@@ -1069,8 +1153,9 @@ async fn run_m8_pause_resume_abort(
 /// M9: Offline contract apply verifying quorum hold and clean cutover.
 async fn run_m9_offline_contract_apply(
     cluster: &mut Cluster,
+    attempt: &mut Attempt,
 ) -> io::Result<(Option<String>, String)> {
-    let (to, _) = advance_contract_version(cluster, true).await?;
+    let (to, _) = advance_contract_version(cluster, true, attempt).await?;
     Ok((
         Some(witness::OFFLINE_APPLY_QUORUM_ADMITTED.to_owned()),
         format!("m9 offline contract apply activated v{to}"),
