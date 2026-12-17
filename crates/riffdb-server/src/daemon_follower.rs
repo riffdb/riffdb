@@ -686,21 +686,69 @@ pub(super) async fn open_managed_with_maintenance(
         }
     } else if exists
         && crate::control_plane_host::hosted()
-        && maintenance_storage.is_some()
+        && let Some(maint) = maintenance_storage
         && crate::replication_role_state::suffix_intent_path(&path, &source.database).exists()
     {
-        // A suffix discard killed after its store re-attached, in place or
-        // by its swap: the intent is removed and the follower reopens
-        // (ADR-0410 Amendment 10 decision 5). A crossing a receiver asked
-        // for before the kill is not attempted here, so it is cleared: left
-        // requested, it would let a later stop pass a genuine
-        // `FOREIGN_LINEAGE` as a crossing's clean end.
-        let _ = crate::control_plane_host::take_fork_crossing();
-        remove_suffix_intent(&path, &source.database).await?;
-        if let Some(maint) = maintenance_storage
-            && let Some(local) = local_follower_history(maint).await?
-        {
+        // A suffix discard killed either before or after its swap
+        // (ADR-0410 Amendment 8 decision 5, Amendment 10 decision 5).
+        // If this closed follower store still ends at the intent's
+        // pre-swap `(predecessor_incarnation, range_end)`, the swap has not
+        // happened yet and we resume the sibling rebuild under the receipt.
+        // Otherwise the store has already re-attached (in place or by swap),
+        // so the stale intent is removed and the follower reopens cleanly.
+        let local = local_follower_history(maint).await?;
+        let (intent_path, intent_alias) = (path.clone(), source.database.clone());
+        let intent = riffdb_commit::seam_ports::spawn_blocking(move || {
+            crate::replication_role_state::load_verified_suffix_intent(&intent_path, &intent_alias)
+        })
+        .await
+        .map_err(|_| ReplicationFailure::Unavailable)?
+        .map_err(|_| ReplicationFailure::Unavailable)?;
+        let matching_local = local.zip(intent).and_then(|(local, intent)| {
+            let same_tail = local.lineage().history_incarnation() == intent.predecessor_incarnation
+                && local.tail().sequence().get() == intent.range_end_sequence
+                && crate::replication_role_state::format_hex(&local.tail().history_hash())
+                    == intent.range_end_history_hash;
+            same_tail.then_some((local, intent))
+        });
+        if let Some((local, intent)) = matching_local {
+            let corrupt = || {
+                ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::CorruptHistory)
+            };
+            let fork_sequence =
+                riffdb_storage_api::ChangelogTransactionSequence::new(intent.fork_point_sequence)
+                    .ok_or_else(corrupt)?;
+            let fork_hash = parse_hex_32(&intent.fork_point_history_hash).ok_or_else(corrupt)?;
+            if local.tail().sequence() < fork_sequence {
+                return Err(corrupt());
+            }
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::observe(&format!(
+                "suffix-resume\t{:?}",
+                intent.path
+            ));
             lineage = local.lineage();
+            rebuilding = Some(local);
+            suffix_receipt = Some((fork_sequence, fork_hash, local.tail()));
+            let marker_path = path.clone();
+            if let Ok(Ok(Some(marker))) = riffdb_commit::seam_ports::spawn_blocking(move || {
+                riffdb_storage_redb::read_active_follower_prepared_marker(&marker_path)
+            })
+            .await
+                && local.lineage() == marker.lineage()
+                && local.tail() == marker.cutover().position()
+            {
+                abandoned_cutover_marker = Some(marker.operation_id());
+            }
+        } else {
+            // A crossing a receiver asked for before the kill is not attempted
+            // here, so it is cleared: left requested, it would let a later stop
+            // pass a genuine `FOREIGN_LINEAGE` as a crossing's clean end.
+            let _ = crate::control_plane_host::take_fork_crossing();
+            remove_suffix_intent(&path, &source.database).await?;
+            if let Some(local) = local {
+                lineage = local.lineage();
+            }
         }
     } else if exists
         && crate::control_plane_host::hosted()
@@ -731,14 +779,13 @@ pub(super) async fn open_managed_with_maintenance(
             lineage = local.lineage();
             // A store the designee's anchor cannot cross in place is rebuilt
             // into a sibling store, which publication swaps in only if the
-            // store is a prefix of the designee's history (ADR-0410
-            // decision 3).
+            // store is a prefix of the designee's history or covered by the
+            // designee's suffix receipt (ADR-0410 decision 3, Amendment 8
+            // decision 5).
             if crate::control_plane_host::rebuild_pending() {
                 rebuilding = Some(local);
-                // ADR-0380 decision 14: a silent-at-`C` follower whose
-                // unheld cutover was abandoned under a control plane truncates
-                // its suffix `P -> C` through the sibling-store path under the
-                // designee's suffix receipt, then deletes the marker.
+                // ADR-0380 decision 14: capture any abandoned silent-at-`C`
+                // marker so it is discarded once the sibling store swaps in.
                 let marker_path = path.clone();
                 if let Ok(Ok(Some(marker))) = riffdb_commit::seam_ports::spawn_blocking(move || {
                     riffdb_storage_redb::read_active_follower_prepared_marker(&marker_path)
@@ -748,13 +795,46 @@ pub(super) async fn open_managed_with_maintenance(
                     && local.tail() == marker.cutover().position()
                 {
                     abandoned_cutover_marker = Some(marker.operation_id());
-                    if crate::control_plane_host::deposed_fork_point().is_some_and(
-                        |(_, fork_seq, fork_hash)| {
-                            fork_seq == marker.cutover().predecessor().sequence()
-                                && fork_hash == marker.cutover().predecessor().history_hash()
-                        },
-                    ) {
-                        suffix_receipt = Some((marker.cutover().predecessor(), local.tail()));
+                }
+                if crate::control_plane_host::suffix_truncation_pending() {
+                    // ADR-0410 Amendment 8 decision 5: on `TRUNCATE_SUFFIX`,
+                    // compute the receipt key from this member's state and its
+                    // applied `Fork` designation's anchor, persist the sibling
+                    // suffix intent, and rebuild under that receipt.
+                    let Some((node, fork_incarnation, fork_sequence, fork_hash)) =
+                        crate::control_plane_host::applied_fork_anchor()
+                    else {
+                        return Err(ReplicationFailure::Unavailable);
+                    };
+                    if local.lineage().history_incarnation() == fork_incarnation
+                        && local.tail().sequence() > fork_sequence
+                    {
+                        let intent = crate::replication_role_state::PersistedSuffixIntentV1 {
+                            path: crate::replication_role_state::SuffixDiscardPathV1::Sibling,
+                            node_id: node.get(),
+                            predecessor_incarnation: local.lineage().history_incarnation(),
+                            fork_point_sequence: fork_sequence.get(),
+                            fork_point_history_hash: crate::replication_role_state::format_hex(
+                                &fork_hash,
+                            ),
+                            range_end_sequence: local.tail().sequence().get(),
+                            range_end_history_hash: crate::replication_role_state::format_hex(
+                                &local.tail().history_hash(),
+                            ),
+                        };
+                        let (store, alias) = (path.clone(), source.database.clone());
+                        riffdb_commit::seam_ports::spawn_blocking(move || {
+                            crate::replication_role_state::persist_suffix_intent(
+                                &store, &alias, &intent,
+                            )
+                        })
+                        .await
+                        .map_err(|_| ReplicationFailure::Unavailable)?
+                        .map_err(|_| ReplicationFailure::Unavailable)?;
+                        #[cfg(feature = "test-fixtures")]
+                        crate::control_plane_host::fixture::observe("suffix-intent\tSibling");
+                        suffix_edge("intent");
+                        suffix_receipt = Some((fork_sequence, fork_hash, local.tail()));
                     }
                 }
             }
@@ -908,6 +988,14 @@ pub(super) async fn open_managed_with_maintenance(
     while !build.advance().await.map_err(storage)? {}
     build.publish_and_follow(path).await.map_err(storage)
 }
+/// The fork point `(sequence, history_hash)` and range end of a designee's
+/// `DiscardSuffix` receipt (`ADR-0410` Amendment 8 decision 5).
+type SuffixReceiptRange = (
+    riffdb_storage_api::ChangelogTransactionSequence,
+    [u8; 32],
+    riffdb_storage_api::ChangelogHistoryPointV3,
+);
+
 /// Why a rebuild did not swap its store in.
 enum RebuildFailure {
     /// The store holds a frame past its fork point (CPC-029).
@@ -931,10 +1019,7 @@ async fn rebuild_from_designee(
     (local, primary, receipt): (
         riffdb_storage_api::ChangelogHistoryStateV3,
         bool,
-        Option<(
-            riffdb_storage_api::ChangelogHistoryPointV3,
-            riffdb_storage_api::ChangelogHistoryPointV3,
-        )>,
+        Option<SuffixReceiptRange>,
     ),
     store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<FollowerReceiver, RebuildFailure> {
@@ -973,7 +1058,9 @@ async fn rebuild_from_designee(
         build.rebuilding_over(local)
     };
     let mut build = match receipt {
-        Some((fork_point, range_end)) => build.under_suffix_receipt(fork_point, range_end),
+        Some((fork_sequence, fork_hash, range_end)) => {
+            build.under_suffix_receipt(fork_sequence, fork_hash, range_end)
+        }
         None => build,
     };
     while !build
@@ -1119,12 +1206,7 @@ enum DeposedStart {
     /// Rebuilt from the designee over the primary store (Amendment 9
     /// decision 4), under the suffix receipt's fork point and range end
     /// when it names one (Amendment 8 decision 5).
-    Rebuild(
-        Option<(
-            riffdb_storage_api::ChangelogHistoryPointV3,
-            riffdb_storage_api::ChangelogHistoryPointV3,
-        )>,
-    ),
+    Rebuild(Option<SuffixReceiptRange>),
 }
 
 /// Exits the process at a named step of a suffix discard when a test asks
@@ -1179,7 +1261,11 @@ async fn deposed_primary_start(
                 )
                 .await
             }
-            Path::Sibling => Ok(Some(DeposedStart::Rebuild(Some((fork_point, range_end))))),
+            Path::Sibling => Ok(Some(DeposedStart::Rebuild(Some((
+                fork_point.sequence(),
+                fork_point.history_hash(),
+                range_end,
+            ))))),
         };
     }
     let mut retry = DEPOSED_PROBE_INITIAL;
@@ -1378,7 +1464,8 @@ async fn truncate(
             .await
         }
         Path::Sibling => Ok(Some(DeposedStart::Rebuild(Some((
-            fork_point,
+            fork_point.sequence(),
+            fork_point.history_hash(),
             primary.tail(),
         ))))),
     }
@@ -1418,26 +1505,25 @@ async fn intent_points(
         }) {
         Some(point) => point,
         None => {
-            let mut fork_hash = [0u8; 32];
-            if intent.fork_point_history_hash.len() == 64 {
-                for (i, chunk) in intent
-                    .fork_point_history_hash
-                    .as_bytes()
-                    .chunks_exact(2)
-                    .enumerate()
-                {
-                    let hex = std::str::from_utf8(chunk).map_err(|_| corrupt())?;
-                    fork_hash[i] = u8::from_str_radix(hex, 16).map_err(|_| corrupt())?;
-                }
-            } else {
-                return Err(corrupt());
-            }
+            let fork_hash = parse_hex_32(&intent.fork_point_history_hash).ok_or_else(corrupt)?;
             read_proposed_cutover_fork_point(maintenance_storage, fork_sequence, fork_hash)
                 .await?
                 .ok_or_else(corrupt)?
         }
     };
     Ok((fork_point, range_end))
+}
+
+fn parse_hex_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (slot, chunk) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        let pair = std::str::from_utf8(chunk).ok()?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Checks whether a deposed primary holds an active `Proposed`/`Activating`

@@ -1257,3 +1257,265 @@ async fn a_local_acknowledgement_suffix_is_refused_as_history_diverged() {
         "the tail is unchanged"
     );
 }
+
+/// Reads node `id`'s observations until `done`, failing on any in `forbidden`.
+fn observe_node_until(
+    voters: &Voters,
+    id: u64,
+    done: &str,
+    forbidden: &[&str],
+    deadline: Instant,
+) -> Vec<String> {
+    let mut seen = Vec::new();
+    loop {
+        match super::failover::seen(voters.node(id), Duration::from_millis(200)) {
+            super::failover::Seen::Line(line) if line.starts_with(OBSERVED) => {
+                for refused in forbidden {
+                    assert!(
+                        !line.starts_with(&format!("{OBSERVED}\t{refused}")),
+                        "node {id} observed {line} (seen={seen:?})"
+                    );
+                }
+                let finished = line == format!("{OBSERVED}\t{done}");
+                seen.push(line);
+                if finished {
+                    return seen;
+                }
+            }
+            super::failover::Seen::Line(_) => {}
+            super::failover::Seen::Exited => {
+                panic!("node {id} exited before observing {done}; seen={seen:?}");
+            }
+            super::failover::Seen::Quiet => {
+                assert!(
+                    Instant::now() < deadline,
+                    "node {id} timed out waiting for {done}; seen={seen:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Prepares a 3-voter + 1-learner quorum cluster where learner 4 applies an
+/// unacknowledged write from primary 1 while voters 2 and 3 hold the frame
+/// before durable append (`RIFFDB_TEST_STREAM_HOLD`), then primary 1 dies and
+/// one of voters 2/3 promotes by `Fork` at T. Returns `(designee, written)`.
+async fn follower_with_unreleased_suffix(voters: &mut Voters, deadline: Instant) -> (u64, u64) {
+    let stream = voters.fixture.root().join("stream.hold");
+    let stream_path = stream.to_str().unwrap().to_owned();
+    let held = [("RIFFDB_TEST_STREAM_HOLD", stream_path.as_str())];
+    voters.form_each(&[], [&held, &held], deadline).await;
+    let acknowledged = released_on(voters, 1, 0x72, deadline).await;
+    let written = acknowledged.commit_sequence.unwrap();
+    applied_by_both(voters, written, deadline).await;
+    while super::fences::applied_on(voters, super::failover::LEARNER)
+        .await
+        .is_none_or(|applied| applied < written)
+    {
+        assert!(Instant::now() < deadline, "learner 4 never applied written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    super::fences::followers_hold_primary_tail(voters, deadline).await;
+    std::fs::write(&stream, b"").unwrap();
+    super::failover::unreleased_on(voters, 1, 0x73, deadline).await;
+    for id in [2, 3] {
+        expect_line(
+            voters.node(id),
+            &format!("{OBSERVED}\tstream-held\t"),
+            deadline,
+        );
+    }
+    while super::fences::applied_on(voters, super::failover::LEARNER)
+        .await
+        .is_none_or(|applied| applied <= written)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "learner 4 never applied the unacknowledged write"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    voters.kill(1);
+    voters.kill(2);
+    voters.kill(3);
+    std::fs::remove_file(&stream).unwrap();
+    voters.start(2, &[]);
+    voters.start(3, &[]);
+    let (designee, _) = await_designee(voters, None, deadline);
+    expect_line(
+        voters.node(5 - designee),
+        &format!("{OBSERVED}\tfork-crossed"),
+        deadline,
+    );
+    (designee, written)
+}
+
+/// ADR-0410 Amendment 8 decision 5 for an ordinary follower (learner) without a
+/// cutover marker: when a follower applied an unacknowledged write from the old
+/// primary past the new designee's `Fork` anchor under quorum mode, the designee
+/// commits one `DiscardSuffix` receipt and answers `TRUNCATE_SUFFIX`. The
+/// follower must persist a sibling suffix intent, rebuild under the receipt,
+/// remove the intent, drop the unacknowledged write, and catch up to new writes
+/// on the designee. RED on unpatched code: the follower treats `TruncateSuffix`
+/// as terminal without requesting a rebuild and never catches up.
+// req: CPC-011, CPC-019
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_with_an_unacknowledged_suffix_truncates_and_reattaches_after_fork() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with_learner(0x83).await;
+    let (designee, written) = follower_with_unreleased_suffix(&mut voters, deadline).await;
+
+    let rebuild_deadline = Instant::now() + Duration::from_secs(30);
+    let seen = observe_node_until(
+        &voters,
+        super::failover::LEARNER,
+        "rebuilt",
+        &["rebuild-refused", "suffix-intent\tInPlace"],
+        rebuild_deadline,
+    );
+    assert!(
+        seen.contains(&format!("{OBSERVED}\tsuffix-intent\tSibling")),
+        "learner 4 must persist a sibling suffix intent before rebuilding: {seen:?}"
+    );
+
+    let kept = released_on(&voters, designee, 0x72, deadline).await;
+    assert!(kept.replayed, "the acknowledged write survives");
+    assert_eq!(kept.commit_sequence, Some(written));
+    let discarded = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(
+        !discarded.replayed,
+        "the unreleased write past T is not in the designee's history"
+    );
+    let fresh = released_on(&voters, designee, 0x74, deadline).await;
+    let fresh_seq = fresh.commit_sequence.unwrap();
+    while super::fences::applied_on(&voters, super::failover::LEARNER)
+        .await
+        .is_none_or(|applied| applied < fresh_seq)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "learner 4 never caught up after suffix truncation rebuild"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    voters.stop(super::failover::LEARNER);
+    voters.stop(5 - designee);
+    voters.stop(designee);
+    assert!(
+        no_suffix_intent(&voters, super::failover::LEARNER),
+        "the sibling suffix intent is removed after swap"
+    );
+    attached_in_incarnation_of(&voters, super::failover::LEARNER, designee, fresh_seq);
+    let receipts = suffix_receipts(&voters, designee);
+    assert_eq!(
+        receipts.len(),
+        1,
+        "designee committed exactly one DiscardSuffix receipt for learner 4: {receipts:?}"
+    );
+}
+
+/// ADR-0410 Amendment 8 decision 5 & Amendment 10 decision 5 for an attached
+/// follower killed after persisting `PersistedSuffixIntentV1` and before the
+/// sibling swap: on restart, the follower must recognize that its store still
+/// matches the intent (not delete the intent prematurely!), resume the sibling
+/// rebuild under the suffix receipt, swap in the designee's history, remove the
+/// intent, and catch up.
+// req: CPC-011, CPC-019
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_suffix_truncation_killed_after_intent_resumes_on_restart() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with_learner(0x84).await;
+    voters.learner_environment = vec![(
+        "RIFFDB_SUFFIX_DISCARD_CRASH_EDGE".to_owned(),
+        "intent".to_owned(),
+    )];
+    let (designee, _written) = follower_with_unreleased_suffix(&mut voters, deadline).await;
+
+    // Learner 4 must exit at the `intent` crash edge right after writing
+    // `PersistedSuffixIntentV1` and before swapping in the sibling store.
+    let mut seen_before_crash = Vec::new();
+    loop {
+        match super::failover::seen(
+            voters.node(super::failover::LEARNER),
+            Duration::from_millis(200),
+        ) {
+            super::failover::Seen::Exited => {
+                let status = voters.nodes[(super::failover::LEARNER - 1) as usize]
+                    .take()
+                    .expect("learner 4 running")
+                    .wait_for_exit(GROUP_TIMEOUT)
+                    .unwrap();
+                assert_eq!(
+                    status.status.code(),
+                    Some(91),
+                    "learner 4 must exit at the suffix intent crash edge (code 91): {status:?}"
+                );
+                break;
+            }
+            super::failover::Seen::Line(line) => {
+                assert!(
+                    line != format!("{OBSERVED}\trebuilt"),
+                    "learner 4 went past the intent crash edge: {line}"
+                );
+                seen_before_crash.push(line);
+            }
+            super::failover::Seen::Quiet => {
+                assert!(
+                    Instant::now() < deadline,
+                    "learner 4 never reached the suffix intent crash edge: {seen_before_crash:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        seen_before_crash.contains(&format!("{OBSERVED}\tsuffix-intent\tSibling")),
+        "learner 4 must observe suffix-intent before crashing: {seen_before_crash:?}"
+    );
+    assert!(
+        !no_suffix_intent(&voters, super::failover::LEARNER),
+        "suffix intent must remain durable on disk across the crash"
+    );
+
+    // Restart learner 4 without the crash edge: it must resume the sibling
+    // rebuild from the durable intent instead of deleting it prematurely.
+    voters.start(super::failover::LEARNER, &[]);
+    let rebuild_deadline = Instant::now() + Duration::from_secs(30);
+    let seen = observe_node_until(
+        &voters,
+        super::failover::LEARNER,
+        "rebuilt",
+        &["rebuild-refused", "suffix-intent\tInPlace"],
+        rebuild_deadline,
+    );
+    assert!(
+        seen.contains(&format!("{OBSERVED}\tsuffix-resume\tSibling")),
+        "learner 4 must resume its persisted sibling suffix intent: {seen:?}"
+    );
+
+    let fresh = released_on(&voters, designee, 0x74, deadline).await;
+    let fresh_seq = fresh.commit_sequence.unwrap();
+    while super::fences::applied_on(&voters, super::failover::LEARNER)
+        .await
+        .is_none_or(|applied| applied < fresh_seq)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "learner 4 never caught up after resuming suffix truncation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    voters.stop(super::failover::LEARNER);
+    voters.stop(5 - designee);
+    voters.stop(designee);
+    assert!(
+        no_suffix_intent(&voters, super::failover::LEARNER),
+        "the resumed sibling suffix intent is removed after swap"
+    );
+    attached_in_incarnation_of(&voters, super::failover::LEARNER, designee, fresh_seq);
+    assert_eq!(
+        suffix_receipts(&voters, designee).len(),
+        1,
+        "designee still holds exactly one DiscardSuffix receipt across the crash"
+    );
+}

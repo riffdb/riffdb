@@ -223,6 +223,13 @@ impl BootstrapReceiverJobs {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SuffixProbeState {
+    Idle,
+    Armed,
+    Probed,
+}
+
 /// Move-only continuous receiver. Every step retains at most one frame and
 /// performs blocking storage work outside the async runtime. Cancellation,
 /// malformed frames, storage errors and terminal refusals fuse this handle and
@@ -256,6 +263,10 @@ pub struct FollowerReceiver {
     /// The stream just ended on a designee's `Fork` anchor sent alone: the
     /// only answer that starts a crossing (ADR-0410 Amendment 5 decision 3).
     fork_anchor_offered: bool,
+    /// State of the non-acknowledging `Follower` suffix probe sent to a `Fork`
+    /// designee after a vote-fenced `Tail` open was answered `HistoryDiverged`
+    /// (ADR-0410 Amendment 8 decisions 2 & 5, CPC-006).
+    suffix_probe: SuffixProbeState,
     /// The header epoch of the last frame applied: the first frame of
     /// another header epoch is applied alone (ADR-0415 decision 2).
     applied_header_epoch: Option<u64>,
@@ -446,6 +457,7 @@ impl FollowerReceiver {
             reopen_to_acknowledge: false,
             reopened_promptly: false,
             fork_anchor_offered: false,
+            suffix_probe: SuffixProbeState::Idle,
             applied_header_epoch: None,
             projection: Some(FollowerProjectionTail::default()),
             reads,
@@ -504,13 +516,18 @@ impl FollowerReceiver {
 
     /// Whether `error` on an open, stream read, or acknowledgement keeps the
     /// local store and read publication intact: transient refusals, a
-    /// control-plane stale-epoch step, or `BehindForkAnchor` (whose worker
-    /// branch keeps the follower serving until it breaks out to restart and
-    /// rebuild, matching `offers_anchor`).
+    /// control-plane stale-epoch step, `BehindForkAnchor`, `TruncateSuffix`
+    /// (whose worker branch restarts to rebuild under the designee's receipt),
+    /// or `HistoryDiverged` (whose worker branch probes or retries at bounded
+    /// backoff per ADR-0410 Amendment 8 decision 5).
     fn keeps_publication_on_failure(&self, error: Failure) -> bool {
         transient(error)
             || self.behind_a_step(error)
-            || (self.under_control_plane() && error == Failure::BehindForkAnchor)
+            || (self.under_control_plane()
+                && matches!(
+                    error,
+                    Failure::BehindForkAnchor | Failure::TruncateSuffix | Failure::HistoryDiverged
+                ))
     }
 
     /// Reports, or clears, a source that keeps refusing this follower as
@@ -580,6 +597,51 @@ impl FollowerReceiver {
     /// decision 3). Taken once.
     pub(crate) fn take_fork_anchor_offered(&mut self) -> bool {
         std::mem::take(&mut self.fork_anchor_offered)
+    }
+
+    /// Resets the suffix probe state after a stream accepted or closed cleanly.
+    pub(crate) fn clear_suffix_probe(&mut self) {
+        self.suffix_probe = SuffixProbeState::Idle;
+    }
+
+    /// Advances the suffix probe state when a control-plane follower receives
+    /// `HistoryDiverged` (ADR-0410 Amendment 8 decisions 2 & 5).
+    ///
+    /// Returns `true` when the previous open was a vote-fenced `Tail` open and
+    /// this node's applied `Fork` designation matches this store's incarnation,
+    /// arming an immediate non-acknowledging `Follower { hold_id }` probe so a
+    /// quorum or rebootstrap-permitted designee can commit its `DiscardSuffix`
+    /// receipt and answer `TruncateSuffix`.
+    ///
+    /// Returns `false` when the `Follower { hold_id }` probe itself was
+    /// answered `HistoryDiverged` (e.g., local-ack mode awaiting `riffdb
+    /// follower rebootstrap`) or when no matching `Fork` anchor is applied;
+    /// when a matching `Fork` anchor is applied, it re-arms for the next
+    /// bounded-backoff reopen so a later `rebootstrap` permission is picked up.
+    pub(crate) fn advance_suffix_probe_on_diverged(&mut self) -> bool {
+        let matches_fork = self.under_control_plane()
+            && self.attachment.is_none()
+            && self.fenced_by_vote()
+            && crate::control_plane_host::applied_fork_anchor().is_some_and(
+                |(_, fork_incarnation, _, _)| {
+                    fork_incarnation == self.lineage.history_incarnation()
+                },
+            );
+        if !matches_fork {
+            self.suffix_probe = SuffixProbeState::Idle;
+            return false;
+        }
+        match self.suffix_probe {
+            SuffixProbeState::Idle => {
+                self.suffix_probe = SuffixProbeState::Armed;
+                true
+            }
+            SuffixProbeState::Probed => {
+                self.suffix_probe = SuffixProbeState::Armed;
+                false
+            }
+            SuffixProbeState::Armed => false,
+        }
     }
 
     pub(crate) fn has_pending_cutover(&self) -> bool {
@@ -2118,20 +2180,43 @@ impl FollowerReceiver {
         // member's acknowledgement. It is sent only if, under the report lock
         // that orders it against every frontier report, no persisted vote
         // maps above the frame's epoch (ADR-0387 annex 4.1, CPC-006).
+        let mut suffix_probe = false;
         if reports_position
             && let Some(vote) = &self.vote
             && !vote.under_report_lock(|voted| {
                 voted.is_none_or(|voted| voted <= lineage.leadership_epoch())
             })
         {
-            // A follower behind a continued primary's epoch step tails
-            // without acknowledging until it applies the step (ADR-0403
-            // decision 6). So does a pending attachment: it acknowledges
-            // nothing below its vote, and attaches once it has applied the
-            // step, at the later point of the source's history it reached.
-            request.phase = ReplicationPhase::Tail;
-            request.cutover_reports = riffdb_service::CutoverStreamReportsV1::NONE;
-            reports_position = false;
+            // ADR-0410 Amendment 8 decisions 2 & 5: after a vote-fenced `Tail`
+            // open to a `Fork` designee answered `HistoryDiverged`, probe once
+            // with `Follower { hold_id }` (naming our registration hold so the
+            // designee can commit its `DiscardSuffix` receipt and answer
+            // `TruncateSuffix`) ONLY when our applied `Fork` anchor is in this
+            // store's incarnation and below our tail. The probe never accepts a
+            // stream or acknowledges any frame (preserving CPC-006).
+            if self.suffix_probe == SuffixProbeState::Armed
+                && self.attachment.is_none()
+                && crate::control_plane_host::applied_fork_anchor().is_some_and(
+                    |(_, fork_incarnation, fork_seq, _)| {
+                        fork_incarnation == lineage.history_incarnation()
+                            && position.sequence() > fork_seq
+                    },
+                )
+            {
+                self.suffix_probe = SuffixProbeState::Probed;
+                request.cutover_reports = riffdb_service::CutoverStreamReportsV1::NONE;
+                reports_position = false;
+                suffix_probe = true;
+            } else {
+                // A follower behind a continued primary's epoch step tails
+                // without acknowledging until it applies the step (ADR-0403
+                // decision 6). So does a pending attachment: it acknowledges
+                // nothing below its vote, and attaches once it has applied the
+                // step, at the later point of the source's history it reached.
+                request.phase = ReplicationPhase::Tail;
+                request.cutover_reports = riffdb_service::CutoverStreamReportsV1::NONE;
+                reports_position = false;
+            }
         }
         if reports_position && self.attachment.is_none() {
             self.cutover_reports = request.cutover_reports;
@@ -2148,6 +2233,21 @@ impl FollowerReceiver {
             .network(async { seam_ports::timeout_at(open_deadline, peer.open(request)).await })
             .await
         {
+            Some(Ok(Ok(mut source))) if suffix_probe => {
+                // A suffix probe only reads the designee's typed first-item
+                // refusal (`TruncateSuffix` / `HistoryDiverged`) and drops the
+                // stream without ever applying or acknowledging a frame.
+                match stop
+                    .network(async {
+                        seam_ports::timeout_at(open_deadline, source.next_item()).await
+                    })
+                    .await
+                {
+                    Some(Ok(Err(error))) => Opened::Failed(error),
+                    Some(Ok(Ok(_))) => Opened::Failed(Failure::Unavailable),
+                    None | Some(Err(_)) => Opened::Idle,
+                }
+            }
             Some(Ok(Ok(mut source))) => Opened::Stream(Box::new(TailStream {
                 acknowledgements: if reports_position {
                     source.take_acknowledgements()

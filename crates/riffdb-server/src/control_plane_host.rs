@@ -1707,6 +1707,11 @@ pub(super) enum ForkCrossing {
     /// The designee answered `BEHIND_FORK_ANCHOR`: each start rebuilds the
     /// store from the designee until the rebuilt store is swapped in.
     Rebuild,
+    /// The designee answered `TRUNCATE_SUFFIX` after committing a durable
+    /// `DiscardSuffix` receipt (ADR-0410 Amendment 8 decision 5): each start
+    /// persists a sibling suffix intent and rebuilds the store under that
+    /// receipt until the rebuilt store is swapped in.
+    TruncateSuffix,
     /// The designee refused the crossing as foreign, or the rebuild found the
     /// store holding a frame past its fork point, which only suffix
     /// truncation may remove (CPC-029): nothing more is requested, and the
@@ -1726,7 +1731,7 @@ pub(crate) fn request_fork_crossing() -> bool {
         .unwrap_or_else(PoisonError::into_inner);
     match *state {
         ForkCrossing::Refused => false,
-        ForkCrossing::Rebuild => true,
+        ForkCrossing::Rebuild | ForkCrossing::TruncateSuffix => true,
         ForkCrossing::Idle | ForkCrossing::Requested => {
             *state = ForkCrossing::Requested;
             true
@@ -1748,6 +1753,21 @@ pub(crate) fn request_rebuild() {
     }
 }
 
+/// Requests a suffix-truncation sibling rebuild from the designee at the next
+/// start of the follower generation (ADR-0410 Amendment 8 decision 5), unless
+/// a crossing or rebuild was refused.
+pub(crate) fn request_suffix_truncation() {
+    let host = host();
+    let mut state = host
+        .control_plane
+        .fork_crossing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if *state != ForkCrossing::Refused {
+        *state = ForkCrossing::TruncateSuffix;
+    }
+}
+
 /// Whether a follower generation's receiver ended to cross a `Fork` or to
 /// rebuild its store.
 pub(crate) fn fork_crossing_requested() -> bool {
@@ -1757,7 +1777,7 @@ pub(crate) fn fork_crossing_requested() -> bool {
             .fork_crossing
             .lock()
             .unwrap_or_else(PoisonError::into_inner),
-        ForkCrossing::Requested | ForkCrossing::Rebuild
+        ForkCrossing::Requested | ForkCrossing::Rebuild | ForkCrossing::TruncateSuffix
     )
 }
 
@@ -1809,12 +1829,25 @@ pub(crate) fn fork_crossing_done(outcome: CrossingOutcome) {
 /// Whether this start rebuilds its store from the designee (ADR-0410
 /// decision 3) instead of reopening it.
 pub(crate) fn rebuild_pending() -> bool {
+    matches!(
+        *host()
+            .control_plane
+            .fork_crossing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        ForkCrossing::Rebuild | ForkCrossing::TruncateSuffix
+    )
+}
+
+/// Whether the pending rebuild is a suffix-truncation rebuild authorized by
+/// a designee's `TRUNCATE_SUFFIX` refusal (ADR-0410 Amendment 8 decision 5).
+pub(crate) fn suffix_truncation_pending() -> bool {
     *host()
         .control_plane
         .fork_crossing
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        == ForkCrossing::Rebuild
+        == ForkCrossing::TruncateSuffix
 }
 
 /// Records a rebuild's outcome: swapped in (`Some(true)`), refused because
@@ -1822,13 +1855,16 @@ pub(crate) fn rebuild_pending() -> bool {
 /// which is terminal, or not completed (`None`), which the next start
 /// resumes.
 pub(crate) fn rebuild_done(rebuilt: Option<bool>) {
-    *host()
+    let host = host();
+    let mut state = host
         .control_plane
         .fork_crossing
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = match rebuilt {
+        .unwrap_or_else(PoisonError::into_inner);
+    *state = match rebuilt {
         Some(true) => ForkCrossing::Idle,
         Some(false) => ForkCrossing::Refused,
+        None if *state == ForkCrossing::TruncateSuffix => ForkCrossing::TruncateSuffix,
         None => ForkCrossing::Rebuild,
     };
 }
@@ -1958,13 +1994,13 @@ pub(crate) async fn hold_primary_open_until_deposed() {
     }
 }
 
-/// The receipt key's inputs this node computes from its own state on
-/// `TRUNCATE_SUFFIX` (ADR-0410 Amendment 8 decision 5): its node id, and the
-/// fork point T, sequence and history hash, from its applied `Fork`
-/// designation's anchor. `None` until the plane runs with such a
-/// designation.
-pub(crate) fn deposed_fork_point() -> Option<(
+/// The applied `Fork` designation's anchor incarnation, fork point sequence,
+/// and fork point history hash together with this node's id, or `None` until
+/// the plane runs with a `Fork` designation naming another node (ADR-0410
+/// Amendment 8 decision 5).
+pub(crate) fn applied_fork_anchor() -> Option<(
     std::num::NonZeroU64,
+    u64,
     riffdb_storage_api::ChangelogTransactionSequence,
     [u8; 32],
 )> {
@@ -1994,11 +2030,26 @@ pub(crate) fn deposed_fork_point() -> Option<(
     })?;
     Some((
         std::num::NonZeroU64::new(me.get())?,
+        designation.anchor.history_incarnation,
         riffdb_storage_api::ChangelogTransactionSequence::new(
             designation.anchor.transaction_sequence,
         )?,
         designation.anchor.history_hash,
     ))
+}
+
+/// The receipt key's inputs this node computes from its own state on
+/// `TRUNCATE_SUFFIX` (ADR-0410 Amendment 8 decision 5): its node id, and the
+/// fork point T, sequence and history hash, from its applied `Fork`
+/// designation's anchor. `None` until the plane runs with such a
+/// designation.
+pub(crate) fn deposed_fork_point() -> Option<(
+    std::num::NonZeroU64,
+    riffdb_storage_api::ChangelogTransactionSequence,
+    [u8; 32],
+)> {
+    let (node, _incarnation, sequence, hash) = applied_fork_anchor()?;
+    Some((node, sequence, hash))
 }
 
 /// When this node serves a primary graph and its applied latest designation

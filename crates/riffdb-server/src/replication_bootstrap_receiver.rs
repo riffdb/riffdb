@@ -325,10 +325,12 @@ pub struct BootstrapReceiverBuildJob {
     /// Amendment 9 decision 4), which publication replaces with its
     /// sidecars.
     rebuilding_primary: bool,
-    /// The fork point and range end of the designee's suffix receipt the
-    /// rebuild runs under (ADR-0410 Amendment 8 decision 5), if any.
+    /// The fork point `(sequence, history_hash)` and range end of the
+    /// designee's suffix receipt the rebuild runs under (ADR-0410 Amendment 8
+    /// decision 5), if any.
     suffix_receipt: Option<(
-        riffdb_storage_api::ChangelogHistoryPointV3,
+        riffdb_storage_api::ChangelogTransactionSequence,
+        [u8; 32],
         riffdb_storage_api::ChangelogHistoryPointV3,
     )>,
     commit_profile: riffdb_storage_redb::RedbCommitProfile,
@@ -343,8 +345,9 @@ fn within_suffix_receipt(
     old: riffdb_storage_api::ChangelogHistoryStateV3,
     new: riffdb_storage_api::ChangelogHistoryStateV3,
     predecessor: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
-    (fork_point, range_end): (
-        riffdb_storage_api::ChangelogHistoryPointV3,
+    (fork_sequence, fork_hash, range_end): (
+        riffdb_storage_api::ChangelogTransactionSequence,
+        [u8; 32],
         riffdb_storage_api::ChangelogHistoryPointV3,
     ),
 ) -> bool {
@@ -356,9 +359,10 @@ fn within_suffix_receipt(
         && before.catalog_digest() == new.lineage().catalog_digest()
         && named.database_id() == before.database_id()
         && named.history_incarnation() == before.history_incarnation()
-        && predecessor.tail() == fork_point
+        && predecessor.tail().sequence() == fork_sequence
+        && predecessor.tail().history_hash() == fork_hash
         && old.tail() == range_end
-        && range_end.sequence() >= fork_point.sequence()
+        && range_end.sequence() >= fork_sequence
 }
 
 /// Whether a store whose history is `old` is a prefix of `new`, a candidate
@@ -415,16 +419,17 @@ impl BootstrapReceiverBuildJob {
     }
 
     /// Runs this rebuild under the designee's suffix receipt for the range
-    /// past `fork_point` through `range_end` (ADR-0410 Amendment 8 decision
-    /// 5): publication then also admits a store that ends exactly at the
-    /// range end of that fork point, and no other.
+    /// past `(fork_sequence, fork_hash)` through `range_end` (ADR-0410
+    /// Amendment 8 decision 5): publication then also admits a store that ends
+    /// exactly at the range end of that fork point, and no other.
     #[must_use]
     pub fn under_suffix_receipt(
         mut self,
-        fork_point: riffdb_storage_api::ChangelogHistoryPointV3,
+        fork_sequence: riffdb_storage_api::ChangelogTransactionSequence,
+        fork_hash: [u8; 32],
         range_end: riffdb_storage_api::ChangelogHistoryPointV3,
     ) -> Self {
-        self.suffix_receipt = Some((fork_point, range_end));
+        self.suffix_receipt = Some((fork_sequence, fork_hash, range_end));
         self
     }
 

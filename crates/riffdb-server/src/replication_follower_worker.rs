@@ -145,6 +145,7 @@ async fn run(
                 );
                 retry = initial_retry;
                 refused_behind_a_step = 0;
+                receiver.clear_suffix_probe();
                 receiver.report_source_stall(false);
                 refusals.accepted();
                 crate::replication_follower_refusal::SourceRefusalMonitor::reattached();
@@ -155,6 +156,7 @@ async fn run(
                 // failure backoff so prior silence does not delay new commits.
                 retry = initial_retry;
                 refused_behind_a_step = 0;
+                receiver.clear_suffix_probe();
                 receiver.report_source_stall(false);
                 refusals.accepted();
                 // An end that owes an acknowledging reopen or a cutover report
@@ -215,6 +217,57 @@ async fn run(
                 crate::control_plane_host::fixture::hold_fork_crossing().await;
                 crate::control_plane_host::request_rebuild();
                 break Err(error);
+            }
+            // Past the designee's `Fork` anchor under a committed
+            // `DiscardSuffix` receipt (ADR-0410 Amendment 8 decision 5): the
+            // open is not retried, the refusal is reported once, and the
+            // generation restarts to persist its sibling suffix intent and
+            // rebuild under the receipt with no operator step.
+            Err(error @ Failure::TruncateSuffix) if receiver.under_control_plane() => {
+                if let Some(marker) = receiver.silent_unheld_cutover() {
+                    crate::operational_logging::emit(
+                        crate::operational_logging::OperationalEvent::FollowerUnheldCutoverAbandoned {
+                            operation_id: marker.operation_id(),
+                            attempt: marker.attempt().get(),
+                        },
+                    );
+                }
+                if refusals.refused_terminally(error) {
+                    receiver.report_source_refusal();
+                }
+                #[cfg(feature = "test-fixtures")]
+                crate::control_plane_host::fixture::hold_fork_crossing().await;
+                crate::control_plane_host::request_suffix_truncation();
+                break Err(error);
+            }
+            // Past the designee's `Fork` anchor without a suffix receipt
+            // (ADR-0410 Amendment 8 decisions 2 & 5): if our previous open was
+            // a vote-fenced `Tail` open and our applied `Fork` anchor matches
+            // this store's incarnation, probe once with `Follower { hold_id }`
+            // so a quorum or rebootstrap-permitted designee can commit its
+            // receipt and answer `TruncateSuffix`. Otherwise (genuine
+            // divergence under local-ack mode), keep the store intact, report
+            // `history_diverged`, and retry at bounded backoff so a later
+            // `riffdb follower rebootstrap` reaches it.
+            Err(error @ Failure::HistoryDiverged)
+                if receiver.under_control_plane() && receiver.owner.is_some() =>
+            {
+                if receiver.advance_suffix_probe_on_diverged() {
+                    retry = Duration::from_millis(25);
+                } else if let Some(marker) = receiver.silent_unheld_cutover() {
+                    crate::operational_logging::emit(
+                        crate::operational_logging::OperationalEvent::FollowerUnheldCutoverAbandoned {
+                            operation_id: marker.operation_id(),
+                            attempt: marker.attempt().get(),
+                        },
+                    );
+                    if refusals.refused_terminally(error) {
+                        receiver.report_source_refusal();
+                    }
+                    break Err(error);
+                } else if refusals.refused(error) {
+                    receiver.report_source_refusal();
+                }
             }
             // Fenced by the control plane's vote: paused, not failed. The
             // store and its reads stay, so the member still reports its
