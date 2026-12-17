@@ -478,6 +478,16 @@ impl ControlPlane {
         self.binding.set_serving(serving);
     }
 
+    /// Marks an in-flight deliberate offline maintenance generation
+    /// replacement (such as offline contract migration or restore cutover) on
+    /// this node so `hand_over_unserved` does not preempt it with a voluntary
+    /// leadership transfer while its generation is intentionally closed.
+    /// Dropping the returned guard restores normal unserved handover if no
+    /// generation has rebound.
+    pub fn begin_offline_maintenance(&self) -> crate::raft::OfflineMaintenanceGuard {
+        self.binding.begin_offline_maintenance()
+    }
+
     /// Starts automatic designation over `designee` (decisions 6 and 9): in
     /// each term this node leads without a designation, it ranks sealed
     /// frontier reports and transfers to a better reporter, or drains and

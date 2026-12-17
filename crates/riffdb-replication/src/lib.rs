@@ -39,4 +39,5 @@ pub use membership::{
     ControlPolicyRefusal, ControlPromotionRefusal, NoMembershipBarrier, acknowledgement_in_range,
     policy_well_formed,
 };
+pub use raft::OfflineMaintenanceGuard;
 pub use rpc::{ControlFrontierPosition, ControlPreparedCutoverRank};

@@ -3847,6 +3847,7 @@ async fn replace_multi_database_generation(
             }
         }
     }
+    let _offline_maintenance = crate::control_plane_host::begin_offline_maintenance();
     crate::hibernation::prepare_for_offline_or_shutdown(generation);
     generation.generation = generation
         .generation
@@ -3897,94 +3898,25 @@ async fn replace_multi_database_generation(
         .map_err(DaemonError::GraphShutdown)?;
     recovery.reached(MaintenanceRecoveryBoundary::DatabaseClosed);
 
-    let prepared = GenerationInputs::load(config)?;
     let maintenance = generation
         .maintenance
         .as_ref()
         .ok_or(DaemonError::MaintenanceDriver)?
         .clone();
-    let _custody = PreparedOnlineRestore::take_custody_with(
-        prepared_online_restore.as_mut(),
-        unconsumed_trigger.as_mut(),
-    );
-    let (startup, pending_offline_cutover) = {
-        let storage = maintenance.storage();
-        let mut storage_slot = storage
-            .write()
-            .map_err(|_| DaemonError::MaintenanceDriver)?;
-        let mut storage = storage_slot
-            .ordinary_mut()
-            .map_err(|_| DaemonError::MaintenanceDriver)?;
-        if let Some(operation_id) = migration_operation_id {
-            let database_ids = prepared.identifiers.database_ids();
-            crate::offline_cutover_hold::drive_live_offline_migration(
-                storage.ordinary_ref(),
-                operation_id,
-                prepared.startup_inputs.clone(),
-                &database_ids,
-                config.redb_commit_profile(),
-                database.replication(),
-                &generation.maintenance_lifecycle,
-            )?
-        } else if let Some(prepared_restore) = prepared_online_restore {
-            let dependencies = maintenance_driver_dependencies(
-                config,
-                database.environment(),
-                &prepared.startup_inputs,
-                &prepared.digest_keys,
-                &prepared.identifiers,
-                &prepared.clocks,
-                recovery,
-                retained_target_history_incarnation,
-                retained_metrics,
-            )?;
-            (
-                complete_prepared_online_restore(
-                    &mut storage,
-                    &generation.maintenance_lifecycle,
-                    &dependencies,
-                    prepared_restore,
-                )
-                .map_err(|_| DaemonError::MaintenanceDriver)?
-                .into_parts()
-                .1,
-                None,
-            )
-        } else {
-            let operation_id = offline_operation_id.ok_or(DaemonError::MaintenanceDriver)?;
-            let trigger = unconsumed_trigger.ok_or(DaemonError::MaintenanceDriver)?;
-            let request = normal_driver_request(trigger)?;
-            mark_offline(
-                &mut storage,
-                &generation.maintenance_lifecycle,
-                operation_id,
-            )
-            .map_err(|_| DaemonError::MaintenanceDriver)?;
-            let dependencies = maintenance_driver_dependencies(
-                config,
-                database.environment(),
-                &prepared.startup_inputs,
-                &prepared.digest_keys,
-                &prepared.identifiers,
-                &prepared.clocks,
-                recovery,
-                retained_target_history_incarnation,
-                retained_metrics,
-            )?;
-            (
-                run_offline_maintenance(
-                    &mut storage,
-                    &generation.maintenance_lifecycle,
-                    &dependencies,
-                    request,
-                )
-                .map_err(|_| DaemonError::MaintenanceDriver)?
-                .into_parts()
-                .1,
-                None,
-            )
-        }
-    };
+    let (prepared, startup, pending_offline_cutover) = run_offline_maintenance_step(
+        config.clone(),
+        database.clone(),
+        maintenance.clone(),
+        Arc::clone(&generation.maintenance_lifecycle),
+        *recovery,
+        offline_operation_id,
+        migration_operation_id,
+        prepared_online_restore,
+        unconsumed_trigger,
+        retained_target_history_incarnation,
+        retained_metrics,
+    )
+    .await?;
 
     let (initializing, activator, issuer) = RiffDbService::begin_initialization();
     let routing = RuntimeRoutingState::new();
@@ -4192,128 +4124,48 @@ async fn run_ready_generations(
                 return Err(source);
             }
         };
-        let (
+        let (offline_operation_id, migration_operation_id, prepared_online_restore, trigger) =
+            match completion {
+                ReadyProcessCompletion::Stopped => return Ok(()),
+                ReadyProcessCompletion::NextGeneration(mut next) => {
+                    retained_hosted_mcp = next.hosted_mcp.take();
+                    generation = *next;
+                    continue;
+                }
+                ReadyProcessCompletion::OnlineRestoreCutover(prepared) => {
+                    (Some(prepared.operation_id()), None, Some(*prepared), None)
+                }
+                ReadyProcessCompletion::Maintenance(trigger) => {
+                    let offline_operation_id = trigger.offline_operation_id();
+                    let migration_operation_id = trigger.migration_operation_id();
+                    if offline_operation_id.is_some() == migration_operation_id.is_some() {
+                        if let Some(mut hosted) = retained_hosted_mcp.take() {
+                            let _ = hosted.drain_after_signal().await;
+                        }
+                        return Err(DaemonError::MaintenanceDriver);
+                    }
+                    (
+                        offline_operation_id,
+                        migration_operation_id,
+                        None,
+                        Some(trigger),
+                    )
+                }
+            };
+        let driver_step = run_offline_maintenance_step(
+            config.clone(),
+            config.databases()[0].clone(),
+            maintenance.clone(),
+            Arc::clone(&maintenance_lifecycle),
+            *recovery,
             offline_operation_id,
             migration_operation_id,
-            mut prepared_online_restore,
-            mut trigger,
-        ) = match completion {
-            ReadyProcessCompletion::Stopped => return Ok(()),
-            ReadyProcessCompletion::NextGeneration(mut next) => {
-                retained_hosted_mcp = next.hosted_mcp.take();
-                generation = *next;
-                continue;
-            }
-            ReadyProcessCompletion::OnlineRestoreCutover(prepared) => {
-                (Some(prepared.operation_id()), None, Some(*prepared), None)
-            }
-            ReadyProcessCompletion::Maintenance(trigger) => {
-                let offline_operation_id = trigger.offline_operation_id();
-                let migration_operation_id = trigger.migration_operation_id();
-                if offline_operation_id.is_some() == migration_operation_id.is_some() {
-                    if let Some(mut hosted) = retained_hosted_mcp.take() {
-                        let _ = hosted.drain_after_signal().await;
-                    }
-                    return Err(DaemonError::MaintenanceDriver);
-                }
-                (
-                    offline_operation_id,
-                    migration_operation_id,
-                    None,
-                    Some(trigger),
-                )
-            }
-        };
-        let _custody = PreparedOnlineRestore::take_custody_with(
-            prepared_online_restore.as_mut(),
-            trigger.as_mut(),
-        );
-        let driver_step = (|| -> Result<
-            (
-                GenerationInputs,
-                crate::startup::CheckedRedbStartup,
-                Option<crate::offline_cutover_hold::OfflineCutoverPending>,
-            ),
-            DaemonError,
-        > {
-                let prepared = GenerationInputs::load(config)?;
-                let (startup, pending_offline_cutover) = {
-                    let storage = maintenance.storage();
-                    let mut storage_slot = storage
-                        .write()
-                        .map_err(|_| DaemonError::MaintenanceDriver)?;
-                    let mut storage = storage_slot
-                        .ordinary_mut()
-                        .map_err(|_| DaemonError::MaintenanceDriver)?;
-                    if let Some(operation_id) = migration_operation_id {
-                        let database_ids = prepared.identifiers.database_ids();
-                        crate::offline_cutover_hold::drive_live_offline_migration(
-                            storage.ordinary_ref(),
-                            operation_id,
-                            prepared.startup_inputs.clone(),
-                            &database_ids,
-                            config.redb_commit_profile(),
-                            config.databases()[0].replication(),
-                            &maintenance_lifecycle,
-                        )?
-                    } else if let Some(prepared_restore) = prepared_online_restore {
-                        let dependencies = maintenance_driver_dependencies(
-                            config,
-                            config.environment(),
-                            &prepared.startup_inputs,
-                            &prepared.digest_keys,
-                            &prepared.identifiers,
-                            &prepared.clocks,
-                            recovery,
-                            retained_target_history_incarnation,
-                            retained_metrics,
-                        )?;
-                        (
-                            complete_prepared_online_restore(
-                                &mut storage,
-                                &maintenance_lifecycle,
-                                &dependencies,
-                                prepared_restore,
-                            )
-                            .map_err(|_| DaemonError::MaintenanceDriver)?
-                            .into_parts()
-                            .1,
-                            None,
-                        )
-                    } else {
-                        let operation_id =
-                            offline_operation_id.ok_or(DaemonError::MaintenanceDriver)?;
-                        let trigger = trigger.ok_or(DaemonError::MaintenanceDriver)?;
-                        let request = normal_driver_request(trigger)?;
-                        mark_offline(&mut storage, &maintenance_lifecycle, operation_id)
-                            .map_err(|_| DaemonError::MaintenanceDriver)?;
-                        let dependencies = maintenance_driver_dependencies(
-                            config,
-                            config.environment(),
-                            &prepared.startup_inputs,
-                            &prepared.digest_keys,
-                            &prepared.identifiers,
-                            &prepared.clocks,
-                            recovery,
-                            retained_target_history_incarnation,
-                            retained_metrics,
-                        )?;
-                        (
-                            run_offline_maintenance(
-                                &mut storage,
-                                &maintenance_lifecycle,
-                                &dependencies,
-                                request,
-                            )
-                            .map_err(|_| DaemonError::MaintenanceDriver)?
-                            .into_parts()
-                            .1,
-                            None,
-                        )
-                    }
-                };
-                Ok((prepared, startup, pending_offline_cutover))
-            })();
+            prepared_online_restore,
+            trigger,
+            retained_target_history_incarnation,
+            retained_metrics,
+        )
+        .await;
         let (prepared, startup, pending_offline_cutover) = match driver_step {
             Ok(triple) => triple,
             Err(source) => {
@@ -4376,6 +4228,112 @@ async fn run_ready_generations(
             return Err(source);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_offline_maintenance_step(
+    config: ServerConfig,
+    database: DatabaseConfig,
+    maintenance: MaintenanceController,
+    maintenance_lifecycle: Arc<MaintenanceLifecycle>,
+    recovery: MaintenanceRecoveryController,
+    offline_operation_id: Option<riffdb_types::OfflineMaintenanceOperationId>,
+    migration_operation_id: Option<riffdb_types::ContractMigrationOperationId>,
+    mut prepared_online_restore: Option<PreparedOnlineRestore>,
+    mut trigger: Option<MaintenanceTrigger>,
+    retained_target_history_incarnation: Option<u64>,
+    retained_metrics: Option<riffdb_observability::MetricRegistry>,
+) -> Result<
+    (
+        GenerationInputs,
+        crate::startup::CheckedRedbStartup,
+        Option<crate::offline_cutover_hold::OfflineCutoverPending>,
+    ),
+    DaemonError,
+> {
+    tokio::task::spawn_blocking(move || {
+        let prepared = GenerationInputs::load(&config)?;
+        let _custody = PreparedOnlineRestore::take_custody_with(
+            prepared_online_restore.as_mut(),
+            trigger.as_mut(),
+        );
+        let storage = maintenance.storage();
+        let mut storage_slot = storage
+            .write()
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+        let mut storage = storage_slot
+            .ordinary_mut()
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+        let (startup, pending_offline_cutover) = if let Some(operation_id) = migration_operation_id
+        {
+            let database_ids = prepared.identifiers.database_ids();
+            crate::offline_cutover_hold::drive_live_offline_migration(
+                storage.ordinary_ref(),
+                operation_id,
+                prepared.startup_inputs.clone(),
+                &database_ids,
+                config.redb_commit_profile(),
+                database.replication(),
+                &maintenance_lifecycle,
+            )?
+        } else if let Some(prepared_restore) = prepared_online_restore {
+            let dependencies = maintenance_driver_dependencies(
+                &config,
+                database.environment(),
+                &prepared.startup_inputs,
+                &prepared.digest_keys,
+                &prepared.identifiers,
+                &prepared.clocks,
+                &recovery,
+                retained_target_history_incarnation,
+                retained_metrics,
+            )?;
+            (
+                complete_prepared_online_restore(
+                    &mut storage,
+                    &maintenance_lifecycle,
+                    &dependencies,
+                    prepared_restore,
+                )
+                .map_err(|_| DaemonError::MaintenanceDriver)?
+                .into_parts()
+                .1,
+                None,
+            )
+        } else {
+            let operation_id = offline_operation_id.ok_or(DaemonError::MaintenanceDriver)?;
+            let trigger = trigger.ok_or(DaemonError::MaintenanceDriver)?;
+            let request = normal_driver_request(trigger)?;
+            mark_offline(&mut storage, &maintenance_lifecycle, operation_id)
+                .map_err(|_| DaemonError::MaintenanceDriver)?;
+            let dependencies = maintenance_driver_dependencies(
+                &config,
+                database.environment(),
+                &prepared.startup_inputs,
+                &prepared.digest_keys,
+                &prepared.identifiers,
+                &prepared.clocks,
+                &recovery,
+                retained_target_history_incarnation,
+                retained_metrics,
+            )?;
+            (
+                run_offline_maintenance(
+                    &mut storage,
+                    &maintenance_lifecycle,
+                    &dependencies,
+                    request,
+                )
+                .map_err(|_| DaemonError::MaintenanceDriver)?
+                .into_parts()
+                .1,
+                None,
+            )
+        };
+        Ok::<_, DaemonError>((prepared, startup, pending_offline_cutover))
+    })
+    .await
+    .map_err(|_| DaemonError::MaintenanceDriver)?
 }
 
 fn normal_driver_request(

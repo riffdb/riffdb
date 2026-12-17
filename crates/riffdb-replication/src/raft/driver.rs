@@ -503,6 +503,7 @@ impl Binding {
     pub(crate) async fn hand_over_unserved(&self) -> bool {
         let due = || {
             !self.is_promoting()
+                && !self.is_offline_maintenance()
                 && self
                     .unserved_for()
                     .is_some_and(|unserved| unserved >= self.lease_duration)

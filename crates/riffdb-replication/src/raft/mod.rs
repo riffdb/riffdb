@@ -86,6 +86,13 @@ pub(crate) struct Binding {
     /// because promotion itself takes the follower generation offline before
     /// installing the new primary generation.
     promoting: AtomicUsize,
+    /// Active in-flight deliberate offline maintenance replacements (offline
+    /// contract migration, offline restore, etc.) on this leader. While
+    /// nonzero, `hand_over_unserved` must not preempt the replacement with a
+    /// voluntary leadership transfer; once the replacement completes (rebind
+    /// sets `serving = true`) or fails/quarantines (guard drops with
+    /// `serving = false`), ADR-0393 Amendment 1 decision 6(d) resumes.
+    offline_maintenance: Arc<AtomicUsize>,
     /// The voters that answered a frontier report in the latest term this
     /// node collected them in (Amendment 1 decision 6(b)).
     reporters: Mutex<(u64, BTreeSet<ControlNodeIdV1>)>,
@@ -97,6 +104,19 @@ pub(crate) struct Binding {
 pub(super) struct PromotingGuard<'a>(&'a AtomicUsize);
 
 impl Drop for PromotingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Owned RAII guard tracking an in-flight deliberate offline maintenance
+/// generation replacement on this leader so `hand_over_unserved` does not
+/// transfer leadership away mid-migration or mid-restore.
+#[derive(Debug)]
+#[must_use]
+pub struct OfflineMaintenanceGuard(Arc<AtomicUsize>);
+
+impl Drop for OfflineMaintenanceGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
     }
@@ -399,6 +419,7 @@ impl Binding {
                 stopped_at: Some(seam_ports::now()),
             }),
             promoting: AtomicUsize::new(0),
+            offline_maintenance: Arc::new(AtomicUsize::new(0)),
             reporters: Mutex::new((0, BTreeSet::new())),
             stopped: false,
         })
@@ -450,6 +471,21 @@ impl Binding {
     /// cutover whose offline phase must not be preempted by `hand_over_unserved`.
     pub(super) fn is_promoting(&self) -> bool {
         self.promoting.load(Ordering::Acquire) > 0
+    }
+
+    /// Marks an in-flight deliberate offline maintenance generation
+    /// replacement on this node until the returned guard drops (including on
+    /// error, cancellation, or unwind).
+    pub(crate) fn begin_offline_maintenance(&self) -> OfflineMaintenanceGuard {
+        self.offline_maintenance.fetch_add(1, Ordering::AcqRel);
+        OfflineMaintenanceGuard(Arc::clone(&self.offline_maintenance))
+    }
+
+    /// Whether this node is currently executing a deliberate offline
+    /// maintenance generation replacement whose offline interval must not be
+    /// preempted by `hand_over_unserved`.
+    pub(super) fn is_offline_maintenance(&self) -> bool {
+        self.offline_maintenance.load(Ordering::Acquire) > 0
     }
 
     /// Whether `voter` answered a frontier report in `term`.

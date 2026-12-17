@@ -939,3 +939,66 @@ async fn an_operator_promotion_taking_its_generation_offline_is_not_handed_over_
         node.stop(&net).await;
     }
 }
+
+/// Proves that holding [`riffdb_replication::OfflineMaintenanceGuard`] on the
+/// leader suppresses `hand_over_unserved` while the data generation is
+/// intentionally offline past `lease_duration`, and that dropping the guard
+/// while still unserved (e.g., on failure/quarantine) immediately restores
+/// ADR-0393 Amendment 1 decision 6(d) handover.
+// req: CQA-017, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_maintenance_guard_suppresses_handover_until_dropped() {
+    let net = Net::default();
+    let cfg = config();
+    let mut nodes = (0..3).map(|_| Node::create()).collect::<Vec<_>>();
+    form_group_with(&net, &mut nodes, cfg, init_with(quorum_auto())).await;
+    let mut data = (0..3)
+        .map(|_| Arc::new(DataPlane::default()))
+        .collect::<Vec<_>>();
+    for plane in &data {
+        plane.set(BASE, 10, 3);
+    }
+    for (node, plane_data) in nodes.iter().zip(&data) {
+        node.plane().attach_frontier_source(plane_data.clone());
+        node.plane().start_designation(plane_data.clone());
+    }
+
+    let primary = first_primary(&nodes).await;
+    nodes.rotate_left(primary);
+    data.rotate_left(primary);
+    let initial_term = nodes[0].plane().applied().designation_log_id.unwrap().term;
+
+    // Hold the offline maintenance guard before taking the leader's generation
+    // offline, and wait well past `lease_duration`: leadership must stay on
+    // node 0 without starting a new term.
+    let guard = nodes[0].plane().begin_offline_maintenance();
+    nodes[0].plane().set_generation_serving(false);
+    tokio::time::sleep(cfg.lease_duration * 2 + cfg.election_timeout_min).await;
+    assert!(
+        nodes[0].plane().is_leader(),
+        "leader must retain leadership while OfflineMaintenanceGuard is held"
+    );
+    assert_eq!(
+        nodes[0].plane().applied().designation_log_id.unwrap().term,
+        initial_term,
+        "term must not advance while OfflineMaintenanceGuard is held"
+    );
+
+    // Positive control: dropping the guard while no generation serves (as on
+    // quarantine after an offline failure) restores ADR-0393 Amendment 1
+    // decision 6(d) handover to another voter.
+    drop(guard);
+    eventually(
+        "unserved leader hands over after offline guard drops",
+        || {
+            nodes[1..]
+                .iter()
+                .any(|node| node.plane.as_ref().is_some_and(|plane| plane.is_leader()))
+        },
+    )
+    .await;
+
+    for node in &mut nodes {
+        node.stop(&net).await;
+    }
+}

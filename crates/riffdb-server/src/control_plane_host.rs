@@ -877,6 +877,14 @@ pub(crate) fn running() -> Option<Arc<ControlPlane>> {
         .and_then(std::sync::Weak::upgrade)
 }
 
+/// Suppresses voluntary `hand_over_unserved` leadership transfer while this
+/// node deliberately takes its database generation offline for maintenance
+/// (offline contract migration, restore cutover, etc.). Drops automatically on
+/// completion or failure (before quarantine).
+pub(crate) fn begin_offline_maintenance() -> Option<riffdb_replication::OfflineMaintenanceGuard> {
+    running().map(|plane| plane.begin_offline_maintenance())
+}
+
 /// Reads the replicated policy of this node's own applied designation at an
 /// epoch: the mode and K every release under that epoch counts by (ADR-0387
 /// decision 9, annex 4.8, ADR-0408 decision 4). `None` when the applied

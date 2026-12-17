@@ -862,3 +862,85 @@ async fn a_membership_change_or_designation_racing_each_cutover_phase_keeps_the_
         voters.stop(1);
     }
 }
+
+// req: CQA-017, MIG-022, MIG-023, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_apply_under_control_plane_quorum_activates_v2() {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut voters = Voters::prepare(0xf1).await;
+    voters.form(&[], deadline).await;
+    let mig_cap = create_migration_capability(&voters, 1, 0xf2).await;
+
+    // Seed enough rows that offline backup + stage copy + transformation spans
+    // past the fixture's 1,500 ms control-plane lease_duration.
+    {
+        let mut typed = riffdb_ticketdesk::TicketDeskClient::new(
+            voters.fixture.application_client_for(name(1)).await,
+            voters.application.clone(),
+            riffdb_client_rust::AttemptBudget::new(2).unwrap(),
+        );
+        for i in 0_u32..700 {
+            let mut id_bytes = [0_u8; 16];
+            id_bytes[12..16].copy_from_slice(&i.to_be_bytes());
+            let outcome = typed
+                .create_organization(riffdb_ticketdesk::CreateOrganizationInput {
+                    idempotency_key: format!("offline-seed-org-{i}"),
+                    organization_id: riffdb_app_baseline_core::format_uuid(id_bytes),
+                    name: format!("Offline Org {i}"),
+                })
+                .await
+                .expect("seed org");
+            assert!(matches!(
+                outcome.outcome,
+                riffdb_ticketdesk::CreateOrganizationOutcome::Created { .. }
+            ));
+        }
+    }
+
+    let artifacts = TicketDeskMigrationArtifacts::compile();
+    let op = migration_op_id(0xf1);
+
+    let mut req = artifacts.apply_request(op);
+    req.offline = true;
+    {
+        let mut client = voters.fixture.client(name(1)).await;
+        let _ = client
+            .apply_contract_migration(req, &mig_cap)
+            .await
+            .expect("offline apply accepted");
+    }
+
+    let mut observed_offline_window = false;
+    loop {
+        if let Some(status) = migration_status_on(&voters, 1, &mig_cap, op).await {
+            if status.phase == v1::ContractMigrationPhase::Succeeded as i32 {
+                break;
+            }
+            assert!(
+                status.phase != v1::ContractMigrationPhase::FailedClosed as i32
+                    && status.phase != v1::ContractMigrationPhase::FailedRolledBack as i32,
+                "offline migration failed: {status:?}"
+            );
+        } else {
+            observed_offline_window = true;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for offline migration under control plane to succeed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        observed_offline_window,
+        "test must exercise the offline migration interval on node 1"
+    );
+
+    wait_active_version_on(&voters, 1, &mig_cap, 2, deadline).await;
+    wait_active_version_on(&voters, 2, &mig_cap, 2, deadline).await;
+    wait_active_version_on(&voters, 3, &mig_cap, 2, deadline).await;
+    released_on(&voters, 1, 0xf3, deadline).await;
+
+    voters.stop(3);
+    voters.stop(2);
+    voters.stop(1);
+}
