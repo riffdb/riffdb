@@ -921,7 +921,7 @@ impl Container {
                         ""
                     };
                     let remote_cmd = format!(
-                        "echo $$ > '{pidfile}'; exec '{bin}' --config '{cfg}'{follower_arg}",
+                        "'{bin}' --config '{cfg}'{follower_arg} & PID=$!; echo \"$PID\" > '{pidfile}.tmp' && mv -f '{pidfile}.tmp' '{pidfile}'; wait \"$PID\"; exit $?",
                         bin = riffdbd.display(),
                         cfg = cfg_file.display(),
                     );

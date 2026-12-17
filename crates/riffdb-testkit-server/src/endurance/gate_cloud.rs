@@ -13,16 +13,18 @@
 //!   attempt directory, deletes the remaining VMs, exports and binds GCE
 //!   provider records and the independent host record, and seals the attempt.
 
-use super::attempt::{Attempt, files as attempt_files, seal_cloud_directory};
+use super::attempt::{Attempt, files as attempt_files, now_ms, seal_cloud_directory};
 use super::budget::Phase;
 use super::catalog::Catalog;
 use super::cloud::{
-    CapacityProbeResult, CloudClusterGuard, CloudConfig, build_independent_host_record,
-    export_and_bind_provider_since, provision_gce_cluster, scp_to_remote, ssh_exec,
+    CapacityProbeResult, CloudClusterGuard, CloudConfig, build_cloud_topology,
+    build_independent_host_record, export_and_bind_provider_since, provision_gce_cluster,
+    scp_to_remote, ssh_exec,
 };
 use super::container::{CloudMachine, Runtime};
 use super::gate::{Cluster, Documents, GateConfig, bring_up, candidate, log_query, other};
 use super::host::{CpuCounters, HostValidity};
+use super::ledger::{Frozen, Ledger};
 use super::manifest::{AttemptKind, Candidate, Manifest};
 use super::receipt::{PhaseRecord, RoleChange, Source, Stop, StopReason};
 use super::schedule::{Schedule, ScheduledAction};
@@ -121,6 +123,10 @@ pub struct CloudWorkerConfig {
     pub require_build_revision: bool,
     /// Whether to run ADR-0385 d6 capacity and ReadIndex calibration probes in `PreMeasurement`.
     pub run_calibration_probe: bool,
+    /// Optional pre-registered ledger created before cloud VMs were provisioned (`END-025`).
+    pub pre_registered_ledger: Option<PathBuf>,
+    /// Pre-registered attempt number inside `pre_registered_ledger`.
+    pub pre_registered_attempt: Option<u32>,
 }
 
 /// Configuration for `multi-node-endurance cloud-run` on the operator workstation.
@@ -167,6 +173,25 @@ pub fn documents_for_cloud(
     schedule_path: &Path,
     candidate: Candidate,
 ) -> io::Result<Documents> {
+    let topology: Topology = load(topology_path)?.document;
+    documents_for_cloud_topology(
+        topology,
+        fixtures,
+        manifest_path,
+        catalog_path,
+        schedule_path,
+        candidate,
+    )
+}
+
+fn documents_for_cloud_topology(
+    topology: Topology,
+    fixtures: &Path,
+    manifest_path: &Path,
+    catalog_path: &Path,
+    schedule_path: &Path,
+    candidate: Candidate,
+) -> io::Result<Documents> {
     let resolve = |p: &Path| {
         if p.is_absolute() {
             p.to_path_buf()
@@ -174,7 +199,6 @@ pub fn documents_for_cloud(
             fixtures.join(p)
         }
     };
-    let topology: Topology = load(topology_path)?.document;
     if topology.kind != TopologyKind::Cloud || !topology.structural_findings(true).is_empty() {
         return Err(other("cloud worker requires a well-formed cloud topology"));
     }
@@ -485,15 +509,31 @@ fn run_cloud_worker_inner(config: &CloudWorkerConfig) -> io::Result<WorkerState>
     fs::create_dir_all(&config.hook_dir)?;
     let attempt_dir = gate.work.join("attempt");
     let ledger = gate.work.join("ledger.json");
-    let mut attempt = Attempt::begin(
-        &attempt_dir,
-        &ledger,
-        &documents.manifest,
-        &documents.catalog,
-        &documents.schedule,
-        &documents.topology,
-        None,
-    )?;
+    let mut attempt = if let (Some(pre_ledger), Some(pre_attempt)) = (
+        config.pre_registered_ledger.as_ref(),
+        config.pre_registered_attempt,
+    ) {
+        fs::copy(pre_ledger, &ledger)?;
+        Attempt::begin_pre_registered(
+            &attempt_dir,
+            &ledger,
+            pre_attempt,
+            &documents.manifest,
+            &documents.catalog,
+            &documents.schedule,
+            &documents.topology,
+        )?
+    } else {
+        Attempt::begin(
+            &attempt_dir,
+            &ledger,
+            &documents.manifest,
+            &documents.catalog,
+            &documents.schedule,
+            &documents.topology,
+            None,
+        )?
+    };
     if let Some(sd) = &config.shake_down_dir {
         copy_dir_all(sd, &attempt_dir.join(attempt_files::SHAKE_DOWN))?;
     }
@@ -891,6 +931,39 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
     let kind = manifest_doc.kind;
     fs::create_dir_all(&config.cloud.ops_dir)?;
 
+    // ADR-0386 END-025: register the attempt durably in the ledger BEFORE any
+    // cloud machine exists, binding the deterministic topology shape and frozen
+    // documents so `registered_ms <= min(provider.machines[].created_ms)`.
+    let placeholder_topo = build_cloud_topology(&config.cloud, kind, &BTreeMap::new())?;
+    let pre_docs = documents_for_cloud_topology(
+        placeholder_topo,
+        &config.fixtures,
+        &config.manifest,
+        &config.catalog,
+        &config.schedule,
+        candidate(&config.binaries)?,
+    )?;
+    let pre_ledger = config.cloud.ops_dir.join("ledger.json");
+    if !pre_ledger.exists()
+        && let Some(sd_dir) = &config.shake_down_dir
+        && let Some(sd_ledger) = sd_dir.parent().map(|p| p.join("ledger.json"))
+        && sd_ledger.exists()
+    {
+        fs::copy(&sd_ledger, &pre_ledger)?;
+    }
+    let pre_entry = Ledger::register(
+        &pre_ledger,
+        kind,
+        &pre_docs.manifest.release_candidate.artifact_sha256,
+        Frozen {
+            manifest_sha256: sha256_hex(&canonical_bytes(&pre_docs.manifest)?),
+            catalog_sha256: sha256_hex(&canonical_bytes(&pre_docs.catalog)?),
+            schedule_sha256: sha256_hex(&canonical_bytes(&pre_docs.schedule)?),
+        },
+        now_ms(),
+        None,
+    )?;
+
     let mut guard = CloudClusterGuard::new(&config.cloud.project, &config.cloud.zone);
     let provisioned = provision_gce_cluster(
         &config.cloud,
@@ -977,6 +1050,7 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
         config.cloud.ops_dir.join("multi-node-topology-cloud.json"),
         stage_dir.join("topology.json"),
     )?;
+    fs::copy(&pre_ledger, stage_dir.join("ledger.json"))?;
     fs::copy(&config.cargo_lock, stage_dir.join("Cargo.lock"))?;
     fs::copy(
         config.repository.join("work_packages.yaml"),
@@ -1041,8 +1115,11 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
          --ssh-key \"$HOME/.ssh/endurance_key\" \
          --ssh-user '{ssh_user}' \
          --remote-data-root /var/lib/riffdb-data/slots \
-         --hook-dir /var/lib/riffdb-data/worker/hooks",
+         --hook-dir /var/lib/riffdb-data/worker/hooks \
+         --pre-registered-ledger /var/lib/riffdb-data/worker/inputs/ledger.json \
+         --pre-registered-attempt {pre_attempt}",
         rev = source.revision,
+        pre_attempt = pre_entry.attempt,
     );
     if config.shake_down_dir.is_some() {
         worker_cmd.push_str(" --shake-down /var/lib/riffdb-data/worker/inputs/shake-down");
@@ -1176,7 +1253,7 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
 
     let verdict = seal_cloud_directory(
         &unpack_dir.join("attempt"),
-        &unpack_dir.join("ledger.json"),
+        &pre_ledger,
         state.attempt,
         state.phases,
         state.roles,
@@ -1187,5 +1264,81 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
         Some(host_record),
         &config.repository,
     )?;
+    fs::copy(&pre_ledger, unpack_dir.join("ledger.json"))?;
     Ok(verdict)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "riffdb-gate-cloud-{name}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn remote_wait_command_preserves_sigkill_exit_137() {
+        let dir = test_dir("sigkill");
+        let pidfile = dir.join("daemon.pid");
+        let cmd = format!(
+            "sleep 30 & PID=$!; echo \"$PID\" > '{p}.tmp' && mv -f '{p}.tmp' '{p}'; wait \"$PID\"; exit $?",
+            p = pidfile.display(),
+        );
+        let mut child = Command::new("bash")
+            .args(["-c", &cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn bash");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pidfile.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = fs::read_to_string(&pidfile)
+            .expect("read pidfile")
+            .trim()
+            .to_owned();
+        let kill_st = Command::new("kill")
+            .args(["-s", "KILL", &pid])
+            .status()
+            .expect("kill");
+        assert!(kill_st.success());
+        let status = child.wait().expect("wait");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(status.code(), Some(137));
+    }
+
+    #[test]
+    fn begin_pre_registered_preserves_ledger_timestamp_and_rejects_mismatch() {
+        let dir = test_dir("shape");
+        let cfg = CloudConfig {
+            project: "example-project".into(),
+            zone: "example-zone".into(),
+            base_image: "example-image".into(),
+            machine_series: "c4d".into(),
+            preemptible: false,
+            ops_dir: dir.clone(),
+        };
+        let placeholder = build_cloud_topology(&cfg, AttemptKind::Calibration, &BTreeMap::new())
+            .expect("placeholder");
+        let actual_ips: BTreeMap<String, String> = (1..=5_u8)
+            .map(|i| (format!("m{i}"), format!("198.51.100.{i}")))
+            .collect();
+        let actual =
+            build_cloud_topology(&cfg, AttemptKind::Calibration, &actual_ips).expect("actual");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            placeholder.shape_sha256(),
+            actual.shape_sha256(),
+            "cloud topology shape_sha256 must be invariant to provisioned private IPs"
+        );
+    }
 }

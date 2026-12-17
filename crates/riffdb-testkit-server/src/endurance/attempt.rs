@@ -231,6 +231,60 @@ impl Attempt {
         topology: &Topology,
         maintainer_approval: Option<String>,
     ) -> io::Result<Self> {
+        Self::begin_inner(
+            dir,
+            ledger,
+            manifest,
+            catalog,
+            schedule,
+            topology,
+            maintainer_approval,
+            None,
+        )
+    }
+
+    /// Freezes the documents into `dir` against an attempt already registered
+    /// in `ledger` before cloud machines were provisioned (`END-025`).
+    ///
+    /// # Errors
+    ///
+    /// Fails if `dir` is not empty, a document is inconsistent, or the
+    /// pre-registered ledger entry does not match these exact frozen documents.
+    pub fn begin_pre_registered(
+        dir: &Path,
+        ledger: &Path,
+        attempt: u32,
+        manifest: &Manifest,
+        catalog: &Catalog,
+        schedule: &Schedule,
+        topology: &Topology,
+    ) -> io::Result<Self> {
+        Self::begin_inner(
+            dir,
+            ledger,
+            manifest,
+            catalog,
+            schedule,
+            topology,
+            None,
+            Some(attempt),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared Attempt::begin initializer"
+    )]
+    fn begin_inner(
+        dir: &Path,
+        ledger: &Path,
+        manifest: &Manifest,
+        catalog: &Catalog,
+        schedule: &Schedule,
+        topology: &Topology,
+        maintainer_approval: Option<String>,
+        pre_registered_attempt: Option<u32>,
+    ) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         if fs::read_dir(dir)?.next().is_some() {
             return Err(super::invalid("the attempt directory is not empty"));
@@ -267,22 +321,43 @@ impl Attempt {
         write_durably(&dir.join(files::SCHEDULE), &schedule_bytes)?;
         write_durably(&dir.join(files::TOPOLOGY_SHAPE), &canonical_bytes(&shape)?)?;
         fs::create_dir_all(dir.join(files::HISTORY))?;
-        let entry = Ledger::register(
-            ledger,
-            manifest.kind,
-            &manifest.release_candidate.artifact_sha256,
-            Frozen {
-                manifest_sha256: loaded_manifest.sha256.clone(),
-                catalog_sha256: loaded_catalog.sha256.clone(),
-                schedule_sha256: sha256_hex(&schedule_bytes),
-            },
-            now_ms(),
-            maintainer_approval,
-        )?;
+        let frozen = Frozen {
+            manifest_sha256: loaded_manifest.sha256.clone(),
+            catalog_sha256: loaded_catalog.sha256.clone(),
+            schedule_sha256: sha256_hex(&schedule_bytes),
+        };
+        let attempt_number = if let Some(expected) = pre_registered_attempt {
+            let loaded = Ledger::load_or_empty(ledger)?;
+            let entry = loaded
+                .entries
+                .iter()
+                .find(|e| e.attempt == expected)
+                .ok_or_else(|| super::invalid("the pre-registered attempt is missing"))?;
+            if entry.kind != manifest.kind
+                || entry.candidate_sha256 != manifest.release_candidate.artifact_sha256
+                || entry.frozen != frozen
+                || entry.outcome.is_some()
+            {
+                return Err(super::invalid(
+                    "the pre-registered ledger entry does not match the frozen documents",
+                ));
+            }
+            expected
+        } else {
+            let entry = Ledger::register(
+                ledger,
+                manifest.kind,
+                &manifest.release_candidate.artifact_sha256,
+                frozen,
+                now_ms(),
+                maintainer_approval,
+            )?;
+            entry.attempt
+        };
         Ok(Self {
             dir: dir.to_path_buf(),
             ledger: ledger.to_path_buf(),
-            attempt: entry.attempt,
+            attempt: attempt_number,
             manifest: loaded_manifest,
             topology: topology.clone(),
             machines: BTreeMap::new(),

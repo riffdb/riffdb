@@ -587,6 +587,14 @@ fn cloud_worker_cmd(named: &BTreeMap<String, String>) -> Result<ExitCode, String
         shake_down_dir: named.get("shake-down").map(PathBuf::from),
         require_build_revision: named.get("allow-unmatched-revision").is_none(),
         run_calibration_probe: named.get("calibration-probe").is_some(),
+        pre_registered_ledger: named.get("pre-registered-ledger").map(PathBuf::from),
+        pre_registered_attempt: named
+            .get("pre-registered-attempt")
+            .map(|v| {
+                v.parse::<u32>()
+                    .map_err(|e| format!("pre-registered-attempt: {e}"))
+            })
+            .transpose()?,
     };
     let state = run_cloud_worker(&cfg).map_err(|e| e.to_string())?;
     println!(
