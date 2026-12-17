@@ -1075,10 +1075,32 @@ async fn rebuild_from_designee(
     {
         return Err(RebuildFailure::NotAPrefix);
     }
+    // Remove any stale `replication-role-state-v1.json` from the replaced
+    // store before swapping in the sibling store (which carries a fresh
+    // `store_instance_id`). Under a control plane the control store governs
+    // this member's role if a crash occurs before the swap, and removing it
+    // first eliminates any crash window where the swapped store sits beside a
+    // role state bound to the old `store_instance_id`.
+    remove_role_state(&path, &source.database)
+        .await
+        .map_err(failed)?;
     build
         .publish_and_follow(path)
         .await
         .map_err(|error| failed(storage(error)))
+}
+
+async fn remove_role_state(
+    path: &std::path::Path,
+    alias: &riffdb_types::DatabaseAlias,
+) -> Result<(), ReplicationFailure> {
+    let (store, alias) = (path.to_path_buf(), alias.clone());
+    riffdb_commit::seam_ports::spawn_blocking(move || {
+        crate::replication_role_state::remove_role_state(&store, &alias)
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?
+    .map_err(|_| ReplicationFailure::Unavailable)
 }
 
 fn storage(error: StorageError) -> ReplicationFailure {
@@ -1667,7 +1689,8 @@ async fn convert(
     if converted.is_some() {
         let marked = (path.to_path_buf(), alias.clone());
         riffdb_commit::seam_ports::spawn_blocking(move || {
-            crate::replication_role_state::remove_conversion_marker(&marked.0, &marked.1)
+            crate::replication_role_state::remove_conversion_marker(&marked.0, &marked.1)?;
+            crate::replication_role_state::remove_role_state(&marked.0, &marked.1)
         })
         .await
         .map_err(|_| ReplicationFailure::Unavailable)?

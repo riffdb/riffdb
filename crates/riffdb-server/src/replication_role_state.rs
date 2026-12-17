@@ -683,6 +683,28 @@ pub(crate) fn persist_role_state(
     Ok(())
 }
 
+/// Removes `<data_dir>/replication-role-state-v1.json` for `alias` if present
+/// and fsyncs the parent directory. Used when a control-plane member's store
+/// is replaced by a rebuilt sibling store (which mints a new store instance)
+/// or converted in place from a deposed primary to an attached follower so a
+/// stale role state from the replaced primary cannot fail the next startup
+/// closed with `RoleStateOfAnotherStore`.
+pub(crate) fn remove_role_state(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+) -> Result<(), std::io::Error> {
+    let path = role_state_path(database_path, alias);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    OpenOptions::new()
+        .read(true)
+        .open(data_directory_of(database_path))?
+        .sync_all()
+}
+
 /// Loads and CRC32C-verifies `<data_dir>/replication-role-state-v1.json` if
 /// present. Startup binds it to its store first (`crate::data_directory`).
 pub(crate) fn load_verified_role_state(

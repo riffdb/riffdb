@@ -1519,3 +1519,178 @@ async fn a_follower_suffix_truncation_killed_after_intent_resumes_on_restart() {
         "designee still holds exactly one DiscardSuffix receipt across the crash"
     );
 }
+
+/// Waits for `riffdbd-ready-v1` on node `id`, failing immediately if it exits.
+fn await_ready(voters: &Voters, id: u64, deadline: Instant) {
+    let mut lines = Vec::new();
+    loop {
+        match super::failover::seen(voters.node(id), Duration::from_millis(200)) {
+            super::failover::Seen::Line(line) => {
+                if line.starts_with("riffdbd-ready-v1") {
+                    return;
+                }
+                lines.push(line);
+            }
+            super::failover::Seen::Exited => {
+                panic!("node {id} exited before becoming ready; seen={lines:?}");
+            }
+            super::failover::Seen::Quiet => {
+                assert!(
+                    Instant::now() < deadline,
+                    "node {id} timed out waiting for readiness; seen={lines:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Regression for stale `replication-role-state-v1.json` across sibling-store
+/// rebuild: a voter promoted to primary persists `replication-role-state-v1.json`
+/// bound to its original `store_instance_id`. When later deposed by a `Fork`
+/// with an unacknowledged suffix and rebuilt into a sibling store (which mints
+/// a new `store_instance_id`), killing and restarting that node must succeed
+/// rather than failing closed with `RDB-CONFIG-0001` (`RoleStateOfAnotherStore`).
+/// RED on unpatched code: restart aborts immediately because the stale role
+/// state still names the replaced store's instance ID.
+// req: CPC-011, CPC-019
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promoted_primary_rebuilt_after_deposition_restarts_cleanly() {
+    let deadline = Instant::now() + 12 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x85).await;
+    voters.form(&[], deadline).await;
+    let first = released_on(&voters, 1, 0x72, deadline).await;
+    let first_seq = first.commit_sequence.unwrap();
+    applied_by_both(&voters, first_seq, deadline).await;
+
+    // Kill primary 1 so voter 2 or 3 promotes by Fork and persists
+    // `replication-role-state-v1.json` bound to its primary store instance.
+    voters.kill(1);
+    let (promoted, _) = await_designee(&voters, None, deadline);
+    let peer = 5 - promoted;
+    expect_line(
+        voters.node(peer),
+        &format!("{OBSERVED}\tfork-crossed"),
+        deadline,
+    );
+    let second = released_on(&voters, promoted, 0x73, deadline).await;
+    let second_seq = second.commit_sequence.unwrap();
+    let role_state = voters
+        .fixture
+        .data_directory(name(promoted))
+        .join("replication-role-state-v1.json");
+    assert!(
+        role_state.exists(),
+        "promoted primary {promoted} must have persisted replication-role-state-v1.json"
+    );
+
+    // Restart node 1 and wait for both followers (`1` and `peer`) to catch up,
+    // then restart them with `RIFFDB_TEST_STREAM_HOLD` so `promoted` commits an
+    // unacknowledged write past T.
+    voters.start(1, &[]);
+    await_ready(&voters, 1, Instant::now() + Duration::from_secs(30));
+    for id in [1, peer] {
+        while super::fences::applied_on(&voters, id)
+            .await
+            .is_none_or(|applied| applied < second_seq)
+        {
+            assert!(Instant::now() < deadline, "node {id} never caught up");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let stream = voters.fixture.root().join("stream.hold");
+    let stream_path = stream.to_str().unwrap().to_owned();
+    let held = [("RIFFDB_TEST_STREAM_HOLD", stream_path.as_str())];
+    voters.stop(1);
+    voters.stop(peer);
+    voters.start(1, &held);
+    voters.start(peer, &held);
+    await_ready(&voters, 1, Instant::now() + Duration::from_secs(30));
+    await_ready(&voters, peer, Instant::now() + Duration::from_secs(30));
+    let third = released_on(&voters, promoted, 0x74, deadline).await;
+    let third_seq = third.commit_sequence.unwrap();
+    for id in [1, peer] {
+        while super::fences::applied_on(&voters, id)
+            .await
+            .is_none_or(|applied| applied < third_seq)
+        {
+            assert!(Instant::now() < deadline, "node {id} never applied third");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    std::fs::write(&stream, b"").unwrap();
+    super::failover::unreleased_on(&voters, promoted, 0x75, deadline).await;
+    for id in [1, peer] {
+        expect_line(
+            voters.node(id),
+            &format!("{OBSERVED}\tstream-held\t"),
+            deadline,
+        );
+    }
+    voters.kill(promoted);
+    voters.kill(1);
+    voters.kill(peer);
+    std::fs::remove_file(&stream).unwrap();
+
+    // Survivors `1` and `peer` elect a new Fork designee; then restart deposed
+    // `promoted`, which rebuilds via sibling store under its suffix receipt.
+    voters.start(1, &[]);
+    voters.start(peer, &[]);
+    let designee2 = super::failover::await_designee_among(&voters, &[1, peer], deadline);
+    let other2 = [1, peer]
+        .into_iter()
+        .find(|&id| id != designee2)
+        .expect("second survivor");
+    expect_line(
+        voters.node(other2),
+        &format!("{OBSERVED}\tfork-crossed"),
+        deadline,
+    );
+
+    voters.start(promoted, &[]);
+    let seen = observe_node_until(
+        &voters,
+        promoted,
+        "rebuilt",
+        &["rebuild-refused", "suffix-intent\tInPlace"],
+        Instant::now() + Duration::from_secs(60),
+    );
+    assert!(
+        seen.contains(&format!("{OBSERVED}\tsuffix-intent\tSibling")),
+        "deposed promoted node {promoted} must rebuild under sibling suffix intent: {seen:?}"
+    );
+    let fourth = released_on(&voters, designee2, 0x76, deadline).await;
+    let fourth_seq = fourth.commit_sequence.unwrap();
+    while super::fences::applied_on(&voters, promoted)
+        .await
+        .is_none_or(|applied| applied < fourth_seq)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "rebuilt node {promoted} never caught up"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Now SIGKILL and restart `promoted` (exact `s028-m7` -> `s029-m7` path):
+    // it must start cleanly without failing `RoleStateOfAnotherStore` and catch
+    // up to a new write on `designee2`.
+    voters.kill(promoted);
+    voters.start(promoted, &[]);
+    await_ready(&voters, promoted, Instant::now() + Duration::from_secs(30));
+    let fifth = released_on(&voters, designee2, 0x77, deadline).await;
+    let fifth_seq = fifth.commit_sequence.unwrap();
+    while super::fences::applied_on(&voters, promoted)
+        .await
+        .is_none_or(|applied| applied < fifth_seq)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "node {promoted} never caught up after restart following sibling rebuild"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    voters.stop(promoted);
+    voters.stop(other2);
+    voters.stop(designee2);
+    attached_in_incarnation_of(&voters, promoted, designee2, fifth_seq);
+}
