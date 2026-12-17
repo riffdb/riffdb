@@ -345,16 +345,19 @@ fn check_freeze(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
     let hardened = if let Some(dir) = named.get("hardened-shake-down") {
         let dir = PathBuf::from(dir);
         let h_ledger = dir.join("ledger.json");
+        let h_parent_ledger = dir.parent().map(|p| p.join("ledger.json"));
         let use_ledger = if h_ledger.exists() {
-            &h_ledger
+            h_ledger
+        } else if let Some(p) = h_parent_ledger.filter(|p| p.exists()) {
+            p
         } else {
-            &ledger
+            ledger.clone()
         };
         let receipt: Receipt = load(&dir.join(attempt_files::RECEIPT))
             .map_err(|e| e.to_string())?
             .document;
         let verdict =
-            validate_directory(&dir, use_ledger, &repository).map_err(|e| e.to_string())?;
+            validate_directory(&dir, &use_ledger, &repository).map_err(|e| e.to_string())?;
         Some((receipt, verdict))
     } else {
         None
@@ -362,16 +365,19 @@ fn check_freeze(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
     let calibration = if let Some(dir) = named.get("calibration") {
         let dir = PathBuf::from(dir);
         let c_ledger = dir.join("ledger.json");
+        let c_parent_ledger = dir.parent().map(|p| p.join("ledger.json"));
         let use_ledger = if c_ledger.exists() {
-            &c_ledger
+            c_ledger
+        } else if let Some(p) = c_parent_ledger.filter(|p| p.exists()) {
+            p
         } else {
-            &ledger
+            ledger.clone()
         };
         let receipt: Receipt = load(&dir.join(attempt_files::RECEIPT))
             .map_err(|e| e.to_string())?
             .document;
         let verdict =
-            validate_directory(&dir, use_ledger, &repository).map_err(|e| e.to_string())?;
+            validate_directory(&dir, &use_ledger, &repository).map_err(|e| e.to_string())?;
         Some((receipt, verdict))
     } else {
         None
