@@ -74,7 +74,9 @@ pub(super) async fn execute_advanced_operator(
         OperatorOp::ReplaceLiveVoter => {
             Box::pin(run_p3_replace_live_voter(cluster, runtime, attempt)).await
         }
-        OperatorOp::ReplaceDeadVoter => Box::pin(run_p4_replace_dead_voter(cluster, attempt)).await,
+        OperatorOp::ReplaceDeadVoter => {
+            Box::pin(run_p4_replace_dead_voter(cluster, runtime, attempt)).await
+        }
         OperatorOp::VerifyNoValidationWalk => {
             Box::pin(run_p5_verify_no_validation_walk(cluster, runtime, attempt)).await
         }
@@ -1306,26 +1308,22 @@ async fn readmit_replaced_slot(
     cluster: &mut Cluster,
     voter_slot: &str,
     start_now: bool,
-    runtime: Option<&Runtime>,
+    runtime: &Runtime,
     attempt: &mut Attempt,
 ) -> io::Result<()> {
-    if start_now
-        && let Some(rt) = runtime
-        && cluster
-            .nodes
-            .get(voter_slot)
-            .is_some_and(|n| n.container.is_some())
+    if cluster
+        .nodes
+        .get(voter_slot)
+        .is_some_and(|n| n.container.is_some())
     {
-        cluster.stop(voter_slot, rt, attempt)?;
+        cluster.stop(voter_slot, runtime, attempt)?;
     }
     let node_root = cluster.node(voter_slot)?.root.clone();
     let data_dir = node_root.join("data");
-    if let Some(rt) = runtime
-        && rt.is_cloud()
-    {
+    if runtime.is_cloud() {
         let machine = cluster.node(voter_slot)?.machine.clone();
-        let remote_data = cluster.slot_remote_data_dir(rt, voter_slot)?;
-        rt.wipe_slot_data(&machine, &remote_data)?;
+        let remote_data = cluster.slot_remote_data_dir(runtime, voter_slot)?;
+        runtime.wipe_slot_data(&machine, &remote_data)?;
     } else {
         if data_dir.exists() {
             let _ = fs::remove_dir_all(&data_dir);
@@ -1395,8 +1393,8 @@ async fn readmit_replaced_slot(
         n.start_as_follower = true;
     }
     cluster.rewrite_config(voter_slot, false)?;
-    if start_now && let Some(rt) = runtime {
-        cluster.start(voter_slot, rt, attempt)?;
+    if start_now {
+        cluster.start(voter_slot, runtime, attempt)?;
         let _ = cluster.caught_up(voter_slot).await?;
     }
     Ok(())
@@ -1457,7 +1455,7 @@ async fn run_p3_replace_live_voter(
                     cluster.policy.voters.push(ls.clone());
                 }
                 attempt.role(&ls, Role::Voter);
-                readmit_replaced_slot(cluster, &vs, true, Some(runtime), attempt).await?;
+                readmit_replaced_slot(cluster, &vs, true, runtime, attempt).await?;
             }
         }
     }
@@ -1476,6 +1474,7 @@ async fn run_p3_replace_live_voter(
 /// join file for the scheduled restart that follows.
 async fn run_p4_replace_dead_voter(
     cluster: &mut Cluster,
+    runtime: &Runtime,
     attempt: &mut Attempt,
 ) -> io::Result<(Option<String>, String)> {
     let primary = cluster.policy.primary.clone();
@@ -1535,9 +1534,17 @@ async fn run_p4_replace_dead_voter(
                     cluster.policy.voters.push(ls.clone());
                 }
                 attempt.role(&ls, Role::Voter);
-                // Prepare fresh empty data dir & join file so the scheduled
-                // Restart action that follows P4 brings `vs` back as a learner.
-                readmit_replaced_slot(cluster, &vs, false, None, attempt).await?;
+                // If `vs` was killed by the preceding Kill action, prepare its
+                // wiped data dir (including remote cloud VM storage) and fresh
+                // join file for the scheduled Restart that follows. If P3 had
+                // rotated the killed slot to a learner so P4 fell back to a
+                // live voter `vs`, stop, wipe, re-admit, and restart `vs` now
+                // so it is never left running as a removed member.
+                let was_running = cluster
+                    .nodes
+                    .get(&vs)
+                    .is_some_and(|n| n.container.is_some());
+                readmit_replaced_slot(cluster, &vs, was_running, runtime, attempt).await?;
             }
         }
     }
