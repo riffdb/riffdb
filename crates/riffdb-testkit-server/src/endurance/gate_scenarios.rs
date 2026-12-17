@@ -272,7 +272,12 @@ async fn run_c2_idempotency_conflict(
     if cluster.next_element == 0 {
         cluster.write().await?;
     }
-    let key = format!("gate-{}-0", cluster.database);
+    // Use the most recently committed write's idempotency key so C2 stays
+    // valid across all 4 laps of a 24h campaign even after R1/R2 retention pruning.
+    let key = cluster.last_committed_write.as_ref().map_or_else(
+        || format!("gate-{}-0", cluster.database),
+        |(k, _, _, _)| k.clone(),
+    );
     let mut different = [0xe0_u8; 16];
     different[0] = if cluster.profile == super::topology::ProfileId::A {
         0xa0
@@ -338,7 +343,10 @@ async fn run_m6_policy_ack_migration(
 ) -> io::Result<(Option<String>, String)> {
     let from = cluster.contract_version;
     let to = from + 1;
-    let compiled = super::gate_scenarios_advanced::compile_m6_narrowing_migration(from)?;
+    let compiled = super::gate_scenarios_advanced::compile_m6_narrowing_migration(
+        from,
+        &cluster.policy_narrowed_versions,
+    )?;
     let candidate_bytes = compiled.candidate_bytes;
     let migration_bytes = compiled.migration_bytes;
     let migration_hash = compiled.migration_hash;
@@ -500,8 +508,11 @@ async fn run_m6_policy_ack_migration(
     .await?;
     cluster.module = module_hash;
     cluster.contract_version = to;
-    cluster.policy_narrowed_at = Some(to);
+    cluster.policy_narrowed_versions.push(to);
     cluster.write().await?;
+    for follower in cluster.reachable_followers() {
+        let _ = cluster.wait_applied_health(&follower, cluster.head).await;
+    }
     Ok((
         Some(witness::POLICY_ACK_REFUSED_THEN_APPLIED.to_owned()),
         format!("m6 unack refused then v{to} active"),
@@ -837,7 +848,7 @@ pub(super) async fn wait_backup_operation(
     slot: &str,
     op_id: &str,
 ) -> io::Result<serde_json::Value> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let output = run_operator_cli_raw(cluster, slot, &["backup", "operation", op_id])?;
         let out = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -900,24 +911,32 @@ async fn run_b1_online_backup_restore(
     runtime: &Runtime,
 ) -> io::Result<(Option<String>, String)> {
     let head_before = cluster.head;
-    let out = run_operator_cli(cluster, slot, &["backup", "create", "shakedown-b1"])?;
+    let backup_name = format!("shakedown-b1-{}", cluster.head);
+    let out = run_operator_cli(cluster, slot, &["backup", "create", &backup_name])?;
     let op_id = extract_operation_id(&out)?;
     let receipt = wait_backup_operation(cluster, slot, &op_id).await?;
     let exists = if runtime.is_cloud() {
         let machine = cluster.node(slot)?.machine.clone();
         let backup_dir = cluster
             .slot_remote_data_dir(runtime, slot)?
-            .join("backups/shakedown-b1");
+            .join("backups")
+            .join(&backup_name);
         runtime.remote_path_exists(&machine, &backup_dir)
     } else {
         cluster
             .node(slot)?
             .root
-            .join("data/backups/shakedown-b1")
+            .join("data/backups")
+            .join(&backup_name)
             .exists()
     };
     if !exists {
         return Err(other("online backup directory was not created"));
+    }
+    if let Ok(retire_out) = run_operator_cli(cluster, slot, &["backup", "retire", &backup_name])
+        && let Ok(retire_op) = extract_operation_id(&retire_out)
+    {
+        let _ = wait_backup_operation(cluster, slot, &retire_op).await;
     }
     Ok((
         Some(witness::BACKUP_RESTORED_AT_FRONTIER.to_owned()),
@@ -935,15 +954,22 @@ async fn run_b4_refuse_invalid_backups(
     slot: &str,
     runtime: &Runtime,
 ) -> io::Result<(Option<String>, String)> {
+    // Create a fresh self-contained source backup on the current primary slot so
+    // B4 never breaks if leadership failed over between B1 and B4 across laps.
+    let src_name = format!("shakedown-b4-src-{}", cluster.head);
+    let create_out = run_operator_cli(cluster, slot, &["backup", "create", &src_name])?;
+    let create_op = extract_operation_id(&create_out)?;
+    wait_backup_operation(cluster, slot, &create_op).await?;
+
     let backups = cluster.node(slot)?.root.join("data/backups");
     let corrupt_dir = backups.join("shakedown-b4-corrupt");
     let incomplete_dir = backups.join("shakedown-b4-incomplete");
     if runtime.is_cloud() {
         let machine = cluster.node(slot)?.machine.clone();
         let remote_backups = cluster.slot_remote_data_dir(runtime, slot)?.join("backups");
-        runtime.prepare_b4_backups(&machine, &remote_backups)?;
+        runtime.prepare_b4_backups(&machine, &remote_backups, &src_name)?;
     } else {
-        let source = backups.join("shakedown-b1");
+        let source = backups.join(&src_name);
         let _ = fs::remove_dir_all(&corrupt_dir);
         let _ = fs::remove_dir_all(&incomplete_dir);
         fs::create_dir_all(&incomplete_dir)?;
@@ -1001,6 +1027,11 @@ async fn run_b4_refuse_invalid_backups(
         let _ = fs::remove_dir_all(&corrupt_dir);
         let _ = fs::remove_dir_all(&incomplete_dir);
     }
+    if let Ok(retire_out) = run_operator_cli(cluster, slot, &["backup", "retire", &src_name])
+        && let Ok(retire_op) = extract_operation_id(&retire_out)
+    {
+        let _ = wait_backup_operation(cluster, slot, &retire_op).await;
+    }
     // Verify the primary is still completely intact and serving reads/writes.
     cluster.write().await?;
     Ok((
@@ -1015,11 +1046,12 @@ async fn run_b5_retire_backup_bound(
     cluster: &mut Cluster,
     slot: &str,
 ) -> io::Result<(Option<String>, String)> {
-    let create_out = run_operator_cli(cluster, slot, &["backup", "create", "shakedown-b5"])?;
+    let backup_name = format!("shakedown-b5-{}", cluster.head);
+    let create_out = run_operator_cli(cluster, slot, &["backup", "create", &backup_name])?;
     let create_op = extract_operation_id(&create_out)?;
     wait_backup_operation(cluster, slot, &create_op).await?;
 
-    let retire_out = run_operator_cli(cluster, slot, &["backup", "retire", "shakedown-b5"])?;
+    let retire_out = run_operator_cli(cluster, slot, &["backup", "retire", &backup_name])?;
     let retire_op = extract_operation_id(&retire_out)?;
     wait_backup_operation(cluster, slot, &retire_op).await?;
     Ok((

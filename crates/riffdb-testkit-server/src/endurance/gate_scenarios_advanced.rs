@@ -222,7 +222,7 @@ pub(super) struct CompiledMigrationArtifacts {
 /// `bundle_hash` currently active on the live server.
 fn compile_chain_to(
     version: u32,
-    narrowed_at: Option<u32>,
+    policy_narrowed_versions: &[u32],
 ) -> io::Result<CompiledMigrationArtifacts> {
     let mut parent = riffdb_contract_compiler::compile_contract_source(
         super::gate_scenarios::CONTRACT_V1_FOR_M6,
@@ -233,8 +233,12 @@ fn compile_chain_to(
     let mut last_src = super::gate_scenarios::CONTRACT_V1_FOR_M6.to_owned();
     for step in 1..version {
         let to = step + 1;
-        let narrowed = narrowed_at.is_some_and(|at| to >= at);
-        let is_m6_step = narrowed_at == Some(to);
+        let toggle_count = policy_narrowed_versions
+            .iter()
+            .filter(|&&at| at <= to)
+            .count();
+        let narrowed = toggle_count % 2 == 1;
+        let is_m6_step = policy_narrowed_versions.contains(&to);
         let next_src = if to == 2 && is_m6_step {
             super::gate_scenarios::CONTRACT_V2_FOR_M6.to_owned()
         } else {
@@ -271,31 +275,54 @@ fn compile_chain_to(
     })
 }
 
-/// Compiles M6's row-policy narrowing migration from `from` -> `from + 1`,
-/// asserting refusal without `acknowledge`.
-pub(super) fn compile_m6_narrowing_migration(from: u32) -> io::Result<CompiledMigrationArtifacts> {
+/// Compiles M6's row-policy change migration from `from` -> `from + 1`,
+/// asserting refusal without `acknowledge` across arbitrary multi-lap runs.
+pub(super) fn compile_m6_narrowing_migration(
+    from: u32,
+    policy_narrowed_versions: &[u32],
+) -> io::Result<CompiledMigrationArtifacts> {
     let to = from + 1;
-    // Replay `v1 -> from` with no narrowing yet.
+    // Replay `v1 -> from` with the exact prior M6 toggle history.
     let mut parent = riffdb_contract_compiler::compile_contract_source(
         super::gate_scenarios::CONTRACT_V1_FOR_M6,
     )
     .map_err(|e| other(format!("compile contract v1: {e:?}")))?;
     for step in 1..from {
         let next = step + 1;
-        let next_src = additive_successor_contract(next, false);
-        let mig_src = format!(
-            "migration HistoryAppend from {step} to {next} {{\n  transform AuditNote {{ set rev_{next} = {next} }}\n}}\n"
-        );
+        let toggle_count = policy_narrowed_versions
+            .iter()
+            .filter(|&&at| at <= next)
+            .count();
+        let narrowed = toggle_count % 2 == 1;
+        let is_m6_step = policy_narrowed_versions.contains(&next);
+        let next_src = if next == 2 && is_m6_step {
+            super::gate_scenarios::CONTRACT_V2_FOR_M6.to_owned()
+        } else {
+            additive_successor_contract(next, narrowed)
+        };
+        let mig_src = if next == 2 && is_m6_step {
+            "migration HistoryAppend from 1 to 2 {\n  acknowledge row_policy AuditNoteAccess\n}\n"
+                .to_owned()
+        } else if is_m6_step {
+            format!(
+                "migration HistoryAppend from {step} to {next} {{\n  transform AuditNote {{ set rev_{next} = {next} }}\n  acknowledge row_policy AuditNoteAccess\n}}\n"
+            )
+        } else {
+            format!(
+                "migration HistoryAppend from {step} to {next} {{\n  transform AuditNote {{ set rev_{next} = {next} }}\n}}\n"
+            )
+        };
         let (cand, _) = riffdb_contract_compiler::compile_contract_migration_successor_with_source(
             &next_src, &mig_src, &parent,
         )
         .map_err(|e| other(format!("compile migration {step}->{next}: {e:?}")))?;
         parent = cand;
     }
+    let next_narrowed = (policy_narrowed_versions.len() + 1) % 2 == 1;
     let next_src = if from == 1 {
         super::gate_scenarios::CONTRACT_V2_FOR_M6.to_owned()
     } else {
-        additive_successor_contract(to, true)
+        additive_successor_contract(to, next_narrowed)
     };
     let unack_src = if from == 1 {
         "migration HistoryAppend from 1 to 2 {}\n".to_owned()
@@ -352,7 +379,7 @@ async fn advance_contract_version(
 ) -> io::Result<(u32, Vec<u8>)> {
     let from = cluster.contract_version;
     let to = from + 1;
-    let compiled = compile_chain_to(to, cluster.policy_narrowed_at)?;
+    let compiled = compile_chain_to(to, &cluster.policy_narrowed_versions)?;
     let candidate_bytes = compiled.candidate_bytes;
     let mig_bytes = compiled.migration_bytes;
     let migration_hash = compiled.migration_hash;
@@ -961,6 +988,9 @@ async fn run_online_prune(
         cluster.stop(&primary, runtime, attempt)?;
         cluster.rewrite_config(&primary, false)?;
         cluster.start(&primary, runtime, attempt)?;
+        if cluster.policy.control_plane {
+            let _ = Box::pin(cluster.adopt_new_designee(None, attempt)).await?;
+        }
     }
     for _ in 0..16 {
         cluster.write().await?;
@@ -989,19 +1019,34 @@ async fn run_r3_bootstrap_pruned_follower(
     attempt: &mut Attempt,
 ) -> io::Result<(Option<String>, String)> {
     let primary = cluster.policy.primary.clone();
+    let target_slot = if cluster.policy.control_plane && slot == primary {
+        cluster
+            .nodes
+            .values()
+            .find(|n| n.follower && n.container.is_some())
+            .map(|n| n.slot.clone())
+            .unwrap_or_else(|| slot.to_owned())
+    } else {
+        slot.to_owned()
+    };
     let name = format!("r3-pruned-bootstrap-{}", cluster.head);
     let out = run_operator_cli(cluster, &primary, &["backup", "create", &name])?;
     let op_id = extract_operation_id(&out)?;
     let _receipt = wait_backup_operation(cluster, &primary, &op_id).await?;
-    cluster.stop(slot, runtime, attempt)?;
-    cluster.start(slot, runtime, attempt)?;
+    if let Ok(retire_out) = run_operator_cli(cluster, &primary, &["backup", "retire", &name])
+        && let Ok(retire_op) = extract_operation_id(&retire_out)
+    {
+        let _ = wait_backup_operation(cluster, &primary, &retire_op).await;
+    }
+    cluster.stop(&target_slot, runtime, attempt)?;
+    cluster.start(&target_slot, runtime, attempt)?;
     cluster.write().await?;
-    if cluster.caught_up(slot).await?.is_none() {
-        return Err(other(format!("r3 follower {slot} did not catch up")));
+    if cluster.caught_up(&target_slot).await?.is_none() {
+        return Err(other(format!("r3 follower {target_slot} did not catch up")));
     }
     Ok((
         Some(witness::PRUNED_FOLLOWER_BOOTSTRAPPED.to_owned()),
-        format!("r3 {slot} bootstrapped past head={}", cluster.head),
+        format!("r3 {target_slot} bootstrapped past head={}", cluster.head),
     ))
 }
 
@@ -1884,6 +1929,11 @@ async fn run_b2_online_backup_restore_pruned(
     let out = run_operator_cli(cluster, &primary, &["backup", "create", &name])?;
     let op_id = extract_operation_id(&out)?;
     let _receipt = wait_backup_operation(cluster, &primary, &op_id).await?;
+    if let Ok(retire_out) = run_operator_cli(cluster, &primary, &["backup", "retire", &name])
+        && let Ok(retire_op) = extract_operation_id(&retire_out)
+    {
+        let _ = wait_backup_operation(cluster, &primary, &retire_op).await;
+    }
     Ok((
         Some(witness::BACKUP_RESTORED_AT_FRONTIER.to_owned()),
         format!(
@@ -2092,5 +2142,32 @@ mod tests {
                 .unwrap_or_else(|e| panic!("migration {from}->{to} failed: {e:?}"));
             parent = cand;
         }
+    }
+
+    #[test]
+    fn migration_chain_four_laps_with_four_m6_policy_changes_compiles_cleanly() {
+        let mut version = 1_u32;
+        let mut policy_toggles = Vec::new();
+        for _lap in 0..4 {
+            // M1..M5 (5 normal migrations per lap)
+            for _ in 0..5 {
+                version += 1;
+                compile_chain_to(version, &policy_toggles)
+                    .unwrap_or_else(|e| panic!("normal migration to v{version} failed: {e}"));
+            }
+            // M6 (policy toggle: must fail unacknowledged and compile acknowledged)
+            compile_m6_narrowing_migration(version, &policy_toggles)
+                .unwrap_or_else(|e| panic!("M6 from v{version} failed: {e}"));
+            version += 1;
+            policy_toggles.push(version);
+            // M7..M9 (3 normal migrations per lap)
+            for _ in 0..3 {
+                version += 1;
+                compile_chain_to(version, &policy_toggles)
+                    .unwrap_or_else(|e| panic!("post-M6 migration to v{version} failed: {e}"));
+            }
+        }
+        assert_eq!(version, 37);
+        assert_eq!(policy_toggles.len(), 4);
     }
 }

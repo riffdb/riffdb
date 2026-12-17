@@ -449,12 +449,17 @@ impl Runtime {
     /// # Errors
     ///
     /// Fails if the backup copy or byte flip fails.
-    pub fn prepare_b4_backups(&self, machine: &str, remote_backups_dir: &Path) -> io::Result<()> {
+    pub fn prepare_b4_backups(
+        &self,
+        machine: &str,
+        remote_backups_dir: &Path,
+        source_backup: &str,
+    ) -> io::Result<()> {
         let b = remote_backups_dir.to_string_lossy();
         let cmd = format!(
             "set -euo pipefail; rm -rf '{b}/shakedown-b4-corrupt' '{b}/shakedown-b4-incomplete'; \
              mkdir -p '{b}/shakedown-b4-incomplete'; \
-             cp -a '{b}/shakedown-b1' '{b}/shakedown-b4-corrupt'; \
+             cp -a '{b}/{source_backup}' '{b}/shakedown-b4-corrupt'; \
              python3 -c \"import os, pathlib; d=pathlib.Path('{b}/shakedown-b4-corrupt'); \
              f=next(p for p in sorted(d.iterdir()) if p.is_file()); \
              data=bytearray(f.read_bytes()); data[0]^=0xff; f.write_bytes(data)\""
