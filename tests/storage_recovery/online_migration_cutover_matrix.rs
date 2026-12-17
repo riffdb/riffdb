@@ -1647,6 +1647,164 @@ async fn strand_a_bootstrap_step(
     drop(channel);
 }
 
+// req: MIG-021, MIG-022, STO-030
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardened_online_migration_delta_catch_up_replays_retention_prune_over_deferred_locators() {
+    let fixture = ClusterFixture::new("hardened-retention-prune-delta");
+    let document = fs::read_to_string(fixture.config("primary")).expect("read config");
+    assert!(document.starts_with("[server]\n"));
+    fs::write(
+        fixture.config("primary"),
+        document.replacen(
+            "[server]\n",
+            "[server]\nredb_commit_profile = \"hardened\"\n",
+            1,
+        ),
+    )
+    .expect("write hardened config");
+
+    let mut init_proc = fixture.start("primary", None);
+    fixture.stop(&mut init_proc);
+    let (lineage, admin_meta) = fixture.seed_primary_bootstrap();
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
+
+    let parent_raw = compile_contract_source(GATE_A_V1).expect("v1");
+    let cand_raw = compile_contract_successor(GATE_A_V2, &parent_raw).expect("v2");
+    let mig_raw = compile_migration_source(GATE_A_MIGRATION, &parent_raw, &cand_raw).expect("mig");
+    let cand_bytes = cand_raw.canonical_bytes().to_vec();
+    let plan = ValidatedMigrationPlan::from_artifacts(
+        ValidatedContractBundle::from_compiler_bundle(parent_raw).expect("val v1"),
+        ValidatedContractBundle::from_compiler_bundle(cand_raw.clone()).expect("val v2"),
+        mig_raw,
+    )
+    .expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let app_meta = create_app_and_migration_capability(
+        &mut client,
+        &admin_meta,
+        GATE_A_LINEAGE,
+        &cand_raw,
+        0x41,
+    )
+    .await;
+    for id in 1_u64..=12 {
+        exec_save_row(&mut client, &app_meta, Some(1), id, (id as i64) * 3).await;
+    }
+    // Non-graceful kill preserves the live Hardened state where `COMMAND_LOCATORS`
+    // rows for the committed segments are still deferred past the fold watermark.
+    primary.kill(RPC_TIMEOUT).expect("kill hardened primary");
+
+    let op_id = operation_id(0x42);
+    {
+        let ports = open_primary_ports_with_profile(
+            &fixture.database("primary"),
+            RedbCommitProfile::Hardened,
+        );
+        let shared_ports = ports.shared_ports();
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(fixture.database("primary"), fixture.backups("primary"))
+                .expect("open maintenance");
+        let init_receipt =
+            build_online_receipt(lineage.database_id(), op_id, &plan, &cand_bytes, &mig_bytes);
+        RedbOnlineMigrationController::accept_and_snapshot(
+            &maintenance,
+            &shared_ports,
+            &init_receipt,
+            &cand_bytes,
+            &mig_bytes,
+            &build_metadata(),
+        )
+        .expect("accept_and_snapshot");
+        let mut stage = RedbOnlineMigrationController::open_stage(
+            &maintenance,
+            op_id,
+            RedbCommitProfile::Hardened,
+        )
+        .expect("open stage");
+        while let MigrationBackfillStepOutcome::BatchApplied { .. } =
+            MigrationCoordinator::backfill_step(&plan, &mut stage).expect("backfill")
+        {}
+        RedbOnlineMigrationController::transition_phase(
+            &maintenance,
+            op_id,
+            OnlineMigrationPhaseV1::Paused,
+        )
+        .expect("pause before retention prune");
+    }
+
+    // Fold the primary (as a background fold or clean restart does) and run
+    // online retention so primary emits a `RetentionPrune` V3 delta receipt
+    // deleting `COMMITS` rows whose `COMMAND_LOCATORS` were still deferred in
+    // the pre-migration snapshot.
+    {
+        let mut primary = fixture.start("primary", None);
+        fixture.stop(&mut primary);
+    }
+    {
+        let ports = open_primary_ports_with_profile(
+            &fixture.database("primary"),
+            RedbCommitProfile::Hardened,
+        );
+        let step = ports
+            .online_retention_step(
+                NonZeroU64::new(4).expect("retain"),
+                NonZeroU64::new(64).expect("allowance"),
+            )
+            .expect("online retention step");
+        assert!(
+            matches!(
+                step,
+                riffdb_storage_redb::OnlineRetentionStep::Advanced { through, .. } if through >= 4
+            ),
+            "expected online retention to prune committed segments on primary, got {step:?}"
+        );
+        let shared_ports = ports.shared_ports();
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(fixture.database("primary"), fixture.backups("primary"))
+                .expect("open maintenance");
+        RedbOnlineMigrationController::transition_phase(
+            &maintenance,
+            op_id,
+            OnlineMigrationPhaseV1::CatchingUp,
+        )
+        .expect("resume CatchingUp");
+        let mut stage = RedbOnlineMigrationController::open_stage(
+            &maintenance,
+            op_id,
+            RedbCommitProfile::Hardened,
+        )
+        .expect("reopen stage");
+        let point = stage.stage_delta_v3_point().expect("delta point");
+        let slice = shared_ports
+            .read_online_migration_delta_slice(lineage, point)
+            .expect("read delta slice");
+        assert!(
+            slice.transactions().iter().any(|txn| {
+                txn.receipt().attribution()
+                    == riffdb_storage_api::ChangelogAttributionV3::RetentionPrune
+            }),
+            "delta slice must include the RetentionPrune receipt"
+        );
+        let mut tracker = MigrationDeltaCatchUpTracker::new();
+        let outcome = MigrationDeltaCatchUpApplier::apply_slice(
+            &plan,
+            &mut stage,
+            slice,
+            &mut tracker,
+        )
+        .expect(
+            "stage delta catch-up must replay RetentionPrune over previously deferred locators",
+        );
+        assert!(
+            matches!(outcome, MigrationDeltaStepOutcome::Converged { .. }),
+            "expected delta catch-up to converge, got {outcome:?}"
+        );
+    }
+}
+
 // req: MIG-015, MIG-022
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_daemon_gate_b_c_rekey_and_retire_fences_retired_predecessor_writes_while_preserving_outcomes()
@@ -4677,7 +4835,14 @@ hold_id = "01010101010101010101010101010101"
 }
 
 fn open_primary_ports(path: &Path) -> RedbOperationalPorts {
-    let store = RedbStore::open(path).expect("open store");
+    open_primary_ports_with_profile(path, RedbCommitProfile::Standard)
+}
+
+fn open_primary_ports_with_profile(
+    path: &Path,
+    profile: RedbCommitProfile,
+) -> RedbOperationalPorts {
+    let store = RedbStore::open_with_commit_profile(path, profile).expect("open store");
     let mut session = store
         .begin_structural_evidence(startup_inputs())
         .expect("begin structural");

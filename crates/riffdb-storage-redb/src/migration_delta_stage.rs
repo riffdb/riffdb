@@ -798,6 +798,25 @@ impl OnlineMigrationDeltaStagePort for RedbContractMigrationStage {
             .map_err(|_| MigrationStageError::Integrity)?;
         write_journal_v2_raw(transaction, &next_journal).map_err(stage_error)?;
 
+        // Delta replay materializes `COMMAND_LOCATORS` and `OUTBOX_PENDING`
+        // directly in redb via `apply_mutation`, so keep any existing fold
+        // watermark aligned with the stage's materialized commit head.
+        let folded = {
+            let meta = transaction
+                .open_table(META)
+                .map_err(|_| MigrationStageError::Integrity)?;
+            crate::deferred_rows::read_watermark(&meta).map_err(stage_error)?
+        };
+        if let Some(folded) = folded {
+            let head =
+                crate::deferred_rows::write_transaction_materialized_head(transaction.raw_write())
+                    .map_err(stage_error)?;
+            if folded < head {
+                crate::deferred_rows::write_watermark(transaction.raw_write(), head)
+                    .map_err(stage_error)?;
+            }
+        }
+
         // F-73: Verify inbound/outbound relationships and successor unique keys
         // inside the same uncommitted write transaction so an invalid delta
         // slice is never durably committed on crash.

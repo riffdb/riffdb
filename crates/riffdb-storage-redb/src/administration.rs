@@ -960,9 +960,10 @@ impl CatalogRepository for RedbOperationalPorts {
 
 impl RedbOperationalPorts {
     /// Publishes and checkpoints any pending/published journal suffix under
-    /// the mutation gate so migration witnesses and private stages observe
-    /// complete durable history. Command locators are durable rows of that
-    /// history (ADR-0420), so there is no directory to await.
+    /// the mutation gate and folds any deferred `COMMAND_LOCATORS` and
+    /// `OUTBOX_PENDING` rows (ADR-0420 Amendments 5-7) so migration witnesses
+    /// and private stages observe complete durable history and direct stage
+    /// `apply_mutation` replays never meet an unfolded row.
     pub(crate) fn checkpoint_journal_suffix_for_migration(&self) -> Result<(), StorageError> {
         let _lease = self.shared.mutation_gate.acquire()?;
         if self
@@ -974,7 +975,13 @@ impl RedbOperationalPorts {
         }
         self.shared.publish_pending_journal_prefix()?;
         self.shared
-            .checkpoint_published_journal_suffix_for_barrier()
+            .checkpoint_published_journal_suffix_for_barrier()?;
+        if self.shared.deferred_rows.checkpoints_defer() && !self.shared.deferred_rows.enabled() {
+            let _ = self.shared.fold_standard_deferred_through(u64::MAX)?;
+        } else {
+            self.shared.fold_all_deferred_rows_under_lease()?;
+        }
+        Ok(())
     }
 
     /// Refreshes the cached in-memory retention watermark from committed `META`
