@@ -1069,7 +1069,7 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
     ssh_exec(
         &config.cloud,
         "test5",
-        "chmod +x /var/lib/riffdb-data/worker/run-worker.sh && nohup /var/lib/riffdb-data/worker/run-worker.sh </dev/null >/dev/null 2>&1 &",
+        "chmod +x /var/lib/riffdb-data/worker/run-worker.sh && setsid -f /var/lib/riffdb-data/worker/run-worker.sh </dev/null >/dev/null 2>&1",
     )?;
 
     // Supervise cloud-worker: handle ReplicaRelease (delete test3 & test4) and wait for exit.
