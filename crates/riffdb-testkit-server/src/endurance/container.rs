@@ -368,6 +368,11 @@ impl Runtime {
             &format!("cat '{remote_cred}' && rm -f '{remote_cred}'"),
         )?;
         fs::write(local_cred_out, cred_text.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(local_cred_out, fs::Permissions::from_mode(0o600))?;
+        }
         Ok(out)
     }
 
