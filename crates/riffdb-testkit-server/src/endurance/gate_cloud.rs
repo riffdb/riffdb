@@ -1190,11 +1190,30 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
         &worker_log,
     );
     if worker_exit != 0 {
+        let failed_tar = config.cloud.ops_dir.join("failed-attempt.tar.gz");
+        let _ = ssh_exec(
+            &config.cloud,
+            "test5",
+            "tar -C /var/lib/riffdb-data/worker/work/attempt -czf /var/lib/riffdb-data/worker/failed-attempt.tar.gz $(ls /var/lib/riffdb-data/worker/work/attempt | grep -E '^(actions\\.jsonl|observations\\.jsonl|receipt\\.json|verdict\\.json)$' | tr '\\n' ' ')",
+        );
+        let _ = super::cloud::scp_from_remote(
+            &config.cloud,
+            "test5",
+            "/var/lib/riffdb-data/worker/failed-attempt.tar.gz",
+            &failed_tar,
+        );
+        let last_action = ssh_exec(
+            &config.cloud,
+            "test5",
+            "tail -n 1 /var/lib/riffdb-data/worker/work/attempt/actions.jsonl 2>/dev/null || true",
+        )
+        .unwrap_or_default();
         let log_tail = fs::read_to_string(&worker_log).unwrap_or_default();
         guard.delete_all()?;
         return Err(other(format!(
-            "cloud-worker exited with code {worker_exit}: {}",
-            log_tail.trim()
+            "cloud-worker exited with code {worker_exit}: {} (last_action={})",
+            log_tail.trim(),
+            last_action.trim()
         )));
     }
 

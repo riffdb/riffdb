@@ -153,6 +153,15 @@ pub(super) async fn execute_operator(
     runtime: &Runtime,
     attempt: &mut Attempt,
 ) -> io::Result<(Option<String>, String)> {
+    if cluster.policy.control_plane
+        && cluster.policy.auto_failover
+        && cluster
+            .nodes
+            .get(&cluster.policy.primary)
+            .is_none_or(|n| n.container.is_none() || cluster.stopped.contains(&n.slot))
+    {
+        let _ = Box::pin(cluster.adopt_new_designee(None, attempt)).await?;
+    }
     let primary_slot = cluster.policy.primary.clone();
     let effective_primary = if slot == "a1" && cluster.policy.control_plane {
         primary_slot.as_str()

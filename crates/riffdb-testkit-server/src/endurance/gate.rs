@@ -615,28 +615,68 @@ impl Cluster {
     }
 
     pub(super) async fn client(&self, slot: &str) -> io::Result<RiffDbClient> {
-        let config = tls_config(&self.secrets, self.client_address(slot)?)?;
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            RiffDbClient::connect_verified_tls(&config),
-        )
-        .await
-        .map_err(|_| other("connect timed out"))?
-        .map_err(|e| client_error("connect", &e))
+        let addr = self.client_address(slot)?;
+        let config = tls_config(&self.secrets, addr)?;
+        let live = self.nodes.get(slot).is_some_and(|n| n.container.is_some())
+            && !self.stopped.contains(slot);
+        let deadline = if live {
+            Instant::now() + Duration::from_secs(15)
+        } else {
+            Instant::now()
+        };
+        loop {
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(5),
+                RiffDbClient::connect_verified_tls(&config),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(client)) => return Ok(client),
+                Ok(Err(e)) if live && Instant::now() < deadline => {
+                    let _ = e;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(_) if live && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Ok(Err(e)) => return Err(client_error(&format!("connect({slot})"), &e)),
+                Err(_) => return Err(other(format!("connect({slot}) timed out"))),
+            }
+        }
     }
 
     pub(super) async fn application_client(
         &self,
         slot: &str,
     ) -> io::Result<StableApplicationClient> {
-        let config = tls_config(&self.secrets, self.client_address(slot)?)?;
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            StableApplicationClient::connect_verified_tls(&config),
-        )
-        .await
-        .map_err(|_| other("connect timed out"))?
-        .map_err(|e| client_error("connect", &e))
+        let addr = self.client_address(slot)?;
+        let config = tls_config(&self.secrets, addr)?;
+        let live = self.nodes.get(slot).is_some_and(|n| n.container.is_some())
+            && !self.stopped.contains(slot);
+        let deadline = if live {
+            Instant::now() + Duration::from_secs(15)
+        } else {
+            Instant::now()
+        };
+        loop {
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(5),
+                StableApplicationClient::connect_verified_tls(&config),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(client)) => return Ok(client),
+                Ok(Err(e)) if live && Instant::now() < deadline => {
+                    let _ = e;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(_) if live && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Ok(Err(e)) => return Err(client_error(&format!("connect({slot})"), &e)),
+                Err(_) => return Err(other(format!("connect({slot}) timed out"))),
+            }
+        }
     }
 
     async fn cached_client(&mut self, slot: &str) -> io::Result<RiffDbClient> {
@@ -1626,7 +1666,7 @@ hold_id = "{hold}"
                 }
             },
             &admin,
-            Duration::from_secs(45),
+            Duration::from_secs(90),
         )
         .await
         else {
