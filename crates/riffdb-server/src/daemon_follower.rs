@@ -90,11 +90,28 @@ pub(super) async fn start(
         promotion,
         maintenance_storage,
         (None, ProbeRounds::UntilDecided),
+        None,
     )
     .await
 }
 
-/// Online in-place start for a freshly demoted primary attaching to its successor (`ADR-0353`).
+/// How [`start_online`] handles transient retryable peer/source refusals.
+/// Local reopening, fork crossing, and sibling rebuilds are bounded by
+/// `BootstrapReceiverJobs` (`LIFETIME`) and cooperative cancellation, never
+/// by a short wall-clock cutoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnlineStartRetry {
+    /// One attempt: transient refusals return immediately to the daemon
+    /// supervisor's own `RetryFollowerRestart` backoff loop.
+    SingleAttempt,
+    /// Retry transient peer-open refusals up to `Duration` of retry budget
+    /// without cutting off in-progress local reopening or rebuild work.
+    BoundedPeerRetry(Duration),
+}
+
+/// Online in-place start for a freshly demoted primary attaching to its
+/// successor (`ADR-0353`) or a control-plane follower restarting across a
+/// `Fork` anchor or sibling rebuild (`ADR-0410`).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn start_online(
     config: &ServerConfig,
@@ -106,11 +123,12 @@ pub(super) async fn start_online(
     lifecycle: Arc<ProductionLifecycleRoute>,
     promotion: Arc<crate::promotion_admission::PromotionController>,
     maintenance_storage: crate::maintenance_adapter::SharedMaintenanceStorage,
+    retry_policy: OnlineStartRetry,
 ) -> Result<RunningFollowerGeneration, DaemonError> {
     // A deposed primary's probe is bounded on its own, by one probe, and
-    // never by the readiness timeout below: an undecided probe is
-    // `Unavailable`, which the caller retries at its own bounded backoff
-    // without failing the generation (ADR-0410 Amendment 9 decision 2).
+    // never by a short wall-clock cutoff: an undecided probe is `Unavailable`,
+    // which the caller retries at its own bounded backoff without failing the
+    // generation (ADR-0410 Amendment 9 decision 2).
     let source = database.follower().ok_or(DaemonError::Config(
         ServerConfigError::InvalidFollowerConfiguration,
     ))?;
@@ -126,24 +144,21 @@ pub(super) async fn start_online(
     } else {
         None
     };
-    riffdb_commit::seam_ports::timeout(
-        Duration::from_secs(30),
-        start_inner(
-            config,
-            database,
-            inputs,
-            keys,
-            clocks,
-            activator,
-            lifecycle,
-            None,
-            promotion,
-            maintenance_storage,
-            (settled, ProbeRounds::Once),
-        ),
+    start_inner(
+        config,
+        database,
+        inputs,
+        keys,
+        clocks,
+        activator,
+        lifecycle,
+        None,
+        promotion,
+        maintenance_storage,
+        (settled, ProbeRounds::Once),
+        Some(retry_policy),
     )
     .await
-    .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
     .and_then(|opt| opt.ok_or(DaemonError::Replication(ReplicationFailure::Unavailable)))
 }
 
@@ -182,6 +197,7 @@ async fn start_inner(
     promotion: Arc<crate::promotion_admission::PromotionController>,
     maintenance_storage: crate::maintenance_adapter::SharedMaintenanceStorage,
     (mut settled, rounds): (Option<DeposedSettled>, ProbeRounds),
+    online_retry: Option<OnlineStartRetry>,
 ) -> Result<Option<RunningFollowerGeneration>, DaemonError> {
     #[cfg(feature = "test-fixtures")]
     crate::control_plane_host::fixture::arm_crossing_hold();
@@ -207,9 +223,20 @@ async fn start_inner(
             result = follower_peer(source.clone()) => result.map_err(DaemonError::Replication)?,
         }
     } else {
-        follower_peer(source.clone())
+        let connect_limit = match online_retry {
+            Some(OnlineStartRetry::BoundedPeerRetry(limit)) => limit,
+            _ => Duration::from_secs(30),
+        };
+        riffdb_commit::seam_ports::timeout(connect_limit, follower_peer(source.clone()))
             .await
+            .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
             .map_err(DaemonError::Replication)?
+    };
+    let retry_deadline = match online_retry {
+        Some(OnlineStartRetry::BoundedPeerRetry(limit)) => {
+            Some(riffdb_commit::seam_ports::now() + limit)
+        }
+        _ => None,
     };
     let store_instance = bootstrap_store_instance(database).map_err(DaemonError::Replication)?;
     // An empty directory joining from its join file names the file's
@@ -342,6 +369,12 @@ async fn start_inner(
                         crate::config::ControlPlaneJoinRefusal::JoinFileStale,
                     )));
                 }
+                return Err(error);
+            }
+            if online_retry == Some(OnlineStartRetry::SingleAttempt)
+                || retry_deadline
+                    .is_some_and(|deadline| riffdb_commit::seam_ports::now() >= deadline)
+            {
                 return Err(error);
             }
             if let DaemonError::Replication(ReplicationFailure::NotDesignee(hint)) = error {
@@ -2172,6 +2205,7 @@ pub(super) fn close_deposed_primary(
         return;
     };
     if graph.deprovisioned
+        || graph.graph.is_none()
         || graph.follower.is_some()
         || crate::control_plane_host::deposed_restart_pending()
     {

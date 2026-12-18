@@ -27,7 +27,7 @@ use std::time::Duration;
 /// The daemon's readiness line prefix.
 pub const READY: &str = "riffdbd-ready-v1";
 /// How long a daemon may take to report readiness.
-pub const READY_TIMEOUT: Duration = Duration::from_secs(180);
+pub const READY_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a stopped or killed container may take to exit.
 pub const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The binaries the release image carries.
@@ -882,6 +882,7 @@ impl Container {
                 let data_str = remote_data.to_string_lossy();
                 runtime.exec_on_machine(&machine_id, &format!("mkdir -p '{data_str}'"))?;
                 let pidfile = format!("/tmp/riffdb-{}.pid", spec.name);
+                let errfile = format!("/tmp/riffdb-{}.stderr", spec.name);
                 let riffdbd = bin_dir.join("riffdbd");
                 let cfg_file = remote_cfg.join("riffdbd.toml");
                 let mut child = if target.is_local {
@@ -889,11 +890,13 @@ impl Container {
                     process = process
                         .arg("-c")
                         .map_err(io::Error::other)?
-                        .arg("echo $$ > \"$1\"; shift; exec \"$@\"")
+                        .arg("echo $$ > \"$1\"; err=\"$2\"; shift 2; exec \"$@\" 2>>\"$err\"")
                         .map_err(io::Error::other)?
                         .arg("_")
                         .map_err(io::Error::other)?
                         .arg(&pidfile)
+                        .map_err(io::Error::other)?
+                        .arg(&errfile)
                         .map_err(io::Error::other)?
                         .arg(&riffdbd)
                         .map_err(io::Error::other)?
@@ -926,7 +929,7 @@ impl Container {
                         ""
                     };
                     let remote_cmd = format!(
-                        "'{bin}' --config '{cfg}'{follower_arg} & PID=$!; echo \"$PID\" > '{pidfile}.tmp' && mv -f '{pidfile}.tmp' '{pidfile}'; wait \"$PID\"; exit $?",
+                        "'{bin}' --config '{cfg}'{follower_arg} 2>>'{errfile}' & PID=$!; echo \"$PID\" > '{pidfile}.tmp' && mv -f '{pidfile}.tmp' '{pidfile}'; wait \"$PID\"; exit $?",
                         bin = riffdbd.display(),
                         cfg = cfg_file.display(),
                     );

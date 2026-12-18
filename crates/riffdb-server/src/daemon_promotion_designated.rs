@@ -346,23 +346,32 @@ pub(super) async fn run(
     }
 }
 
-/// Restarts this database's follower graph over its store after an attempt
-/// failed closed once it was taken offline, as a demotion starts one, and
-/// rebinds every ingress to it. Any failure is the caller's to fail closed.
-pub(crate) async fn restore_follower(
+/// A fully built replacement follower generation ready to be installed into
+/// the daemon's routing tables on the supervisor loop.
+pub(crate) struct RestoredFollowerGeneration {
+    started: follower::RunningFollowerGeneration,
+    promotion: Arc<PromotionController>,
+    promotion_receiver: tokio::sync::mpsc::Receiver<crate::promotion_admission::PromotionTrigger>,
+    lifecycle: Arc<ProductionLifecycleRoute>,
+    routing: RuntimeRoutingState,
+}
+
+impl RestoredFollowerGeneration {
+    pub(crate) async fn shutdown(self) -> Result<(), DaemonError> {
+        self.started.shutdown().await
+    }
+}
+
+/// Builds a replacement follower generation off the supervisor loop so slow
+/// full validation walks or sibling rebuilds never block shutdown or other
+/// databases' lifecycle events.
+pub(crate) async fn build_restored_follower(
     config: &ServerConfig,
     database: &DatabaseConfig,
-    generation: &mut MultiDatabaseGraph,
-    routes: &GrpcDatabaseRoutes,
-    hosted_mcp: &Option<HostedMcp>,
-    hosted_http: &Option<HostedHttp>,
-) -> Result<(), DaemonError> {
+    maintenance: MaintenanceController,
+    maintenance_lifecycle: Arc<MaintenanceLifecycle>,
+) -> Result<RestoredFollowerGeneration, DaemonError> {
     let prepared = GenerationInputs::load(config).map_err(|_| DaemonError::MaintenanceDriver)?;
-    let maintenance = generation
-        .maintenance
-        .as_ref()
-        .ok_or(DaemonError::MaintenanceDriver)?
-        .clone();
     // Ensure any background online migration worker from a deposed primary
     // generation has exited and dropped its `RedbSharedPorts` before opening
     // the store in follower mode.
@@ -378,7 +387,7 @@ pub(crate) async fn restore_follower(
         initializing,
         issuer,
         routing.clone(),
-        generation.maintenance_lifecycle.clone(),
+        maintenance_lifecycle,
     ));
     let started = follower::start_online(
         config,
@@ -390,6 +399,7 @@ pub(crate) async fn restore_follower(
         lifecycle.clone(),
         promotion.clone(),
         maintenance.storage(),
+        follower::OnlineStartRetry::SingleAttempt,
     )
     .await
     .inspect_err(|_error| {
@@ -407,12 +417,30 @@ pub(crate) async fn restore_follower(
         }
         _ => DaemonError::MaintenanceDriver,
     })?;
+    Ok(RestoredFollowerGeneration {
+        started,
+        promotion,
+        promotion_receiver,
+        lifecycle,
+        routing,
+    })
+}
+
+/// Installs a built replacement follower generation into `generation` and
+/// rebinds every ingress to it.
+pub(crate) fn install_restored_follower(
+    restored: RestoredFollowerGeneration,
+    generation: &mut MultiDatabaseGraph,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+) -> Result<(), DaemonError> {
     generation.generation = generation.generation.saturating_add(1);
-    generation.follower = Some(started);
-    generation._promotion = Some(promotion);
-    generation.promotion_receiver = Some(promotion_receiver);
-    generation.lifecycle = lifecycle;
-    generation.routing = routing;
+    generation.follower = Some(restored.started);
+    generation._promotion = Some(restored.promotion);
+    generation.promotion_receiver = Some(restored.promotion_receiver);
+    generation.lifecycle = restored.lifecycle;
+    generation.routing = restored.routing;
     let alias = generation.alias.clone();
     if let Some(hosted) = hosted_mcp
         && let Some(dependencies) = generation.hosted_mcp_dependencies()
@@ -432,6 +460,175 @@ pub(crate) async fn restore_follower(
         .replace(&alias, generation.grpc_route())
         .map_err(|_| DaemonError::MaintenanceDriver)?;
     Ok(())
+}
+
+/// Restarts this database's follower graph over its store after an attempt
+/// failed closed once it was taken offline, as a demotion starts one, and
+/// rebinds every ingress to it. Any failure is the caller's to fail closed.
+pub(crate) async fn restore_follower(
+    config: &ServerConfig,
+    database: &DatabaseConfig,
+    generation: &mut MultiDatabaseGraph,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+) -> Result<(), DaemonError> {
+    let maintenance = generation
+        .maintenance
+        .as_ref()
+        .ok_or(DaemonError::MaintenanceDriver)?
+        .clone();
+    let restored = build_restored_follower(
+        config,
+        database,
+        maintenance,
+        generation.maintenance_lifecycle.clone(),
+    )
+    .await?;
+    install_restored_follower(restored, generation, routes, hosted_mcp, hosted_http)
+}
+
+/// The first and largest waits before a follower restart that decided
+/// nothing yet is retried.
+const FOLLOWER_RESTART_RETRY_INITIAL: Duration = Duration::from_millis(250);
+const FOLLOWER_RESTART_RETRY_MAXIMUM: Duration = Duration::from_secs(5);
+
+/// Spawns a detached follower restart for a stopped generation (ADR-0410
+/// decision 2, Amendment 9 decision 6) so slow validation walks or sibling
+/// rebuilds never block shutdown or other databases on the supervisor loop.
+pub(crate) fn spawn_follower_restart(
+    config: &ServerConfig,
+    database_index: usize,
+    attempt: u32,
+    graphs: &mut [MultiDatabaseGraph],
+    monitors: &mut Vec<TokioJoinHandle<()>>,
+    event_sender: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
+) {
+    let Some(graph) = graphs.get_mut(database_index) else {
+        return;
+    };
+    if graph.follower_restart_in_flight {
+        return;
+    }
+    graph.follower_restart_in_flight = true;
+    let generation = graph.generation;
+    let config = config.clone();
+    let database = config
+        .databases()
+        .iter()
+        .find(|db| db.alias() == &graph.alias)
+        .cloned();
+    let maintenance = graph.maintenance.clone();
+    let maintenance_lifecycle = Arc::clone(&graph.maintenance_lifecycle);
+    let sender = event_sender.clone();
+    monitors.push(tokio::spawn(async move {
+        let outcome = match (database, maintenance) {
+            (Some(database), Some(maintenance)) => {
+                build_restored_follower(&config, &database, maintenance, maintenance_lifecycle)
+                    .await
+            }
+            _ => Err(DaemonError::MaintenanceDriver),
+        };
+        if let Err(tokio::sync::mpsc::error::SendError(
+            MultiDatabaseEvent::FollowerRestartCompleted { outcome, .. },
+        )) = sender
+            .send(MultiDatabaseEvent::FollowerRestartCompleted {
+                database_index,
+                generation,
+                attempt,
+                outcome: Box::new(outcome),
+            })
+            .await
+            && let Ok(restored) = *outcome
+        {
+            let _ = restored.shutdown().await;
+        }
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finish_follower_restart(
+    database_index: usize,
+    generation: u64,
+    attempt: u32,
+    outcome: Result<RestoredFollowerGeneration, DaemonError>,
+    graphs: &mut [MultiDatabaseGraph],
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+    monitors: &mut Vec<TokioJoinHandle<()>>,
+    event_sender: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
+) {
+    let Some(graph) = graphs.get_mut(database_index) else {
+        if let Ok(restored) = outcome {
+            let _ = restored.shutdown().await;
+        }
+        return;
+    };
+    if graph.generation != generation
+        || graph.graph.is_some()
+        || graph.follower.is_some()
+        || graph.deprovisioned
+    {
+        if let Ok(restored) = outcome {
+            let _ = restored.shutdown().await;
+        }
+        return;
+    }
+    graph.follower_restart_in_flight = false;
+    let restarted = match outcome {
+        Ok(restored) => install_restored_follower(restored, graph, routes, hosted_mcp, hosted_http),
+        Err(error) => Err(error),
+    };
+    #[cfg(feature = "test-fixtures")]
+    crate::control_plane_host::fixture::observe(&format!(
+        "follower-restarted\t{:?}",
+        restarted.as_ref().map(|_| ()).map_err(DaemonError::kind)
+    ));
+    match restarted {
+        Ok(()) => {
+            if let Some(mut promo_rx) = graph.promotion_receiver.take() {
+                let sender = event_sender.clone();
+                monitors.push(tokio::spawn(async move {
+                    while let Some(trigger) = promo_rx.recv().await {
+                        if sender
+                            .send(MultiDatabaseEvent::Promotion {
+                                database_index,
+                                trigger,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }));
+                monitors.push(spawn_multi_runtime_monitor(
+                    database_index,
+                    graph.generation,
+                    graph.routing.clone(),
+                    event_sender.clone(),
+                ));
+            }
+        }
+        Err(DaemonError::Replication(failure)) if follower::start_retried(failure) => {
+            let wait = FOLLOWER_RESTART_RETRY_INITIAL
+                .saturating_mul(2_u32.saturating_pow(attempt.min(8)))
+                .min(FOLLOWER_RESTART_RETRY_MAXIMUM);
+            let (sender, generation) = (event_sender.clone(), graph.generation);
+            monitors.push(tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let _ = sender
+                    .send(MultiDatabaseEvent::RetryFollowerRestart {
+                        database_index,
+                        generation,
+                        attempt: attempt.saturating_add(1),
+                    })
+                    .await;
+            }));
+        }
+        Err(_) => {}
+    }
 }
 
 struct Admitted {

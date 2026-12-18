@@ -3044,3 +3044,164 @@ async fn a_current_members_registration_is_never_retired() {
         Some(FollowerRegistrationPhaseV1::Retired)
     );
 }
+
+/// A follower generation restart (`Fork` crossing / `BehindForkAnchor` rebuild)
+/// that takes longer than 30 seconds (for example, a full structural validation
+/// walk or multi-GB sibling rebuild) must complete without being aborted by a
+/// hardcoded 30-second readiness timeout and livelocking in retries.
+// req: CPC-007, CPC-011, REP-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follower_restart_rebuild_completes_past_thirty_seconds_without_timeout_abort() {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut voters = Voters::prepare(47).await;
+    let stream = voters.fixture.root().join("slow-rebuild-stream.hold");
+    let stream_path = stream.to_str().unwrap().to_owned();
+    let bootstrap_hold = voters.fixture.root().join("slow-rebuild-bootstrap.hold");
+    std::fs::write(&bootstrap_hold, b"transfer").unwrap();
+    let bootstrap_hold_path = bootstrap_hold.to_str().unwrap().to_owned();
+    voters
+        .form_each(
+            &[],
+            [
+                &[],
+                &[
+                    ("RIFFDB_TEST_STREAM_HOLD", stream_path.as_str()),
+                    ("RIFFDB_TEST_BOOTSTRAP_HOLD", bootstrap_hold_path.as_str()),
+                ],
+            ],
+            deadline,
+        )
+        .await;
+
+    // Hold node 3 behind node 2 before killing node 1 so node 2 is designated
+    // via `Fork` and node 3 enters `restart_follower_generation` -> `start_online`
+    // -> `rebuild_from_designee`.
+    std::fs::write(&stream, b"").unwrap();
+    let acknowledged = released_on(&voters, 1, 0x81, deadline).await;
+    assert!(!acknowledged.replayed);
+    let written = acknowledged.commit_sequence.expect("a committed write");
+    super::fences::line_of(voters.node(3), "stream-held\t", deadline);
+    assert!(super::fences::applied_on(&voters, 3).await < Some(written));
+    voters.kill(1);
+
+    let (designee, _) = await_designee(&voters, None, deadline);
+    assert_eq!(designee, 2, "node 2 holds the quorum-acknowledged write");
+    std::fs::remove_file(&stream).unwrap();
+
+    // Wait until node 3's rebuild has persisted page 1 and paused inside
+    // `start_online` -> `rebuild_from_designee`.
+    expect_line(
+        voters.node(3),
+        &format!("{OBSERVED}\tbootstrap-held\ttransfer"),
+        deadline,
+    );
+
+    // Keep the rebuild in flight for 32 seconds (past the legacy 30-second
+    // `start_online` timeout) and assert no timeout failure occurs while it is
+    // actively running.
+    let hold_until = Instant::now() + Duration::from_secs(32);
+    while Instant::now() < hold_until {
+        match seen(voters.node(3), Duration::from_millis(250)) {
+            Seen::Line(line) => {
+                assert!(
+                    !line.contains("follower-restart-failed")
+                        && !line.contains("follower-restarted\tErr("),
+                    "in-flight follower restart must not time out at 30s: {line}"
+                );
+            }
+            Seen::Quiet => {}
+            Seen::Exited => panic!("node 3 exited while rebuilding"),
+        }
+    }
+
+    // Release the transfer hold: the SAME first restart attempt must finish
+    // cleanly without any retry, and node 2 must release a fresh quorum write.
+    std::fs::remove_file(&bootstrap_hold).unwrap();
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for node 3 follower restart completion"
+        );
+        match seen(voters.node(3), Duration::from_millis(250)) {
+            Seen::Line(line) => {
+                assert!(
+                    !line.contains("follower-restart-failed")
+                        && !line.contains("follower-restarted\tErr("),
+                    "follower restart should succeed on attempt 0 without timeout retry: {line}"
+                );
+                if line == format!("{OBSERVED}\tfollower-restarted\tOk(())") {
+                    break;
+                }
+            }
+            Seen::Quiet => {}
+            Seen::Exited => panic!("node 3 exited after releasing rebuild hold"),
+        }
+    }
+
+    let fresh = released_on(&voters, 2, 0x82, deadline).await;
+    assert!(!fresh.replayed);
+    voters.stop(3);
+    voters.stop(2);
+}
+
+/// An in-flight follower restart (`start_online`) must run off the daemon
+/// supervisor loop so `SIGTERM` shuts the daemon down promptly instead of
+/// stalling until the restart or rebuild finishes.
+// req: REP-003, CPC-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follower_restart_in_flight_does_not_block_graceful_shutdown() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(48).await;
+    let stream = voters.fixture.root().join("shutdown-rebuild-stream.hold");
+    let stream_path = stream.to_str().unwrap().to_owned();
+    let bootstrap_hold = voters
+        .fixture
+        .root()
+        .join("shutdown-rebuild-bootstrap.hold");
+    std::fs::write(&bootstrap_hold, b"transfer").unwrap();
+    let bootstrap_hold_path = bootstrap_hold.to_str().unwrap().to_owned();
+    voters
+        .form_each(
+            &[],
+            [
+                &[],
+                &[
+                    ("RIFFDB_TEST_STREAM_HOLD", stream_path.as_str()),
+                    ("RIFFDB_TEST_BOOTSTRAP_HOLD", bootstrap_hold_path.as_str()),
+                ],
+            ],
+            deadline,
+        )
+        .await;
+
+    std::fs::write(&stream, b"").unwrap();
+    let acknowledged = released_on(&voters, 1, 0x83, deadline).await;
+    assert!(!acknowledged.replayed);
+    super::fences::line_of(voters.node(3), "stream-held\t", deadline);
+    voters.kill(1);
+
+    let (designee, _) = await_designee(&voters, None, deadline);
+    assert_eq!(designee, 2);
+    std::fs::remove_file(&stream).unwrap();
+
+    expect_line(
+        voters.node(3),
+        &format!("{OBSERVED}\tbootstrap-held\ttransfer"),
+        deadline,
+    );
+
+    // Send graceful shutdown while the rebuild is actively held: the daemon
+    // must abort the background restart task and exit cleanly well within 8s.
+    let mut node3 = voters.nodes[2].take().expect("node 3 running");
+    let shutdown_started = Instant::now();
+    let exit = node3
+        .shutdown_cleanly(b"shutdown\n", Duration::from_secs(8))
+        .expect("daemon must shut down promptly while follower restart is in flight");
+    assert!(
+        exit.status.success(),
+        "expected clean shutdown exit, got {exit:?} after {:?}",
+        shutdown_started.elapsed()
+    );
+    let _ = std::fs::remove_file(&bootstrap_hold);
+    voters.stop(2);
+}

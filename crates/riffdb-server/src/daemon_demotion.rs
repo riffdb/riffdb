@@ -978,6 +978,7 @@ pub(super) async fn run_multi(
         follower_lifecycle.clone(),
         promotion.clone(),
         maintenance.storage(),
+        follower::OnlineStartRetry::BoundedPeerRetry(Duration::from_secs(30)),
     )
     .await
     {
@@ -1310,6 +1311,7 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
         follower_lifecycle.clone(),
         promotion.clone(),
         maintenance.storage(),
+        follower::OnlineStartRetry::BoundedPeerRetry(Duration::from_secs(30)),
     )
     .await
     {
@@ -1355,6 +1357,7 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
         cutover_route: None,
         idle_hibernate: None,
         deprovisioned: false,
+        follower_restart_in_flight: false,
     }];
 
     loop {

@@ -1451,6 +1451,7 @@ pub(crate) struct MultiDatabaseGraph {
     pub(crate) cutover_route: Option<Arc<crate::cutover_hold_gate::CutoverHoldRoute>>,
     pub(crate) idle_hibernate: Option<Duration>,
     pub(crate) deprovisioned: bool,
+    pub(crate) follower_restart_in_flight: bool,
 }
 
 impl MultiDatabaseGraph {
@@ -1489,6 +1490,7 @@ impl MultiDatabaseGraph {
             cutover_route,
             idle_hibernate,
             deprovisioned: false,
+            follower_restart_in_flight: false,
         }
     }
 
@@ -1602,6 +1604,13 @@ pub(crate) enum MultiDatabaseEvent {
         database_index: usize,
         generation: u64,
         attempt: u32,
+    },
+    /// Completion of a detached follower restart task for `generation`.
+    FollowerRestartCompleted {
+        database_index: usize,
+        generation: u64,
+        attempt: u32,
+        outcome: Box<Result<promotion::designated::RestoredFollowerGeneration, DaemonError>>,
     },
 }
 
@@ -1821,6 +1830,7 @@ async fn run_multi_database_server(
                 cutover_route: None,
                 idle_hibernate: None,
                 deprovisioned: false,
+                follower_restart_in_flight: false,
             });
             continue;
         }
@@ -2318,6 +2328,7 @@ async fn run_multi_database_server(
             cutover_route,
             idle_hibernate,
             deprovisioned: false,
+            follower_restart_in_flight: false,
         });
     }
 
@@ -2640,18 +2651,14 @@ async fn run_multi_database_server(
                             // it reopens (ADR-0410 decision 2). A start that
                             // fails leaves the generation quarantined.
                             if crossing {
-                                restart_follower_generation(
+                                promotion::designated::spawn_follower_restart(
                                     &config,
                                     database_index,
                                     0,
                                     &mut graphs,
-                                    &routes,
-                                    &hosted_mcp,
-                                    &hosted_http,
                                     &mut monitors,
                                     &event_sender,
-                                )
-                                .await;
+                                );
                             }
                         }
                         continue;
@@ -2669,19 +2676,36 @@ async fn run_multi_database_server(
                                 && graph.follower.is_none()
                                 && !graph.deprovisioned
                         }) {
-                            restart_follower_generation(
+                            promotion::designated::spawn_follower_restart(
                                 &config,
                                 database_index,
                                 attempt,
                                 &mut graphs,
-                                &routes,
-                                &hosted_mcp,
-                                &hosted_http,
                                 &mut monitors,
                                 &event_sender,
-                            )
-                            .await;
+                            );
                         }
+                        continue;
+                    }
+                    MultiDatabaseEvent::FollowerRestartCompleted {
+                        database_index,
+                        generation,
+                        attempt,
+                        outcome,
+                    } => {
+                        promotion::designated::finish_follower_restart(
+                            database_index,
+                            generation,
+                            attempt,
+                            *outcome,
+                            &mut graphs,
+                            &routes,
+                            &hosted_mcp,
+                            &hosted_http,
+                            &mut monitors,
+                            &event_sender,
+                        )
+                        .await;
                         continue;
                     }
                     MultiDatabaseEvent::Deposed(index, restart) => {
@@ -3194,103 +3218,6 @@ pub(crate) fn spawn_multi_runtime_monitor(
     })
 }
 
-/// The first and largest waits before a follower restart that decided
-/// nothing yet is retried.
-const FOLLOWER_RESTART_RETRY_INITIAL: Duration = Duration::from_millis(250);
-const FOLLOWER_RESTART_RETRY_MAXIMUM: Duration = Duration::from_secs(5);
-
-/// Restarts a stopped generation as a follower over its store (ADR-0410
-/// decision 2, Amendment 9 decision 6). A start that decided nothing yet,
-/// such as a deposed primary's probe its designee answers `UNAVAILABLE`, is
-/// retried after a bounded backoff through the server loop, which it never
-/// holds for longer than one bounded attempt; the generation stays offline,
-/// serving no read, until a start succeeds. Any other failure leaves it
-/// quarantined.
-#[allow(clippy::too_many_arguments)]
-async fn restart_follower_generation(
-    config: &ServerConfig,
-    database_index: usize,
-    attempt: u32,
-    graphs: &mut [MultiDatabaseGraph],
-    routes: &GrpcDatabaseRoutes,
-    hosted_mcp: &Option<HostedMcp>,
-    hosted_http: &Option<HostedHttp>,
-    monitors: &mut Vec<TokioJoinHandle<()>>,
-    event_sender: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
-) {
-    let Some(graph) = graphs.get_mut(database_index) else {
-        return;
-    };
-    let restarted = match config
-        .databases()
-        .iter()
-        .find(|db| db.alias() == &graph.alias)
-        .cloned()
-    {
-        Some(database) => {
-            promotion::designated::restore_follower(
-                config,
-                &database,
-                graph,
-                routes,
-                hosted_mcp,
-                hosted_http,
-            )
-            .await
-        }
-        None => Err(DaemonError::MaintenanceDriver),
-    };
-    #[cfg(feature = "test-fixtures")]
-    crate::control_plane_host::fixture::observe(&format!(
-        "follower-restarted\t{:?}",
-        restarted.as_ref().map(|_| ()).map_err(DaemonError::kind)
-    ));
-    match restarted {
-        Ok(()) => {
-            if let Some(mut promo_rx) = graph.promotion_receiver.take() {
-                let sender = event_sender.clone();
-                monitors.push(tokio::spawn(async move {
-                    while let Some(trigger) = promo_rx.recv().await {
-                        if sender
-                            .send(MultiDatabaseEvent::Promotion {
-                                database_index,
-                                trigger,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }));
-                monitors.push(spawn_multi_runtime_monitor(
-                    database_index,
-                    graph.generation,
-                    graph.routing.clone(),
-                    event_sender.clone(),
-                ));
-            }
-        }
-        Err(DaemonError::Replication(failure)) if follower::start_retried(failure) => {
-            let wait = FOLLOWER_RESTART_RETRY_INITIAL
-                .saturating_mul(2_u32.saturating_pow(attempt.min(8)))
-                .min(FOLLOWER_RESTART_RETRY_MAXIMUM);
-            let (sender, generation) = (event_sender.clone(), graph.generation);
-            monitors.push(tokio::spawn(async move {
-                tokio::time::sleep(wait).await;
-                let _ = sender
-                    .send(MultiDatabaseEvent::RetryFollowerRestart {
-                        database_index,
-                        generation,
-                        attempt: attempt.saturating_add(1),
-                    })
-                    .await;
-            }));
-        }
-        Err(_) => {}
-    }
-}
-
 async fn quarantine_multi_database_generation(
     database_index: usize,
     routes: &GrpcDatabaseRoutes,
@@ -3309,6 +3236,7 @@ async fn quarantine_multi_database_generation(
         .generation
         .checked_add(1)
         .ok_or(DaemonError::RuntimeStopped)?;
+    generation.follower_restart_in_flight = false;
     if let Some(cutover_route) = generation.cutover_route.take() {
         cutover_route.stop();
     }
@@ -8284,6 +8212,7 @@ impl MultiDatabaseGraph {
             cutover_route: None,
             idle_hibernate,
             deprovisioned: false,
+            follower_restart_in_flight: false,
         }
     }
 }

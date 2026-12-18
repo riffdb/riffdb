@@ -1666,7 +1666,7 @@ hold_id = "{hold}"
                 }
             },
             &admin,
-            Duration::from_secs(90),
+            Duration::from_secs(180),
         )
         .await
         else {
@@ -1757,7 +1757,7 @@ hold_id = "{hold}"
     }
 
     pub(super) async fn wait_applied_health(&self, slot: &str, target: u64) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + Duration::from_secs(300);
         while Instant::now() < deadline {
             if let Ok(applied) = self.applied(slot).await
                 && applied >= target
@@ -1873,7 +1873,7 @@ hold_id = "{hold}"
                         Box::pin(self.adopt_new_designee(Some(&old_primary), attempt)).await?
                 {
                     let before_w = self.counts.writes_ok;
-                    let write_deadline = Instant::now() + Duration::from_secs(90);
+                    let write_deadline = Instant::now() + Duration::from_secs(300);
                     while Instant::now() < write_deadline {
                         let _ = self.write().await;
                         if self.counts.writes_ok > before_w {
@@ -2044,7 +2044,7 @@ hold_id = "{hold}"
                         )?;
                         self.stopped.remove(&slot);
                         self.invalidate_clients(&slot);
-                        let health_deadline = Instant::now() + Duration::from_secs(15);
+                        let health_deadline = Instant::now() + Duration::from_secs(180);
                         while Instant::now() < health_deadline {
                             if self.health(&slot).await.is_ok() {
                                 witness = Some(witness::RESUMED.to_owned());
@@ -2080,7 +2080,7 @@ hold_id = "{hold}"
                     {
                         evidence.push_str(&format!(" failover={new_primary}"));
                     }
-                    let health_deadline = Instant::now() + Duration::from_secs(30);
+                    let health_deadline = Instant::now() + Duration::from_secs(180);
                     while Instant::now() < health_deadline {
                         if self.health(&slot).await.is_ok() {
                             witness = Some(witness::STALL_RESUMED.to_owned());
@@ -2107,7 +2107,7 @@ hold_id = "{hold}"
                     {
                         evidence.push_str(&format!(" failover={new_primary}"));
                     }
-                    let health_deadline = Instant::now() + Duration::from_secs(15);
+                    let health_deadline = Instant::now() + Duration::from_secs(180);
                     while Instant::now() < health_deadline {
                         if self.health(&slot).await.is_ok() {
                             witness = Some(witness::STALL_RESUMED.to_owned());
@@ -2129,7 +2129,7 @@ hold_id = "{hold}"
                 witness = if follower {
                     self.caught_up(&slot).await?
                 } else {
-                    let deadline = Instant::now() + Duration::from_secs(60);
+                    let deadline = Instant::now() + Duration::from_secs(180);
                     let mut wrote = false;
                     while Instant::now() < deadline {
                         if self.health(&slot).await.is_ok() {

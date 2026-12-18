@@ -1202,6 +1202,23 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
             "/var/lib/riffdb-data/worker/failed-attempt.tar.gz",
             &failed_tar,
         );
+        let mut daemon_logs = String::new();
+        for vm in ["test1", "test2", "test3", "test4", "test5"] {
+            if let Ok(out) = ssh_exec(
+                &config.cloud,
+                vm,
+                "for f in /tmp/riffdb-*.stderr; do [ -f \"$f\" ] && echo \"=== $f ===\" && tail -n 150 \"$f\"; done 2>/dev/null || true",
+            ) && !out.trim().is_empty()
+            {
+                daemon_logs.push_str(&format!("--- {vm} ---\n{out}\n"));
+            }
+        }
+        if !daemon_logs.is_empty() {
+            let _ = fs::write(
+                config.cloud.ops_dir.join("failed-daemon-logs.txt"),
+                daemon_logs,
+            );
+        }
         let last_action = ssh_exec(
             &config.cloud,
             "test5",
