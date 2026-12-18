@@ -437,18 +437,23 @@ impl FollowerJournalRuntime {
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
         let max_frame_bytes = self.shared.extent_profile.max_frame_bytes();
 
-        // Decision 2: if any single receipt exceeds the profile's journal frame
-        // ceiling (or MAX_JOURNAL_TRANSITIONS), take the Hardened path instead
-        // of fusing a Compact follower of a Standard primary.
+        // Decision 2: if any single valid V3 receipt (up to
+        // `MAX_CHANGELOG_FRAME_BYTES` = 32 MiB) exceeds the profile's journal
+        // frame ceiling (`max_frame_bytes` <= `MAX_JOURNAL_FRAME_BYTES` = 16 MiB)
+        // or `MAX_JOURNAL_TRANSITIONS`, drain the journal and take the Hardened
+        // path alone instead of fusing the follower.
         let mut encoded_receipts: Vec<(AuthoritativeTransactionV3, Box<[u8]>)> = Vec::new();
         for (frame, _) in decoded {
             for receipt in frame.receipts() {
                 let raw = receipt.encode().map_err(value_error)?.into_boxed_slice();
-                let single_len = received_receipts::encoded_len_for_slices(&[&raw])
-                    .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?;
-                if single_len > max_frame_bytes
-                    || receipt.transition_count() > MAX_JOURNAL_TRANSITIONS as u64
-                {
+                if raw.is_empty() {
+                    return Err(corrupt());
+                }
+                let fits_journal_frame = raw.len() <= max_frame_bytes
+                    && receipt.transition_count() <= MAX_JOURNAL_TRANSITIONS as u64
+                    && received_receipts::encoded_len_for_slices(&[&raw])
+                        .is_ok_and(|single_len| single_len <= max_frame_bytes);
+                if !fits_journal_frame {
                     return Ok(FollowerJournalApplyOutcome::NeedsHardenedSingleReceipt);
                 }
                 encoded_receipts.push((receipt.clone(), raw));
