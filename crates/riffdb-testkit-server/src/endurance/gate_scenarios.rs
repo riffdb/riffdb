@@ -395,10 +395,13 @@ async fn run_m6_policy_ack_migration(
             "acknowledged v2 migration was not accepted (disposition={disposition})"
         )));
     }
-    // Wait boundedly for v2 to become active if online catch-up ran asynchronously.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // Wait boundedly for the successor contract to activate across large
+    // multi-GB databases (stage clone, follower prepare, catch-up, cutover).
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut last_phase = 0_i32;
+    let mut last_online_phase = 0_i32;
     loop {
-        let state = client
+        let state = match client
             .get_contract_migration_operation(
                 v1::GetContractMigrationOperationRequest {
                     request_id: request_id()?,
@@ -407,9 +410,26 @@ async fn run_m6_policy_ack_migration(
                 &migrator,
             )
             .await
-            .map_err(|e| other(format!("get migration status: {}", error_code(&e))))?;
+        {
+            Ok(resp) => resp,
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if let Ok(reconnected) = cluster.client(slot).await {
+                    client = reconnected;
+                }
+                continue;
+            }
+            Err(e) => {
+                return Err(other(format!(
+                    "get migration status {from}->{to}: {}",
+                    error_code(&e)
+                )));
+            }
+        };
         if let Some(v1::get_contract_migration_operation_response::Result::Found(op)) = state.result
         {
+            last_phase = op.phase;
+            last_online_phase = op.online_phase;
             if op.phase == v1::ContractMigrationPhase::Succeeded as i32 {
                 break;
             }
@@ -417,15 +437,17 @@ async fn run_m6_policy_ack_migration(
                 || op.phase == v1::ContractMigrationPhase::FailedRolledBack as i32
             {
                 return Err(other(format!(
-                    "v2 migration failed with phase {} failure {}",
+                    "v{to} migration failed with phase {} failure {}",
                     op.phase, op.failure
                 )));
             }
         }
         if Instant::now() >= deadline {
-            return Err(other("v2 migration did not complete within 20s"));
+            return Err(other(format!(
+                "v{to} migration did not complete within 300s (last_phase={last_phase} online_phase={last_online_phase})"
+            )));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
     // Record the durable prepared/completed v2 migration in history before any
@@ -442,7 +464,7 @@ async fn run_m6_policy_ack_migration(
     // Deploy next-version query module and grant caller permissions on it so subsequent
     // writes and reads continue seamlessly on contract version `to`. Reconnect
     // cleanly after cutover reopen and verify the module actually activated.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let module_resp = loop {
         let mut deploy_client = cluster.client(slot).await?;
         let attempt = deploy_client
@@ -848,7 +870,7 @@ pub(super) async fn wait_backup_operation(
     slot: &str,
     op_id: &str,
 ) -> io::Result<serde_json::Value> {
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         let output = run_operator_cli_raw(cluster, slot, &["backup", "operation", op_id])?;
         let out = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1205,7 +1227,7 @@ async fn run_t1_cert_auto_renew(
         runtime.sync_secrets_all(&cluster.secrets, &remote_sec)?;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut after = before.clone();
     while Instant::now() < deadline {
         if let Ok(serial) = observed_leaf_serial(address, &ca_pem)

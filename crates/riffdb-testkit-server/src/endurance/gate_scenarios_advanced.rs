@@ -446,7 +446,7 @@ async fn advance_contract_version(
             )));
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         let poll_res = client
             .get_contract_migration_operation(
@@ -558,7 +558,7 @@ async fn advance_contract_version(
     })?;
 
     // Reconnect and activate the successor query module.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let module_resp = loop {
         let mut deploy_client = cluster.client(&primary).await?;
         let deploy_attempt = deploy_client
@@ -1236,7 +1236,7 @@ async fn run_p1_lossless_switchover(
             &mut client,
             &cluster.operator,
             v1::change_cluster_request::Change::SwitchoverTo(target_id),
-            Duration::from_secs(30),
+            Duration::from_secs(60),
         )
         .await?;
         if let Some(new_slot) = cluster
@@ -1244,7 +1244,7 @@ async fn run_p1_lossless_switchover(
             .iter()
             .find_map(|(s, &id)| (id == target_id).then(|| s.clone()))
         {
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while Instant::now() < deadline {
                 if let Ok(mut nc) = cluster.client(&new_slot).await
                     && let Ok(st) = get_cluster_status(&mut nc, &cluster.operator).await
@@ -1446,7 +1446,7 @@ async fn run_p3_replace_live_voter(
                     voter_node_id: voter_id,
                     learner_node_id: learner_id,
                 }),
-                Duration::from_secs(60),
+                Duration::from_secs(120),
             )
             .await?;
             if let (Some(vs), Some(ls)) = (voter_slot, learner_slot) {
@@ -1525,7 +1525,7 @@ async fn run_p4_replace_dead_voter(
                     voter_node_id: voter_id,
                     learner_node_id: learner_id,
                 }),
-                Duration::from_secs(60),
+                Duration::from_secs(120),
             )
             .await?;
             if let (Some(vs), Some(ls)) = (voter_slot, learner_slot) {

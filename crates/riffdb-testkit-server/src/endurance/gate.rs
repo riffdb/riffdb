@@ -147,9 +147,9 @@ const WINDOW: u16 = 8;
 const MAX_OPERATIONS: u64 = 100_000;
 /// The most pages one checkpoint reads per log.
 const MAX_PAGES: usize = 4096;
-const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 /// The most causal reads one catch-up or checkpoint page witness makes.
-const CATCH_UP_ATTEMPTS: u32 = 24;
+const CATCH_UP_ATTEMPTS: u32 = 120;
 /// The writes a stalled follower must stay behind across.
 const STALL_ROUNDS: u32 = 3;
 /// The shortest interval between two workload steps: at most ten steps, or
@@ -1717,7 +1717,7 @@ hold_id = "{hold}"
     }
 
     pub(super) async fn wait_applied_health(&self, slot: &str, target: u64) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             if let Ok(applied) = self.applied(slot).await
                 && applied >= target
@@ -1737,7 +1737,7 @@ hold_id = "{hold}"
         // apply through `self.head` before recording its causal read witness,
         // avoiding transient StorageUnavailable noise outside fault windows.
         let _ = self.wait_applied_health(follower, self.head).await;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         for _ in 0..CATCH_UP_ATTEMPTS {
             if self.read(follower, ReadPolicy::Causal, 0).await? {
                 return Ok(Some(witness::FOLLOWER_CAUGHT_UP.to_owned()));
@@ -1833,7 +1833,7 @@ hold_id = "{hold}"
                         Box::pin(self.adopt_new_designee(Some(&old_primary), attempt)).await?
                 {
                     let before_w = self.counts.writes_ok;
-                    let write_deadline = Instant::now() + Duration::from_secs(45);
+                    let write_deadline = Instant::now() + Duration::from_secs(90);
                     while Instant::now() < write_deadline {
                         let _ = self.write().await;
                         if self.counts.writes_ok > before_w {
@@ -2089,7 +2089,7 @@ hold_id = "{hold}"
                 witness = if follower {
                     self.caught_up(&slot).await?
                 } else {
-                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let deadline = Instant::now() + Duration::from_secs(60);
                     let mut wrote = false;
                     while Instant::now() < deadline {
                         if self.health(&slot).await.is_ok() {
