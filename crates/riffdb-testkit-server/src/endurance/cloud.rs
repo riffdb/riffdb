@@ -44,6 +44,11 @@ pub struct CloudConfig {
     pub preemptible: bool,
     /// Operator-local working directory strictly outside the git repository.
     pub ops_dir: PathBuf,
+    /// Optional least-privilege GCP service account attached to the load/worker
+    /// VM (`m5`) with `compute` scope so `ReplicaRelease` and post-Profile-B
+    /// replica teardown run autonomously via VM metadata credentials without
+    /// depending on workstation `gcloud` token lifetimes.
+    pub worker_service_account: Option<String>,
 }
 
 /// Result of ADR-0385 decision 6's closed-loop capacity probe.
@@ -266,11 +271,19 @@ impl CloudClusterGuard {
         self.live_resources.insert(resource.into());
     }
 
-    /// Deletes one VM resource and removes it from the live set.
+    /// Removes a VM resource from the live set after it was already deleted
+    /// (for example by the worker VM's autonomous `ReplicaRelease`).
+    pub fn untrack(&mut self, resource: &str) {
+        self.live_resources.remove(resource);
+    }
+
+    /// Deletes one VM resource and removes it from the live set. Treats GCE
+    /// `not found` as already deleted so autonomous worker deletions are idempotent.
     ///
     /// # Errors
     ///
-    /// Fails if `gcloud compute instances delete` exits non-zero.
+    /// Fails if `gcloud compute instances delete` exits non-zero for a reason
+    /// other than the instance already being absent.
     pub fn delete_one(&mut self, resource: &str) -> io::Result<()> {
         let output = Command::new("gcloud")
             .args([
@@ -286,16 +299,22 @@ impl CloudClusterGuard {
             .stdin(Stdio::null())
             .output()?;
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("was not found") || stderr.contains("NOT_FOUND") {
+                self.live_resources.remove(resource);
+                return Ok(());
+            }
             return Err(io::Error::other(format!(
                 "gcloud delete {resource} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                stderr.trim()
             )));
         }
         self.live_resources.remove(resource);
         Ok(())
     }
 
-    /// Deletes every remaining tracked VM in parallel.
+    /// Deletes every remaining tracked VM in parallel. Falls back to individual
+    /// idempotent deletes if a batch call reports an already-deleted instance.
     pub fn delete_all(&mut self) -> io::Result<()> {
         if self.live_resources.is_empty() {
             return Ok(());
@@ -316,14 +335,216 @@ impl CloudClusterGuard {
             .stdin(Stdio::null())
             .output()?;
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("was not found") || stderr.contains("NOT_FOUND") {
+                for resource in resources {
+                    self.delete_one(&resource)?;
+                }
+                return Ok(());
+            }
             return Err(io::Error::other(format!(
                 "gcloud batch delete failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                stderr.trim()
             )));
         }
         self.live_resources.clear();
         Ok(())
     }
+}
+
+/// Whether a `gcloud` error message indicates expired credentials or a
+/// transient network/SSH blip that should be retried rather than aborting a
+/// multi-hour cloud close-out.
+#[must_use]
+pub fn is_retryable_gcloud_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "reauthentication failed",
+        "invalid_grant",
+        "does not have any valid credentials",
+        "gcloud auth login",
+        "refreshing your current auth tokens",
+        "unauthenticated",
+        "token has been expired",
+        "connection refused",
+        "connection reset",
+        "connection timed out",
+        "timed out",
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "broken pipe",
+        "kex_exchange_identification",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Runs a `gcloud`-backed operation, retrying indefinitely every 15s on
+/// credential expiry or transient network failures so a long cloud campaign
+/// never loses close-out evidence while waiting for `gcloud auth login`.
+///
+/// Writes a single operator status note to `status_log` (outside the repo) when
+/// waiting on credentials so the workstation stays observable without writing
+/// directly to stdout/stderr.
+///
+/// # Errors
+///
+/// Returns non-retryable errors immediately.
+pub fn retry_gcloud<T, F>(label: &str, status_log: Option<&Path>, mut op: F) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    let mut attempts: u64 = 0;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                let msg = err.to_string();
+                if !is_retryable_gcloud_error(&msg) {
+                    return Err(err);
+                }
+                attempts += 1;
+                if let Some(log_path) = status_log
+                    && (attempts == 1 || attempts.is_multiple_of(8))
+                {
+                    let note = format!(
+                        "gcloud {label} waiting for valid credentials/network (attempt {attempts}); run 'gcloud auth login' to resume automatically: {msg}\n"
+                    );
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(log_path)
+                        .and_then(|mut f| std::io::Write::write_all(&mut f, note.as_bytes()));
+                }
+                std::thread::sleep(std::time::Duration::from_secs(15));
+            }
+        }
+    }
+}
+
+/// Deletes GCE instances directly from a GCE VM using its non-expiring
+/// metadata-server service-account token and the Compute Engine REST API,
+/// waiting for every zone delete operation to reach `DONE`.
+///
+/// Requires the VM to have a service account with `compute.instances.delete`
+/// and `compute.zoneOperations.get` plus the `compute` OAuth scope. Every
+/// provisioned disk carries `autoDelete=true`, so REST deletion deletes both
+/// boot and data disks automatically.
+///
+/// # Errors
+///
+/// Fails if the metadata token cannot be obtained, any non-404 HTTP error is
+/// returned, or a delete operation fails or times out.
+pub fn delete_gce_instances_from_metadata(
+    project: &str,
+    zone: &str,
+    instances: &[String],
+) -> io::Result<()> {
+    if instances.is_empty() {
+        return Ok(());
+    }
+    let token_out = Command::new("curl")
+        .args([
+            "-fsS",
+            "--max-time",
+            "15",
+            "-H",
+            "Metadata-Flavor: Google",
+            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    if !token_out.status.success() {
+        return Err(io::Error::other(format!(
+            "metadata token fetch failed: {}",
+            String::from_utf8_lossy(&token_out.stderr).trim()
+        )));
+    }
+    let token_json: serde_json::Value = serde_json::from_slice(&token_out.stdout)
+        .map_err(|_| invalid("metadata token response was not JSON"))?;
+    let token = token_json["access_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid("metadata token response lacked access_token"))?;
+    let auth_header = format!("Authorization: Bearer {token}");
+
+    let mut pending_ops = Vec::new();
+    for instance in instances {
+        let url = format!(
+            "https://compute.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{instance}"
+        );
+        let out = Command::new("curl")
+            .args([
+                "-sS",
+                "--max-time",
+                "30",
+                "-X",
+                "DELETE",
+                "-H",
+                &auth_header,
+                "-w",
+                "\n%{http_code}",
+                &url,
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "curl DELETE {instance} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let body_and_code = String::from_utf8_lossy(&out.stdout);
+        let (body, code_str) = body_and_code
+            .rsplit_once('\n')
+            .unwrap_or((body_and_code.as_ref(), "0"));
+        let code: u16 = code_str.trim().parse().unwrap_or(0);
+        if code == 404 {
+            continue;
+        }
+        if !(200..300).contains(&code) {
+            return Err(io::Error::other(format!(
+                "GCE DELETE {instance} returned HTTP {code}: {}",
+                body.trim()
+            )));
+        }
+        let op_json: serde_json::Value = serde_json::from_str(body)
+            .map_err(|_| invalid("GCE DELETE response was not valid JSON"))?;
+        if let Some(op_name) = op_json["name"].as_str() {
+            pending_ops.push(op_name.to_owned());
+        }
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    for op_name in pending_ops {
+        let op_url = format!(
+            "https://compute.googleapis.com/compute/v1/projects/{project}/zones/{zone}/operations/{op_name}"
+        );
+        loop {
+            let out = Command::new("curl")
+                .args(["-fsS", "--max-time", "30", "-H", &auth_header, &op_url])
+                .stdin(Stdio::null())
+                .output()?;
+            if out.status.success()
+                && let Ok(op_json) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                && op_json["status"].as_str() == Some("DONE")
+            {
+                if let Some(err) = op_json.get("error") {
+                    return Err(io::Error::other(format!(
+                        "GCE delete operation {op_name} failed: {err}"
+                    )));
+                }
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::other(format!(
+                    "timed out waiting for GCE delete operation {op_name}"
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+    Ok(())
 }
 
 impl Drop for CloudClusterGuard {
@@ -677,7 +898,14 @@ pub fn provision_gce_cluster(
             ),
             "--boot-disk-size=50GB".into(),
             format!("--boot-disk-type={disk_type}"),
+            "--boot-disk-auto-delete".into(),
         ];
+        if idx == 5
+            && let Some(sa) = &config.worker_service_account
+        {
+            args.push(format!("--service-account={sa}"));
+            args.push("--scopes=https://www.googleapis.com/auth/compute".into());
+        }
         if let Some(sub) = subnet_name {
             args.push(format!("--subnet={sub}"));
         } else {
@@ -853,6 +1081,7 @@ mod tests {
             machine_series: "n2".into(),
             preemptible: true,
             ops_dir: PathBuf::from("/tmp/ops"),
+            worker_service_account: None,
         };
         assert!(build_cloud_topology(&cfg, AttemptKind::Campaign, &BTreeMap::new()).is_err());
         let cal = build_cloud_topology(&cfg, AttemptKind::Calibration, &BTreeMap::new())
@@ -863,5 +1092,42 @@ mod tests {
             let res = &m.cloud.as_ref().expect("cloud").resource;
             assert!(res.starts_with("test") && !res.contains("riffdb"));
         }
+    }
+
+    #[test]
+    fn retryable_gcloud_error_classifies_auth_expiry_and_network_blips() {
+        assert!(is_retryable_gcloud_error(
+            "ERROR: (gcloud.compute.ssh) There was a problem refreshing your current auth tokens: Reauthentication failed."
+        ));
+        assert!(is_retryable_gcloud_error(
+            "ERROR: Your current active account does not have any valid credentials"
+        ));
+        assert!(is_retryable_gcloud_error("ssh: connect to host timed out"));
+        assert!(!is_retryable_gcloud_error(
+            "ERROR: (gcloud.compute.instances.delete) PERMISSION_DENIED"
+        ));
+
+        let mut guard = CloudClusterGuard::new("example-project", "zone-a");
+        guard.track("test3");
+        guard.track("test4");
+        guard.untrack("test3");
+        guard.untrack("test4");
+        // Empty guard delete_all is a no-op without calling gcloud.
+        assert!(guard.delete_all().is_ok());
+
+        let mut calls = 0_u32;
+        let out = retry_gcloud("unit-test", None, || {
+            calls += 1;
+            Ok::<_, io::Error>(42)
+        })
+        .expect("immediate ok");
+        assert_eq!(out, 42);
+        assert_eq!(calls, 1);
+
+        let err = retry_gcloud("unit-test", None, || {
+            Err::<(), _>(io::Error::other("PERMISSION_DENIED"))
+        })
+        .expect_err("non-retryable error returns immediately");
+        assert!(err.to_string().contains("PERMISSION_DENIED"));
     }
 }

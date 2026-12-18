@@ -50,7 +50,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: multi-node-endurance <self-test|check-committed|check-evidence|validate|bind-provider|plan|exit-gate|shake-down|check-freeze|check-release|cloud-capacity-check|cloud-topology|bind-host-record|cloud-worker|cloud-run> [options]"
+        "usage: multi-node-endurance <self-test|check-committed|check-evidence|validate|bind-provider|plan|exit-gate|shake-down|check-freeze|check-release|cloud-capacity-check|cloud-topology|bind-host-record|cloud-worker|cloud-run|cloud-closeout> [options]"
     );
     ExitCode::from(2)
 }
@@ -520,6 +520,7 @@ fn cloud_topology_cmd(named: &BTreeMap<String, String>) -> Result<ExitCode, Stri
         machine_series: named.get("series").cloned().unwrap_or_else(|| "c3d".into()),
         preemptible,
         ops_dir: path(named, "ops-dir")?,
+        worker_service_account: named.get("worker-service-account").cloned(),
     };
     let mut ips = BTreeMap::new();
     for i in 1..=5_u8 {
@@ -595,6 +596,8 @@ fn cloud_worker_cmd(named: &BTreeMap<String, String>) -> Result<ExitCode, String
                     .map_err(|e| format!("pre-registered-attempt: {e}"))
             })
             .transpose()?,
+        self_release_project: named.get("self-release-project").cloned(),
+        self_release_zone: named.get("self-release-zone").cloned(),
     };
     let state = run_cloud_worker(&cfg).map_err(|e| e.to_string())?;
     println!(
@@ -621,6 +624,7 @@ fn cloud_run_cmd(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
             machine_series: named.get("series").cloned().unwrap_or_else(|| "c4d".into()),
             preemptible: false,
             ops_dir: path(named, "ops-dir")?,
+            worker_service_account: named.get("worker-service-account").cloned(),
         },
         vpc_network: named
             .get("vpc-network")
@@ -642,6 +646,38 @@ fn cloud_run_cmd(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
         run_calibration_probe: named.get("calibration-probe").is_some(),
     };
     let verdict = run_cloud_orchestrator(&cfg).map_err(|e| e.to_string())?;
+    print_verdict(&verdict);
+    Ok(if verdict.class.is_some() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn cloud_closeout_cmd(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
+    let req = |k: &str| -> Result<String, String> {
+        named
+            .get(k)
+            .cloned()
+            .ok_or_else(|| format!("--{k} is required"))
+    };
+    let cloud = CloudConfig {
+        project: req("project")?,
+        zone: req("zone")?,
+        base_image: named
+            .get("base-image")
+            .cloned()
+            .unwrap_or_else(|| "family:ubuntu-2404-lts-amd64".into()),
+        machine_series: named.get("series").cloned().unwrap_or_else(|| "c4d".into()),
+        preemptible: false,
+        ops_dir: path(named, "ops-dir")?,
+        worker_service_account: named.get("worker-service-account").cloned(),
+    };
+    let verdict = riffdb_testkit_server::endurance::gate_cloud::resume_cloud_closeout(
+        &cloud,
+        &path(named, "repository")?,
+    )
+    .map_err(|e| e.to_string())?;
     print_verdict(&verdict);
     Ok(if verdict.class.is_some() {
         ExitCode::SUCCESS
@@ -674,6 +710,7 @@ fn main() -> ExitCode {
         "bind-host-record" => bind_host_record_cmd(&named),
         "cloud-worker" => cloud_worker_cmd(&named),
         "cloud-run" => cloud_run_cmd(&named),
+        "cloud-closeout" => cloud_closeout_cmd(&named),
         _ => return usage(),
     };
     match result {

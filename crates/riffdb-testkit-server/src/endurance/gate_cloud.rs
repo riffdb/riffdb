@@ -18,8 +18,8 @@ use super::budget::Phase;
 use super::catalog::Catalog;
 use super::cloud::{
     CapacityProbeResult, CloudClusterGuard, CloudConfig, build_cloud_topology,
-    build_independent_host_record, export_and_bind_provider_since, provision_gce_cluster,
-    scp_to_remote, ssh_exec,
+    build_independent_host_record, delete_gce_instances_from_metadata,
+    export_and_bind_provider_since, provision_gce_cluster, retry_gcloud, scp_to_remote, ssh_exec,
 };
 use super::container::{CloudMachine, Runtime};
 use super::gate::{Cluster, Documents, GateConfig, bring_up, candidate, log_query, other};
@@ -127,6 +127,28 @@ pub struct CloudWorkerConfig {
     pub pre_registered_ledger: Option<PathBuf>,
     /// Pre-registered attempt number inside `pre_registered_ledger`.
     pub pre_registered_attempt: Option<u32>,
+    /// Optional GCP project for autonomous metadata-server VM release on `m5`.
+    pub self_release_project: Option<String>,
+    /// Optional GCP zone for autonomous metadata-server VM release on `m5`.
+    pub self_release_zone: Option<String>,
+}
+
+/// Operator-local close-out checkpoint saved under `ops_dir/provisioned-state.json`
+/// (strictly outside the git repository) right after provisioning, enabling
+/// `cloud-closeout` to finish downloading, deleting, exporting, and sealing an
+/// attempt even if the workstation process restarted during a 27-hour run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProvisionedCloseoutState {
+    /// Provisioned cloud topology with private addresses.
+    pub topology: Topology,
+    /// Raw provider instance descriptions keyed by machine id (`m1`..`m5`).
+    pub instance_describes: BTreeMap<String, serde_json::Value>,
+    /// RFC 3339 timestamp recorded immediately before VM creation.
+    pub created_after_rfc3339: String,
+    /// Candidate source revision and lockfile digest.
+    pub source: Source,
+    /// Path to the pre-registered operator-local ledger file.
+    pub pre_ledger: PathBuf,
 }
 
 /// Configuration for `multi-node-endurance cloud-run` on the operator workstation.
@@ -727,8 +749,9 @@ fn run_cloud_worker_inner(config: &CloudWorkerConfig) -> io::Result<WorkerState>
         stop_cluster(&mut cluster, &runtime, &mut attempt);
     }
 
-    // Phase 3: ReplicaRelease (observe postflight on m3/m4, signal outer orchestrator
-    // to delete test3/test4, wait for deletion confirmation).
+    // Phase 3: ReplicaRelease (observe postflight on m3/m4, delete test3/test4
+    // autonomously via metadata credentials when configured, falling back to
+    // the workstation orchestrator hook handshake otherwise).
     if documents.manifest.phase(Phase::ReplicaRelease).is_some()
         && failure.is_none()
         && attempt.stopped().is_none()
@@ -741,10 +764,39 @@ fn run_cloud_worker_inner(config: &CloudWorkerConfig) -> io::Result<WorkerState>
         }
         let ready_file = config.hook_dir.join("replica-release-ready");
         let done_file = config.hook_dir.join("replica-release-done");
-        let _ = fs::write(&ready_file, release_a.join("\n").as_bytes());
-        let deadline = Instant::now() + Duration::from_secs(600);
-        while !done_file.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_secs(2));
+        let self_deleted_file = config.hook_dir.join("replica-release-self-deleted");
+        let release_resources: Vec<String> = release_a
+            .iter()
+            .filter_map(|m_id| {
+                documents
+                    .topology
+                    .machines
+                    .iter()
+                    .find(|m| m.machine == *m_id)
+                    .and_then(|m| m.cloud.as_ref().map(|c| c.resource.clone()))
+            })
+            .collect();
+        let self_deleted = if let (Some(project), Some(zone)) = (
+            config.self_release_project.as_deref(),
+            config.self_release_zone.as_deref(),
+        ) {
+            match delete_gce_instances_from_metadata(project, zone, &release_resources) {
+                Ok(()) => {
+                    let _ = fs::write(&self_deleted_file, release_resources.join("\n").as_bytes());
+                    let _ = fs::write(&done_file, b"self-deleted\n");
+                    true
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if !self_deleted {
+            let _ = fs::write(&ready_file, release_a.join("\n").as_bytes());
+            let deadline = Instant::now() + Duration::from_secs(600);
+            while !done_file.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_secs(2));
+            }
         }
         if !done_file.exists() {
             attempt.stop(StopReason::Infrastructure, Phase::ReplicaRelease);
@@ -902,6 +954,29 @@ fn run_cloud_worker_inner(config: &CloudWorkerConfig) -> io::Result<WorkerState>
         &gate.work.join("worker-state.json"),
         &canonical_bytes(&state)?,
     )?;
+    // On clean completion, release the remaining replica VMs (e.g. test1 & test2)
+    // immediately from m5 via non-expiring metadata credentials so only m5
+    // stays up holding results.tar.gz if workstation gcloud credentials expired.
+    if failure.is_none()
+        && let (Some(project), Some(zone)) = (
+            config.self_release_project.as_deref(),
+            config.self_release_zone.as_deref(),
+        )
+    {
+        let remaining_replicas: Vec<String> = documents
+            .topology
+            .machines
+            .iter()
+            .filter(|m| m.role != MachineRole::Load && !release_a.contains(&m.machine))
+            .filter_map(|m| m.cloud.as_ref().map(|c| c.resource.clone()))
+            .collect();
+        if delete_gce_instances_from_metadata(project, zone, &remaining_replicas).is_ok() {
+            let _ = fs::write(
+                config.hook_dir.join("replicas-self-deleted"),
+                remaining_replicas.join("\n").as_bytes(),
+            );
+        }
+    }
     if let Some(err) = failure {
         return Err(err);
     }
@@ -971,6 +1046,17 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
         &config.vpc_network,
         &config.disk_type,
         &mut guard,
+    )?;
+    let closeout_state = ProvisionedCloseoutState {
+        topology: provisioned.topology.clone(),
+        instance_describes: provisioned.instance_describes.clone(),
+        created_after_rfc3339: provisioned.created_after_rfc3339.clone(),
+        source: source.clone(),
+        pre_ledger: pre_ledger.clone(),
+    };
+    write_durably(
+        &config.cloud.ops_dir.join("provisioned-state.json"),
+        &canonical_bytes(&closeout_state)?,
     )?;
 
     // Generate an ephemeral intra-cluster Ed25519 SSH keypair inside ops_dir
@@ -1130,6 +1216,12 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
     if config.run_calibration_probe {
         worker_cmd.push_str(" --calibration-probe 1");
     }
+    if config.cloud.worker_service_account.is_some() {
+        worker_cmd.push_str(&format!(
+            " --self-release-project '{}' --self-release-zone '{}'",
+            config.cloud.project, config.cloud.zone
+        ));
+    }
     let runner_script = config.cloud.ops_dir.join("run-worker.sh");
     fs::write(
         &runner_script,
@@ -1149,28 +1241,78 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
         "chmod +x /var/lib/riffdb-data/worker/run-worker.sh && setsid -f /var/lib/riffdb-data/worker/run-worker.sh </dev/null >/dev/null 2>&1",
     )?;
 
-    // Supervise cloud-worker: handle ReplicaRelease (delete test3 & test4) and wait for exit.
+    supervise_and_closeout(
+        &config.cloud,
+        &config.repository,
+        &closeout_state,
+        &mut guard,
+    )
+}
+
+/// Resumes supervision and close-out for an already-provisioned cloud attempt
+/// from `ops_dir/provisioned-state.json` (for example if the workstation
+/// rebooted or its process exited while `test5` was running the 27h campaign).
+///
+/// # Errors
+///
+/// Fails if `provisioned-state.json` is missing or unreadable, or if validation fails.
+pub fn resume_cloud_closeout(cloud: &CloudConfig, repository: &Path) -> io::Result<Verdict> {
+    let state: ProvisionedCloseoutState =
+        load(&cloud.ops_dir.join("provisioned-state.json"))?.document;
+    let mut guard = CloudClusterGuard::new(&cloud.project, &cloud.zone);
+    for m in &state.topology.machines {
+        if let Some(c) = &m.cloud {
+            guard.track(&c.resource);
+        }
+    }
+    supervise_and_closeout(cloud, repository, &state, &mut guard)
+}
+
+fn supervise_and_closeout(
+    cloud: &CloudConfig,
+    repository: &Path,
+    closeout_state: &ProvisionedCloseoutState,
+    guard: &mut CloudClusterGuard,
+) -> io::Result<Verdict> {
+    let status_log = cloud.ops_dir.join("orchestrator-status.log");
+    // Supervise cloud-worker: observe autonomous ReplicaRelease (or execute
+    // workstation fallback) and wait for worker.exit. Transient gcloud auth
+    // expiry is ignored here and retried automatically once credentials refresh.
     let mut released_replicas = false;
     let worker_exit: i32 = loop {
         if !released_replicas
             && ssh_exec(
-                &config.cloud,
+                cloud,
+                "test5",
+                "test -f /var/lib/riffdb-data/worker/hooks/replica-release-self-deleted && echo YES || echo NO",
+            )
+            .is_ok_and(|s| s.trim() == "YES")
+        {
+            guard.untrack("test3");
+            guard.untrack("test4");
+            released_replicas = true;
+        }
+        if !released_replicas
+            && ssh_exec(
+                cloud,
                 "test5",
                 "test -f /var/lib/riffdb-data/worker/hooks/replica-release-ready && echo YES || echo NO",
             )
             .is_ok_and(|s| s.trim() == "YES")
         {
-            guard.delete_one("test3")?;
-            guard.delete_one("test4")?;
-            ssh_exec(
-                &config.cloud,
-                "test5",
-                "touch /var/lib/riffdb-data/worker/hooks/replica-release-done",
-            )?;
+            retry_gcloud("delete test3", Some(&status_log), || guard.delete_one("test3"))?;
+            retry_gcloud("delete test4", Some(&status_log), || guard.delete_one("test4"))?;
+            retry_gcloud("touch replica-release-done", Some(&status_log), || {
+                ssh_exec(
+                    cloud,
+                    "test5",
+                    "touch /var/lib/riffdb-data/worker/hooks/replica-release-done",
+                )
+            })?;
             released_replicas = true;
         }
         if let Ok(code_str) = ssh_exec(
-            &config.cloud,
+            cloud,
             "test5",
             "if [ -f /var/lib/riffdb-data/worker/worker.exit ]; then cat /var/lib/riffdb-data/worker/worker.exit; fi",
         ) {
@@ -1182,30 +1324,58 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
         std::thread::sleep(Duration::from_secs(15));
     };
 
-    let worker_log = config.cloud.ops_dir.join("worker.log");
-    let _ = super::cloud::scp_from_remote(
-        &config.cloud,
+    // Untrack any replicas test5 already deleted autonomously before close-out.
+    if ssh_exec(
+        cloud,
         "test5",
-        "/var/lib/riffdb-data/worker/worker.log",
-        &worker_log,
-    );
+        "test -f /var/lib/riffdb-data/worker/hooks/replica-release-self-deleted && echo YES || echo NO",
+    )
+    .is_ok_and(|s| s.trim() == "YES")
+    {
+        guard.untrack("test3");
+        guard.untrack("test4");
+    }
+    if ssh_exec(
+        cloud,
+        "test5",
+        "test -f /var/lib/riffdb-data/worker/hooks/replicas-self-deleted && echo YES || echo NO",
+    )
+    .is_ok_and(|s| s.trim() == "YES")
+    {
+        guard.untrack("test1");
+        guard.untrack("test2");
+    }
+
+    let worker_log = cloud.ops_dir.join("worker.log");
+    let _ = retry_gcloud("scp worker.log", Some(&status_log), || {
+        super::cloud::scp_from_remote(
+            cloud,
+            "test5",
+            "/var/lib/riffdb-data/worker/worker.log",
+            &worker_log,
+        )
+    });
     if worker_exit != 0 {
-        let failed_tar = config.cloud.ops_dir.join("failed-attempt.tar.gz");
-        let _ = ssh_exec(
-            &config.cloud,
-            "test5",
-            "tar -C /var/lib/riffdb-data/worker/work/attempt -czf /var/lib/riffdb-data/worker/failed-attempt.tar.gz $(ls /var/lib/riffdb-data/worker/work/attempt | grep -E '^(actions\\.jsonl|observations\\.jsonl|receipt\\.json|verdict\\.json)$' | tr '\\n' ' ')",
-        );
-        let _ = super::cloud::scp_from_remote(
-            &config.cloud,
-            "test5",
-            "/var/lib/riffdb-data/worker/failed-attempt.tar.gz",
-            &failed_tar,
-        );
+        let failed_tar = cloud.ops_dir.join("failed-attempt.tar.gz");
+        let _ = retry_gcloud("pack failed-attempt", Some(&status_log), || {
+            ssh_exec(
+                cloud,
+                "test5",
+                "tar -C /var/lib/riffdb-data/worker/work/attempt -czf /var/lib/riffdb-data/worker/failed-attempt.tar.gz $(ls /var/lib/riffdb-data/worker/work/attempt | grep -E '^(actions\\.jsonl|observations\\.jsonl|receipt\\.json|verdict\\.json)$' | tr '\\n' ' ')",
+            )
+        });
+        let _ = retry_gcloud("scp failed-attempt", Some(&status_log), || {
+            super::cloud::scp_from_remote(
+                cloud,
+                "test5",
+                "/var/lib/riffdb-data/worker/failed-attempt.tar.gz",
+                &failed_tar,
+            )
+        });
         let mut daemon_logs = String::new();
         for vm in ["test1", "test2", "test3", "test4", "test5"] {
             if let Ok(out) = ssh_exec(
-                &config.cloud,
+                cloud,
                 vm,
                 "for f in /tmp/riffdb-*.stderr; do [ -f \"$f\" ] && echo \"=== $f ===\" && tail -n 150 \"$f\"; done 2>/dev/null || true",
             ) && !out.trim().is_empty()
@@ -1214,19 +1384,18 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
             }
         }
         if !daemon_logs.is_empty() {
-            let _ = fs::write(
-                config.cloud.ops_dir.join("failed-daemon-logs.txt"),
-                daemon_logs,
-            );
+            let _ = fs::write(cloud.ops_dir.join("failed-daemon-logs.txt"), daemon_logs);
         }
         let last_action = ssh_exec(
-            &config.cloud,
+            cloud,
             "test5",
             "tail -n 1 /var/lib/riffdb-data/worker/work/attempt/actions.jsonl 2>/dev/null || true",
         )
         .unwrap_or_default();
         let log_tail = fs::read_to_string(&worker_log).unwrap_or_default();
-        guard.delete_all()?;
+        retry_gcloud("delete_all after failure", Some(&status_log), || {
+            guard.delete_all()
+        })?;
         return Err(other(format!(
             "cloud-worker exited with code {worker_exit}: {} (last_action={})",
             log_tail.trim(),
@@ -1235,19 +1404,23 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
     }
 
     // Pack and download attempt/, ledger.json, worker-state.json, calibration-metrics.json.
-    ssh_exec(
-        &config.cloud,
-        "test5",
-        "tar -C /var/lib/riffdb-data/worker/work -czf /var/lib/riffdb-data/worker/results.tar.gz attempt ledger.json worker-state.json $(test -f /var/lib/riffdb-data/worker/work/calibration-metrics.json && echo calibration-metrics.json)",
-    )?;
-    let results_tar = config.cloud.ops_dir.join("results.tar.gz");
-    super::cloud::scp_from_remote(
-        &config.cloud,
-        "test5",
-        "/var/lib/riffdb-data/worker/results.tar.gz",
-        &results_tar,
-    )?;
-    let unpack_dir = config.cloud.ops_dir.join("work");
+    retry_gcloud("pack results.tar.gz", Some(&status_log), || {
+        ssh_exec(
+            cloud,
+            "test5",
+            "tar -C /var/lib/riffdb-data/worker/work -czf /var/lib/riffdb-data/worker/results.tar.gz attempt ledger.json worker-state.json $(test -f /var/lib/riffdb-data/worker/work/calibration-metrics.json && echo calibration-metrics.json)",
+        )
+    })?;
+    let results_tar = cloud.ops_dir.join("results.tar.gz");
+    retry_gcloud("scp results.tar.gz", Some(&status_log), || {
+        super::cloud::scp_from_remote(
+            cloud,
+            "test5",
+            "/var/lib/riffdb-data/worker/results.tar.gz",
+            &results_tar,
+        )
+    })?;
+    let unpack_dir = cloud.ops_dir.join("work");
     let _ = fs::remove_dir_all(&unpack_dir);
     fs::create_dir_all(&unpack_dir)?;
     let untar = Command::new("tar")
@@ -1261,46 +1434,53 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
         return Err(other("failed to unpack cloud worker results"));
     }
 
-    // Delete all remaining VMs (test1, test2, test5) with --delete-disks=all BEFORE
+    // Delete all remaining VMs (e.g. test5) with --delete-disks=all BEFORE
     // exporting GCE provider operations so every deletion timestamp is in the export!
-    guard.delete_all()?;
+    retry_gcloud("delete_all close-out", Some(&status_log), || {
+        guard.delete_all()
+    })?;
 
     let state: WorkerState = load(&unpack_dir.join("worker-state.json"))?.document;
-    let instances_vec: Vec<serde_json::Value> =
-        provisioned.instance_describes.values().cloned().collect();
-    let provider = export_and_bind_provider_since(
-        &config.cloud,
-        &provisioned.topology,
-        &instances_vec,
-        Some(&provisioned.created_after_rfc3339),
-        &config.cloud.ops_dir.join("raw-provider-export.json"),
-    )?;
+    let instances_vec: Vec<serde_json::Value> = closeout_state
+        .instance_describes
+        .values()
+        .cloned()
+        .collect();
+    let provider = retry_gcloud("export GCE operations", Some(&status_log), || {
+        export_and_bind_provider_since(
+            cloud,
+            &closeout_state.topology,
+            &instances_vec,
+            Some(&closeout_state.created_after_rfc3339),
+            &cloud.ops_dir.join("raw-provider-export.json"),
+        )
+    })?;
     let boot_hashes: BTreeMap<String, String> = state
         .host_validity
         .iter()
         .map(|h| (h.machine.clone(), h.preflight.boot_sha256.clone()))
         .collect();
     let host_record = build_independent_host_record(
-        &provisioned.topology,
-        &provisioned.instance_describes,
+        &closeout_state.topology,
+        &closeout_state.instance_describes,
         &boot_hashes,
-        &config.cloud.ops_dir.join("raw-host-record.json"),
+        &cloud.ops_dir.join("raw-host-record.json"),
     )?;
 
     let verdict = seal_cloud_directory(
         &unpack_dir.join("attempt"),
-        &pre_ledger,
+        &closeout_state.pre_ledger,
         state.attempt,
         state.phases,
         state.roles,
         state.stop,
-        source,
+        closeout_state.source.clone(),
         provider,
         state.host_validity,
         Some(host_record),
-        &config.repository,
+        repository,
     )?;
-    fs::copy(&pre_ledger, unpack_dir.join("ledger.json"))?;
+    fs::copy(&closeout_state.pre_ledger, unpack_dir.join("ledger.json"))?;
     Ok(verdict)
 }
 
@@ -1362,6 +1542,7 @@ mod tests {
             machine_series: "c4d".into(),
             preemptible: false,
             ops_dir: dir.clone(),
+            worker_service_account: None,
         };
         let placeholder = build_cloud_topology(&cfg, AttemptKind::Calibration, &BTreeMap::new())
             .expect("placeholder");
