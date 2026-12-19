@@ -12,6 +12,19 @@ impl RedbOperationalPorts {
     /// migration stage without allocating a `Changelog V3` transaction sequence
     /// or appending a `HISTORY` receipt (`ADR-0352`, `MIG-021`).
     pub(crate) fn begin_stage_local_write(&self) -> Result<StageLocalWriteAccess, StorageError> {
+        self.begin_stage_local_write_with_durability(true)
+    }
+
+    /// Opens a stage-local write transaction on an unpublished private contract
+    /// migration stage with caller-selected durability. Intermediate backfill
+    /// batches on a private stage may commit with `durable = false`
+    /// (`Durability::None`) between periodic durable checkpoints (`durable =
+    /// true`); `redb`'s copy-on-write B-tree rolls back any unsynced suffix
+    /// atomically to the last durable batch cursor on crash.
+    pub(crate) fn begin_stage_local_write_with_durability(
+        &self,
+        durable: bool,
+    ) -> Result<StageLocalWriteAccess, StorageError> {
         let lease = self.shared.mutation_gate.acquire()?;
         if self.shared.write_fenced.load(Ordering::Acquire) {
             return Err(self.shared.fenced_write_refusal());
@@ -24,10 +37,18 @@ impl RedbOperationalPorts {
             .database
             .begin_write()
             .map_err(transaction_error)?;
-        transaction.set_two_phase_commit(self.shared.application_commit_profile.uses_two_phase());
-        transaction
-            .set_durability(Durability::Immediate)
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        if durable {
+            transaction
+                .set_two_phase_commit(self.shared.application_commit_profile.uses_two_phase());
+            transaction
+                .set_durability(Durability::Immediate)
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        } else {
+            transaction.set_two_phase_commit(false);
+            transaction
+                .set_durability(Durability::None)
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        }
         Ok(StageLocalWriteAccess {
             shared: Arc::clone(&self.shared),
             _lease: lease,

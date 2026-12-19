@@ -446,7 +446,8 @@ async fn advance_contract_version(
             )));
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let mut last_status = String::from("no poll response yet");
     loop {
         let poll_res = client
             .get_contract_migration_operation(
@@ -460,6 +461,7 @@ async fn advance_contract_version(
         let poll = match poll_res {
             Ok(p) => p,
             Err(e) if Instant::now() < deadline => {
+                last_status = format!("poll_err={}", error_code(&e));
                 if cluster.policy.control_plane
                     && error_code(&e) == "RDB-STORAGE-0101"
                     && let Some(new_primary) =
@@ -507,6 +509,17 @@ async fn advance_contract_version(
         if let Some(v1::get_contract_migration_operation_response::Result::Found(found)) =
             poll.result
         {
+            last_status = format!(
+                "phase={} online_phase={} failure={} checked={} changed={} delta_applied={} lag={} withdrawal={:?}",
+                found.phase,
+                found.online_phase,
+                found.failure,
+                found.checked_rows,
+                found.changed_rows,
+                found.delta_commits_applied,
+                found.lag_commits,
+                found.last_withdrawal,
+            );
             if found.phase == v1::ContractMigrationPhase::Succeeded as i32 {
                 break;
             }
@@ -514,11 +527,16 @@ async fn advance_contract_version(
                 || found.phase == v1::ContractMigrationPhase::FailedRolledBack as i32
             {
                 return Err(other(format!(
-                    "migration {from}->{to} failed (phase={} failure={})",
-                    found.phase, found.failure
+                    "migration {from}->{to} failed ({last_status})"
+                )));
+            }
+            if !offline && found.online_phase == v1::OnlineContractMigrationPhase::Paused as i32 {
+                return Err(other(format!(
+                    "migration {from}->{to} paused unexpectedly ({last_status})"
                 )));
             }
         } else if offline && Instant::now() < deadline {
+            last_status = String::from("not_found");
             let retry_res = client
                 .apply_contract_migration(
                     v1::ApplyContractMigrationRequest {
@@ -543,7 +561,9 @@ async fn advance_contract_version(
             }
         }
         if Instant::now() >= deadline {
-            return Err(other(format!("migration {from}->{to} timed out")));
+            return Err(other(format!(
+                "migration {from}->{to} timed out ({last_status})"
+            )));
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }

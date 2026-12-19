@@ -374,13 +374,27 @@ pub(crate) fn drive_online_migration_to_convergence(
                 }
             }
         };
+        stage.set_backfill_checkpoint_interval(64);
         let projection_ports = stage.projection_ports();
         let mut projections = MigrationProjectionBuilder::new(&plan, projection_ports);
+        let mut last_progress_persisted: Option<Instant> = None;
+        let mut latest_progress: Option<(u64, u64)> = None;
+        const PROGRESS_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
         loop {
             if cancel.load(Ordering::Acquire) {
+                let _ = stage.flush_backfill_checkpoint();
                 return Err(());
             }
             if let Some(reason) = sync_handle.stop_reason() {
+                let _ = stage.flush_backfill_checkpoint();
+                if let Some((checked_rows, changed_rows)) = latest_progress {
+                    let _ = update_backfill_progress_locked(
+                        maintenance_storage,
+                        operation_id,
+                        checked_rows,
+                        changed_rows,
+                    );
+                }
                 // Close the stage before the receipt changes: an abort discards it.
                 drop(projections);
                 drop(stage);
@@ -393,6 +407,7 @@ pub(crate) fn drive_online_migration_to_convergence(
             }
             match inspect_phase_locked(maintenance_storage, operation_id)? {
                 OnlineMigrationPhaseV1::Paused => {
+                    let _ = stage.flush_backfill_checkpoint();
                     return Ok(OnlineMigrationBackgroundOutcome::Paused);
                 }
                 phase if phase.is_terminal() => {
@@ -414,18 +429,25 @@ pub(crate) fn drive_online_migration_to_convergence(
                     changed_rows,
                     ..
                 }) => {
-                    update_backfill_progress_locked(
-                        maintenance_storage,
-                        operation_id,
-                        checked_rows,
-                        changed_rows,
-                    )?;
+                    latest_progress = Some((checked_rows, changed_rows));
+                    if last_progress_persisted
+                        .is_none_or(|at| at.elapsed() >= PROGRESS_PERSIST_INTERVAL)
+                    {
+                        update_backfill_progress_locked(
+                            maintenance_storage,
+                            operation_id,
+                            checked_rows,
+                            changed_rows,
+                        )?;
+                        last_progress_persisted = Some(Instant::now());
+                    }
                 }
                 Ok(MigrationBackfillStepOutcome::ReadyForCatchUp {
                     checked_rows,
                     changed_rows,
                     ..
                 }) => {
+                    stage.flush_backfill_checkpoint().map_err(|_| ())?;
                     update_backfill_progress_locked(
                         maintenance_storage,
                         operation_id,
@@ -494,6 +516,8 @@ pub(crate) fn drive_online_migration_to_convergence(
         let projection_ports = stage.projection_ports();
         let mut projections = MigrationProjectionBuilder::new(&plan, projection_ports);
         let mut tracker = MigrationDeltaCatchUpTracker::new();
+        let mut last_catch_up_persisted: Option<(u64, u64, bool, Instant)> = None;
+        const CATCH_UP_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
 
         loop {
             if cancel.load(Ordering::Acquire) {
@@ -556,13 +580,28 @@ pub(crate) fn drive_online_migration_to_convergence(
                     catch_up_lagging,
                     ..
                 }) => {
-                    update_catch_up_progress_locked(
-                        maintenance_storage,
-                        operation_id,
-                        delta_commits_applied,
-                        lag_commits,
-                        catch_up_lagging,
-                    )?;
+                    let should_persist = match last_catch_up_persisted {
+                        None => true,
+                        Some((d, l, flag, at)) => {
+                            (d, l, flag) != (delta_commits_applied, lag_commits, catch_up_lagging)
+                                && at.elapsed() >= CATCH_UP_PERSIST_INTERVAL
+                        }
+                    };
+                    if should_persist {
+                        update_catch_up_progress_locked(
+                            maintenance_storage,
+                            operation_id,
+                            delta_commits_applied,
+                            lag_commits,
+                            catch_up_lagging,
+                        )?;
+                        last_catch_up_persisted = Some((
+                            delta_commits_applied,
+                            lag_commits,
+                            catch_up_lagging,
+                            Instant::now(),
+                        ));
+                    }
                 }
                 Ok(MigrationDeltaStepOutcome::Converged {
                     delta_commits_applied,
@@ -571,20 +610,29 @@ pub(crate) fn drive_online_migration_to_convergence(
                     validation_digest,
                     ..
                 }) => {
-                    update_catch_up_progress_locked(
-                        maintenance_storage,
-                        operation_id,
-                        delta_commits_applied,
-                        lag_commits,
-                        false,
-                    )?;
+                    let ready_to_propose = match cutover_quorum {
+                        Some(quorum) => proposal_ready(quorum, shared_ports, operation_id),
+                        None => true,
+                    };
+                    let changed = last_catch_up_persisted.is_none_or(|(d, l, flag, _)| {
+                        (d, l, flag) != (delta_commits_applied, lag_commits, false)
+                    });
+                    if ready_to_propose || changed {
+                        update_catch_up_progress_locked(
+                            maintenance_storage,
+                            operation_id,
+                            delta_commits_applied,
+                            lag_commits,
+                            false,
+                        )?;
+                        last_catch_up_persisted =
+                            Some((delta_commits_applied, lag_commits, false, Instant::now()));
+                    }
                     // `ADR-0380` decision 2: under quorum acknowledgement the
                     // primary proposes only once enough followers are ready
                     // inside the lag bound; until then the stage keeps
                     // catching up, open.
-                    if let Some(quorum) = cutover_quorum
-                        && !proposal_ready(quorum, shared_ports, operation_id)
-                    {
+                    if !ready_to_propose {
                         sync_handle
                             .wait_retry_delay(crate::cutover_quorum::READINESS_RECHECK, cancel);
                         continue;

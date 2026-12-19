@@ -1316,7 +1316,7 @@ fn open_or_create_follower_stage(
             )?;
         }
     }
-    let stage = match stage {
+    let mut stage = match stage {
         Some(resumed) => resumed,
         None => {
             already_covers_applied = true;
@@ -1331,6 +1331,7 @@ fn open_or_create_follower_stage(
             RedbContractMigrationStage::open_follower_online(store, &prepare, applied_point)?
         }
     };
+    stage.set_backfill_checkpoint_interval(64);
     let spill_path =
         follower_online_migration_delta_spill_path(applier.database_path(), prepare.operation_id());
     let _ = std::fs::remove_file(&spill_path);

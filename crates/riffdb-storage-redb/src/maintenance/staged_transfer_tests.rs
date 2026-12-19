@@ -594,3 +594,137 @@ fn retirement_deletes_sealed_journal_extent_artifacts_and_recovers_partial_stage
         );
     }
 }
+
+// req: MIG-021
+#[test]
+fn online_migration_snapshot_and_stage_materialization_avoids_redundant_content_passes() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("database.redb");
+    let backups = temp.path().join("backups");
+    let db_id = DatabaseId::from_unix_milliseconds_and_random(1234, [0x91; 10]).unwrap();
+    {
+        let mut store = crate::RedbStore::open(&database).unwrap();
+        store.initialize_database(db_id).unwrap();
+    }
+    let store = crate::RedbStore::open(&database).unwrap();
+    let key = ReadableDigestKey::v1(DigestKeyId::new(1).unwrap());
+    let inputs = StartupValidationInputs::new(
+        Timestamp::new(1, 0).unwrap(),
+        ReadableCapabilityDigestInventory::new(vec![key]).unwrap(),
+        ReadableIdempotencyDigestInventory::new(vec![key]).unwrap(),
+    );
+    let mut session = store.begin_structural_evidence(inputs).unwrap();
+    let open_session_id = session.open_session_id();
+    let limit = EvidencePageLimit::new(64).unwrap();
+    let mut cursor = StructuralEvidenceCursor::start(db_id, open_session_id);
+    let structural_end = loop {
+        match session.read_structural_evidence(cursor, limit).unwrap() {
+            StructuralEvidencePage::Page { next, .. } => cursor = next,
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let mut historical_cursor = HistoricalEvidenceCursor::start(db_id, open_session_id);
+    let historical_end = loop {
+        match session
+            .read_historical_evidence(historical_cursor, limit)
+            .unwrap()
+        {
+            HistoricalEvidencePage::Page { next, .. } => historical_cursor = next,
+            HistoricalEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (_, _, _, dormant) = session
+        .finish(structural_end, historical_end)
+        .unwrap()
+        .into_parts();
+    let ports = dormant.into_operational_after_catalog_validation().unwrap();
+    let shared = ports.shared_ports();
+    let (storage, _) = crate::RedbMaintenanceStorage::open(&database, &backups).unwrap();
+
+    let op_id = riffdb_types::ContractMigrationOperationId::from_unix_milliseconds_and_random(
+        1234, [0x92; 10],
+    )
+    .unwrap();
+    let candidate = b"candidate-bundle-bytes";
+    let migration = b"migration-bundle-bytes";
+    let op_artifacts =
+        crate::RedbMaintenanceStorage::contract_migration_operation_artifacts(candidate, migration)
+            .unwrap();
+    let receipt = OnlineContractMigrationReceiptV1::accept(
+        db_id,
+        op_id,
+        riffdb_types::ContractMigrationInputHash::from_bytes([0x11; 32]),
+        ContractMigrationArtifactsV1::new(
+            riffdb_types::ContractBundleHash::from_bytes([0x22; 32]),
+            riffdb_types::ContractBundleHash::from_bytes([0x33; 32]),
+            riffdb_types::MigrationBundleHash::from_bytes([0x44; 32]),
+        ),
+        op_artifacts,
+        ContractMigrationAdmissionV1::new(
+            AuditPrincipalV1::new(
+                ActorId::new("operator").unwrap(),
+                ActorKind::Human,
+                CapabilityId::from_unix_milliseconds_and_random(1234, [0x94; 10]).unwrap(),
+                std::num::NonZeroU64::MIN,
+            ),
+            None,
+            riffdb_types::RequestId::from_unix_milliseconds_and_random(1234, [0x95; 10]).unwrap(),
+            Timestamp::new(1, 0).unwrap(),
+            riffdb_types::ServiceIngressKindV1::Grpc,
+        ),
+    );
+    storage
+        .accept_online_contract_migration(&receipt, candidate, migration)
+        .unwrap();
+    let build = BackupBuildMetadataV1::new("0.3.0", "abc", "rustc", 1, vec![]).unwrap();
+
+    let before_passes = crate::backup::BACKUP_CONTENT_PASSES.with(std::cell::Cell::get);
+    let (backup_name, _, identity, history) = storage
+        .snapshot_online_contract_migration_backup(&shared, op_id, &build)
+        .unwrap();
+    let updated = receipt
+        .clone()
+        .with_pinned_anchor(Some(history.lineage()), Some(history.tail()))
+        .and_then(|r| r.with_backup(backup_name.clone(), identity))
+        .unwrap();
+    storage
+        .replace_online_contract_migration_receipt(&updated, &receipt)
+        .unwrap();
+    let (stage_path, _) = storage
+        .materialize_online_contract_migration_stage_paced(
+            op_id,
+            crate::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let after_passes = crate::backup::BACKUP_CONTENT_PASSES.with(std::cell::Cell::get);
+    assert_eq!(
+        after_passes - before_passes,
+        0,
+        "fresh online migration snapshot + stage copy must not re-hash the full backup via validate_immutable_backup"
+    );
+    assert!(stage_path.is_file());
+
+    // Tampering with the backup database artifact must still fail closed on stage copy.
+    storage
+        .discard_online_contract_migration_stage(op_id)
+        .unwrap();
+    let backup_db = backups
+        .join(backup_name.as_str())
+        .join(crate::backup::DATABASE_ARTIFACT_FILE_NAME);
+    let mut bytes = fs::read(&backup_db).unwrap();
+    bytes[0] ^= 0xFF;
+    fs::write(&backup_db, &bytes).unwrap();
+    let err = storage
+        .materialize_online_contract_migration_stage_paced(
+            op_id,
+            crate::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
+            |_, _| Ok(()),
+        )
+        .expect_err("tampered backup artifact must fail closed during single-pass copy");
+    assert_eq!(err.kind(), StorageErrorKind::CorruptData);
+    assert!(
+        !stage_path.exists(),
+        "corrupt stage must never be published"
+    );
+}

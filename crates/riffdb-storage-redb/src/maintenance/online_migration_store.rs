@@ -357,7 +357,7 @@ impl RedbMaintenanceStorage {
             BackupNameV1::new(format!("pre-migration-{operation_id}")).map_err(|_| invariant())?;
         let directory = self.named_backup_directory(&name);
         cleanup_unfinished_backup_staging(&directory)?;
-        let (manifest, history, published_now) = match fs::symlink_metadata(&directory) {
+        let (manifest, identity, history, published_now) = match fs::symlink_metadata(&directory) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let (manifest, history) = crate::backup::create_online_migration_snapshot_backup(
                     shared_ports.shared_redb(),
@@ -365,11 +365,18 @@ impl RedbMaintenanceStorage {
                     &directory,
                     build,
                 )?;
-                (manifest, history, true)
+                let (validated, identity) =
+                    crate::backup::validate_immutable_backup_metadata(&directory)?;
+                if manifest != validated {
+                    let _ = shared_ports
+                        .release_online_migration_source_hold_v3(&receipt.source_hold_id());
+                    return Err(corrupt());
+                }
+                (manifest, identity, history, true)
             }
             Err(error) => return Err(io_unavailable(error)),
             Ok(metadata) if metadata.file_type().is_dir() => {
-                let (manifest, _) = validate_immutable_backup(&directory)?;
+                let (manifest, identity) = validate_immutable_backup(&directory)?;
                 let history = crate::backup::read_backup_v3_history(&directory)?;
                 shared_ports
                     .restore_online_migration_source_hold_v3(
@@ -382,12 +389,11 @@ impl RedbMaintenanceStorage {
                         riffdb_storage_api::ChangelogCursorErrorV3::Storage(inner) => inner,
                         _ => storage_error(StorageErrorKind::HistoryPruned),
                     })?;
-                (manifest, history, false)
+                (manifest, identity, history, false)
             }
             Ok(_) => return Err(corrupt()),
         };
-        let (validated, identity) = validate_immutable_backup(&directory)?;
-        if manifest != validated || identity.database_id() != receipt.database_id() {
+        if identity.database_id() != receipt.database_id() {
             let _ = shared_ports.release_online_migration_source_hold_v3(&receipt.source_hold_id());
             return Err(corrupt());
         }
@@ -460,17 +466,15 @@ impl RedbMaintenanceStorage {
         }
         let backup_name = receipt.backup_name().ok_or_else(corrupt)?;
         let expected_manifest = receipt.backup_manifest().ok_or_else(corrupt)?;
-        let (manifest, identity) =
-            validate_immutable_backup(&self.named_backup_directory(backup_name))?;
+        let backup_directory = self.named_backup_directory(backup_name);
+        let (manifest, identity, expected_db_checksum) =
+            crate::backup::validate_immutable_backup_non_database_artifacts(&backup_directory)?;
         if &identity != expected_manifest {
             return Err(corrupt());
         }
-        let source = self
-            .named_backup_directory(backup_name)
-            .join(crate::backup::DATABASE_ARTIFACT_FILE_NAME);
-        let source_format_marker = self
-            .named_backup_directory(backup_name)
-            .join(crate::backup::FORMAT_MARKER_ARTIFACT_FILE_NAME);
+        let source = backup_directory.join(crate::backup::DATABASE_ARTIFACT_FILE_NAME);
+        let source_format_marker =
+            backup_directory.join(crate::backup::FORMAT_MARKER_ARTIFACT_FILE_NAME);
         let stage = self.contract_migration_stage_path(operation_id)?;
         let stage_copying = stage.with_extension("stage.copying");
         let stage_format_marker = crate::durable_format_marker_path(&stage);
@@ -479,7 +483,13 @@ impl RedbMaintenanceStorage {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 remove_regular_file_if_present(&stage_copying)?;
                 crate::store::discard_replaced_derived_sidecar(&stage)?;
-                copy_paced_synced(&source, &stage_copying, bounded_chunk, &mut on_chunk)?;
+                copy_paced_verified_synced(
+                    &source,
+                    &stage_copying,
+                    bounded_chunk,
+                    expected_db_checksum.as_bytes(),
+                    &mut on_chunk,
+                )?;
                 fs::rename(&stage_copying, &stage).map_err(io_unavailable)?;
                 remove_regular_file_if_present(&stage_format_marker)?;
                 // CVT-013: the stage, opened as a store, carries this
@@ -494,6 +504,11 @@ impl RedbMaintenanceStorage {
             Ok(metadata)
                 if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
             {
+                let (validated_manifest, validated_identity) =
+                    validate_immutable_backup(&backup_directory)?;
+                if validated_manifest != manifest || &validated_identity != expected_manifest {
+                    return Err(corrupt());
+                }
                 remove_regular_file_if_present(&stage_copying)?;
                 false
             }
@@ -510,10 +525,10 @@ impl RedbMaintenanceStorage {
         {
             return Err(corrupt());
         }
-        {
+        if crate::backup::backup_has_history_extents(&backup_directory, &manifest)? {
             let _history = crate::history_stub::HistoryResolver::register_backup(
                 manifest.database_id(),
-                &self.named_backup_directory(backup_name),
+                &backup_directory,
             );
             let database = redb::Database::open(&stage).map_err(crate::error::database_error)?;
             crate::history_stub::hydrate_history_stubs(&database)?;
@@ -856,10 +871,11 @@ fn online_migration_receipt_extends(
         && replacement.admission() == expected.admission()
 }
 
-fn copy_paced_synced<F>(
+fn copy_paced_verified_synced<F>(
     source: &Path,
     destination: &Path,
     chunk_bytes: usize,
+    expected_sha256: &[u8],
     on_chunk: &mut F,
 ) -> Result<(), StorageError>
 where
@@ -876,22 +892,42 @@ where
         .create_new(true)
         .open(destination)
         .map_err(io_unavailable)?;
+    let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; chunk_bytes];
     let mut copied = 0_u64;
     loop {
-        let read_len = reader.read(&mut buffer).map_err(io_unavailable)?;
-        if read_len == 0 {
-            break;
+        let read_len = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(len) => len,
+            Err(error) => {
+                drop(writer);
+                let _ = fs::remove_file(destination);
+                return Err(io_unavailable(error));
+            }
+        };
+        let chunk = &buffer[..read_len];
+        hasher.update(chunk);
+        if let Err(error) = writer.write_all(chunk) {
+            drop(writer);
+            let _ = fs::remove_file(destination);
+            return Err(io_unavailable(error));
         }
-        writer
-            .write_all(&buffer[..read_len])
-            .map_err(io_unavailable)?;
-        copied = copied
-            .checked_add(u64::try_from(read_len).map_err(|_| limit_exceeded())?)
-            .ok_or_else(limit_exceeded)?;
-        on_chunk(copied, total_bytes)?;
+        copied = match copied.checked_add(u64::try_from(read_len).map_err(|_| limit_exceeded())?) {
+            Some(total) => total,
+            None => {
+                drop(writer);
+                let _ = fs::remove_file(destination);
+                return Err(limit_exceeded());
+            }
+        };
+        if let Err(error) = on_chunk(copied, total_bytes) {
+            drop(writer);
+            let _ = fs::remove_file(destination);
+            return Err(error);
+        }
     }
-    if copied != total_bytes {
+    if copied != total_bytes || hasher.finalize().as_slice() != expected_sha256 {
+        drop(writer);
         let _ = fs::remove_file(destination);
         return Err(corrupt());
     }

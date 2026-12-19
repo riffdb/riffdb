@@ -268,6 +268,8 @@ impl RedbContractMigrationStage {
             online_anchor: Some((hold_id, follower_anchor_point)),
             secondary_index_full_scans: AtomicU64::new(0),
             secondary_index_point_removes: AtomicU64::new(0),
+            backfill_checkpoint_interval: 1,
+            backfill_unsynced_batches: 0,
         })
     }
 

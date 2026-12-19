@@ -2852,6 +2852,161 @@ fn an_abort_refuses_a_corrupt_or_foreign_backup_under_the_operation_name() {
     assert!(aborted.backup_name().is_none() && aborted.backup_manifest().is_none());
 }
 
+// req: MIG-021
+#[test]
+fn online_migration_single_pass_stage_tamper_and_batched_checkpoint_recovery() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let database = root.path().join("database.redb");
+    let backup_root = root.path().join("backups");
+    initialize_and_activate_v1(&database, primary_database_id());
+    let ports = open_operational_standard(&database, primary_database_id());
+    let shared = ports.shared_ports();
+
+    // Seed 640 rows (> 2 scan pages, 10 mutation batches of 64) under Group durability.
+    for row_id in 1..=640_u64 {
+        commit_v1_row(
+            &ports,
+            primary_database_id(),
+            RowWriteSpec {
+                commit_ordinal: row_id,
+                row_id,
+                value: i64::try_from(row_id).expect("i64"),
+                prior: None,
+            },
+        );
+    }
+
+    let (maintenance, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+    let f = fixtures();
+
+    // 1. Tampering with the backup database artifact must still fail closed on
+    //    single-pass streaming stage materialization without publishing `.stage`.
+    let op_tamper = operation_id(0x51);
+    let tamper_receipt = build_online_receipt(primary_database_id(), op_tamper);
+    maintenance
+        .accept_online_contract_migration(&tamper_receipt, &f.candidate_bytes, &f.migration_bytes)
+        .expect("accept tamper test migration");
+    let (backup_name, _, identity, history) = maintenance
+        .snapshot_online_contract_migration_backup(&shared, op_tamper, &build_metadata())
+        .expect("snapshot backup");
+    let after_backup = tamper_receipt
+        .clone()
+        .with_pinned_anchor(Some(history.lineage()), Some(history.tail()))
+        .and_then(|r| r.with_backup(backup_name.clone(), identity))
+        .expect("record backup");
+    maintenance
+        .replace_online_contract_migration_receipt(&after_backup, &tamper_receipt)
+        .expect("replace receipt");
+    let backup_db = backup_root.join(backup_name.as_str()).join("database.redb");
+    let mut corrupt_bytes = std::fs::read(&backup_db).expect("read backup db");
+    corrupt_bytes[0] ^= 0xFF;
+    std::fs::write(&backup_db, &corrupt_bytes).expect("corrupt backup db");
+    let err = maintenance
+        .materialize_online_contract_migration_stage_paced(
+            op_tamper,
+            riffdb_storage_redb::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
+            |_, _| Ok(()),
+        )
+        .expect_err("tampered backup must fail closed during single-pass stage copy");
+    assert_eq!(err.kind(), StorageErrorKind::CorruptData);
+    let tamper_stage = maintenance
+        .online_contract_migration_stage_path(op_tamper)
+        .expect("stage path");
+    assert!(
+        !tamper_stage.exists(),
+        "corrupt stage must never be published"
+    );
+    let _ = RedbOnlineMigrationController::fail_closed(
+        &maintenance,
+        &shared,
+        op_tamper,
+        ContractMigrationReceiptFailureV1::StageCorrupt,
+        None,
+    )
+    .expect("fail closed tamper op");
+
+    // 2. Batched backfill checkpointing (`set_backfill_checkpoint_interval(64)`)
+    //    commits intermediate batches with Durability::None, flushes durably via
+    //    `flush_backfill_checkpoint()` and `checkpoint_migration_step`, and
+    //    survives stage reopen with exact witness counts and transformed rows.
+    let op_batched = operation_id(0x52);
+    let initial = build_online_receipt(primary_database_id(), op_batched);
+    let backfilling = RedbOnlineMigrationController::accept_and_snapshot(
+        &maintenance,
+        &shared,
+        &initial,
+        &f.candidate_bytes,
+        &f.migration_bytes,
+        &build_metadata(),
+    )
+    .expect("accept and snapshot batched op");
+    assert_eq!(
+        backfilling.current_phase(),
+        OnlineMigrationPhaseV1::Backfilling
+    );
+
+    {
+        let mut stage = RedbOnlineMigrationController::open_stage(
+            &maintenance,
+            op_batched,
+            RedbCommitProfile::Standard,
+        )
+        .expect("open batched stage");
+        stage.set_backfill_checkpoint_interval(64);
+        // Drive 1 scan page (256 rows = 4 batches, all unsynced inside interval 64),
+        // then flush explicitly before dropping to simulate clean pause.
+        let (done, _) = drive_one_backfill_step(&f.plan, &mut stage).expect("page 1");
+        assert!(!done);
+        stage
+            .flush_backfill_checkpoint()
+            .expect("flush batched checkpoint");
+    }
+
+    {
+        let mut reopened = RedbOnlineMigrationController::open_stage(
+            &maintenance,
+            op_batched,
+            RedbCommitProfile::Standard,
+        )
+        .expect("reopen batched stage after flush");
+        let journal = reopened
+            .durable_online_journal()
+            .expect("read journal")
+            .expect("flushed journal must persist across reopen");
+        assert_eq!(journal.batch_count(), 4);
+        assert_eq!(journal.checked_rows(), 256);
+
+        reopened.set_backfill_checkpoint_interval(64);
+        while !drive_one_backfill_step(&f.plan, &mut reopened)
+            .expect("finish batched backfill")
+            .0
+        {}
+        let final_journal = reopened
+            .durable_online_journal()
+            .expect("read final journal")
+            .expect("final journal");
+        assert_eq!(final_journal.batch_count(), 10);
+        assert_eq!(final_journal.checked_rows(), 640);
+        assert_eq!(
+            final_journal.step(),
+            ContractMigrationJournalStepV1::ReadyForCutover
+        );
+    }
+
+    // Reopen again after ReadyForCutover (durable step commit) and verify
+    // structural validation succeeds with all 640 rows intact.
+    let verified = RedbOnlineMigrationController::open_stage(
+        &maintenance,
+        op_batched,
+        RedbCommitProfile::Standard,
+    )
+    .expect("reopen ReadyForCutover stage");
+    verified
+        .validate_migration_stage_structure()
+        .expect("batched stage passes structural witness validation");
+}
+
 fn copy_directory(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("create directory copy");
     for entry in std::fs::read_dir(from).expect("read directory") {

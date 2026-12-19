@@ -412,6 +412,8 @@ pub struct RedbContractMigrationStage {
     online_anchor: Option<(ReplicationSourceHoldIdV1, ChangelogHistoryPointV3)>,
     secondary_index_full_scans: AtomicU64,
     secondary_index_point_removes: AtomicU64,
+    backfill_checkpoint_interval: u64,
+    backfill_unsynced_batches: u64,
 }
 
 enum MigrationStageWitness<'a> {
@@ -478,6 +480,8 @@ impl RedbContractMigrationStage {
                     online_anchor: Some((receipt.source_hold_id(), anchor_point)),
                     secondary_index_full_scans: AtomicU64::new(0),
                     secondary_index_point_removes: AtomicU64::new(0),
+                    backfill_checkpoint_interval: 1,
+                    backfill_unsynced_batches: 0,
                 })
             }
         }
@@ -508,7 +512,29 @@ impl RedbContractMigrationStage {
             online_anchor: None,
             secondary_index_full_scans: AtomicU64::new(0),
             secondary_index_point_removes: AtomicU64::new(0),
+            backfill_checkpoint_interval: 1,
+            backfill_unsynced_batches: 0,
         })
+    }
+
+    /// Configures how many online backfill batches commit between durable
+    /// `fdatasync` checkpoints on this private unpublished stage (clamped to
+    /// `1..=64`; default `1` syncs every batch). Step transitions, delta
+    /// catch-up, compose, and cutover always sync immediately.
+    pub fn set_backfill_checkpoint_interval(&mut self, batches: u64) {
+        self.backfill_checkpoint_interval = batches.clamp(1, 64);
+    }
+
+    /// Durably syncs any pending unsynced online backfill batches on this
+    /// private stage (e.g., before pausing or closing the stage early).
+    pub fn flush_backfill_checkpoint(&mut self) -> Result<(), StorageError> {
+        if self.backfill_unsynced_batches == 0 {
+            return Ok(());
+        }
+        let access = self.ports.begin_stage_local_write()?;
+        access.commit_for(RedbTestOperation::ContractMigrationBatch)?;
+        self.backfill_unsynced_batches = 0;
+        Ok(())
     }
 
     /// Opens or resumes an online contract migration stage cloned from an MVCC
@@ -1182,7 +1208,13 @@ impl MigrationStagePort for RedbContractMigrationStage {
             return Err(MigrationStageError::Integrity);
         }
         if let Some((source_hold_id, anchor_point)) = self.online_anchor {
-            let access = self.ports.begin_stage_local_write().map_err(stage_error)?;
+            let interval = self.backfill_checkpoint_interval.max(1);
+            let durable =
+                interval == 1 || self.backfill_unsynced_batches.saturating_add(1) >= interval;
+            let access = self
+                .ports
+                .begin_stage_local_write_with_durability(durable)
+                .map_err(stage_error)?;
             let transaction = access.transaction().map_err(stage_error)?;
             let prior =
                 read_journal_v2_raw(transaction, self.context.operation_id).map_err(stage_error)?;
@@ -1275,9 +1307,15 @@ impl MigrationStagePort for RedbContractMigrationStage {
                 })
                 .map_err(|_| MigrationStageError::Integrity)?;
             write_journal_v2_raw(transaction, &next).map_err(stage_error)?;
-            return access
+            access
                 .commit_for(RedbTestOperation::ContractMigrationBatch)
-                .map_err(stage_error);
+                .map_err(stage_error)?;
+            if durable {
+                self.backfill_unsynced_batches = 0;
+            } else {
+                self.backfill_unsynced_batches = self.backfill_unsynced_batches.saturating_add(1);
+            }
+            return Ok(());
         }
         let access = self
             .ports
@@ -1604,9 +1642,11 @@ impl MigrationStagePort for RedbContractMigrationStage {
                 })
                 .map_err(|_| MigrationStageError::Integrity)?;
             write_journal_v2_raw(transaction, &next).map_err(stage_error)?;
-            return access
+            access
                 .commit_for(RedbTestOperation::ContractMigrationBatch)
-                .map_err(stage_error);
+                .map_err(stage_error)?;
+            self.backfill_unsynced_batches = 0;
+            return Ok(());
         }
         let access = self
             .ports

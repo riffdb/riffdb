@@ -1030,7 +1030,7 @@ pub(crate) fn create_online_migration_snapshot_backup(
         write_new_and_sync(&staging.path().join(MANIFEST_FILE_NAME), &manifest_bytes)?;
         validate_backup_inventory(staging.path())?;
         validate_manifest_inventory(staging.path(), &manifest)?;
-        let (validated, _) = validate_immutable_backup(staging.path())?;
+        let (validated, _) = validate_immutable_backup_metadata(staging.path())?;
         if validated != manifest {
             return Err(corrupt());
         }
@@ -1073,7 +1073,9 @@ fn materialize_online_backup_database(
     let builder = Database::builder();
     let dest_db = builder.create(artifact_path).map_err(database_error)?;
     let mut write_tx = dest_db.begin_write().map_err(transaction_error)?;
-    write_tx.set_two_phase_commit(true);
+    // Brand-new unpublished staging file synced with `file.sync_all()` before
+    // atomic directory rename; a second two-phase commit sync is redundant.
+    write_tx.set_two_phase_commit(false);
     write_tx.set_quick_repair(true);
     write_tx
         .set_durability(Durability::Immediate)
@@ -3769,6 +3771,71 @@ pub(crate) fn validate_immutable_backup_metadata(
         validate_manifest_format_marker(&marker, &manifest)?;
     }
     Ok((manifest, identity))
+}
+
+/// Validates the backup manifest binding and small non-database artifacts
+/// (journal and format marker checksums and structure) and returns the
+/// expected database artifact SHA-256 so a streaming copy can verify the
+/// database artifact in the same single pass without reading it twice.
+pub(crate) fn validate_immutable_backup_non_database_artifacts(
+    directory: &Path,
+) -> Result<
+    (
+        OfflineBackupManifestV1,
+        OfflineBackupManifestIdentityV1,
+        BackupIntegrityChecksumV1,
+    ),
+    StorageError,
+> {
+    let (manifest, identity) = read_backup_manifest_binding(directory)?;
+    let expected_db = manifest_checksum(&manifest)?;
+    if let Some(expected) = manifest_journal_checksum(&manifest)? {
+        let journal = directory.join(JOURNAL_ARTIFACT_FILE_NAME);
+        if sha256_file(&journal)? != expected {
+            return Err(corrupt());
+        }
+        validate_backup_journal(
+            &journal,
+            manifest.database_id(),
+            manifest.last_commit_sequence(),
+        )?;
+    }
+    if let Some(expected) = manifest_format_marker_checksum(&manifest)? {
+        let marker = directory.join(FORMAT_MARKER_ARTIFACT_FILE_NAME);
+        if sha256_file(&marker)? != expected {
+            return Err(corrupt());
+        }
+        validate_manifest_format_marker(&marker, &manifest)?;
+    }
+    Ok((manifest, identity, expected_db))
+}
+
+/// Returns whether a validated backup carries any sealed history extents or
+/// non-empty journal frames that could require `hydrate_history_stubs`.
+pub(crate) fn backup_has_history_extents(
+    directory: &Path,
+    manifest: &OfflineBackupManifestV1,
+) -> Result<bool, StorageError> {
+    if manifest
+        .checksums()
+        .iter()
+        .any(|entry| entry.artifact_ordinal().get() >= FIRST_SEALED_ARTIFACT_ORDINAL)
+    {
+        return Ok(true);
+    }
+    if manifest_journal_checksum(manifest)?.is_some() {
+        let journal = directory.join(JOURNAL_ARTIFACT_FILE_NAME);
+        let Some((_, tail)) =
+            crate::journal::scan_journal(&journal, manifest.database_id(), |_| Ok(()))
+                .map_err(backup_journal_error)?
+        else {
+            return Err(corrupt());
+        };
+        if tail.complete_bytes > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn validate_immutable_backup(
