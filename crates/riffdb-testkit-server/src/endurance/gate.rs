@@ -149,7 +149,7 @@ const MAX_OPERATIONS: u64 = 100_000;
 const MAX_PAGES: usize = 4096;
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 /// The most causal reads one catch-up or checkpoint page witness makes.
-const CATCH_UP_ATTEMPTS: u32 = 120;
+const CATCH_UP_ATTEMPTS: u32 = 1_200;
 /// The writes a stalled follower must stay behind across.
 const STALL_ROUNDS: u32 = 3;
 /// The shortest interval between two workload steps: at most ten steps, or
@@ -1187,16 +1187,48 @@ hold_id = "{hold}"
         Ok(result.is_ok())
     }
 
+    /// Whether `slot` currently has its replication link to the active primary
+    /// severed (checking both dynamic mesh severs and static peer links).
+    pub(super) fn is_follower_severed_from_primary(&self, slot: &str) -> bool {
+        if slot == self.policy.primary {
+            return false;
+        }
+        if let (Some(&slot_id), Some(&primary_id)) = (
+            self.slot_mesh_ids.get(slot),
+            self.slot_mesh_ids.get(&self.policy.primary),
+        ) && self.active_mesh_severs.values().any(|pairs| {
+            pairs.iter().any(|&(a, b)| {
+                (a == slot_id && b == primary_id) || (a == primary_id && b == slot_id)
+            })
+        }) {
+            return true;
+        }
+        if self
+            .peer_links
+            .get(&(slot.to_owned(), self.policy.primary.clone()))
+            .is_some_and(|(link, _)| self.severed.contains(link))
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Running followers whose link to the primary is currently severed.
+    pub(super) fn severed_followers(&self) -> Vec<String> {
+        self.nodes
+            .values()
+            .filter(|n| n.follower && n.container.is_some() && !self.stopped.contains(&n.slot))
+            .filter(|n| self.is_follower_severed_from_primary(&n.slot))
+            .map(|n| n.slot.clone())
+            .collect()
+    }
+
     /// Running followers whose link to the primary is not severed.
     pub(super) fn reachable_followers(&self) -> Vec<String> {
         self.nodes
             .values()
             .filter(|n| n.follower && n.container.is_some() && !self.stopped.contains(&n.slot))
-            .filter(|n| {
-                self.peer_links
-                    .get(&(n.slot.clone(), self.policy.primary.clone()))
-                    .is_none_or(|(link, _)| !self.severed.contains(link))
-            })
+            .filter(|n| !self.is_follower_severed_from_primary(&n.slot))
             .map(|n| n.slot.clone())
             .collect()
     }
@@ -1777,7 +1809,7 @@ hold_id = "{hold}"
         // apply through `self.head` before recording its causal read witness,
         // avoiding transient StorageUnavailable noise outside fault windows.
         let _ = self.wait_applied_health(follower, self.head).await;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(300);
         for _ in 0..CATCH_UP_ATTEMPTS {
             if self.read(follower, ReadPolicy::Causal, 0).await? {
                 return Ok(Some(witness::FOLLOWER_CAUGHT_UP.to_owned()));

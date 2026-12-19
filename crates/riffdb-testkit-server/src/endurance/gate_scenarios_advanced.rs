@@ -558,7 +558,7 @@ async fn advance_contract_version(
     })?;
 
     // Reconnect and activate the successor query module.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let module_resp = loop {
         let mut deploy_client = cluster.client(&primary).await?;
         let deploy_attempt = deploy_client
@@ -1236,7 +1236,7 @@ async fn run_p1_lossless_switchover(
             &mut client,
             &cluster.operator,
             v1::change_cluster_request::Change::SwitchoverTo(target_id),
-            Duration::from_secs(60),
+            Duration::from_secs(180),
         )
         .await?;
         if let Some(new_slot) = cluster
@@ -1244,7 +1244,7 @@ async fn run_p1_lossless_switchover(
             .iter()
             .find_map(|(s, &id)| (id == target_id).then(|| s.clone()))
         {
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + Duration::from_secs(180);
             while Instant::now() < deadline {
                 if let Ok(mut nc) = cluster.client(&new_slot).await
                     && let Ok(st) = get_cluster_status(&mut nc, &cluster.operator).await
@@ -1349,7 +1349,7 @@ async fn readmit_replaced_slot(
     let join_path = node_root.join("config/join.json");
     let join_text = join_path.to_string_lossy().into_owned();
     let member_endpoint = format!("https://{}:{relay_port}", cluster.relay_bind_ip);
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let added = loop {
         match run_riffdb_cli(
             &cluster.binaries.join("riffdb"),

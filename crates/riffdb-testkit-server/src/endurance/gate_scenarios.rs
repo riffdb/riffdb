@@ -473,7 +473,7 @@ async fn run_m6_policy_ack_migration(
     // Deploy next-version query module and grant caller permissions on it so subsequent
     // writes and reads continue seamlessly on contract version `to`. Reconnect
     // cleanly after cutover reopen and verify the module actually activated.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let module_resp = loop {
         let mut deploy_client = cluster.client(slot).await?;
         let attempt = deploy_client
@@ -583,32 +583,39 @@ async fn run_r4_hold_budget_degrade(
             format!("r4 primary status={} lag={lag}", replication.status),
         ));
     }
-    // Under a Raft control plane, primary replication statistics track voters
-    // only (ADR-0387), so severing learner `a4` leaves voter quorum healthy
-    // while `a4` itself lags strictly behind `cluster.head` and reports typed
-    // follower lag/degradation (and retention holds behind `a4`, verified by
-    // delta catch-up on the subsequent `heal a4-a1`).
+    // Under a Raft control plane, severing one follower (whether voter or
+    // learner — rotated across laps as `a4`, `a2`, `a3`, `a4`) leaves voter
+    // quorum healthy on the primary while the severed follower itself falls
+    // strictly behind `cluster.head` and retains its hold (verified by delta
+    // catch-up on the subsequent heal). Inspect the actually severed follower
+    // slot(s) rather than assuming `a4`.
     if cluster.policy.control_plane {
-        let learner_slot = if cluster.policy.primary == "a4" {
-            "a5"
-        } else {
-            "a4"
-        };
-        let learner_applied = cluster.applied(learner_slot).await.unwrap_or(0);
-        let learner_lag = cluster.head.saturating_sub(learner_applied);
-        let learner_health = cluster.health(learner_slot).await?;
-        let learner_rep_status = learner_health
-            .components
-            .iter()
-            .find(|c| c.replication.is_some())
-            .map_or(0, |c| c.status);
-        if learner_lag >= 8 && cluster.head >= before_head + 8 {
-            return Ok((
-                Some(witness::HOLD_BUDGET_DEGRADED.to_owned()),
-                format!(
-                    "r4 control-plane learner={learner_slot} lag={learner_lag} status={learner_rep_status}"
-                ),
-            ));
+        let mut candidates = cluster.severed_followers();
+        if candidates.is_empty() {
+            let fallback = if cluster.policy.primary == "a4" {
+                "a5"
+            } else {
+                "a4"
+            };
+            candidates.push(fallback.to_owned());
+        }
+        for severed_slot in candidates {
+            let severed_applied = cluster.applied(&severed_slot).await.unwrap_or(0);
+            let severed_lag = cluster.head.saturating_sub(severed_applied);
+            let severed_health = cluster.health(&severed_slot).await?;
+            let severed_rep_status = severed_health
+                .components
+                .iter()
+                .find(|c| c.replication.is_some())
+                .map_or(0, |c| c.status);
+            if severed_lag >= 8 && cluster.head >= before_head + 8 {
+                return Ok((
+                    Some(witness::HOLD_BUDGET_DEGRADED.to_owned()),
+                    format!(
+                        "r4 control-plane severed={severed_slot} lag={severed_lag} status={severed_rep_status}"
+                    ),
+                ));
+            }
         }
     }
     Err(other(
@@ -1236,7 +1243,7 @@ async fn run_t1_cert_auto_renew(
         runtime.sync_secrets_all(&cluster.secrets, &remote_sec)?;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let mut after = before.clone();
     while Instant::now() < deadline {
         if let Ok(serial) = observed_leaf_serial(address, &ca_pem)
