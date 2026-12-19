@@ -80,6 +80,12 @@ pub(crate) struct ControlStoreCustody {
     live: Arc<RwLock<bool>>,
     /// Serializes creating and opening the store's files (review N3).
     files: Arc<std::sync::Mutex<()>>,
+    /// Serializes all reads and atomic durable writes of
+    /// `control-rollback*.v1` across `RedbControlStore`,
+    /// `ControlRollbackWriter`, and `RedbMaintenanceStorage` so concurrent
+    /// counter mirroring and acknowledged-tail updates never collide on the
+    /// `.tmp` staging file.
+    rollback_marker: Arc<std::sync::Mutex<()>>,
 }
 
 impl ControlStoreCustody {
@@ -87,6 +93,7 @@ impl ControlStoreCustody {
         Self {
             live: Arc::new(RwLock::new(true)),
             files: Arc::new(std::sync::Mutex::new(())),
+            rollback_marker: Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -97,12 +104,20 @@ impl ControlStoreCustody {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    /// Holds the rollback-marker lock while reading or atomically rewriting
+    /// `control-rollback*.v1`.
+    pub(crate) fn lock_rollback_marker(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.rollback_marker
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
     pub(crate) fn share(&self) -> Arc<RwLock<bool>> {
         self.live.clone()
     }
 
-    pub(crate) fn share_files(&self) -> Arc<std::sync::Mutex<()>> {
-        self.files.clone()
+    pub(crate) fn share_rollback_marker(&self) -> Arc<std::sync::Mutex<()>> {
+        self.rollback_marker.clone()
     }
 }
 
@@ -231,8 +246,10 @@ pub struct RedbControlStore {
     /// updated after every rollback-counter-advancing durable mutation and
     /// before returning (ADR-0387 Amendment 10 item 1).
     rollback_mirror: Option<PathBuf>,
-    /// Serializes mirror updates so monotonic writes never race each other.
-    mirror_lock: std::sync::Mutex<()>,
+    /// Serializes mirror updates with `ControlRollbackWriter` and
+    /// `RedbMaintenanceStorage` so monotonic writes to `control-rollback.v1`
+    /// never race each other on its `.tmp` staging file.
+    mirror_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for RedbControlStore {
@@ -505,7 +522,7 @@ impl RedbControlStore {
             custody: custody.share(),
             kill: std::sync::Mutex::default(),
             rollback_mirror,
-            mirror_lock: std::sync::Mutex::default(),
+            mirror_lock: custody.share_rollback_marker(),
         })
     }
 
@@ -575,7 +592,7 @@ impl RedbControlStore {
             custody: Arc::new(RwLock::new(true)),
             kill: std::sync::Mutex::default(),
             rollback_mirror: None,
-            mirror_lock: std::sync::Mutex::default(),
+            mirror_lock: Arc::new(std::sync::Mutex::new(())),
         })
     }
 
@@ -600,7 +617,7 @@ impl RedbControlStore {
             custody: Arc::new(RwLock::new(true)),
             kill: std::sync::Mutex::default(),
             rollback_mirror: None,
-            mirror_lock: std::sync::Mutex::default(),
+            mirror_lock: Arc::new(std::sync::Mutex::new(())),
         })
     }
 
@@ -628,11 +645,19 @@ impl RedbControlStore {
         let Some(path) = &self.rollback_mirror else {
             return Ok(());
         };
-        let _guard = self
-            .mirror_lock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        crate::maintenance::advance_control_rollback_marker_at(path, self.identity, counter, 0, 0)
+        self.with_custody(|| {
+            let _guard = self
+                .mirror_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            crate::maintenance::advance_control_rollback_marker_at(
+                path,
+                self.identity,
+                counter,
+                0,
+                0,
+            )
+        })
     }
 
     /// Arms one process kill at a durability boundary.

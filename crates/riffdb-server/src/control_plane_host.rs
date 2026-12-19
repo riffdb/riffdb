@@ -3795,14 +3795,15 @@ struct GrpcControlTransport {
     /// of the other recorded members), under the member TLS snapshot they
     /// were connected with; a reloaded snapshot drops them, so every new
     /// connection uses it (NET-007).
-    clients: Mutex<ConnectedClients>,
+    clients: Arc<Mutex<ConnectedClients>>,
 }
 
-/// The member TLS snapshot the clients were connected under, and the
-/// clients.
+/// The member TLS snapshot the clients were connected under, a monotonic
+/// generation counter, and the cached clients.
 type ConnectedClients = (
     Option<Arc<member_tls::MemberTls>>,
-    BTreeMap<ClientKey, ControlPlaneWireClient>,
+    u64,
+    BTreeMap<ClientKey, (u64, ControlPlaneWireClient)>,
 );
 
 type ClientKey = (String, String, Vec<String>);
@@ -4064,7 +4065,7 @@ impl GrpcControlTransport {
         Some(Self {
             tls: Arc::new(tls),
             database,
-            clients: Mutex::new((None, BTreeMap::new())),
+            clients: Arc::new(Mutex::new((None, 0, BTreeMap::new()))),
         })
     }
 
@@ -4072,7 +4073,7 @@ impl GrpcControlTransport {
         &self,
         member: &ControlMemberV1,
         others: &[String],
-    ) -> Option<ControlPlaneWireClient> {
+    ) -> Option<(ClientKey, u64, ControlPlaneWireClient)> {
         let key = (
             member.endpoint.clone(),
             member.tls_identity.clone(),
@@ -4080,7 +4081,7 @@ impl GrpcControlTransport {
         );
         let tls = self.tls.current();
         let mut guard = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-        let (snapshot, clients) = &mut *guard;
+        let (snapshot, next_gen, clients) = &mut *guard;
         if !snapshot
             .as_ref()
             .is_some_and(|held| Arc::ptr_eq(held, &tls))
@@ -4088,8 +4089,8 @@ impl GrpcControlTransport {
             clients.clear();
             *snapshot = Some(Arc::clone(&tls));
         }
-        if let Some(client) = clients.get(&key) {
-            return Some(client.clone());
+        if let Some((generation, client)) = clients.get(&key) {
+            return Some((key, *generation, client.clone()));
         }
         // The connector performs the TLS: it verifies the member's chain and
         // that its leaf names the member exactly and no other recorded
@@ -4105,8 +4106,10 @@ impl GrpcControlTransport {
         if clients.len() >= 2 * MAX_CONTROL_MEMBERS_V1 {
             clients.clear();
         }
-        clients.insert(key, client.clone());
-        Some(client)
+        *next_gen = next_gen.wrapping_add(1);
+        let generation = *next_gen;
+        clients.insert(key.clone(), (generation, client.clone()));
+        Some((key, generation, client))
     }
 }
 
@@ -4120,7 +4123,13 @@ fn https_endpoint(endpoint: &str) -> Option<Endpoint> {
     if uri.scheme_str() != Some("https") || uri.host().is_none() {
         return None;
     }
-    Endpoint::from_shared(format!("http://{}", uri.authority()?)).ok()
+    Endpoint::from_shared(format!("http://{}", uri.authority()?))
+        .ok()
+        .map(|ep| {
+            ep.http2_keep_alive_interval(Duration::from_secs(2))
+                .keep_alive_timeout(Duration::from_secs(2))
+                .keep_alive_while_idle(true)
+        })
 }
 
 impl ControlPeerTransport for GrpcControlTransport {
@@ -4132,6 +4141,7 @@ impl ControlPeerTransport for GrpcControlTransport {
         timeout: Duration,
     ) -> ControlRpcFuture {
         let client = self.client(member, others);
+        let clients = Arc::clone(&self.clients);
         let encoded = wire::encode_request(&request);
         let database = Arc::clone(&self.database);
         Box::pin(async move {
@@ -4140,20 +4150,56 @@ impl ControlPeerTransport for GrpcControlTransport {
             if fixture::control_cut_for(method) {
                 return Err(ControlTransportError::Unreachable);
             }
-            let client = client.ok_or(ControlTransportError::Unreachable)?;
+            let (key, generation, client) = client.ok_or(ControlTransportError::Unreachable)?;
+            // Evict the cached channel on timeout, transport failure, OR outer
+            // future cancellation (e.g. `PeerClient::send`'s outer timeout
+            // dropping this future before `tonic` resolves), so a peer resuming
+            // from a storage stall or transient network freeze is redialed
+            // cleanly instead of pinning RPCs on a stalled HTTP/2 connection.
+            struct EvictOnDrop {
+                clients: Arc<Mutex<ConnectedClients>>,
+                key: Option<(ClientKey, u64)>,
+            }
+            impl Drop for EvictOnDrop {
+                fn drop(&mut self) {
+                    if let Some((key, generation)) = self.key.take() {
+                        let mut guard = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+                        if guard
+                            .2
+                            .get(&key)
+                            .is_some_and(|(cached_gen, _)| *cached_gen == generation)
+                        {
+                            guard.2.remove(&key);
+                        }
+                    }
+                }
+            }
+            let mut evict = EvictOnDrop {
+                clients,
+                key: Some((key, generation)),
+            };
             let response = client
                 .call(method, bytes, &database, timeout)
                 .await
-                .map_err(|error| match error {
-                    ControlPlaneWireError::Unreachable => ControlTransportError::Unreachable,
-                    ControlPlaneWireError::Timeout => ControlTransportError::Timeout,
-                    ControlPlaneWireError::Unauthenticated => {
-                        ControlTransportError::Unauthenticated
+                .map_err(|error| {
+                    if matches!(
+                        error,
+                        ControlPlaneWireError::Unauthenticated | ControlPlaneWireError::Refused
+                    ) {
+                        evict.key = None;
                     }
-                    ControlPlaneWireError::Refused => {
-                        ControlTransportError::Refused(ControlRpcRefusal::Unavailable)
+                    match error {
+                        ControlPlaneWireError::Unreachable => ControlTransportError::Unreachable,
+                        ControlPlaneWireError::Timeout => ControlTransportError::Timeout,
+                        ControlPlaneWireError::Unauthenticated => {
+                            ControlTransportError::Unauthenticated
+                        }
+                        ControlPlaneWireError::Refused => {
+                            ControlTransportError::Refused(ControlRpcRefusal::Unavailable)
+                        }
                     }
                 })?;
+            evict.key = None;
             wire::decode_reply(method, &response)
         })
     }

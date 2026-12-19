@@ -195,6 +195,8 @@ struct Inner {
     on_send: Mutex<Option<SendHook>>,
     /// Called as each carried request reaches its target, before it is served.
     on_arrive: Mutex<Option<SendHook>>,
+    /// Async gate that can pause specific requests before they reach their target.
+    gate: Mutex<Option<GateHook>>,
     /// Directed links that drop appends carrying entries, heartbeats passing.
     entries_blocked: Mutex<BTreeSet<(ControlNodeIdV1, ControlNodeIdV1)>>,
     /// One-way delay of every request and every reply.
@@ -203,6 +205,13 @@ struct Inner {
 
 /// Observes each request as the sender hands it to the network.
 pub(crate) type SendHook = Arc<dyn Fn(&ControlRpcRequest) + Send + Sync>;
+
+/// Optional async gate called before a request reaches its target.
+pub(crate) type GateHook = Arc<
+    dyn Fn(&ControlRpcRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// The network all nodes of one test share.
 #[derive(Clone, Default)]
@@ -259,6 +268,10 @@ impl ControlPeerTransport for Port {
             let arrive = lock(&inner.on_arrive).clone();
             if let Some(arrive) = arrive {
                 arrive(&request);
+            }
+            let gate = lock(&inner.gate).clone();
+            if let Some(gate) = gate {
+                gate(&request).await;
             }
             let plane = lock(&inner.planes)
                 .get(&to)
@@ -330,6 +343,10 @@ impl Net {
     /// Calls `hook` with every carried request as it reaches its target.
     pub(crate) fn on_arrive(&self, hook: SendHook) {
         *lock(&self.inner.on_arrive) = Some(hook);
+    }
+
+    pub(crate) fn set_gate(&self, hook: Option<GateHook>) {
+        *lock(&self.inner.gate) = hook;
     }
 
     /// Drops appends carrying entries from `from` to `to`; heartbeats pass.

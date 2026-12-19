@@ -558,3 +558,67 @@ fn rollback_counter_marker_peer_high_water_and_quarantine_persist() {
         Some(quarantine)
     );
 }
+
+// req: REP-005
+/// Regression: concurrent `RedbControlStore::append` (mirroring the rollback
+/// counter) and `ControlRollbackWriter::advance_acked_tail` (updating the
+/// external acknowledged tail on `FrontierReport` / shutdown) target the same
+/// `control-rollback.v1` file. They must serialize on a shared custody lock
+/// rather than colliding on `control-rollback.v1.tmp` and returning
+/// `Unavailable` (which fatally stops the control-plane store worker).
+#[test]
+fn concurrent_control_store_append_and_rollback_writer_do_not_collide() {
+    use std::sync::{Arc, Barrier};
+
+    let root = TestRoot::new("rollback-concurrent");
+    let owner = root.owner();
+    let store = Arc::new(
+        owner
+            .create_control_store(node_entropy(), cluster())
+            .expect("create"),
+    );
+    let identity = store.identity();
+    let writer = owner.control_rollback_writer();
+
+    let iterations = 64u64;
+    let barrier = Arc::new(Barrier::new(2));
+
+    let store_thread = {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            barrier.wait();
+            for index in 0..iterations {
+                store
+                    .append(&[blank(2, index)])
+                    .expect("append must not fail when racing rollback writer");
+            }
+        })
+    };
+
+    let writer_thread = {
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            barrier.wait();
+            for seq in 1..=iterations {
+                writer
+                    .advance_acked_tail(identity, 2, seq)
+                    .expect("advance_acked_tail must not fail when racing control store");
+            }
+        })
+    };
+
+    store_thread.join().expect("store thread");
+    writer_thread.join().expect("writer thread");
+
+    let marker = owner
+        .read_control_rollback_marker()
+        .expect("read marker")
+        .expect("marker present");
+    assert_eq!(marker.identity, identity);
+    assert_eq!(marker.counter, 1 + iterations);
+    assert_eq!(
+        (marker.max_acked_epoch, marker.max_acked_sequence),
+        (2, iterations)
+    );
+}

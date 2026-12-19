@@ -1694,3 +1694,111 @@ async fn a_promoted_primary_rebuilt_after_deposition_restarts_cleanly() {
     voters.stop(designee2);
     attached_in_incarnation_of(&voters, promoted, designee2, fifth_seq);
 }
+
+/// Regression for a runtime-promoted primary frozen by a storage stall
+/// (`SIGSTOP`/`SIGCONT`) long enough for another voter to take over by `Fork`:
+/// once resumed, the deposed primary must convert to a follower, catch up to
+/// new writes on the successor, and remain eligible to form quorum for a
+/// subsequent automatic failover when the successor is killed.
+// req: CPC-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runtime_promoted_primary_stalled_and_deposed_converts_and_participates_in_next_failover()
+{
+    let deadline = Instant::now() + 12 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x86).await;
+    voters.form(&[], deadline).await;
+    let first = released_on(&voters, 1, 0x81, deadline).await;
+    let first_seq = first.commit_sequence.unwrap();
+    applied_by_both(&voters, first_seq, deadline).await;
+
+    // Kill node 1 so voter 2 or 3 promotes to primary (`promoted`) at runtime.
+    voters.kill(1);
+    let (promoted, _) = await_designee(&voters, None, deadline);
+    let other = 5 - promoted;
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tfork-crossed"),
+        deadline,
+    );
+    let second = released_on(&voters, promoted, 0x82, deadline).await;
+    let second_seq = second.commit_sequence.unwrap();
+
+    // Restart node 1 as a follower and wait for both followers to catch up.
+    voters.start(1, &[]);
+    await_ready(&voters, 1, Instant::now() + Duration::from_secs(30));
+    for id in [1, other] {
+        while super::fences::applied_on(&voters, id)
+            .await
+            .is_none_or(|applied| applied < second_seq)
+        {
+            assert!(Instant::now() < deadline, "node {id} never caught up");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // Freeze the runtime-promoted primary with SIGSTOP until a successor forks.
+    let pid = voters.node(promoted).pid();
+    let status = std::process::Command::new("kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+        .expect("kill -STOP");
+    assert!(status.success(), "kill -STOP failed");
+
+    let candidates: Vec<u64> = [1, 2, 3].into_iter().filter(|&id| id != promoted).collect();
+    let successor = super::failover::await_designee_among(
+        &voters,
+        &candidates,
+        Instant::now() + Duration::from_secs(30),
+    );
+    let bystander = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != promoted && id != successor)
+        .unwrap();
+
+    // Resume the deposed primary (SIGCONT).
+    let status = std::process::Command::new("kill")
+        .args(["-CONT", &pid.to_string()])
+        .status()
+        .expect("kill -CONT");
+    assert!(status.success(), "kill -CONT failed");
+
+    let third = released_on(
+        &voters,
+        successor,
+        0x83,
+        Instant::now() + Duration::from_secs(20),
+    )
+    .await;
+    let third_seq = third.commit_sequence.unwrap();
+
+    // Both the resumed deposed primary and the bystander must catch up to third_seq.
+    let catchup_deadline = Instant::now() + Duration::from_secs(20);
+    for id in [promoted, bystander] {
+        while super::fences::applied_on(&voters, id)
+            .await
+            .is_none_or(|applied| applied < third_seq)
+        {
+            assert!(
+                Instant::now() < catchup_deadline,
+                "node {id} (promoted={promoted}, bystander={bystander}) never caught up to {third_seq} (applied={:?})",
+                super::fences::applied_on(&voters, id).await
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // Now kill the successor: the remaining two voters (`promoted` + `bystander`)
+    // must automatically fail over well within the recovery ceiling.
+    voters.kill(successor);
+    let failover_deadline = Instant::now() + Duration::from_secs(30);
+    let third_primary =
+        super::failover::await_designee_among(&voters, &[promoted, bystander], failover_deadline);
+    assert!(
+        third_primary == promoted || third_primary == bystander,
+        "unexpected third primary {third_primary}"
+    );
+    let _fourth = released_on(&voters, third_primary, 0x84, failover_deadline).await;
+
+    voters.stop(promoted);
+    voters.stop(bystander);
+}

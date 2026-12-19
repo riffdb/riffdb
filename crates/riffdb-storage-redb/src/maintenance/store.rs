@@ -372,7 +372,7 @@ pub struct ControlRollbackWriter {
     marker_path: PathBuf,
     quarantine_path: PathBuf,
     live: std::sync::Arc<std::sync::RwLock<bool>>,
-    files: std::sync::Arc<std::sync::Mutex<()>>,
+    rollback_marker: std::sync::Arc<std::sync::Mutex<()>>,
     last_acked_tail: std::sync::Arc<std::sync::Mutex<(u64, u64)>>,
 }
 
@@ -400,8 +400,8 @@ impl ControlRollbackWriter {
         if (acked_epoch, acked_sequence) <= *last {
             return Ok(());
         }
-        let _files = self
-            .files
+        let _marker = self
+            .rollback_marker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         advance_control_rollback_marker_at(
@@ -427,8 +427,8 @@ impl ControlRollbackWriter {
         if !*live {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
-        let _files = self
-            .files
+        let _marker = self
+            .rollback_marker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::migration_stage::cutover_stage::write_file_durably(
@@ -787,7 +787,7 @@ impl RedbMaintenanceStorage {
     ) -> Result<Option<riffdb_storage_api::control_store::ControlRollbackMarkerV1>, StorageError>
     {
         self.verify_path_ownership()?;
-        let _files = self.control_custody.lock_files();
+        let _marker = self.control_custody.lock_rollback_marker();
         read_control_rollback_marker_at(&self.control_rollback_marker_path())
     }
 
@@ -803,7 +803,7 @@ impl RedbMaintenanceStorage {
         acked_sequence: u64,
     ) -> Result<(), StorageError> {
         self.verify_path_ownership()?;
-        let _files = self.control_custody.lock_files();
+        let _marker = self.control_custody.lock_rollback_marker();
         advance_control_rollback_marker_at(
             &self.control_rollback_marker_path(),
             identity,
@@ -819,7 +819,7 @@ impl RedbMaintenanceStorage {
     ) -> Result<Option<riffdb_storage_api::control_store::ControlRollbackQuarantineV1>, StorageError>
     {
         self.verify_path_ownership()?;
-        let _files = self.control_custody.lock_files();
+        let _marker = self.control_custody.lock_rollback_marker();
         read_control_rollback_quarantine_at(&self.control_rollback_quarantine_path())
     }
 
@@ -829,7 +829,7 @@ impl RedbMaintenanceStorage {
         quarantine: riffdb_storage_api::control_store::ControlRollbackQuarantineV1,
     ) -> Result<(), StorageError> {
         self.verify_path_ownership()?;
-        let _files = self.control_custody.lock_files();
+        let _marker = self.control_custody.lock_rollback_marker();
         crate::migration_stage::cutover_stage::write_file_durably(
             &self.control_rollback_quarantine_path(),
             &encode_control_rollback_quarantine(quarantine),
@@ -845,7 +845,7 @@ impl RedbMaintenanceStorage {
             marker_path: self.control_rollback_marker_path(),
             quarantine_path: self.control_rollback_quarantine_path(),
             live: self.control_custody.share(),
-            files: self.control_custody.share_files(),
+            rollback_marker: self.control_custody.share_rollback_marker(),
             last_acked_tail: std::sync::Arc::new(std::sync::Mutex::new((0, 0))),
         }
     }

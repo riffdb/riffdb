@@ -781,7 +781,8 @@ impl Binding {
         let timeout = timeout.min(self.lease_duration);
         let membership = metrics.membership_config.membership();
         let term = metrics.current_term;
-        let calls = membership
+        let started = seam_ports::now();
+        let peer_voters: Vec<(ControlNodeIdV1, ControlMemberV1)> = membership
             .voter_ids()
             .filter(|voter| *voter != self.me)
             .filter_map(|voter| {
@@ -789,37 +790,93 @@ impl Binding {
                     .get_node(&voter)
                     .map(|member| (voter, member.clone()))
             })
-            .map(|(voter, member)| {
-                let others = self.shared.other_identities(voter);
-                let call = self.transport.call(
-                    &member,
-                    &others,
-                    ControlRpcRequest {
-                        header: ControlRpcHeader {
-                            cluster_id: self.cluster_id,
-                            sender: self.me,
-                            target: voter,
-                            sender_rollback_counter: self.shared.rollback_counter(),
+            .collect();
+        let query_peers = |targets: &[(ControlNodeIdV1, ControlMemberV1)],
+                           call_timeout: Duration| {
+            let calls = targets
+                .iter()
+                .map(|(voter, member)| {
+                    let voter = *voter;
+                    let member = member.clone();
+                    let others = self.shared.other_identities(voter);
+                    let call = self.transport.call(
+                        &member,
+                        &others,
+                        ControlRpcRequest {
+                            header: ControlRpcHeader {
+                                cluster_id: self.cluster_id,
+                                sender: self.me,
+                                target: voter,
+                                sender_rollback_counter: self.shared.rollback_counter(),
+                            },
+                            body: ControlRpc::FrontierReport { term },
                         },
-                        body: ControlRpc::FrontierReport { term },
-                    },
-                    timeout,
-                );
-                async move {
-                    let reply = match seam_ports::timeout(timeout, call).await {
-                        Ok(Ok(ControlRpcReply::FrontierReport(report))) => Ok(report),
-                        Ok(Ok(_)) => Err(ControlTransportError::Corrupt),
-                        Ok(Err(error)) => Err(error),
-                        Err(_) => Err(ControlTransportError::Timeout),
-                    };
-                    (voter, reply)
-                }
-            })
-            .collect::<Vec<_>>();
-        let mut reports = futures_util::future::join_all(calls)
+                        call_timeout,
+                    );
+                    async move {
+                        let reply = match seam_ports::timeout(call_timeout, call).await {
+                            Ok(Ok(ControlRpcReply::FrontierReport(report))) => Ok(report),
+                            Ok(Ok(_)) => Err(ControlTransportError::Corrupt),
+                            Ok(Err(error)) => Err(error),
+                            Err(_) => Err(ControlTransportError::Timeout),
+                        };
+                        (voter, reply)
+                    }
+                })
+                .collect::<Vec<_>>();
+            futures_util::future::join_all(calls)
+        };
+        let mut reports = query_peers(&peer_voters, timeout)
             .await
             .into_iter()
             .collect::<BTreeMap<_, _>>();
+        // A live voter that answered promptly with `vote_term < term` simply
+        // served `FrontierReport { term }` before persisting the new leader's
+        // concurrent `Vote`/`AppendEntries` for `term` (common during a
+        // 3-voter switchover when the third voter grants the vote first).
+        // Retry only those live lagging-vote voters within a bounded window so
+        // their sealed report (including `handed_off`) is not silently dropped.
+        let retry_deadline = started + timeout.min(self.lease_duration / 2);
+        let mut backoff = Duration::from_millis(15);
+        loop {
+            let lagging: Vec<(ControlNodeIdV1, ControlMemberV1)> = peer_voters
+                .iter()
+                .filter(|(voter, _)| {
+                    reports
+                        .get(voter)
+                        .is_some_and(|r| matches!(r, Ok(report) if report.vote_term < term))
+                })
+                .cloned()
+                .collect();
+            if lagging.is_empty() {
+                break;
+            }
+            let now = seam_ports::now();
+            if now >= retry_deadline
+                || self
+                    .leader_metrics()
+                    .map_or(true, |m| m.current_term != term)
+            {
+                break;
+            }
+            let remaining = retry_deadline.saturating_duration_since(now);
+            seam_ports::sleep(backoff.min(remaining)).await;
+            backoff = (backoff * 2).min(Duration::from_millis(100));
+            let now = seam_ports::now();
+            if now >= retry_deadline
+                || self
+                    .leader_metrics()
+                    .map_or(true, |m| m.current_term != term)
+            {
+                break;
+            }
+            let call_timeout = retry_deadline.saturating_duration_since(now);
+            for (voter, reply) in query_peers(&lagging, call_timeout).await {
+                if reply.is_ok() {
+                    reports.insert(voter, reply);
+                }
+            }
+        }
         {
             let answered = reports
                 .iter()

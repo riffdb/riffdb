@@ -1002,3 +1002,127 @@ async fn offline_maintenance_guard_suppresses_handover_until_dropped() {
         node.stop(&net).await;
     }
 }
+
+/// Regression for a live switchover race: when the target voter wins the new
+/// term with the third voter and sends `FrontierReport { term }` to the former
+/// primary before that former primary has persisted the new term's vote, the
+/// former primary answers with a stale `vote_term < term`. Dropping that live
+/// voter's report without retrying loses `handed_off == true`, hanging a
+/// switchover out of a `Local`-designated epoch at `Attempt::Operator` (or
+/// turning a lossless `Continue` switchover under `Quorum` into a `Fork`).
+// req: CPC-004, CPC-028
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switchover_retries_live_voter_whose_frontier_report_raced_ahead_of_new_term_vote() {
+    use riffdb_replication::rpc::ControlRpc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    let net = Net::default();
+    let cfg = config();
+    let mut nodes = (0..3).map(|_| Node::create()).collect::<Vec<_>>();
+    // Initial designation is under `Local` policy (exact `cluster init` setup).
+    form_group_with(&net, &mut nodes, cfg, init()).await;
+    let mut data = (0..3)
+        .map(|_| Arc::new(DataPlane::default()))
+        .collect::<Vec<_>>();
+    for plane in &data {
+        plane.set(BASE, 10, 7);
+    }
+    for (node, plane_data) in nodes.iter().zip(&data) {
+        node.plane().attach_frontier_source(plane_data.clone());
+        node.plane().start_designation(plane_data.clone());
+    }
+
+    let primary = first_primary(&nodes).await;
+    nodes.rotate_left(primary);
+    data.rotate_left(primary);
+    let initial = nodes[0].plane().applied().designation.expect("initial");
+    let initial_term = nodes[0].plane().applied().designation_log_id.unwrap().term;
+    assert_eq!(initial.node_id, nodes[0].id());
+
+    // Raise policy to Quorum + auto_failover (while epoch 2 remains Local-designated).
+    nodes[0]
+        .plane()
+        .change_policy(quorum_auto())
+        .await
+        .expect("change_policy");
+
+    // Record durable handoff at the shared head on the former primary (`nodes[0]`).
+    for (idx, plane) in data.iter().enumerate() {
+        *plane.head.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(ControlFrontierPosition {
+                leadership_epoch: initial.epoch.get(),
+                transaction_sequence: 10,
+                history_incarnation: 1,
+                history_hash: [7; 32],
+                prepared_cutover: None,
+                handed_off: idx == 0,
+            });
+    }
+
+    // Deterministically force `FrontierReport { term > initial_term }` to reach
+    // `nodes[0]` before any `Vote` or `Append` of the new term reaches `nodes[0]`:
+    // `nodes[1]` wins the new term with `nodes[2]`, applies its blank entry, and
+    // asks `nodes[0]` for a frontier report while `nodes[0]` still holds
+    // `vote_term == initial_term`. Once that first stale `FrontierReport` arrives,
+    // release the gate so `nodes[0]` receives the new term's `Vote`/`Append`.
+    let old_primary = nodes[0].id();
+    let released = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let rel_hook = Arc::clone(&released);
+    let notify_hook = Arc::clone(&notify);
+    net.set_gate(Some(Arc::new(move |req| {
+        let to = req.header.target;
+        let is_new_term_seal = to == old_primary
+            && match &req.body {
+                ControlRpc::Vote(v) | ControlRpc::PreVote(v) => v.vote.term > initial_term,
+                ControlRpc::Append(a) => a.vote.term > initial_term,
+                ControlRpc::InstallSnapshot(s) => s.vote.term > initial_term,
+                _ => false,
+            };
+        let is_new_term_frontier = to == old_primary
+            && matches!(req.body, ControlRpc::FrontierReport { term } if term > initial_term);
+        let rel = Arc::clone(&rel_hook);
+        let notify = Arc::clone(&notify_hook);
+        Box::pin(async move {
+            if is_new_term_frontier {
+                // Let the first stale FrontierReport pass immediately, then
+                // release the held Vote/Append right after.
+                tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    rel.store(true, Ordering::SeqCst);
+                    notify.notify_waiters();
+                });
+                return;
+            }
+            if is_new_term_seal {
+                while !rel.load(Ordering::SeqCst) {
+                    notify.notified().await;
+                }
+            }
+        })
+    })));
+
+    nodes[0]
+        .plane()
+        .transfer_to(nodes[1].id())
+        .await
+        .expect("transfer leadership to target");
+
+    eventually(
+        "target designates itself Continue after retrying stale frontier report",
+        || {
+            nodes[1].plane().applied().designation.is_some_and(|d| {
+                d.node_id == nodes[1].id()
+                    && d.epoch > initial.epoch
+                    && d.kind == ControlDesignationKindV1::Continue
+            })
+        },
+    )
+    .await;
+
+    net.set_gate(None);
+    for node in &mut nodes {
+        node.stop(&net).await;
+    }
+}
