@@ -287,13 +287,9 @@ async fn run_c2_idempotency_conflict(
         || format!("gate-{}-0", cluster.database),
         |(k, _, _, _)| k.clone(),
     );
-    let mut different = [0xe0_u8; 16];
-    different[0] = if cluster.profile == super::topology::ProfileId::A {
-        0xa0
-    } else {
-        0xb0
-    };
-    different[8..16].copy_from_slice(&u64::MAX.to_be_bytes());
+    // Each C2 lap must use a distinct conflicting element so the offline
+    // WP-972 history oracle never flags `element_reused` across laps 1..4.
+    let different = c2_conflict_element(cluster.profile, cluster.counts.writes_failed);
     let input_digest = sha256_hex(format!("0|{}|{key}", hex(&different)).as_bytes());
     let request = cluster.append_request(different, 0, &key)?;
     let mut client = cluster.client(slot).await?;
@@ -1485,4 +1481,38 @@ async fn run_p2_profile_b_fence_promote(
             receipt.history_incarnation
         ),
     ))
+}
+
+fn c2_conflict_element(profile: super::topology::ProfileId, attempt_index: u64) -> [u8; 16] {
+    let mut different = [0xe0_u8; 16];
+    different[0] = if profile == super::topology::ProfileId::A {
+        0xa0
+    } else {
+        0xb0
+    };
+    different[8..16].copy_from_slice(&u64::MAX.saturating_sub(attempt_index).to_be_bytes());
+    different
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn c2_conflict_elements_are_unique_across_laps_and_profiles() {
+        let mut seen = BTreeSet::new();
+        for profile in [
+            super::super::topology::ProfileId::A,
+            super::super::topology::ProfileId::B,
+        ] {
+            for attempt in 0..8 {
+                let elem = c2_conflict_element(profile, attempt);
+                assert!(
+                    seen.insert(elem),
+                    "duplicate C2 element for profile {profile:?} attempt {attempt}"
+                );
+            }
+        }
+    }
 }
