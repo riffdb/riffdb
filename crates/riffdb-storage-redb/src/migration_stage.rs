@@ -462,7 +462,8 @@ impl RedbContractMigrationStage {
                 {
                     return Err(corrupt());
                 }
-                let history = capture_v3_history(&transaction)?.ok_or_else(corrupt)?;
+                let history = crate::changelog_v3_roots::read_checkpoint_roots(&transaction)?
+                    .ok_or_else(corrupt)?;
                 if history.lineage().database_id() != receipt.database_id() {
                     return Err(corrupt());
                 }
@@ -595,12 +596,13 @@ impl RedbContractMigrationStage {
         read_journal_v2_read(&transaction, self.context.operation_id)
     }
 
-    /// Reads the current `ChangelogHistoryStateV3` of this stage `.redb`.
+    /// Reads the current `ChangelogHistoryStateV3` of this stage `.redb` in $O(1)$
+    /// from its checkpoint roots without scanning retained `HISTORY` rows.
     pub fn stage_v3_history(
         &self,
     ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
         let transaction = self.ports.begin_read()?;
-        capture_v3_history(&transaction)
+        crate::changelog_v3_roots::read_checkpoint_roots(&transaction)
     }
 
     /// Folds a source-mode stage's journal suffix into its database before
@@ -1727,7 +1729,7 @@ impl MigrationStagePort for RedbContractMigrationStage {
             {
                 return Err(MigrationStageError::Integrity);
             }
-            let history = capture_v3_history(&transaction)
+            let history = crate::changelog_v3_roots::read_checkpoint_roots(&transaction)
                 .map_err(stage_error)?
                 .ok_or(MigrationStageError::Integrity)?;
             validate_online_witness_counts(&transaction, &journal.witness(), history)

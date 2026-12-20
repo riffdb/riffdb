@@ -965,8 +965,8 @@ pub(crate) fn create_online_migration_snapshot_backup(
     let (source_database, checkpoint_root) = shared.pin_online_backup_checkpoint_root()?;
     require_current_source(&source_database)?;
 
-    let history = crate::changelog_v3_roots::validate_retained_history(&checkpoint_root)?
-        .ok_or_else(corrupt)?;
+    let history =
+        crate::changelog_v3_roots::read_checkpoint_roots(&checkpoint_root)?.ok_or_else(corrupt)?;
     let source_facts = read_database_facts_from_transaction(&checkpoint_root)?;
     let admin_frontier = crate::store::read_administration_tail(&checkpoint_root)?;
     shared.derived_source_pins.register_migration_hold(

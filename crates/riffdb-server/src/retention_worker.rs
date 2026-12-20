@@ -1005,6 +1005,11 @@ fn run_lane(
                 }
             }
         }
+        // End the writer turn before emitting diagnostics or entering the
+        // mandatory writer-residence rest / checkpoint wait so an online
+        // cutover's `WriterHold::hold()` never stalls behind idle sleeps or
+        // off-gate read-only observation work (`ADR-0380` decision 4).
+        drop(_turn);
         let elapsed = diagnostic_start.elapsed();
         if next_source_diagnostic.is_some_and(|next| elapsed >= next) {
             crate::operational_logging::diagnostics::emit(

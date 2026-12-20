@@ -22,9 +22,22 @@ use crate::{
     },
 };
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 std::thread_local! {
     pub(crate) static COMPLETE_HISTORY_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn reset_complete_history_validations_for_test() {
+    COMPLETE_HISTORY_VALIDATIONS.with(|count| count.set(0));
+}
+
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+#[must_use]
+pub fn complete_history_validations_for_test() -> usize {
+    COMPLETE_HISTORY_VALIDATIONS.with(std::cell::Cell::get)
 }
 
 /// Closed V3 metadata shape validation for shared identity probes. This neither
@@ -222,7 +235,7 @@ fn validate_retained_history_with_admission(
     transaction: &ReadTransaction,
     admission: CheckpointRegistryAdmissionV1<'_>,
 ) -> Result<Option<ChangelogHistoryStateV3>, StorageError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     COMPLETE_HISTORY_VALIDATIONS.with(|count| count.set(count.get() + 1));
     let Some(history) = read_checkpoint_roots_with_admission(transaction, admission)? else {
         return Ok(None);
@@ -251,7 +264,7 @@ fn validate_retained_history_with_admission(
 pub(crate) fn validate_retained_history_for_write(
     transaction: &WriteTransaction,
 ) -> Result<Option<ChangelogHistoryStateV3>, StorageError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     COMPLETE_HISTORY_VALIDATIONS.with(|count| count.set(count.get() + 1));
     let Some(history) = read_checkpoint_roots_for_write(transaction)? else {
         return Ok(None);

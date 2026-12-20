@@ -318,6 +318,11 @@ struct SourceWorkerLoopState {
     pruned_logged: std::collections::BTreeSet<IdentityKey>,
 }
 
+struct SourcePassOutcome {
+    did_work: bool,
+    rest: Duration,
+}
+
 fn run_source_worker_loop(
     storage: RedbSharedPorts,
     staging_parent: PathBuf,
@@ -332,13 +337,15 @@ fn run_source_worker_loop(
         if control.stop_requested() {
             break;
         }
-        let did_work =
+        let outcome =
             run_source_worker_pass(&storage, &staging_parent, &control, &status, &mut state);
         drop(_turn);
         if control.stop_requested() {
             break;
         }
-        if !did_work {
+        if !outcome.rest.is_zero() {
+            pause_source_worker(&control, outcome.rest);
+        } else if !outcome.did_work {
             let (stopped, _) = control.worker.pause_observation_slice(IDLE_POLL_INTERVAL);
             if stopped {
                 break;
@@ -366,18 +373,22 @@ fn run_source_worker_pass(
     control: &SourceWorkerControl,
     status: &SourceWorkerStatus,
     state: &mut SourceWorkerLoopState,
-) -> bool {
+) -> SourcePassOutcome {
     let mut did_work = false;
     match storage.step_source_d10_maintenance_v1() {
         Ok(SourceD10StepOutcome::Applied { rest }) => {
             // Reclaiming aborted/superseded rows may free source-table budget.
             state.budget_backoff.clear();
             did_work = true;
-            pause_source_worker(control, rest);
+            if !rest.is_zero() {
+                return SourcePassOutcome { did_work, rest };
+            }
         }
         Ok(SourceD10StepOutcome::PacedWait(rest)) => {
-            pause_source_worker(control, rest);
-            return true;
+            return SourcePassOutcome {
+                did_work: true,
+                rest,
+            };
         }
         Ok(SourceD10StepOutcome::Idle) => {}
         Err(error) => {
@@ -385,14 +396,20 @@ fn run_source_worker_pass(
         }
     }
     if control.stop_requested() {
-        return did_work;
+        return SourcePassOutcome {
+            did_work,
+            rest: Duration::ZERO,
+        };
     }
 
     let pointer = match storage.read_active_catalog() {
         Ok(pointer) => pointer,
         Err(error) => {
             tracing::debug!(error = ?error, "source worker deferred catalog read");
-            return did_work;
+            return SourcePassOutcome {
+                did_work,
+                rest: Duration::ZERO,
+            };
         }
     };
     let active = match (pointer.as_ref(), state.active.as_ref()) {
@@ -408,13 +425,19 @@ fn run_source_worker_pass(
             }
             Err(error) => {
                 tracing::debug!(error = ?error, "source worker deferred active catalog snapshot");
-                return did_work;
+                return SourcePassOutcome {
+                    did_work,
+                    rest: Duration::ZERO,
+                };
             }
         },
     };
     let Some(active) = active else {
         status.retain_active(&std::collections::BTreeSet::new());
-        return did_work;
+        return SourcePassOutcome {
+            did_work,
+            rest: Duration::ZERO,
+        };
     };
 
     let bundle = active.bundle().bundle();
@@ -550,5 +573,8 @@ fn run_source_worker_pass(
         }
     }
     status.retain_active(&active_identities);
-    did_work
+    SourcePassOutcome {
+        did_work,
+        rest: Duration::ZERO,
+    }
 }

@@ -46,6 +46,61 @@ enum KeepV1Reason {
     AdmissionLost,
 }
 
+impl CutoverSwap {
+    const fn diagnostic_reason(self) -> &'static str {
+        match self {
+            Self::KeepV1(KeepV1Reason::DeadlineBeforeProposal) => "deadline_before_proposal",
+            Self::Withdrawn(CutoverWithdrawalCause::Deadline) => "deadline",
+            Self::Withdrawn(CutoverWithdrawalCause::Superseded) => "superseded",
+            Self::Withdrawn(CutoverWithdrawalCause::PrepareRefused) => "prepare_refused",
+            Self::Withdrawn(CutoverWithdrawalCause::MembershipChange) => "membership_change",
+            Self::Withdrawn(CutoverWithdrawalCause::Pause) => "pause",
+            Self::Withdrawn(CutoverWithdrawalCause::Abort) => "abort",
+            Self::KeepV1(KeepV1Reason::Fenced) => "fenced",
+            Self::KeepV1(KeepV1Reason::AdmissionLost) => "admission_lost",
+            Self::KeepV1(KeepV1Reason::Paused) => "paused",
+            Self::KeepV1(KeepV1Reason::Terminal) => "terminal",
+            Self::Activated => "activated",
+        }
+    }
+}
+
+/// Closed millisecond timings for one cutover proposal attempt, emitted only
+/// when the attempt ends before activating.
+#[derive(Default)]
+struct CutoverAttemptTimings {
+    gate_drain_ms: u64,
+    holds_ms: u64,
+    audits_ms: u64,
+    freeze_ms: u64,
+    stage_ms: u64,
+    settle_ms: u64,
+}
+
+fn elapsed_ms(since: std::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn log_ended_cutover_attempt(
+    swap: CutoverSwap,
+    ended_before: u32,
+    started: std::time::Instant,
+    timings: &CutoverAttemptTimings,
+) {
+    tracing::warn!(
+        reason = swap.diagnostic_reason(),
+        ended_attempts = ended_before.saturating_add(1),
+        gate_drain_ms = timings.gate_drain_ms,
+        holds_ms = timings.holds_ms,
+        audits_ms = timings.audits_ms,
+        freeze_ms = timings.freeze_ms,
+        stage_ms = timings.stage_ms,
+        settle_ms = timings.settle_ms,
+        total_ms = elapsed_ms(started),
+        "online contract migration cutover attempt ended before activation"
+    );
+}
+
 /// What the proposal came to while the predecessor was still serving.
 enum Settled {
     /// `Held(C)` and durably `Activating`, with the store and coordinator
@@ -830,6 +885,8 @@ pub(crate) async fn execute_single_db_online_cutover(
         crate::online_cutover_probe::OnlineCutoverTestPoint::BeforeHoldBegin,
         Some(cutover_route.gate()),
     );
+    let attempt_started = std::time::Instant::now();
+    let mut timings = CutoverAttemptTimings::default();
     cutover_route.gate().begin_proposal();
     let deadline = HoldDeadline::starting_now();
     let _ = graph.begin_cutover_idle_drain();
@@ -849,11 +906,19 @@ pub(crate) async fn execute_single_db_online_cutover(
     // before the freeze finish before P is read.
     if deadline
         .bound(async {
+            let phase = std::time::Instant::now();
             cutover_route.gate().wait_for_in_flight_drain().await;
+            timings.gate_drain_ms = elapsed_ms(phase);
+            let phase = std::time::Instant::now();
             holds.hold().await;
+            timings.holds_ms = elapsed_ms(phase);
+            let phase = std::time::Instant::now();
             audit_freeze = Some(audits.freeze());
             audits.drain_in_flight().await;
+            timings.audits_ms = elapsed_ms(phase);
+            let phase = std::time::Instant::now();
             hold_row_freeze = freeze_hold_rows(&graph).await;
+            timings.freeze_ms = elapsed_ms(phase);
         })
         .await
         .is_none()
@@ -866,13 +931,15 @@ pub(crate) async fn execute_single_db_online_cutover(
         holds.resume();
         let _ = graph.end_cutover_idle_drain();
         cutover_route.gate().release_hold();
+        let swap = CutoverSwap::KeepV1(KeepV1Reason::DeadlineBeforeProposal);
+        log_ended_cutover_attempt(swap, ended_attempts, attempt_started, &timings);
         let worker = retry_after_ended_single_db(
             config,
             &graph,
             maintenance,
             cutover_route,
             operation_id,
-            CutoverSwap::KeepV1(KeepV1Reason::DeadlineBeforeProposal),
+            swap,
             ended_attempts,
         )
         .await?;
@@ -889,6 +956,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     let _freeze = hold_row_freeze;
     let opening_audits = audits.clone();
     let proposal_seal = graph.coordinator_cutover_seal();
+    let stage_started = std::time::Instant::now();
     let stage_outcome = match tokio::task::spawn_blocking(move || {
         let outcome = propose_online_stage_under_cutover_hold(
             &storage,
@@ -929,12 +997,14 @@ pub(crate) async fn execute_single_db_online_cutover(
             return Err(DaemonError::MaintenanceDriver);
         }
     };
+    timings.stage_ms = elapsed_ms(stage_started);
 
     // 3. Settle on the live predecessor: an attempt that ends before the swap
     // (no proposal, a withdrawal, or a predecessor past P) resumes the
     // writers and releases the parked callers onto the predecessor, which
     // never closed. A held attempt is durably `Activating` with the store and
     // coordinator backstops set.
+    let settle_started = std::time::Instant::now();
     let activating = match settle_on_live_predecessor(
         maintenance,
         graph.shared_read_ports(),
@@ -950,6 +1020,8 @@ pub(crate) async fn execute_single_db_online_cutover(
     {
         Ok(Settled::Activating(activating)) => activating,
         Ok(Settled::Ended(swap)) => {
+            timings.settle_ms = elapsed_ms(settle_started);
+            log_ended_cutover_attempt(swap, ended_attempts, attempt_started, &timings);
             maintenance.end_cutover_proposal(operation_id);
             finish_swap(maintenance, graph.shared_read_ports(), operation_id, swap).await?;
             // The withdrawal drained the intents: later audits go to the
@@ -1324,6 +1396,8 @@ pub(crate) async fn execute_multi_db_online_cutover(
         crate::online_cutover_probe::OnlineCutoverTestPoint::BeforeHoldBegin,
         Some(cutover_route.gate()),
     );
+    let attempt_started = std::time::Instant::now();
+    let mut timings = CutoverAttemptTimings::default();
     cutover_route.gate().begin_proposal();
     let deadline = HoldDeadline::starting_now();
     let _ = live_graph.begin_cutover_idle_drain();
@@ -1337,11 +1411,19 @@ pub(crate) async fn execute_multi_db_online_cutover(
     );
     let drained = deadline
         .bound(async {
+            let phase = std::time::Instant::now();
             cutover_route.gate().wait_for_in_flight_drain().await;
+            timings.gate_drain_ms = elapsed_ms(phase);
+            let phase = std::time::Instant::now();
             holds.hold().await;
+            timings.holds_ms = elapsed_ms(phase);
+            let phase = std::time::Instant::now();
             audit_freeze = Some(audits.freeze());
             audits.drain_in_flight().await;
+            timings.audits_ms = elapsed_ms(phase);
+            let phase = std::time::Instant::now();
             hold_row_freeze = freeze_hold_rows(live_graph).await;
+            timings.freeze_ms = elapsed_ms(phase);
         })
         .await
         .is_some();
@@ -1354,6 +1436,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         let _freeze = hold_row_freeze;
         let opening_audits = audits.clone();
         let proposal_seal = live_graph.coordinator_cutover_seal();
+        let stage_started = std::time::Instant::now();
         let stage_outcome = match tokio::task::spawn_blocking(move || {
             let outcome = propose_online_stage_under_cutover_hold(
                 &storage,
@@ -1394,6 +1477,8 @@ pub(crate) async fn execute_multi_db_online_cutover(
                 return Err(DaemonError::MaintenanceDriver);
             }
         };
+        timings.stage_ms = elapsed_ms(stage_started);
+        let settle_started = std::time::Instant::now();
         match settle_on_live_predecessor(
             &maintenance,
             predecessor_ports.clone(),
@@ -1409,6 +1494,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         {
             Ok(Settled::Activating(activating)) => Ok(activating),
             Ok(Settled::Ended(swap)) => {
+                timings.settle_ms = elapsed_ms(settle_started);
                 maintenance.end_cutover_proposal(operation_id);
                 finish_swap(&maintenance, predecessor_ports.clone(), operation_id, swap).await?;
                 Err(swap)
@@ -1435,6 +1521,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         // The attempt ended before the swap: the predecessor never closed, so
         // the writers resume and the parked callers go on to it.
         Err(swap) => {
+            log_ended_cutover_attempt(swap, ended_attempts, attempt_started, &timings);
             drop(audit_freeze);
             holds.resume();
             let _ = live_graph.end_cutover_idle_drain();

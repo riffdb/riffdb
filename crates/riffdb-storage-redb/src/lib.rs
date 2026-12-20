@@ -583,6 +583,11 @@ pub use backup::{
 };
 pub use catalog_dispatch::replication_catalog_digest;
 pub use changelog_v3_cursor::progress::FollowerRetireAssessmentV3;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use changelog_v3_roots::{
+    complete_history_validations_for_test, reset_complete_history_validations_for_test,
+};
 #[doc(hidden)]
 pub use consumer::{
     EventConsumerAcknowledgementBatchV1, EventConsumerAcknowledgementEvaluationV1,

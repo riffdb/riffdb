@@ -149,6 +149,9 @@ pub struct ProvisionedCloseoutState {
     pub source: Source,
     /// Path to the pre-registered operator-local ledger file.
     pub pre_ledger: PathBuf,
+    /// Remote SSH username on the load/worker VM for direct key-based polling.
+    #[serde(default)]
+    pub ssh_user: Option<String>,
 }
 
 /// Configuration for `multi-node-endurance cloud-run` on the operator workstation.
@@ -954,23 +957,87 @@ fn run_cloud_worker_inner(config: &CloudWorkerConfig) -> io::Result<WorkerState>
         &gate.work.join("worker-state.json"),
         &canonical_bytes(&state)?,
     )?;
-    // On clean completion, release the remaining replica VMs (e.g. test1 & test2)
-    // immediately from m5 via non-expiring metadata credentials so only m5
-    // stays up holding results.tar.gz if workstation gcloud credentials expired.
-    if failure.is_none()
-        && let (Some(project), Some(zone)) = (
-            config.self_release_project.as_deref(),
-            config.self_release_zone.as_deref(),
-        )
-    {
+    // Release surviving replica VMs immediately from m5 via non-expiring
+    // metadata credentials on BOTH clean completion and failure, so only m5
+    // stays up holding results/forensics if workstation gcloud credentials
+    // expired overnight. On failure, gather daemon stderr from surviving
+    // replicas over private VPC SSH first before deleting them.
+    if let (Some(project), Some(zone)) = (
+        config.self_release_project.as_deref(),
+        config.self_release_zone.as_deref(),
+    ) {
+        let already_released: std::collections::BTreeSet<&str> =
+            if failure.is_none() || config.hook_dir.join("replica-release-done").exists() {
+                release_a.iter().map(String::as_str).collect()
+            } else {
+                std::collections::BTreeSet::new()
+            };
+        if failure.is_some() {
+            let mut daemon_logs = String::new();
+            for m in &documents.topology.machines {
+                let Some(c) = m.cloud.as_ref() else {
+                    continue;
+                };
+                if already_released.contains(m.machine.as_str()) {
+                    continue;
+                }
+                let out = if m.role == MachineRole::Load {
+                    Command::new("bash")
+                        .args([
+                            "-c",
+                            "for f in /tmp/riffdb-*.stderr; do [ -f \"$f\" ] && echo \"=== $f ===\" && tail -n 150 \"$f\"; done 2>/dev/null || true",
+                        ])
+                        .stdin(Stdio::null())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                } else {
+                    Command::new("ssh")
+                        .args([
+                            "-i",
+                            &config.ssh_key.to_string_lossy(),
+                            "-o",
+                            "BatchMode=yes",
+                            "-o",
+                            "StrictHostKeyChecking=no",
+                            "-o",
+                            "UserKnownHostsFile=/dev/null",
+                            "-o",
+                            "ConnectTimeout=10",
+                            &format!("{}@{}", config.ssh_user, c.address),
+                            "for f in /tmp/riffdb-*.stderr; do [ -f \"$f\" ] && echo \"=== $f ===\" && tail -n 150 \"$f\"; done 2>/dev/null || true",
+                        ])
+                        .stdin(Stdio::null())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                };
+                if let Some(text) = out
+                    && !text.trim().is_empty()
+                {
+                    daemon_logs.push_str(&format!("--- {} ---\n{text}\n", c.resource));
+                }
+            }
+            if !daemon_logs.is_empty()
+                && let Some(worker_dir) = gate.work.parent()
+            {
+                let _ = fs::write(worker_dir.join("failed-daemon-logs.txt"), daemon_logs);
+            }
+        }
         let remaining_replicas: Vec<String> = documents
             .topology
             .machines
             .iter()
-            .filter(|m| m.role != MachineRole::Load && !release_a.contains(&m.machine))
+            .filter(|m| {
+                m.role != MachineRole::Load && !already_released.contains(m.machine.as_str())
+            })
             .filter_map(|m| m.cloud.as_ref().map(|c| c.resource.clone()))
             .collect();
-        if delete_gce_instances_from_metadata(project, zone, &remaining_replicas).is_ok() {
+        if !remaining_replicas.is_empty()
+            && delete_gce_instances_from_metadata(project, zone, &remaining_replicas).is_ok()
+        {
             let _ = fs::write(
                 config.hook_dir.join("replicas-self-deleted"),
                 remaining_replicas.join("\n").as_bytes(),
@@ -1047,12 +1114,13 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
         &config.disk_type,
         &mut guard,
     )?;
-    let closeout_state = ProvisionedCloseoutState {
+    let mut closeout_state = ProvisionedCloseoutState {
         topology: provisioned.topology.clone(),
         instance_describes: provisioned.instance_describes.clone(),
         created_after_rfc3339: provisioned.created_after_rfc3339.clone(),
         source: source.clone(),
         pre_ledger: pre_ledger.clone(),
+        ssh_user: None,
     };
     write_durably(
         &config.cloud.ops_dir.join("provisioned-state.json"),
@@ -1077,6 +1145,11 @@ pub fn run_cloud_orchestrator(config: &CloudOrchestratorConfig) -> io::Result<Ve
     let ssh_user = ssh_exec(&config.cloud, "test5", "whoami")?
         .trim()
         .to_owned();
+    closeout_state.ssh_user = Some(ssh_user.clone());
+    write_durably(
+        &config.cloud.ops_dir.join("provisioned-state.json"),
+        &canonical_bytes(&closeout_state)?,
+    )?;
 
     // Prepare /opt/riffdb/bin and distribute binaries + SSH pubkey across test1..test5.
     let bin_tar = config.cloud.ops_dir.join("riffdb-bins.tar.gz");
@@ -1268,6 +1341,133 @@ pub fn resume_cloud_closeout(cloud: &CloudConfig, repository: &Path) -> io::Resu
     supervise_and_closeout(cloud, repository, &state, &mut guard)
 }
 
+/// Extracts the external IPv4 address of the load/worker VM (`m5`) from the
+/// saved GCE instance descriptions so the workstation can poll `worker.exit`
+/// directly over SSH without depending on `gcloud` OAuth token lifetimes.
+fn worker_external_ip(describes: &BTreeMap<String, serde_json::Value>) -> Option<String> {
+    describes
+        .get("m5")
+        .and_then(|v| v.get("networkInterfaces"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|iface| iface.get("accessConfigs"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|cfg| cfg.get("natIP"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn direct_ssh_target(
+    cloud: &CloudConfig,
+    state: &ProvisionedCloseoutState,
+) -> Option<(PathBuf, String)> {
+    let key = cloud.ops_dir.join("endurance_ssh_key");
+    if !key.is_file() {
+        return None;
+    }
+    let ip = worker_external_ip(&state.instance_describes)?;
+    let user = state
+        .ssh_user
+        .clone()
+        .or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()))?;
+    Some((key, format!("{user}@{ip}")))
+}
+
+fn ssh_exec_worker(
+    cloud: &CloudConfig,
+    state: &ProvisionedCloseoutState,
+    remote_cmd: &str,
+) -> io::Result<String> {
+    if let Some((key, target)) = direct_ssh_target(cloud, state) {
+        let out = Command::new("ssh")
+            .args([
+                "-i",
+                &key.to_string_lossy(),
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                &target,
+                remote_cmd,
+            ])
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(out) = out
+            && out.status.success()
+        {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+    }
+    ssh_exec(cloud, "test5", remote_cmd)
+}
+
+fn scp_from_worker(
+    cloud: &CloudConfig,
+    state: &ProvisionedCloseoutState,
+    remote_path: &str,
+    local_path: &Path,
+) -> io::Result<()> {
+    if let Some((key, target)) = direct_ssh_target(cloud, state) {
+        let st = Command::new("scp")
+            .args([
+                "-i",
+                &key.to_string_lossy(),
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "ConnectTimeout=15",
+                &format!("{target}:{remote_path}"),
+            ])
+            .arg(local_path)
+            .stdin(Stdio::null())
+            .status();
+        if let Ok(st) = st
+            && st.success()
+        {
+            return Ok(());
+        }
+    }
+    super::cloud::scp_from_remote(cloud, "test5", remote_path, local_path)
+}
+
+fn untrack_self_deleted_hooks(
+    cloud: &CloudConfig,
+    closeout_state: &ProvisionedCloseoutState,
+    guard: &mut CloudClusterGuard,
+) {
+    for hook in [
+        "/var/lib/riffdb-data/worker/hooks/replica-release-self-deleted",
+        "/var/lib/riffdb-data/worker/hooks/replicas-self-deleted",
+    ] {
+        if let Ok(list) = ssh_exec_worker(
+            cloud,
+            closeout_state,
+            &format!("if [ -f {hook} ]; then cat {hook}; fi"),
+        ) {
+            for line in list.lines() {
+                let vm = line.trim();
+                if !vm.is_empty() {
+                    guard.untrack(vm);
+                }
+            }
+        }
+    }
+}
+
 fn supervise_and_closeout(
     cloud: &CloudConfig,
     repository: &Path,
@@ -1275,27 +1475,26 @@ fn supervise_and_closeout(
     guard: &mut CloudClusterGuard,
 ) -> io::Result<Verdict> {
     let status_log = cloud.ops_dir.join("orchestrator-status.log");
-    // Supervise cloud-worker: observe autonomous ReplicaRelease (or execute
-    // workstation fallback) and wait for worker.exit. Transient gcloud auth
-    // expiry is ignored here and retried automatically once credentials refresh.
+    // Supervise cloud-worker over direct key-based SSH (zero dependency on
+    // workstation gcloud OAuth token lifetime), falling back to gcloud ssh
+    // only when direct SSH is unavailable.
     let mut released_replicas = false;
     let worker_exit: i32 = loop {
         if !released_replicas
-            && ssh_exec(
+            && ssh_exec_worker(
                 cloud,
-                "test5",
+                closeout_state,
                 "test -f /var/lib/riffdb-data/worker/hooks/replica-release-self-deleted && echo YES || echo NO",
             )
             .is_ok_and(|s| s.trim() == "YES")
         {
-            guard.untrack("test3");
-            guard.untrack("test4");
+            untrack_self_deleted_hooks(cloud, closeout_state, guard);
             released_replicas = true;
         }
         if !released_replicas
-            && ssh_exec(
+            && ssh_exec_worker(
                 cloud,
-                "test5",
+                closeout_state,
                 "test -f /var/lib/riffdb-data/worker/hooks/replica-release-ready && echo YES || echo NO",
             )
             .is_ok_and(|s| s.trim() == "YES")
@@ -1303,17 +1502,17 @@ fn supervise_and_closeout(
             retry_gcloud("delete test3", Some(&status_log), || guard.delete_one("test3"))?;
             retry_gcloud("delete test4", Some(&status_log), || guard.delete_one("test4"))?;
             retry_gcloud("touch replica-release-done", Some(&status_log), || {
-                ssh_exec(
+                ssh_exec_worker(
                     cloud,
-                    "test5",
+                    closeout_state,
                     "touch /var/lib/riffdb-data/worker/hooks/replica-release-done",
                 )
             })?;
             released_replicas = true;
         }
-        if let Ok(code_str) = ssh_exec(
+        if let Ok(code_str) = ssh_exec_worker(
             cloud,
-            "test5",
+            closeout_state,
             "if [ -f /var/lib/riffdb-data/worker/worker.exit ]; then cat /var/lib/riffdb-data/worker/worker.exit; fi",
         ) {
             let trimmed = code_str.trim();
@@ -1325,32 +1524,13 @@ fn supervise_and_closeout(
     };
 
     // Untrack any replicas test5 already deleted autonomously before close-out.
-    if ssh_exec(
-        cloud,
-        "test5",
-        "test -f /var/lib/riffdb-data/worker/hooks/replica-release-self-deleted && echo YES || echo NO",
-    )
-    .is_ok_and(|s| s.trim() == "YES")
-    {
-        guard.untrack("test3");
-        guard.untrack("test4");
-    }
-    if ssh_exec(
-        cloud,
-        "test5",
-        "test -f /var/lib/riffdb-data/worker/hooks/replicas-self-deleted && echo YES || echo NO",
-    )
-    .is_ok_and(|s| s.trim() == "YES")
-    {
-        guard.untrack("test1");
-        guard.untrack("test2");
-    }
+    untrack_self_deleted_hooks(cloud, closeout_state, guard);
 
     let worker_log = cloud.ops_dir.join("worker.log");
     let _ = retry_gcloud("scp worker.log", Some(&status_log), || {
-        super::cloud::scp_from_remote(
+        scp_from_worker(
             cloud,
-            "test5",
+            closeout_state,
             "/var/lib/riffdb-data/worker/worker.log",
             &worker_log,
         )
@@ -1358,37 +1538,47 @@ fn supervise_and_closeout(
     if worker_exit != 0 {
         let failed_tar = cloud.ops_dir.join("failed-attempt.tar.gz");
         let _ = retry_gcloud("pack failed-attempt", Some(&status_log), || {
-            ssh_exec(
+            ssh_exec_worker(
                 cloud,
-                "test5",
+                closeout_state,
                 "tar -C /var/lib/riffdb-data/worker/work/attempt -czf /var/lib/riffdb-data/worker/failed-attempt.tar.gz $(ls /var/lib/riffdb-data/worker/work/attempt | grep -E '^(actions\\.jsonl|observations\\.jsonl|receipt\\.json|verdict\\.json)$' | tr '\\n' ' ')",
             )
         });
         let _ = retry_gcloud("scp failed-attempt", Some(&status_log), || {
-            super::cloud::scp_from_remote(
+            scp_from_worker(
                 cloud,
-                "test5",
+                closeout_state,
                 "/var/lib/riffdb-data/worker/failed-attempt.tar.gz",
                 &failed_tar,
             )
         });
-        let mut daemon_logs = String::new();
-        for vm in ["test1", "test2", "test3", "test4", "test5"] {
-            if let Ok(out) = ssh_exec(
-                cloud,
-                vm,
-                "for f in /tmp/riffdb-*.stderr; do [ -f \"$f\" ] && echo \"=== $f ===\" && tail -n 150 \"$f\"; done 2>/dev/null || true",
-            ) && !out.trim().is_empty()
-            {
-                daemon_logs.push_str(&format!("--- {vm} ---\n{out}\n"));
+        let local_daemon_logs = cloud.ops_dir.join("failed-daemon-logs.txt");
+        let worker_collected_logs = scp_from_worker(
+            cloud,
+            closeout_state,
+            "/var/lib/riffdb-data/worker/failed-daemon-logs.txt",
+            &local_daemon_logs,
+        )
+        .is_ok();
+        if !worker_collected_logs {
+            let mut daemon_logs = String::new();
+            for vm in ["test1", "test2", "test3", "test4", "test5"] {
+                if let Ok(out) = ssh_exec(
+                    cloud,
+                    vm,
+                    "for f in /tmp/riffdb-*.stderr; do [ -f \"$f\" ] && echo \"=== $f ===\" && tail -n 150 \"$f\"; done 2>/dev/null || true",
+                ) && !out.trim().is_empty()
+                {
+                    daemon_logs.push_str(&format!("--- {vm} ---\n{out}\n"));
+                }
+            }
+            if !daemon_logs.is_empty() {
+                let _ = fs::write(&local_daemon_logs, daemon_logs);
             }
         }
-        if !daemon_logs.is_empty() {
-            let _ = fs::write(cloud.ops_dir.join("failed-daemon-logs.txt"), daemon_logs);
-        }
-        let last_action = ssh_exec(
+        let last_action = ssh_exec_worker(
             cloud,
-            "test5",
+            closeout_state,
             "tail -n 1 /var/lib/riffdb-data/worker/work/attempt/actions.jsonl 2>/dev/null || true",
         )
         .unwrap_or_default();
@@ -1405,17 +1595,17 @@ fn supervise_and_closeout(
 
     // Pack and download attempt/, ledger.json, worker-state.json, calibration-metrics.json.
     retry_gcloud("pack results.tar.gz", Some(&status_log), || {
-        ssh_exec(
+        ssh_exec_worker(
             cloud,
-            "test5",
+            closeout_state,
             "tar -C /var/lib/riffdb-data/worker/work -czf /var/lib/riffdb-data/worker/results.tar.gz attempt ledger.json worker-state.json $(test -f /var/lib/riffdb-data/worker/work/calibration-metrics.json && echo calibration-metrics.json)",
         )
     })?;
     let results_tar = cloud.ops_dir.join("results.tar.gz");
     retry_gcloud("scp results.tar.gz", Some(&status_log), || {
-        super::cloud::scp_from_remote(
+        scp_from_worker(
             cloud,
-            "test5",
+            closeout_state,
             "/var/lib/riffdb-data/worker/results.tar.gz",
             &results_tar,
         )
@@ -1557,5 +1747,26 @@ mod tests {
             actual.shape_sha256(),
             "cloud topology shape_sha256 must be invariant to provisioned private IPs"
         );
+    }
+
+    #[test]
+    fn worker_external_ip_extracts_m5_nat_ip() {
+        let mut describes = BTreeMap::new();
+        describes.insert(
+            "m5".to_owned(),
+            serde_json::json!({
+                "networkInterfaces": [{
+                    "networkIP": "192.0.2.5",
+                    "accessConfigs": [{
+                        "natIP": "198.51.100.5"
+                    }]
+                }]
+            }),
+        );
+        assert_eq!(
+            worker_external_ip(&describes).as_deref(),
+            Some("198.51.100.5")
+        );
+        assert_eq!(worker_external_ip(&BTreeMap::new()), None);
     }
 }

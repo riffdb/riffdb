@@ -51,8 +51,8 @@ use crate::layout::{
 use crate::store::RedbOperationalPorts;
 
 use super::{
-    RedbContractMigrationContext, RedbContractMigrationStage, capture_v3_history, corrupt,
-    read_active, read_database_id, read_journal_v2_raw, read_journal_v2_read, stage_error,
+    RedbContractMigrationContext, RedbContractMigrationStage, corrupt, read_active,
+    read_database_id, read_journal_v2_raw, read_journal_v2_read, stage_error,
     validate_online_witness_counts, verify_raw_write_table_counts, write_journal_v2_raw,
 };
 
@@ -199,7 +199,8 @@ impl RedbContractMigrationStage {
         {
             return Err(corrupt());
         }
-        let history = capture_v3_history(&transaction)?.ok_or_else(corrupt)?;
+        let history =
+            crate::changelog_v3_roots::read_checkpoint_roots(&transaction)?.ok_or_else(corrupt)?;
         if history.lineage().database_id() != prepare.database_id() {
             return Err(corrupt());
         }
@@ -1069,7 +1070,7 @@ pub fn try_resume_follower_online_migration_stage(
         {
             return Ok(None);
         }
-        let history = match capture_v3_history(&transaction)? {
+        let history = match crate::changelog_v3_roots::read_checkpoint_roots(&transaction)? {
             Some(history) if history.lineage().database_id() == prepare.database_id() => history,
             _ => return Ok(None),
         };

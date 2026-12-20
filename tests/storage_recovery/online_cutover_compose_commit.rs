@@ -1446,3 +1446,60 @@ fn a_follower_stage_is_refused_with_another_followers_store_at_the_same_p() {
         composed.position()
     );
 }
+
+// req: MIG-021, MIG-022, MIG-023
+#[test]
+fn follower_online_stage_open_and_resume_do_not_full_scan_retained_history() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let layout = Layout::under(dir.path());
+    let (built, _ports) = build_harness(&layout, false);
+    let store = open_follower_applier(&layout.follower);
+    let prepare = store
+        .read_online_migration_prepare_sync(harness_operation())
+        .expect("read follower prepare sync")
+        .expect("follower prepare sync present");
+    // Re-snapshot and backfill the follower stage with Hardened profile, matching
+    // production `follower_online_migration` so `try_resume_follower_online_migration_stage`
+    // opens the stage without a Standard journal sidecar mismatch.
+    let stage_path = snapshot_follower_for_online_migration(&layout.follower, harness_operation())
+        .expect("re-snapshot follower stage");
+    {
+        let stage_store =
+            RedbFollowerStore::open_with_commit_profile(&stage_path, RedbCommitProfile::Hardened)
+                .expect("open hardened follower stage store");
+        let mut stage = RedbContractMigrationStage::open_follower_online(
+            stage_store,
+            &prepare,
+            built.predecessor,
+        )
+        .expect("open hardened follower stage");
+        assert_eq!(backfill_to_ready(&mut stage), built.digest);
+    }
+
+    riffdb_storage_redb::reset_complete_history_validations_for_test();
+    let stage_store =
+        RedbFollowerStore::open_with_commit_profile(&stage_path, RedbCommitProfile::Hardened)
+            .expect("reopen hardened follower stage store");
+    let stage =
+        RedbContractMigrationStage::open_follower_online(stage_store, &prepare, built.predecessor)
+            .expect("reopen follower stage");
+    let _history = stage
+        .stage_v3_history()
+        .expect("follower stage_v3_history")
+        .expect("follower stage history");
+    stage
+        .validate_migration_stage_structure()
+        .expect("follower validate_migration_stage_structure");
+    drop(stage);
+
+    let (_stage_path, resumed_tail) =
+        riffdb_storage_redb::try_resume_follower_online_migration_stage(&layout.follower, &prepare)
+            .expect("try_resume_follower_online_migration_stage")
+            .expect("resumed follower stage");
+    assert_eq!(resumed_tail, built.predecessor);
+    assert_eq!(
+        riffdb_storage_redb::complete_history_validations_for_test(),
+        0,
+        "follower online stage open, validation, and resume must perform zero O(N) full-history scans"
+    );
+}

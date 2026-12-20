@@ -3027,3 +3027,114 @@ mod online_cutover_compose_commit;
 mod online_cutover_marker_rules;
 #[path = "../../../tests/storage_recovery/online_cutover_restart.rs"]
 mod online_cutover_restart;
+
+// req: MIG-021, MIG-022, MIG-023
+#[test]
+fn online_migration_stage_and_cutover_paths_do_not_full_scan_retained_history() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let database = root.path().join("database.redb");
+    let backup_root = root.path().join("backups");
+    initialize_and_activate_v1(&database, primary_database_id());
+    let ports = open_operational_standard(&database, primary_database_id());
+    let shared = ports.shared_ports();
+
+    for row_id in 1..=64_u64 {
+        commit_v1_row(
+            &ports,
+            primary_database_id(),
+            RowWriteSpec {
+                commit_ordinal: row_id,
+                row_id,
+                value: i64::try_from(row_id).expect("i64"),
+                prior: None,
+            },
+        );
+    }
+
+    let (maintenance, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+    let f = fixtures();
+    let op = operation_id(0x61);
+    let initial = build_online_receipt(primary_database_id(), op);
+
+    riffdb_storage_redb::reset_complete_history_validations_for_test();
+    let _backfilling = RedbOnlineMigrationController::accept_and_snapshot(
+        &maintenance,
+        &shared,
+        &initial,
+        &f.candidate_bytes,
+        &f.migration_bytes,
+        &build_metadata(),
+    )
+    .expect("accept_and_snapshot");
+    assert_eq!(
+        riffdb_storage_redb::complete_history_validations_for_test(),
+        0,
+        "online migration snapshot backup must read O(1) checkpoint roots instead of full-scanning retained history"
+    );
+
+    riffdb_storage_redb::reset_complete_history_validations_for_test();
+    let mut stage =
+        RedbOnlineMigrationController::open_stage(&maintenance, op, RedbCommitProfile::Standard)
+            .expect("open stage for backfill");
+    assert_eq!(
+        riffdb_storage_redb::complete_history_validations_for_test(),
+        0,
+        "open_online must use O(1) checkpoint root checks rather than full-scanning retained history"
+    );
+
+    stage.set_backfill_checkpoint_interval(64);
+    let digest = loop {
+        let (done, d) = drive_one_backfill_step(&f.plan, &mut stage).expect("backfill");
+        if done {
+            break d;
+        }
+    };
+    stage.flush_backfill_checkpoint().expect("flush backfill");
+    drop(stage);
+
+    let _ = RedbOnlineMigrationController::transition_phase(
+        &maintenance,
+        op,
+        OnlineMigrationPhaseV1::CatchingUp,
+    )
+    .expect("transition to CatchingUp");
+
+    // Reopen stage in CatchingUp and exercise the exact hold-deadline cutover path.
+    riffdb_storage_redb::reset_complete_history_validations_for_test();
+    let stage =
+        RedbOnlineMigrationController::open_stage(&maintenance, op, RedbCommitProfile::Standard)
+            .expect("open stage for CatchingUp");
+    let stage_history = stage
+        .stage_v3_history()
+        .expect("stage_v3_history")
+        .expect("some history");
+    let _slice = shared
+        .read_online_migration_delta_slice(stage_history.lineage(), stage_history.tail())
+        .expect("read_online_migration_delta_slice");
+    stage
+        .validate_migration_stage_structure()
+        .expect("validate_migration_stage_structure");
+    let cutover = MigrationCutover::new(
+        f.plan.parent_bundle_hash(),
+        f.plan.candidate().to_stored().expect("stored"),
+        f.plan.migration_bundle_hash(),
+        vec![],
+        f.plan.parent_lineage_hashes().to_vec(),
+        digest,
+    );
+    let _proposed = RedbOnlineMigrationController::propose_cutover_in_time(
+        &maintenance,
+        &stage,
+        op,
+        &cutover,
+        || true,
+    )
+    .expect("propose_cutover_in_time")
+    .expect("in time");
+    assert_eq!(
+        riffdb_storage_redb::complete_history_validations_for_test(),
+        0,
+        "online cutover hold path (open_stage, stage_v3_history, validate_migration_stage_structure, propose_cutover_in_time) must perform zero O(N) full-history scans"
+    );
+}
