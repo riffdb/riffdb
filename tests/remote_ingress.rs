@@ -301,7 +301,145 @@ fn direct_tls_real_process_acceptance() -> TestResult<()> {
             .success()
     );
 
+    eprintln!("remote-ingress phase=tls-rotation-graceful-drain");
+    assert_active_client_survives_tls_leaf_rotation_without_connection_abort(
+        &root,
+        &database,
+        &capability_keys,
+        &idempotency_keys,
+        &backup_root,
+    )?;
+
     eprintln!("remote-ingress phase=complete");
+    Ok(())
+}
+
+// req: NET-007
+fn assert_active_client_survives_tls_leaf_rotation_without_connection_abort(
+    root: &TestRoot,
+    database: &Path,
+    capability_keys: &Path,
+    idempotency_keys: &Path,
+    backup_root: &Path,
+) -> TestResult<()> {
+    let port = reserve_loopback_port()?;
+    let endpoint = CanonicalHttpsEndpoint::parse(&format!("https://127.0.0.1:{port}"))?;
+    let rng = riffdb_config::SystemRandom::new();
+    let initial = riffdb_config::issue_tls_bundle(&rng, &endpoint, 30, false)?;
+    let ca_pem = root.write_protected(
+        "rot-ca.pem",
+        initial.ca().certificate_pem().as_bytes(),
+        0o444,
+    )?;
+    let server_pem = root.write_protected(
+        "rot-server.pem",
+        initial.server().certificate_pem().as_bytes(),
+        0o444,
+    )?;
+    let server_key = root.write_protected(
+        "rot-server.key",
+        initial.server().private_key_pem().as_bytes(),
+        0o600,
+    )?;
+    let config = root.path().join("rot-tls.toml");
+    fs::write(
+        &config,
+        format!(
+            "[server]\n\
+             database = {database:?}\n\
+             environment = \"remote-ingress-test\"\n\
+             audience = \"riffdb-application-test\"\n\
+             capability_keys = {capability_keys:?}\n\
+             idempotency_keys = {idempotency_keys:?}\n\
+             \n\
+             [server.application_listener]\n\
+             mode = \"direct_tls\"\n\
+             listen = \"127.0.0.1:{port}\"\n\
+             public_endpoint = \"https://127.0.0.1:{port}\"\n\
+             certificate_chain = {server_pem:?}\n\
+             private_key = {server_key:?}\n\
+             \n\
+             [server.application_listener.bounds]\n\
+             max_connections = 16\n\
+             handshake_timeout_seconds = 5\n\
+             drain_timeout_seconds = 1\n\
+             \n\
+             [maintenance]\n\
+             backup_root = {backup_root:?}\n"
+        ),
+    )?;
+    let mut process = ChildProcessController::spawn(&child_specification(config)?)?;
+    process.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let run_result = runtime.block_on(async {
+        let tls = tls_client_config(port, ca_pem.clone())?;
+        let mut client = RiffDbClient::connect_verified_tls(&tls).await?;
+        let _ = client
+            .health(
+                v1::HealthRequest { request_id: None },
+                &CallMetadata::default(),
+            )
+            .await?;
+
+        // Rotate the leaf certificate under the same CA while `client` stays live.
+        let renewed = riffdb_config::reissue_leaf_bundle_from_ca_pem(
+            &rng,
+            initial.ca().certificate_pem(),
+            initial.ca().private_key_pem(),
+            &endpoint,
+            30,
+            false,
+        )?;
+        let staged_key = root.write_protected(
+            "rot-server.renew.key",
+            renewed.server().private_key_pem().as_bytes(),
+            0o600,
+        )?;
+        let staged_pem = root.write_protected(
+            "rot-server.renew.pem",
+            renewed.server().certificate_pem().as_bytes(),
+            0o444,
+        )?;
+        fs::rename(&staged_key, &server_key)?;
+        fs::rename(&staged_pem, &server_pem)?;
+
+        // Trigger TLS file reload via a fresh probe handshake, then keep issuing
+        // continuous RPCs on the pre-rotation `client` well past `drain_timeout` (1 s).
+        let mut probe = RiffDbClient::connect_verified_tls(&tls).await?;
+        let _ = probe
+            .health(
+                v1::HealthRequest { request_id: None },
+                &CallMetadata::default(),
+            )
+            .await?;
+        drop(probe);
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(2_500);
+        let mut calls = 0_u32;
+        while std::time::Instant::now() < deadline {
+            calls += 1;
+            client
+                .health(
+                    v1::HealthRequest { request_id: None },
+                    &CallMetadata::default(),
+                )
+                .await
+                .map_err(|error| {
+                    format!("active client RPC #{calls} failed during TLS leaf rotation: {error}")
+                })?;
+        }
+        assert!(calls >= 20, "expected continuous RPCs across drain_timeout");
+        Ok::<(), Box<dyn Error + Send + Sync>>(())
+    });
+
+    let exit = process.shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?;
+    run_result?;
+    if !exit.status.success() {
+        return Err("rotated direct-TLS daemon did not drain cleanly".into());
+    }
     Ok(())
 }
 

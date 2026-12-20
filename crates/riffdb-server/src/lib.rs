@@ -129,6 +129,7 @@ mod telemetry_metric_batches;
 mod telemetry_metrics_worker;
 mod telemetry_pipeline;
 mod telemetry_worker;
+mod tls_reload;
 mod version;
 mod writer_hold;
 

@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -69,9 +69,8 @@ use riffdb_storage_redb::{
 };
 use riffdb_types::{DatabaseAlias, OfflineMaintenanceOperationKind};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject as _};
-use tokio::sync::futures::OwnedNotified;
 use tokio::sync::oneshot;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinHandle as TokioJoinHandle};
 use tokio::{io::AsyncRead, io::AsyncWrite, io::ReadBuf};
 use tokio_rustls::TlsAcceptor;
@@ -6170,14 +6169,15 @@ impl ClusterListener {
             identity,
             bounds,
         );
-        let router = cluster_router(
-            Server::builder(),
-            &application.for_cluster_listener(),
-            bounds,
-        );
+        let signal = incoming.reload_signal();
+        let cluster_application = application.for_cluster_listener();
         let (shutdown, stopped) = oneshot::channel();
-        let task =
-            tokio::spawn(router.serve_with_incoming_shutdown(incoming, shutdown_signal(stopped)));
+        let task = tokio::spawn(serve_reloading_tls_generations(
+            incoming,
+            signal,
+            move || cluster_router(Server::builder(), &cluster_application, bounds),
+            stopped,
+        ));
         Ok(Some(Self {
             drain_limit: bounds.drain_timeout(),
             shutdown: Some(shutdown),
@@ -6274,15 +6274,21 @@ impl HostedGrpc {
                     identity,
                     bounds,
                 );
-                let router = application_router(
-                    Server::builder(),
-                    &application.for_confidential_listener(),
-                    Some(bounds),
-                );
+                let signal = incoming.reload_signal();
+                let confidential_application = application.for_confidential_listener();
                 let rebind_config = ApplicationListenerConfig::DirectTls(listener);
-                let task = tokio::spawn(
-                    router.serve_with_incoming_shutdown(incoming, shutdown_signal(stopped)),
-                );
+                let task = tokio::spawn(serve_reloading_tls_generations(
+                    incoming,
+                    signal,
+                    move || {
+                        application_router(
+                            Server::builder(),
+                            &confidential_application,
+                            Some(bounds),
+                        )
+                    },
+                    stopped,
+                ));
                 Ok(Self {
                     endpoint: HostedGrpcEndpoint::Tcp(local_address),
                     rebind_config,
@@ -6673,34 +6679,14 @@ impl Connected for AdmittedConnection<tokio::net::UnixStream> {
     }
 }
 
+use crate::tls_reload::{
+    GenerationDrainedConnection, TlsReloadSignal, serve_reloading_tls_generations,
+};
+
 type RawTlsConnection = tokio_rustls::server::TlsStream<AdmittedConnection<tokio::net::TcpStream>>;
 type TlsConnection = GenerationDrainedConnection<RawTlsConnection>;
 type TlsHandshake =
     Pin<Box<dyn Future<Output = Option<Result<TlsConnection, io::Error>>> + Send + 'static>>;
-
-struct TlsReloadSignal {
-    generation: AtomicU64,
-    changed: Arc<Notify>,
-}
-
-impl TlsReloadSignal {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            generation: AtomicU64::new(0),
-            changed: Arc::new(Notify::new()),
-        })
-    }
-
-    fn current_generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    fn publish_successor(&self) -> u64 {
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.changed.notify_waiters();
-        generation
-    }
-}
 
 struct TlsHandshakeSnapshot {
     config: Arc<tokio_rustls::rustls::ServerConfig>,
@@ -6708,125 +6694,11 @@ struct TlsHandshakeSnapshot {
     signal: Arc<TlsReloadSignal>,
 }
 
-struct GenerationDrainedConnection<IO> {
-    io: IO,
-    accepted_generation: u64,
-    signal: Arc<TlsReloadSignal>,
-    changed: Pin<Box<OwnedNotified>>,
-    drain_timeout: Duration,
-    drain: Option<Pin<Box<tokio::time::Sleep>>>,
-}
-
-impl<IO> GenerationDrainedConnection<IO> {
-    fn new(
-        io: IO,
-        accepted_generation: u64,
-        signal: Arc<TlsReloadSignal>,
-        drain_timeout: Duration,
-    ) -> Self {
-        let changed = Box::pin(Arc::clone(&signal.changed).notified_owned());
-        Self {
-            io,
-            accepted_generation,
-            signal,
-            changed,
-            drain_timeout,
-            drain: None,
-        }
-    }
-
-    fn check_rotation(&mut self, context: &mut Context<'_>) -> io::Result<()> {
-        if self.drain.is_none() {
-            // Register the notification before the second generation read. This
-            // closes the race where publication occurs between observing the
-            // generation and parking the connection task.
-            if self.changed.as_mut().poll(context).is_ready() {
-                self.changed = Box::pin(Arc::clone(&self.signal.changed).notified_owned());
-            }
-            if self.signal.current_generation() != self.accepted_generation {
-                self.drain = Some(Box::pin(tokio::time::sleep(self.drain_timeout)));
-            }
-        }
-        if self
-            .drain
-            .as_mut()
-            .is_some_and(|drain| drain.as_mut().poll(context).is_ready())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "TLS identity rotation drain limit elapsed",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl<IO: AsyncRead + Unpin> AsyncRead for GenerationDrainedConnection<IO> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if let Err(error) = self.check_rotation(context) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.io).poll_read(context, buffer)
-    }
-}
-
-impl<IO: AsyncWrite + Unpin> AsyncWrite for GenerationDrainedConnection<IO> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<Result<usize, io::Error>> {
-        if let Err(error) = self.check_rotation(context) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.io).poll_write(context, buffer)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<Result<(), io::Error>> {
-        if let Err(error) = self.check_rotation(context) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.io).poll_flush(context)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<Result<(), io::Error>> {
-        if let Err(error) = self.check_rotation(context) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.io).poll_shutdown(context)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffers: &[io::IoSlice<'_>],
-    ) -> Poll<Result<usize, io::Error>> {
-        if let Err(error) = self.check_rotation(context) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.io).poll_write_vectored(context, buffers)
-    }
-}
-
 impl Connected for GenerationDrainedConnection<RawTlsConnection> {
     type ConnectInfo = crate::connection_auth::GrpcConnectInfoWithAuth;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        let (admitted, session) = self.io.get_ref();
+        let (admitted, session) = self.inner_ref().get_ref();
         crate::connection_auth::GrpcConnectInfoWithAuth {
             tcp: Some(admitted.io.connect_info()),
             #[cfg(unix)]
@@ -6872,6 +6744,10 @@ impl ReloadingTlsIncoming {
             maximum_handshakes: bounds.max_connections().get() as usize,
             renewal_timer,
         }
+    }
+
+    fn reload_signal(&self) -> Arc<TlsReloadSignal> {
+        Arc::clone(&self.identity.signal)
     }
 }
 
