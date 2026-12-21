@@ -44,6 +44,15 @@ pub(crate) enum Diagnostic<'a> {
         samples: u64,
         unregistered_stores: u64,
     },
+    /// Closed per-phase timings for an online contract migration cutover
+    /// attempt that ended before activating (`ADR-0380`). Fixed static labels
+    /// and integer counters only — no user, database, or key material.
+    OnlineCutoverEnded {
+        reason: &'static str,
+        ended_attempts: u32,
+        in_phase: &'static str,
+        timings: [u64; 12],
+    },
 }
 
 impl Diagnostic<'_> {
@@ -84,6 +93,27 @@ impl Diagnostic<'_> {
             Self::RetentionLogicalBytes(values) => StorageEvidence::LogicalBytes(*values).render_line(),
             Self::RetentionLogicalBytesRefusal(kind) => StorageEvidence::LogicalBytesRefusal(*kind).render_line(),
             Self::StorageEvidenceDropped { samples, unregistered_stores } => format!("riffdb-storage-evidence-dropped-v1\tdropped={samples}\tunregistered_stores={unregistered_stores}"),
+            Self::OnlineCutoverEnded {
+                reason,
+                ended_attempts,
+                in_phase,
+                timings: [
+                    gate_drain_ms,
+                    holds_ms,
+                    audits_ms,
+                    freeze_ms,
+                    stage_ms,
+                    stage_flush_ms,
+                    stage_open_ms,
+                    stage_delta_ms,
+                    stage_converged_ms,
+                    stage_compose_ms,
+                    settle_ms,
+                    total_ms,
+                ],
+            } => format!(
+                "riffdb-online-cutover-ended-v1\treason={reason}\tended_attempts={ended_attempts}\tin_phase={in_phase}\tgate_drain_ms={gate_drain_ms}\tholds_ms={holds_ms}\taudits_ms={audits_ms}\tfreeze_ms={freeze_ms}\tstage_ms={stage_ms}\tstage_flush_ms={stage_flush_ms}\tstage_open_ms={stage_open_ms}\tstage_delta_ms={stage_delta_ms}\tstage_converged_ms={stage_converged_ms}\tstage_compose_ms={stage_compose_ms}\tsettle_ms={settle_ms}\ttotal_ms={total_ms}"
+            ),
             Self::DebugProfile => "riffdb-census-profile-warning-v1\tdebug build: stage costs are inflated unevenly against I/O; use a release build for performance evidence".to_owned(),
         }
     }

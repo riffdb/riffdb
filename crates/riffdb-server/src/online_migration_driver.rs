@@ -684,6 +684,36 @@ pub(crate) fn drive_online_migration_to_convergence(
     Err(())
 }
 
+/// Closed millisecond sub-phase timings inside
+/// [`propose_online_stage_under_cutover_hold`], emitted only when an attempt
+/// ends before activating.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StageProposalTimings {
+    pub(crate) in_phase: &'static str,
+    pub(crate) flush_ms: u64,
+    pub(crate) open_ms: u64,
+    pub(crate) delta_ms: u64,
+    pub(crate) converged_ms: u64,
+    pub(crate) compose_ms: u64,
+}
+
+impl Default for StageProposalTimings {
+    fn default() -> Self {
+        Self {
+            in_phase: "none",
+            flush_ms: 0,
+            open_ms: 0,
+            delta_ms: 0,
+            converged_ms: 0,
+            compose_ms: 0,
+        }
+    }
+}
+
+fn elapsed_stage_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Replays the final `<= 32` delta frames `(stage_seq .. final_seq]` while `v1`
 /// is held quiescent behind `CutoverHoldGate`, composes `ContractMigrationCutover`
 /// at the final tail `P` and proposes it (`ADR-0380` decision 7, `MIG-022`).
@@ -699,6 +729,7 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
     commit_profile: RedbCommitProfile,
     deadline: crate::cutover_quorum::HoldDeadline,
     coordinator_seal: Option<&riffdb_commit::CoordinatorCutoverSealHandle>,
+    timings: &mut StageProposalTimings,
 ) -> Result<OnlineCutoverStageOutcome, ()> {
     let operation_id = prepared.operation_id;
     let plan = prepared.plan;
@@ -707,13 +738,18 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
 
     // Materialize any Group-durability journal suffix on quiescent v1 first:
     // P is read after it (decision 5).
+    timings.in_phase = "stage_flush";
+    let phase_started = Instant::now();
     v1_shared_ports
         .flush_journal_checkpoint_for_online_cutover()
         .map_err(|_| ())?;
+    timings.flush_ms = elapsed_stage_ms(phase_started);
     if deadline.passed() {
         return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
     }
 
+    timings.in_phase = "stage_open";
+    let phase_started = Instant::now();
     if v1_shared_ports
         .has_pending_idempotency_admissions()
         .map_err(|_| ())?
@@ -758,7 +794,10 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             StageOpen::Terminal => return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1),
         },
     };
+    timings.open_ms = elapsed_stage_ms(phase_started);
 
+    timings.in_phase = "stage_delta";
+    let delta_started = Instant::now();
     let lineage = stage
         .stage_v3_history()
         .map_err(|_| ())?
@@ -859,6 +898,7 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
     }
 
     drop(projections);
+    timings.delta_ms = elapsed_stage_ms(delta_started);
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
         crate::online_cutover_probe::OnlineCutoverTestPoint::AfterFinalTailCapture,
@@ -868,6 +908,8 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
         drop(stage);
         return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
     }
+    timings.in_phase = "stage_converged";
+    let converged_started = Instant::now();
     let cutover = match MigrationDeltaCatchUpApplier::converged_cutover(
         &plan,
         &mut stage,
@@ -888,6 +930,7 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1);
         }
     };
+    timings.converged_ms = elapsed_stage_ms(converged_started);
     if deadline.passed() {
         drop(stage);
         return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
@@ -897,6 +940,8 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
     // lock that the primary's persisted vote still maps to its epoch, sync the
     // sidecar, then make the receipt Proposed. Nothing is committed on the
     // stage or the database.
+    timings.in_phase = "stage_compose";
+    let compose_started = Instant::now();
     let current_epoch = v1_shared_ports
         .observe_replication_source_progress_for_voters_v3(None)
         .map_err(|_| ())?
@@ -966,11 +1011,13 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             return Ok(OnlineCutoverStageOutcome::AdmissionLost);
         }
         let Some((proposed, composed)) = proposed_res else {
+            timings.compose_ms = elapsed_stage_ms(compose_started);
             v1_shared_ports.release_cutover_seal();
             coordinator_seal.unseal();
             drop(stage);
             return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
         };
+        timings.compose_ms = elapsed_stage_ms(compose_started);
         let predecessor = composed.predecessor();
         let position = composed.position();
         (

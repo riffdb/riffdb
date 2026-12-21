@@ -1761,7 +1761,7 @@ fn administration_writes_preserve_a_startup_proof_without_history_rescans() {
         .split_once("fnvalidate_administration_tail_readonly(")
         .expect("read-only tail validator")
         .1
-        .split_once("fnvalidate_administration_stream_readonly(")
+        .split_once("fnallocate_sequences(")
         .expect("read-only tail validator end")
         .0;
     assert!(readonly_tail.contains(".last()"));
@@ -1770,15 +1770,28 @@ fn administration_writes_preserve_a_startup_proof_without_history_rescans() {
     );
     assert!(!readonly_tail.contains(".iter()"));
 
-    let full_read = administration
-        .split_once("fnvalidate_administration_stream_readonly(")
-        .expect("read validator")
+    let active_catalog = administration
+        .split_once("implCatalogRepositoryforRedbOperationalPorts")
+        .expect("catalog repository")
         .1
-        .split_once("fnallocate_sequences(")
-        .expect("read validator end")
+        .split_once("fnread_contract_bundle(")
+        .expect("read_active_catalog end")
         .0;
-    assert!(full_read.contains("read_administration_record_readonly(ports,transaction,current)"));
-    assert!(full_read.contains("current.checked_next()"));
+    assert!(active_catalog.contains("validate_administration_tail_readonly(self,&transaction)?"));
+    assert!(!active_catalog.contains("validate_administration_stream_readonly"));
+    assert!(!active_catalog.contains("last_catalog_activation"));
+
+    let active_query_module = administration
+        .split_once("fnread_active_query_module(")
+        .expect("read_active_query_module")
+        .1
+        .split_once("pub(crate)fnread_active_query_module_at(")
+        .expect("read_active_query_module end")
+        .0;
+    assert!(
+        active_query_module.contains("validate_administration_tail_readonly(self,&transaction)?")
+    );
+    assert!(!active_query_module.contains("validate_administration_stream_readonly"));
 
     let append = administration
         .split_once("implServiceAuditAppendRepositoryforRedbOperationalPorts")

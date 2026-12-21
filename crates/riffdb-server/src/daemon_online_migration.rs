@@ -12,7 +12,7 @@ use crate::online_cutover_proposal::{
 use crate::online_migration_driver::{
     MAX_CONSECUTIVE_ENDED_CUTOVER_ATTEMPTS, OnlineCutoverStageOutcome,
     OnlineMigrationBackgroundOutcome, PreparedOnlineMigrationCutover, RunningOnlineMigrationWorker,
-    propose_online_stage_under_cutover_hold,
+    StageProposalTimings, propose_online_stage_under_cutover_hold,
 };
 
 /// How an attempt ended.
@@ -67,14 +67,30 @@ impl CutoverSwap {
 
 /// Closed millisecond timings for one cutover proposal attempt, emitted only
 /// when the attempt ends before activating.
-#[derive(Default)]
 struct CutoverAttemptTimings {
+    in_phase: &'static str,
     gate_drain_ms: u64,
     holds_ms: u64,
     audits_ms: u64,
     freeze_ms: u64,
     stage_ms: u64,
+    stage: StageProposalTimings,
     settle_ms: u64,
+}
+
+impl Default for CutoverAttemptTimings {
+    fn default() -> Self {
+        Self {
+            in_phase: "init",
+            gate_drain_ms: 0,
+            holds_ms: 0,
+            audits_ms: 0,
+            freeze_ms: 0,
+            stage_ms: 0,
+            stage: StageProposalTimings::default(),
+            settle_ms: 0,
+        }
+    }
 }
 
 fn elapsed_ms(since: std::time::Instant) -> u64 {
@@ -87,17 +103,28 @@ fn log_ended_cutover_attempt(
     started: std::time::Instant,
     timings: &CutoverAttemptTimings,
 ) {
-    tracing::warn!(
-        reason = swap.diagnostic_reason(),
-        ended_attempts = ended_before.saturating_add(1),
-        gate_drain_ms = timings.gate_drain_ms,
-        holds_ms = timings.holds_ms,
-        audits_ms = timings.audits_ms,
-        freeze_ms = timings.freeze_ms,
-        stage_ms = timings.stage_ms,
-        settle_ms = timings.settle_ms,
-        total_ms = elapsed_ms(started),
-        "online contract migration cutover attempt ended before activation"
+    let ended_attempts = ended_before.saturating_add(1);
+    let total_ms = elapsed_ms(started);
+    crate::operational_logging::diagnostics::emit(
+        crate::operational_logging::diagnostics::Diagnostic::OnlineCutoverEnded {
+            reason: swap.diagnostic_reason(),
+            ended_attempts,
+            in_phase: timings.in_phase,
+            timings: [
+                timings.gate_drain_ms,
+                timings.holds_ms,
+                timings.audits_ms,
+                timings.freeze_ms,
+                timings.stage_ms,
+                timings.stage.flush_ms,
+                timings.stage.open_ms,
+                timings.stage.delta_ms,
+                timings.stage.converged_ms,
+                timings.stage.compose_ms,
+                timings.settle_ms,
+                total_ms,
+            ],
+        },
     );
 }
 
@@ -906,16 +933,20 @@ pub(crate) async fn execute_single_db_online_cutover(
     // before the freeze finish before P is read.
     if deadline
         .bound(async {
+            timings.in_phase = "gate_drain";
             let phase = std::time::Instant::now();
             cutover_route.gate().wait_for_in_flight_drain().await;
             timings.gate_drain_ms = elapsed_ms(phase);
+            timings.in_phase = "holds";
             let phase = std::time::Instant::now();
             holds.hold().await;
             timings.holds_ms = elapsed_ms(phase);
+            timings.in_phase = "audits";
             let phase = std::time::Instant::now();
             audit_freeze = Some(audits.freeze());
             audits.drain_in_flight().await;
             timings.audits_ms = elapsed_ms(phase);
+            timings.in_phase = "freeze";
             let phase = std::time::Instant::now();
             hold_row_freeze = freeze_hold_rows(&graph).await;
             timings.freeze_ms = elapsed_ms(phase);
@@ -957,7 +988,8 @@ pub(crate) async fn execute_single_db_online_cutover(
     let opening_audits = audits.clone();
     let proposal_seal = graph.coordinator_cutover_seal();
     let stage_started = std::time::Instant::now();
-    let stage_outcome = match tokio::task::spawn_blocking(move || {
+    let (stage_outcome, stage_timings) = match tokio::task::spawn_blocking(move || {
+        let mut stage_timings = StageProposalTimings::default();
         let outcome = propose_online_stage_under_cutover_hold(
             &storage,
             &v1_shared_ports,
@@ -965,6 +997,7 @@ pub(crate) async fn execute_single_db_online_cutover(
             commit_profile,
             deadline,
             proposal_seal.as_ref(),
+            &mut stage_timings,
         );
         if let Ok(OnlineCutoverStageOutcome::Proposed(proposed)) = &outcome {
             opening_audits.open_log(&storage, proposed.operation_id);
@@ -984,11 +1017,11 @@ pub(crate) async fn execute_single_db_online_cutover(
                 None,
             );
         }
-        outcome
+        outcome.map(|outcome| (outcome, stage_timings))
     })
     .await
     {
-        Ok(Ok(outcome)) => outcome,
+        Ok(Ok(result)) => result,
         Ok(Err(())) | Err(_) => {
             holds.resume();
             cutover_route
@@ -998,6 +1031,12 @@ pub(crate) async fn execute_single_db_online_cutover(
         }
     };
     timings.stage_ms = elapsed_ms(stage_started);
+    timings.stage = stage_timings;
+    timings.in_phase = if matches!(stage_outcome, OnlineCutoverStageOutcome::Proposed(_)) {
+        "settle"
+    } else {
+        stage_timings.in_phase
+    };
 
     // 3. Settle on the live predecessor: an attempt that ends before the swap
     // (no proposal, a withdrawal, or a predecessor past P) resumes the
@@ -1411,16 +1450,20 @@ pub(crate) async fn execute_multi_db_online_cutover(
     );
     let drained = deadline
         .bound(async {
+            timings.in_phase = "gate_drain";
             let phase = std::time::Instant::now();
             cutover_route.gate().wait_for_in_flight_drain().await;
             timings.gate_drain_ms = elapsed_ms(phase);
+            timings.in_phase = "holds";
             let phase = std::time::Instant::now();
             holds.hold().await;
             timings.holds_ms = elapsed_ms(phase);
+            timings.in_phase = "audits";
             let phase = std::time::Instant::now();
             audit_freeze = Some(audits.freeze());
             audits.drain_in_flight().await;
             timings.audits_ms = elapsed_ms(phase);
+            timings.in_phase = "freeze";
             let phase = std::time::Instant::now();
             hold_row_freeze = freeze_hold_rows(live_graph).await;
             timings.freeze_ms = elapsed_ms(phase);
@@ -1437,7 +1480,8 @@ pub(crate) async fn execute_multi_db_online_cutover(
         let opening_audits = audits.clone();
         let proposal_seal = live_graph.coordinator_cutover_seal();
         let stage_started = std::time::Instant::now();
-        let stage_outcome = match tokio::task::spawn_blocking(move || {
+        let (stage_outcome, stage_timings) = match tokio::task::spawn_blocking(move || {
+            let mut stage_timings = StageProposalTimings::default();
             let outcome = propose_online_stage_under_cutover_hold(
                 &storage,
                 &v1_shared_ports,
@@ -1445,6 +1489,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
                 commit_profile,
                 deadline,
                 proposal_seal.as_ref(),
+                &mut stage_timings,
             );
             if let Ok(OnlineCutoverStageOutcome::Proposed(proposed)) = &outcome {
                 opening_audits.open_log(&storage, proposed.operation_id);
@@ -1464,11 +1509,11 @@ pub(crate) async fn execute_multi_db_online_cutover(
                     None,
                 );
             }
-            outcome
+            outcome.map(|outcome| (outcome, stage_timings))
         })
         .await
         {
-            Ok(Ok(outcome)) => outcome,
+            Ok(Ok(result)) => result,
             Ok(Err(())) | Err(_) => {
                 holds.resume();
                 cutover_route
@@ -1478,6 +1523,12 @@ pub(crate) async fn execute_multi_db_online_cutover(
             }
         };
         timings.stage_ms = elapsed_ms(stage_started);
+        timings.stage = stage_timings;
+        timings.in_phase = if matches!(stage_outcome, OnlineCutoverStageOutcome::Proposed(_)) {
+            "settle"
+        } else {
+            stage_timings.in_phase
+        };
         let settle_started = std::time::Instant::now();
         match settle_on_live_predecessor(
             &maintenance,

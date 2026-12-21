@@ -882,3 +882,66 @@ fn read_active_catalog_never_tears_across_concurrent_online_retention_prunes() {
         "reader must have executed concurrent catalog reads"
     );
 }
+
+// req: STO-031, MIG-021, MIG-022
+/// Regression: `CatalogRepository::read_active_catalog` (polled every 25 ms by
+/// the background source worker while holding its cutover `WriterTurn`) and
+/// `QueryModuleRepository::read_active_query_module` must validate only the
+/// O(1) administration tail and exact pointer/bundle links on a live store
+/// rather than rescanning `1..=N` administration sequences on every call.
+#[test]
+fn read_active_catalog_and_query_module_stay_bounded_as_audit_history_grows() {
+    use riffdb_storage_api::{CatalogRepository, QueryModuleRepository};
+    use std::time::{Duration, Instant};
+
+    let path = TestDatabasePath::new("online-retention-catalog-read-constant");
+    prepare_command_database(&path.0);
+    let ports = open_operational_completed_fixture(
+        RedbStore::open(&path.0).expect("open segmented source"),
+    );
+
+    let first_batch = (1..=GROUP).map(command_fixture_at).collect::<Vec<_>>();
+    commit_command_group(&ports, &first_batch);
+
+    let shared = ports.shared_ports();
+    let active = shared
+        .read_active_catalog()
+        .expect("baseline active catalog")
+        .expect("active catalog pointer");
+    let lineage = active.lineage().clone();
+    let version = active.contract_version();
+    let bundle_hash = active.bundle_hash();
+
+    let measure_ten = || {
+        let started = Instant::now();
+        for _ in 0..10 {
+            let ptr = shared
+                .read_active_catalog()
+                .expect("read active catalog")
+                .expect("active pointer");
+            assert_eq!(ptr.bundle_hash(), bundle_hash);
+            let _ = shared
+                .read_active_query_module(&lineage, version, bundle_hash)
+                .expect("read active query module");
+        }
+        started.elapsed()
+    };
+
+    let small_elapsed = measure_ten();
+
+    // Grow administration/command audit history by >128x.
+    let extra_groups: u64 = 128;
+    for group in 1..=extra_groups {
+        let batch = (1..=GROUP)
+            .map(|ordinal| command_fixture_at(group * GROUP + ordinal))
+            .collect::<Vec<_>>();
+        commit_command_group(&ports, &batch);
+    }
+
+    let large_elapsed = measure_ten();
+    let ceiling = small_elapsed.max(Duration::from_millis(20)) * 10;
+    assert!(
+        large_elapsed <= ceiling,
+        "read_active_catalog / read_active_query_module scaled with audit history instead of O(1): small={small_elapsed:?}, large={large_elapsed:?}, ceiling={ceiling:?}"
+    );
+}

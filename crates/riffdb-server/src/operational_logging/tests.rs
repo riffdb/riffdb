@@ -780,15 +780,21 @@ fn storage_evidence_samples_keep_their_line_in_text_and_json_modes() {
                 samples: 3,
                 unregistered_stores: 1,
             });
+            super::diagnostics::emit(super::diagnostics::Diagnostic::OnlineCutoverEnded {
+                reason: "deadline_before_proposal",
+                ended_attempts: 2,
+                in_phase: "holds",
+                timings: [1, 1450, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1451],
+            });
         });
         drop(guard);
         let raw = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
-        assert_eq!(lines.len(), cases.len() + 1, "{raw}");
-        let expected = cases
-            .iter()
-            .map(|(_, line)| *line)
-            .chain(["riffdb-storage-evidence-dropped-v1\tdropped=3\tunregistered_stores=1"]);
+        assert_eq!(lines.len(), cases.len() + 2, "{raw}");
+        let expected = cases.iter().map(|(_, line)| *line).chain([
+            "riffdb-storage-evidence-dropped-v1\tdropped=3\tunregistered_stores=1",
+            "riffdb-online-cutover-ended-v1\treason=deadline_before_proposal\tended_attempts=2\tin_phase=holds\tgate_drain_ms=1\tholds_ms=1450\taudits_ms=0\tfreeze_ms=0\tstage_ms=0\tstage_flush_ms=0\tstage_open_ms=0\tstage_delta_ms=0\tstage_converged_ms=0\tstage_compose_ms=0\tsettle_ms=0\ttotal_ms=1451",
+        ]);
         for (line, expected) in lines.iter().zip(expected) {
             match format {
                 LogFormat::Text => assert_eq!(*line, expected),

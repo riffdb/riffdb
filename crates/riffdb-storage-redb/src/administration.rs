@@ -242,43 +242,6 @@ fn validate_administration_stream_access(
     }
 }
 
-fn read_administration_record_readonly(
-    ports: &RedbOperationalPorts,
-    transaction: &RedbReadAccess,
-    sequence: AdministrationSequence,
-) -> Result<StoredAdministrationAuditRecordV1, StorageError> {
-    let table = transaction.open_table(AUDIT).map_err(table_error)?;
-    let commits = transaction.open_table(COMMITS).map_err(table_error)?;
-    let events = transaction.open_table(EVENTS).map_err(table_error)?;
-    let key = encode_audit_key(sequence);
-    let physical = table
-        .get(key.as_slice())
-        .map_err(precommit_storage_error)?
-        .map(|value| {
-            if let Some(item) = decode_native_operator_audit(ports, value.value())? {
-                return Ok(decoded_value(item));
-            }
-            decode_administration_audit_with_command_tables(value.value(), &commits, &events)
-                .map(decoded_value)
-        })
-        .transpose()?;
-    // Resolve derived command audits through this reader's own pinned snapshot
-    // so concurrent online retention (which materializes AUDIT rows and deletes
-    // COMMAND_LOCATORS in one transaction) cannot tear two snapshots apart.
-    let derived = ports
-        .indexed_command_audit_at_access(transaction, sequence)?
-        .map(StoredAdministrationAuditRecordV1::Service);
-    let record = match (physical, derived) {
-        (Some(physical), Some(derived)) if physical == derived => physical,
-        (Some(record), None) | (None, Some(record)) => record,
-        (None, None) | (Some(_), Some(_)) => return Err(corrupt()),
-    };
-    if record.administration_sequence() != sequence {
-        return Err(corrupt());
-    }
-    Ok(record)
-}
-
 pub(crate) fn validate_administration_tail(
     access: &crate::store::RedbWriteAccess,
 ) -> Result<AdministrationSequenceAllocator, StorageError> {
@@ -489,32 +452,6 @@ fn validate_administration_tail_readonly(
         return Err(corrupt());
     }
     Ok(allocator)
-}
-
-fn validate_administration_stream_readonly(
-    ports: &RedbOperationalPorts,
-    transaction: &RedbReadAccess,
-) -> Result<(), StorageError> {
-    let allocator = read_administration_allocator_readonly(transaction)?;
-    let mut current = AdministrationSequence::first();
-    loop {
-        let present = match allocator {
-            AdministrationSequenceAllocator::Next(next) => current < next,
-            AdministrationSequenceAllocator::Exhausted => true,
-        };
-        if !present {
-            return Ok(());
-        }
-        read_administration_record_readonly(ports, transaction, current)?;
-        let Some(next) = current.checked_next() else {
-            return if allocator == AdministrationSequenceAllocator::Exhausted {
-                Ok(())
-            } else {
-                Err(corrupt())
-            };
-        };
-        current = next;
-    }
 }
 
 pub(crate) fn allocate_sequences(
@@ -879,26 +816,29 @@ fn active_authority_sequence(
 impl CatalogRepository for RedbOperationalPorts {
     fn read_active_catalog(&self) -> Result<Option<ActiveCatalogPointerV1>, StorageError> {
         let transaction = self.begin_read()?;
-        validate_administration_stream_readonly(self, &transaction)?;
+        // Startup validation proves the complete administration stream and
+        // catalog-authority cross-links before any operational handle opens;
+        // every subsequent administration commit preserves that invariant
+        // atomically. Live catalog reads therefore check the O(1) pinned
+        // administration tail and exact pointer/bundle link rather than
+        // rescanning 1..=N administration records on every poll.
+        validate_administration_tail_readonly(self, &transaction)?;
         let active_table = transaction
             .open_table(CATALOG_ACTIVE)
             .map_err(table_error)?;
         let active = active_catalog_from_table(&active_table)?;
         drop(active_table);
-        let audit = transaction.open_table(AUDIT).map_err(table_error)?;
-        let commits = transaction.open_table(COMMITS).map_err(table_error)?;
-        let events = transaction.open_table(EVENTS).map_err(table_error)?;
-        let last = last_catalog_activation(self, &audit, &commits, &events)?;
-        drop(audit);
-        let migrations = transaction
-            .open_table(CONTRACT_MIGRATIONS)
-            .map_err(table_error)?;
-        let last_migration = last_contract_migration(&migrations)?;
-        drop(migrations);
-        match (&active, last.as_ref(), last_migration.as_ref()) {
-            (None, None, None) => Ok(None),
-            (Some(pointer), catalog, migration) => {
-                active_authority_sequence(pointer, catalog, migration)?;
+        match active {
+            None => {
+                let migrations = transaction
+                    .open_table(CONTRACT_MIGRATIONS)
+                    .map_err(table_error)?;
+                if !migrations.is_empty().map_err(precommit_storage_error)? {
+                    return Err(corrupt());
+                }
+                Ok(None)
+            }
+            Some(pointer) => {
                 let bundles = transaction
                     .open_table(CONTRACT_BUNDLES)
                     .map_err(table_error)?;
@@ -911,9 +851,8 @@ impl CatalogRepository for RedbOperationalPorts {
                 if !pointer.matches_bundle(&bundle) {
                     return Err(corrupt());
                 }
-                Ok(active)
+                Ok(Some(pointer))
             }
-            _ => Err(corrupt()),
         }
     }
 
@@ -1745,7 +1684,7 @@ impl QueryModuleRepository for RedbOperationalPorts {
         contract_bundle_hash: ContractBundleHash,
     ) -> Result<Option<ActiveQueryModulePointerV1>, StorageError> {
         let transaction = self.begin_read()?;
-        validate_administration_stream_readonly(self, &transaction)?;
+        validate_administration_tail_readonly(self, &transaction)?;
         read_active_query_module_at(
             &transaction,
             lineage,
