@@ -332,6 +332,70 @@ impl RedbBootstrapMaterializer {
         Ok(Some(self.progress.clone()))
     }
 
+    /// Copies up to `max_pages` consecutive bounded pages in a single
+    /// `Durability::Immediate` two-phase commit, persisting the exact updated
+    /// progress atomically with the inserted rows. Cancellation is observed
+    /// between pages; reopening resumes at the next uncommitted page.
+    pub fn copy_next_batch(
+        &mut self,
+        max_pages: usize,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<Progress>, StorageError> {
+        check_cancellation(cancellation)?;
+        if self.failed {
+            return Err(corrupt());
+        }
+        self.failed = true;
+        self.owner.verify()?;
+        let total_pages = self.transfer.manifest().page_count();
+        if self.progress.page_count() == total_pages {
+            self.failed = false;
+            return Ok(None);
+        }
+        let limit = max_pages.clamp(1, super::bootstrap_stage::MAX_BOOTSTRAP_BATCH_PAGES);
+        let reader = self.transfer.open_page_reader()?;
+        let mut write = self.database.begin_write().map_err(unavailable)?;
+        immediate(&mut write)?;
+        let mut copied = 0usize;
+        let mut batch_bytes = 0usize;
+        let mut next_ordinal = self.progress.page_count();
+        while copied < limit
+            && batch_bytes < super::bootstrap_stage::MAX_BOOTSTRAP_BATCH_BYTES
+            && next_ordinal < total_pages
+        {
+            check_cancellation(cancellation)?;
+            next_ordinal = next_ordinal.checked_add(1).ok_or_else(corrupt)?;
+            let page = reader.read_page(next_ordinal)?;
+            for row in page.rows() {
+                batch_bytes = batch_bytes
+                    .saturating_add(row.key().len())
+                    .saturating_add(row.value().len());
+            }
+            self.transcript.observe(&page).map_err(invalid)?;
+            crate::changelog_v3_write::apply_bootstrap_page(&write, &page)?;
+            copied += 1;
+        }
+        drop(reader);
+        self.transfer.verify_stage_identity()?;
+        let progress = self
+            .transcript
+            .checkpoint(self.transfer.manifest())
+            .map_err(invalid)?;
+        write
+            .open_table(PROGRESS)
+            .map_err(invalid)?
+            .insert(0, progress.encode().map_err(invalid)?.as_slice())
+            .map_err(unavailable)?;
+        crash_edge("rows-staged");
+        self.owner.verify()?;
+        write.commit().map_err(unavailable)?;
+        crash_edge("rows-committed");
+        self.owner.verify()?;
+        self.progress = progress;
+        self.failed = false;
+        Ok(Some(self.progress.clone()))
+    }
+
     /// Seals exact authority and existing follower roots, removes the temporary
     /// table atomically, and compares all authority against the source manifest.
     /// Complete startup validation and derived-state rebuild are still required.
@@ -569,9 +633,10 @@ fn verify_authority(
     )
     .map_err(invalid)?;
     let mut transcript = Transcript::new(transfer.manifest().fence());
+    let reader = transfer.open_page_reader()?;
     for ordinal in 1..=transfer.manifest().page_count() {
         check_cancellation(cancellation)?;
-        let page = transfer.read_page(ordinal)?;
+        let page = reader.read_page(ordinal)?;
         transcript.observe(&page).map_err(invalid)?;
         for expected in page.rows() {
             match input.next_item().map_err(invalid)? {
@@ -585,6 +650,8 @@ fn verify_authority(
             return Err(corrupt());
         }
     }
+    drop(reader);
+    transfer.verify_stage_identity()?;
     if input.next_item().map_err(invalid)?.is_some() {
         return Err(corrupt());
     }

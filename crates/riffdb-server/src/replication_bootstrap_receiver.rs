@@ -233,6 +233,29 @@ impl BootstrapReceiverTransferJob {
         crate::control_plane_host::fixture::hold_bootstrap_step("transfer").await;
         Ok(progress)
     }
+    /// Atomically persists a bounded batch of consecutive next pages plus final
+    /// progress in one `Durability::Immediate` two-phase commit.
+    pub async fn append_batch(&mut self, pages: Vec<Vec<u8>>) -> Result<Progress, StorageError> {
+        let owner = self.owner.take().ok_or_else(unavailable)?;
+        if pages.is_empty()
+            || pages.len() > 128
+            || pages
+                .iter()
+                .any(|bytes| bytes.is_empty() || bytes.len() > MAX_REPLICATION_BOOTSTRAP_PAGE_BYTES)
+        {
+            return Err(StorageError::new(StorageErrorKind::CorruptData, None));
+        }
+        let returned = run_step(owner, move |mut stage, _| {
+            let progress = stage.append_batch(&pages)?;
+            Ok((stage, progress))
+        })
+        .await?;
+        let (owner, progress) = returned.separate();
+        self.owner = Some(owner);
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::hold_bootstrap_step("transfer").await;
+        Ok(progress)
+    }
     /// Creates or resumes the fixed managed candidate after complete source EOF.
     /// Initial creation recovery never discards a published progress boundary.
     /// `store_instance` is the instance identity the bootstrapped store takes
@@ -463,13 +486,37 @@ impl BootstrapReceiverBuildJob {
     /// validation pass. All filesystem/engine work runs outside the async runtime.
     /// Catalog/replay checks observe cancellation between bounded evidence reads.
     pub async fn advance(&mut self) -> Result<bool, StorageError> {
+        self.advance_inner(None).await
+    }
+
+    /// Copies up to `max_pages` consecutive pages inside one durable
+    /// transaction during `Copy`, or advances one replay/validation step.
+    pub async fn advance_batch(&mut self, max_pages: usize) -> Result<bool, StorageError> {
+        self.advance_inner(Some(max_pages)).await
+    }
+
+    /// Whether the build job is still in the page-materialization phase.
+    #[must_use]
+    pub fn is_copying(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| matches!(owner.value, Build::Copy(_)))
+    }
+
+    async fn advance_inner(&mut self, batch_pages: Option<usize>) -> Result<bool, StorageError> {
         let owner = self.owner.take().ok_or_else(unavailable)?;
         let inputs = self.inputs.clone();
         let store_instance = self.store_instance;
         let returned = run_step(owner, move |state, cancellation| {
             let state = match state {
                 Build::Copy(mut materializer) => {
-                    if materializer.copy_next_page()?.is_some() {
+                    let copied = match batch_pages {
+                        Some(max_pages) => {
+                            materializer.copy_next_batch(max_pages, Some(cancellation))?
+                        }
+                        None => materializer.copy_next_page()?,
+                    };
+                    if copied.is_some() {
                         Build::Copy(materializer)
                     } else {
                         let candidate =

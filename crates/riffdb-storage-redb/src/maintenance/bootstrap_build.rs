@@ -8,6 +8,7 @@ use riffdb_storage_api::{
 
 pub(in crate::maintenance) struct SourceBuild {
     state: Option<State>,
+    build_commits: u64,
 }
 
 enum State {
@@ -40,6 +41,7 @@ impl SourceBuild {
                 source,
                 transcript: Transcript::new(fence),
             }))),
+            build_commits: 0,
         })
     }
 
@@ -50,7 +52,12 @@ impl SourceBuild {
         }
         Ok(Self {
             state: Some(State::Verify(Box::new(stage.begin_verification()?))),
+            build_commits: 0,
         })
+    }
+
+    pub(in crate::maintenance) const fn build_commits(&self) -> u64 {
+        self.build_commits
     }
 
     pub(in crate::maintenance) fn advance(&mut self) -> Result<bool, StorageError> {
@@ -80,15 +87,97 @@ impl SourceBuild {
                         }
                         copy.verify_identity()?;
                         write.commit().map_err(unavailable)?;
+                        self.build_commits = self.build_commits.saturating_add(1);
                         crash_edge("source-page-committed");
                         copy.verify_identity()?;
                         State::Copy(copy)
                     }
-                    None => State::Verify(Box::new(copy.seal()?.begin_verification()?)),
+                    None => {
+                        let verified = copy.seal()?.begin_verification()?;
+                        self.build_commits = self.build_commits.saturating_add(1);
+                        State::Verify(Box::new(verified))
+                    }
                 }
             }
             State::Verify(mut verification) => {
                 if verification.advance()? {
+                    State::Complete(Box::new(verification.finish()?))
+                } else {
+                    State::Verify(verification)
+                }
+            }
+            State::Complete(transfer) => {
+                transfer.stage.verify_identity()?;
+                State::Complete(transfer)
+            }
+        };
+        let complete = matches!(state, State::Complete(_));
+        self.state = Some(state);
+        Ok(complete)
+    }
+
+    /// Copies or verifies up to `max_pages` consecutive pages inside one
+    /// bounded durable transaction or read transaction.
+    pub(in crate::maintenance) fn advance_batch(
+        &mut self,
+        max_pages: usize,
+    ) -> Result<bool, StorageError> {
+        let limit = max_pages.clamp(1, MAX_BOOTSTRAP_BATCH_PAGES);
+        let state = self.state.take().ok_or_else(corrupt)?;
+        let state = match state {
+            State::Copy(mut copy) => {
+                copy.verify_identity()?;
+                let mut write = copy.database.begin_write().map_err(unavailable)?;
+                write.set_two_phase_commit(true);
+                write
+                    .set_durability(Durability::Immediate)
+                    .map_err(unavailable)?;
+                let mut copied = 0usize;
+                let mut batch_bytes = 0usize;
+                let mut reached_eof = false;
+                {
+                    let mut pages = write.open_table(PAGES).map_err(unavailable)?;
+                    while copied < limit && batch_bytes < MAX_BOOTSTRAP_BATCH_BYTES {
+                        match copy.source.next_page().map_err(invalid)? {
+                            Some(page) => {
+                                copy.transcript.observe(&page).map_err(invalid)?;
+                                let bytes = page.encode().map_err(invalid)?;
+                                batch_bytes = batch_bytes.saturating_add(bytes.len());
+                                if pages
+                                    .insert(page.ordinal(), bytes.as_slice())
+                                    .map_err(unavailable)?
+                                    .is_some()
+                                {
+                                    return Err(corrupt());
+                                }
+                                copied += 1;
+                            }
+                            None => {
+                                reached_eof = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if copied > 0 {
+                    copy.verify_identity()?;
+                    write.commit().map_err(unavailable)?;
+                    self.build_commits = self.build_commits.saturating_add(1);
+                    crash_edge("source-page-committed");
+                    copy.verify_identity()?;
+                } else {
+                    drop(write);
+                }
+                if reached_eof {
+                    let verified = copy.seal()?.begin_verification()?;
+                    self.build_commits = self.build_commits.saturating_add(1);
+                    State::Verify(Box::new(verified))
+                } else {
+                    State::Copy(copy)
+                }
+            }
+            State::Verify(mut verification) => {
+                if verification.advance_batch(limit)? {
                     State::Complete(Box::new(verification.finish()?))
                 } else {
                     State::Verify(verification)

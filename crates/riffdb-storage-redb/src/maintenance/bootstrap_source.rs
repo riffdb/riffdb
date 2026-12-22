@@ -39,6 +39,19 @@ impl RedbBootstrapSourceBuild {
         self.build.advance()
     }
 
+    /// Copies or verifies up to `max_pages` consecutive pages inside one
+    /// bounded transaction; true means ready to finish.
+    pub fn advance_batch(&mut self, max_pages: usize) -> Result<bool, StorageError> {
+        self.verify_repository()?;
+        self.build.advance_batch(max_pages)
+    }
+
+    /// Durable transactions committed while building the transfer artifact.
+    #[must_use]
+    pub const fn build_commits(&self) -> u64 {
+        self.build.build_commits()
+    }
+
     /// Registers the exact durable hold before exposing any manifest or page.
     /// An uncertain registration retains the private artifact for safe resume.
     pub fn finish(self) -> Result<RedbHeldBootstrapSource, Refusal> {

@@ -605,5 +605,83 @@ fn bootstrap_stage_recovers_its_own_manifest_and_durable_page_without_a_peer_cla
     );
 }
 
+#[test]
+fn bootstrap_source_advance_batch_matches_single_page_artifact_with_bounded_commits() {
+    let (scope, ports, _) = crate::changelog_v3_control_tests::fixture();
+    let single_id = ReplicationSourceHoldIdV1::new([0x81; 16]).unwrap();
+    let batch_id = ReplicationSourceHoldIdV1::new([0x82; 16]).unwrap();
+    let single_path = scope.join("single-source");
+    let batch_path = scope.join("batch-source");
+
+    let mut single_build = ports
+        .begin_replication_bootstrap_v3(&single_path, single_id)
+        .unwrap();
+    let mut batch_build = ports
+        .begin_replication_bootstrap_v3(&batch_path, batch_id)
+        .unwrap();
+    while !single_build.advance().unwrap() {}
+    let single_commits = single_build.build_commits();
+    let single_held = single_build.finish().unwrap();
+
+    let mut batch_steps = 0_u32;
+    while !batch_build.advance_batch(128).unwrap() {
+        batch_steps += 1;
+        assert!(batch_steps < 32);
+    }
+    let batch_commits = batch_build.build_commits();
+    let batch_held = batch_build.finish().unwrap();
+
+    let single_manifest = single_held.manifest();
+    let batch_manifest = batch_held.manifest();
+    assert_eq!(single_manifest.page_count(), batch_manifest.page_count());
+    assert_eq!(single_manifest.row_count(), batch_manifest.row_count());
+    assert_eq!(
+        single_manifest.total_page_bytes(),
+        batch_manifest.total_page_bytes()
+    );
+    assert_eq!(
+        single_manifest.fence().history(),
+        batch_manifest.fence().history()
+    );
+    assert!(
+        single_manifest.page_count() > 2,
+        "fixture must span multiple pages"
+    );
+    assert!(
+        batch_commits < single_commits,
+        "batched source build must use fewer durable commits ({batch_commits} vs {single_commits})"
+    );
+    for ordinal in 1..=batch_manifest.page_count() {
+        let left = single_held.read_page(ordinal).unwrap();
+        let right = batch_held.read_page(ordinal).unwrap();
+        assert_eq!(left.rows(), right.rows());
+        assert_eq!(left.namespace(), right.namespace());
+        assert_eq!(left.ends_namespace(), right.ends_namespace());
+    }
+}
+
+#[test]
+fn bootstrap_stage_append_batch_persists_atomically_and_reopens_cleanly() {
+    let scope = crate::test_path::ScopedDirectory::new("bootstrap-stage-append-batch");
+    let path = scope.join("stage");
+    let (manifest, pages) = fixture();
+    assert!(pages.len() >= 3, "fixture must contain at least 3 pages");
+    let encoded: Vec<Vec<u8>> = pages.iter().map(|p| p.encode().unwrap()).collect();
+
+    let mut stage = RedbBootstrapStage::create(&path, manifest).unwrap();
+    let progress = stage.append_batch(&encoded[..2]).unwrap();
+    assert_eq!(progress.page_count(), 2);
+    // Out-of-order batch must fail closed without advancing persisted progress.
+    assert!(stage.append_batch(&encoded[..2]).is_err());
+    drop(stage);
+
+    let mut reopened = RedbBootstrapStage::open(&path, manifest).unwrap();
+    assert_eq!(reopened.progress().page_count(), 2);
+    let final_progress = reopened.append_batch(&encoded[2..]).unwrap();
+    assert_eq!(final_progress.page_count(), manifest.page_count());
+    let verified = reopened.verify_complete().unwrap();
+    assert_eq!(verified.manifest(), manifest);
+}
+
 #[path = "bootstrap_receiver_repository_tests.rs"]
 mod receiver_repository;

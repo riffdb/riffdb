@@ -342,6 +342,82 @@ impl BootstrapReceiverConnection {
         self.transfer = Some(transfer);
         Ok(self.eof)
     }
+    /// Receives up to `max_pages` consecutive pages (bounded by bytes and
+    /// deadline, rechecking vote admission before every page) and persists them
+    /// atomically in one `Durability::Immediate` two-phase commit, or proves
+    /// exact source EOF. Failure or cancellation fuses custody.
+    pub async fn receive_batch(&mut self, max_pages: usize) -> Result<bool, Failure> {
+        let mut transfer = self.transfer.take().ok_or_else(busy)?;
+        if seam_ports::now() >= self.deadline {
+            return Err(busy());
+        }
+        if self.eof {
+            self.transfer = Some(transfer);
+            return Ok(true);
+        }
+        #[cfg(feature = "test-fixtures")]
+        let limit = if crate::control_plane_host::fixture::bootstrap_hold_active("transfer") {
+            1
+        } else {
+            max_pages.clamp(1, 64)
+        };
+        #[cfg(not(feature = "test-fixtures"))]
+        let limit = max_pages.clamp(1, 64);
+        const MAX_RECEIVE_BATCH_BYTES: usize = 8 * 1024 * 1024;
+        let mut stream = self.stream.take().ok_or_else(busy)?;
+        let initial_progress = transfer.progress().map_err(storage)?;
+        let manifest_pages = initial_progress.manifest().page_count();
+        let mut expected_pages = initial_progress.page_count();
+        let mut batch: Vec<Vec<u8>> = Vec::new();
+        let mut batch_bytes = 0usize;
+        while batch.len() < limit && batch_bytes < MAX_RECEIVE_BATCH_BYTES {
+            if seam_ports::now() >= self.deadline {
+                return Err(busy());
+            }
+            if !vote_admits_stated(self.stated) {
+                #[cfg(feature = "test-fixtures")]
+                crate::control_plane_host::fixture::observe("bootstrap-sender-not-admitted");
+                return Err(Failure::Source(
+                    riffdb_errors::ReplicationStreamErrorV3::Unavailable,
+                ));
+            }
+            let next = seam_ports::timeout_at(self.deadline, stream.next_item())
+                .await
+                .map_err(|_| busy())??;
+            if seam_ports::now() >= self.deadline {
+                return Err(busy());
+            }
+            match next {
+                Some(Item::BootstrapPage(bytes)) => {
+                    if expected_pages >= manifest_pages {
+                        return Err(corrupt());
+                    }
+                    batch_bytes = batch_bytes.saturating_add(bytes.len());
+                    expected_pages += 1;
+                    batch.push(bytes);
+                    if expected_pages == manifest_pages {
+                        break;
+                    }
+                }
+                None if expected_pages == manifest_pages => {
+                    self.eof = true;
+                    break;
+                }
+                _ => return Err(corrupt()),
+            }
+        }
+        if !batch.is_empty() {
+            let advanced = transfer.append_batch(batch).await.map_err(storage)?;
+            if advanced.page_count() != expected_pages {
+                return Err(corrupt());
+            }
+        }
+        if !self.eof {
+            self.stream = Some(stream);
+        }
+        self.transfer = Some(transfer);
+        Ok(self.eof)
+    }
     /// Releases a complete transfer to the existing offline materializer. This
     /// provides neither follower readiness nor source attachment authority.
     pub fn finish(mut self) -> Result<BootstrapReceiverTransferJob, Failure> {

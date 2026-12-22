@@ -53,6 +53,24 @@ pub(crate) enum Diagnostic<'a> {
         in_phase: &'static str,
         timings: [u64; 12],
     },
+    /// Closed per-stage counters for a source bootstrap artifact build.
+    /// Integer counters only — no user, database, or key material.
+    BootstrapSource {
+        pages: u32,
+        build_commits: u64,
+        build_ms: u64,
+    },
+    /// Closed per-stage counters for a follower bootstrap receive,
+    /// materialization, rebuild, and activation. Integer counters only.
+    BootstrapReceiver {
+        pages: u32,
+        transfer_commits: u64,
+        materialize_commits: u64,
+        transfer_ms: u64,
+        materialize_ms: u64,
+        rebuild_ms: u64,
+        activate_ms: u64,
+    },
 }
 
 impl Diagnostic<'_> {
@@ -113,6 +131,24 @@ impl Diagnostic<'_> {
                 ],
             } => format!(
                 "riffdb-online-cutover-ended-v1\treason={reason}\tended_attempts={ended_attempts}\tin_phase={in_phase}\tgate_drain_ms={gate_drain_ms}\tholds_ms={holds_ms}\taudits_ms={audits_ms}\tfreeze_ms={freeze_ms}\tstage_ms={stage_ms}\tstage_flush_ms={stage_flush_ms}\tstage_open_ms={stage_open_ms}\tstage_delta_ms={stage_delta_ms}\tstage_converged_ms={stage_converged_ms}\tstage_compose_ms={stage_compose_ms}\tsettle_ms={settle_ms}\ttotal_ms={total_ms}"
+            ),
+            Self::BootstrapSource {
+                pages,
+                build_commits,
+                build_ms,
+            } => format!(
+                "riffdb-bootstrap-source-v1\tpages={pages}\tbuild_commits={build_commits}\tbuild_ms={build_ms}"
+            ),
+            Self::BootstrapReceiver {
+                pages,
+                transfer_commits,
+                materialize_commits,
+                transfer_ms,
+                materialize_ms,
+                rebuild_ms,
+                activate_ms,
+            } => format!(
+                "riffdb-bootstrap-receiver-v1\tpages={pages}\ttransfer_commits={transfer_commits}\tmaterialize_commits={materialize_commits}\ttransfer_ms={transfer_ms}\tmaterialize_ms={materialize_ms}\trebuild_ms={rebuild_ms}\tactivate_ms={activate_ms}"
             ),
             Self::DebugProfile => "riffdb-census-profile-warning-v1\tdebug build: stage costs are inflated unevenly against I/O; use a release build for performance evidence".to_owned(),
         }

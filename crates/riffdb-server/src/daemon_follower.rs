@@ -1011,15 +1011,61 @@ pub(super) async fn open_managed_with_maintenance(
         maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: MAX_STAGED_COMMANDS as u64,
     };
+    let transfer_started = std::time::Instant::now();
     let mut transfer = jobs.connect_managed(peer, request).await?;
-    while !transfer.receive_next().await? {}
+    let pages = transfer.progress()?.manifest().page_count();
+    let mut transfer_commits = 0_u64;
+    while !transfer.receive_batch(64).await? {
+        transfer_commits = transfer_commits.saturating_add(1);
+    }
+    let transfer_ms = u64::try_from(transfer_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let materialize_started = std::time::Instant::now();
     let mut build = transfer
         .finish()?
         .materialize_managed(inputs, store_instance)
         .await
         .map_err(storage)?;
-    while !build.advance().await.map_err(storage)? {}
-    build.publish_and_follow(path).await.map_err(storage)
+    let mut materialize_commits = 0_u64;
+    let mut rebuild_started = None;
+    loop {
+        let was_copying = build.is_copying();
+        let done = build.advance_batch(128).await.map_err(storage)?;
+        if was_copying {
+            materialize_commits = materialize_commits.saturating_add(1);
+            if !build.is_copying() {
+                rebuild_started = Some(std::time::Instant::now());
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    let now = std::time::Instant::now();
+    let materialize_ms = u64::try_from(
+        rebuild_started
+            .unwrap_or(now)
+            .saturating_duration_since(materialize_started)
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    let rebuild_ms = rebuild_started.map_or(0, |s| {
+        u64::try_from(now.saturating_duration_since(s).as_millis()).unwrap_or(u64::MAX)
+    });
+    let activate_started = std::time::Instant::now();
+    let follower = build.publish_and_follow(path).await.map_err(storage)?;
+    let activate_ms = u64::try_from(activate_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    crate::operational_logging::diagnostics::emit(
+        crate::operational_logging::diagnostics::Diagnostic::BootstrapReceiver {
+            pages,
+            transfer_commits,
+            materialize_commits,
+            transfer_ms,
+            materialize_ms,
+            rebuild_ms,
+            activate_ms,
+        },
+    );
+    Ok(follower)
 }
 /// The fork point `(sequence, history_hash)` and range end of a designee's
 /// `DiscardSuffix` receipt (`ADR-0410` Amendment 8 decision 5).
@@ -1077,8 +1123,15 @@ async fn rebuild_from_designee(
         maximum_transitions: MAX_STAGED_COMMANDS as u64,
     };
     let failed = RebuildFailure::Failed;
+    let transfer_started = std::time::Instant::now();
     let mut transfer = jobs.connect_managed(peer, request).await.map_err(failed)?;
-    while !transfer.receive_next().await.map_err(failed)? {}
+    let pages = transfer.progress().map_err(failed)?.manifest().page_count();
+    let mut transfer_commits = 0_u64;
+    while !transfer.receive_batch(64).await.map_err(failed)? {
+        transfer_commits = transfer_commits.saturating_add(1);
+    }
+    let transfer_ms = u64::try_from(transfer_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let materialize_started = std::time::Instant::now();
     let build = transfer
         .finish()
         .map_err(failed)?
@@ -1096,11 +1149,35 @@ async fn rebuild_from_designee(
         }
         None => build,
     };
-    while !build
-        .advance()
-        .await
-        .map_err(|error| failed(storage(error)))?
-    {}
+    let mut materialize_commits = 0_u64;
+    let mut rebuild_started = None;
+    loop {
+        let was_copying = build.is_copying();
+        let done = build
+            .advance_batch(128)
+            .await
+            .map_err(|error| failed(storage(error)))?;
+        if was_copying {
+            materialize_commits = materialize_commits.saturating_add(1);
+            if !build.is_copying() {
+                rebuild_started = Some(std::time::Instant::now());
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    let now = std::time::Instant::now();
+    let materialize_ms = u64::try_from(
+        rebuild_started
+            .unwrap_or(now)
+            .saturating_duration_since(materialize_started)
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    let rebuild_ms = rebuild_started.map_or(0, |s| {
+        u64::try_from(now.saturating_duration_since(s).as_millis()).unwrap_or(u64::MAX)
+    });
     if !build
         .rebuilds_a_prefix()
         .await
@@ -1117,10 +1194,24 @@ async fn rebuild_from_designee(
     remove_role_state(&path, &source.database)
         .await
         .map_err(failed)?;
-    build
+    let activate_started = std::time::Instant::now();
+    let follower = build
         .publish_and_follow(path)
         .await
-        .map_err(|error| failed(storage(error)))
+        .map_err(|error| failed(storage(error)))?;
+    let activate_ms = u64::try_from(activate_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    crate::operational_logging::diagnostics::emit(
+        crate::operational_logging::diagnostics::Diagnostic::BootstrapReceiver {
+            pages,
+            transfer_commits,
+            materialize_commits,
+            transfer_ms,
+            materialize_ms,
+            rebuild_ms,
+            activate_ms,
+        },
+    );
+    Ok(follower)
 }
 
 async fn remove_role_state(

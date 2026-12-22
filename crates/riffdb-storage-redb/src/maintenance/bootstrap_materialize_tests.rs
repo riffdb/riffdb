@@ -495,3 +495,32 @@ fn bootstrap_catalog_preflight_cancellation_releases_the_candidate_and_final_scr
             .unwrap();
     candidate.validate(inputs()).unwrap();
 }
+
+#[test]
+fn bootstrap_materializer_copy_next_batch_matches_single_page_and_resumes_at_batch_boundary() {
+    let scope = crate::test_path::ScopedDirectory::new("bootstrap-materialize-batch-resume");
+    let transfer = transfer(&scope);
+    let manifest = transfer.manifest();
+    assert!(
+        manifest.page_count() >= 3,
+        "fixture must span at least 3 pages"
+    );
+    let path = scope.join("candidate");
+    let mut materializer = RedbBootstrapMaterializer::create(&path, transfer).unwrap();
+    let partial = materializer.copy_next_batch(2, None).unwrap().unwrap();
+    assert_eq!(partial.page_count(), 2);
+    drop(materializer);
+
+    let mut resumed =
+        RedbBootstrapMaterializer::open(&path, reopen_transfer(path.parent().unwrap(), manifest))
+            .unwrap();
+    assert_eq!(resumed.progress().page_count(), 2);
+    while resumed.copy_next_batch(128, None).unwrap().is_some() {}
+    let candidate = resumed
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5b; 10])
+                .unwrap(),
+        )
+        .unwrap();
+    candidate.validate(inputs()).unwrap();
+}

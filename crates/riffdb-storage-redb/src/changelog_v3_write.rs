@@ -1498,6 +1498,79 @@ pub(crate) fn apply_mutation(
     Ok(())
 }
 
+/// Inserts every row of one verified bootstrap page into an empty target
+/// namespace table, failing closed on any duplicate key or invalid wire row.
+/// Opens the target byte table once per page instead of twice per row while
+/// preserving the exact predecessor and secondary-index semantics of
+/// `check_predecessor` + `apply_mutation`.
+pub(crate) fn apply_bootstrap_page(
+    transaction: &WriteTransaction,
+    page: &riffdb_storage_api::ReplicationBootstrapPageV3,
+) -> Result<(), StorageError> {
+    if page.rows().is_empty() {
+        return Ok(());
+    }
+    let namespace = page.namespace();
+    if namespace.is_retired_locator_table() {
+        return Err(storage_error(StorageErrorKind::CorruptData));
+    }
+    if namespace.metadata_key().is_some() {
+        for row in page.rows() {
+            let mutation =
+                AuthoritativeMutationV3::put(row.namespace(), row.key(), None, row.value())
+                    .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+            check_predecessor(transaction, &mutation)?;
+            apply_mutation(transaction, &mutation)?;
+        }
+        return Ok(());
+    }
+    let table_name = namespace.table();
+    if table_name == crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS.name() {
+        crate::saga::invalidate_all_saga_coordinators();
+    }
+    let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(table_name);
+    {
+        let mut table = transaction.open_table(definition).map_err(table_error)?;
+        for row in page.rows() {
+            if row.namespace() != namespace {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
+            let mutation =
+                AuthoritativeMutationV3::put(row.namespace(), row.key(), None, row.value())
+                    .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+            let value = mutation
+                .value()
+                .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+            if table
+                .insert(mutation.key(), value)
+                .map_err(precommit_storage_error)?
+                .is_some()
+            {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
+        }
+    }
+    if table_name == crate::layout::COMMITS.name() {
+        for row in page.rows() {
+            apply_commits_locators(transaction, None, Some(row.value()))?;
+        }
+    } else if table_name == crate::layout::OUTBOX.name() {
+        for row in page.rows() {
+            apply_intent_pending(transaction, row.key(), false, Some(row.value()))?;
+        }
+    } else if table_name == crate::layout::OUTBOX_STATUS.name() {
+        for row in page.rows() {
+            crate::outbox_pending::apply_received_status(
+                transaction,
+                row.key(),
+                None,
+                Some(row.value()),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// A received COMMITS change keeps the ADR-0420 locator rows of exactly the
 /// segments the table holds: a receipt never carries locator rows, so the
 /// receiving engine derives them, in this transaction, from the segment it

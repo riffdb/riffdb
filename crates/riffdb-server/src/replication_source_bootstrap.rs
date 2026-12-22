@@ -117,15 +117,24 @@ impl PublishedReplicationSource {
         {
             return Err(invalid());
         }
+        let build_started = std::time::Instant::now();
         let mut build = if expected.is_some() {
             self.bootstrap.resume_managed(id).await
         } else {
             self.bootstrap.begin_managed(id).await
         }
         .map_err(storage_failure)?;
-        while !build.advance().await.map_err(storage_failure)? {}
+        while !build.advance_batch(128).await.map_err(storage_failure)? {}
+        let build_commits = build.build_commits();
         let mut held = build.finish().await.map_err(storage_failure)?;
         let manifest = held.manifest().await.map_err(storage_failure)?;
+        crate::operational_logging::diagnostics::emit(
+            crate::operational_logging::diagnostics::Diagnostic::BootstrapSource {
+                pages: manifest.page_count(),
+                build_commits,
+                build_ms: u64::try_from(build_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            },
+        );
         // The artifact is cut on the source's lineage when its bootstrap hold
         // was written (ADR-0410 Amendment 4 decision 2). A continued
         // designation may have stepped the source's epoch since, including

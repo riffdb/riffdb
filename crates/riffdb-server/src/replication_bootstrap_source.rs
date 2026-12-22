@@ -552,6 +552,32 @@ impl BootstrapSourceJob {
         Ok(complete)
     }
 
+    /// Performs up to `max_pages` consecutive page copies or verifications
+    /// inside one bounded storage transaction outside the async runtime.
+    pub async fn advance_batch(&mut self, max_pages: usize) -> Result<bool, Refusal> {
+        let owner = self.owner.take().ok_or_else(unavailable)?;
+        let returned = run_step(owner, self.deadline, move |mut build| {
+            let complete = build.advance_batch(max_pages)?;
+            Ok((build, complete))
+        })
+        .await?;
+        let (build, complete) = returned.value;
+        self.owner = Some(OwnedJob {
+            value: build,
+            permit: returned.permit,
+        });
+        self.complete = complete;
+        Ok(complete)
+    }
+
+    /// Durable transactions committed while building the source artifact.
+    #[must_use]
+    pub fn build_commits(&self) -> u64 {
+        self.owner
+            .as_ref()
+            .map_or(0, |owner| owner.value.build_commits())
+    }
+
     /// Registers the hold in one source-control operation. A cancellation or
     /// deadline during registration never removes a possibly durable hold.
     pub async fn finish(mut self) -> Result<HeldBootstrapSourceJob, Refusal> {

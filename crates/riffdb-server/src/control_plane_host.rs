@@ -4847,19 +4847,20 @@ pub(crate) mod fixture {
     /// an attachment) and `attach-after` (it committed one and has not
     /// answered). It gives up after two minutes, so a lost release cannot
     /// hold a daemon forever.
+    pub(crate) fn bootstrap_hold_active(step: &str) -> bool {
+        std::env::var_os("RIFFDB_TEST_BOOTSTRAP_HOLD")
+            .and_then(|path| std::fs::read_to_string(PathBuf::from(path)).ok())
+            .is_some_and(|held| held.trim() == step)
+    }
+
     pub(crate) async fn hold_bootstrap_step(step: &str) {
-        let at = |step: &str| {
-            std::env::var_os("RIFFDB_TEST_BOOTSTRAP_HOLD")
-                .and_then(|path| std::fs::read_to_string(PathBuf::from(path)).ok())
-                .is_some_and(|held| held.trim() == step)
-        };
-        if !at(step) {
+        if !bootstrap_hold_active(step) {
             return;
         }
         observe(&format!("bootstrap-held\t{step}"));
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         for _ in 0..12_000 {
-            if !at(step) {
+            if !bootstrap_hold_active(step) {
                 break;
             }
             tick.tick().await;
