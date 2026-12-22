@@ -65,6 +65,102 @@ impl RedbFollowerStore {
         )
     }
 
+    /// Reads the drained follower's exact history roots, attached follower
+    /// state, and optional capability / online-migration prepare row after
+    /// materializing any unmaterialized Standard follower journal. Grants no
+    /// serving or promotion authority: promotion cutover and reconciliation
+    /// still perform complete structural and catalog validation before
+    /// activating a primary.
+    pub fn read_drained_promotion_state(
+        path: &Path,
+        commit_profile: RedbCommitProfile,
+        extent_profile: crate::journal::JournalExtentProfile,
+        capability: Option<riffdb_types::CapabilityId>,
+        dropped_cutover_op: Option<riffdb_types::ContractMigrationOperationId>,
+    ) -> Result<
+        (
+            ChangelogHistoryStateV3,
+            ReplicationFollowerStateV3,
+            Option<riffdb_storage_api::StoredCapabilityRecordV1>,
+            Option<riffdb_types::ContractBundleHash>,
+        ),
+        StorageError,
+    > {
+        use riffdb_storage_api::CapabilityReader as _;
+        Self::materialize_journal_if_present(path)?;
+        let store =
+            Self::open_with_profile_and_extent_profile(path, commit_profile, extent_profile)?;
+        let read = store
+            .0
+            .shared
+            .database
+            .begin_read()
+            .map_err(transaction_error)?;
+        let history = crate::changelog_v3_roots::read_checkpoint_roots(&read)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let state = {
+            let meta = read.open_table(META).map_err(table_error)?;
+            let state_key = N::ReplicationFollowerState
+                .metadata_key()
+                .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+            let bytes = meta
+                .get(state_key)
+                .map_err(precommit_storage_error)?
+                .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+            *decode_replication_follower_state_v3(bytes.value())
+                .map_err(crate::error::codec_error)?
+                .value()
+        };
+        if !matches!(
+            state.attached_state(),
+            Some((lineage, applied, _)) if lineage == history.lineage() && applied == history.tail()
+        ) {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        let candidate_hash = if let Some(operation_id) = dropped_cutover_op {
+            match read.open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL) {
+                Ok(table) => {
+                    let key = crate::keys::encode_online_migration_sync_key(operation_id);
+                    match table
+                        .get(key.as_slice())
+                        .map_err(crate::error::precommit_storage_error)?
+                    {
+                        Some(guard) => {
+                            match riffdb_storage_api::OnlineMigrationReplicationEventV1::decode_canonical(
+                                guard.value(),
+                            )
+                            .map_err(|_| storage_error(StorageErrorKind::CorruptData))?
+                            {
+                                riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(
+                                    prepare,
+                                ) => Some(prepare.artifacts().candidate()),
+                                _ => None,
+                            }
+                        }
+                        None => None,
+                    }
+                }
+                Err(redb::TableError::TableDoesNotExist(_)) => None,
+                Err(err) => return Err(table_error(err)),
+            }
+        } else {
+            None
+        };
+        let current = if let Some(capability_id) = capability {
+            let snapshot = crate::owned_snapshot::RedbOwnedSnapshot::from_read_access(
+                RedbReadAccess::Durable(crate::checkpoint_root::CheckpointRootOwner::new(
+                    crate::checkpoint_root::CheckpointRoot::new(read, 0)?,
+                )),
+            );
+            snapshot.read_capability(capability_id)?
+        } else {
+            drop(read);
+            None
+        };
+        drop(store);
+        Ok((history, state, current, candidate_hash))
+    }
+
     /// Opens an already attached follower with an explicit commit profile and
     /// the standard journal extent profile.
     pub fn open_with_commit_profile(

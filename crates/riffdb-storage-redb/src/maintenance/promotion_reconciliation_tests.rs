@@ -468,3 +468,60 @@ fn retired_join_probe_keeps_an_existing_committed_join() {
     // Its last step retired it: the probe now joins that retirement.
     assert!(owner.join_retired_promotion().unwrap().is_some());
 }
+
+#[test]
+fn promotion_cutover_and_reconciliation_avoid_redundant_history_walks() {
+    let scope = crate::test_path::ScopedDirectory::new("promotion-cutover-walk-budget");
+    let (_, mut owner, record, _) = fixture(&scope);
+    crate::changelog_v3_roots::COMPLETE_HISTORY_VALIDATIONS.with(|count| count.set(0));
+    owner.apply_promotion_cutover(&record).unwrap();
+    let after_cutover = crate::changelog_v3_roots::COMPLETE_HISTORY_VALIDATIONS.with(|c| c.get());
+    assert_eq!(
+        after_cutover, 0,
+        "apply_promotion_cutover should read O(1) checkpoint roots, not walk retained history"
+    );
+    let store = reconcile(&mut owner, &record).unwrap();
+    drop(store);
+    let total = crate::changelog_v3_roots::COMPLETE_HISTORY_VALIDATIONS.with(|c| c.get());
+    assert!(
+        total <= 1,
+        "apply_promotion_cutover + reconcile_committed_promotion ran {total} complete history walks (expected <= 1)"
+    );
+}
+
+#[test]
+fn promotion_cutover_refuses_request_id_present_in_command_locators() {
+    let scope = crate::test_path::ScopedDirectory::new("promotion-cutover-locator-collision");
+    let (path, mut owner, record, _) = fixture(&scope);
+    let exact = crate::keys::encode_audit_by_request_key(
+        record.attempt().request_id(),
+        AdministrationSequence::first(),
+    );
+    let locator_key = crate::command_locators::encode_key(
+        riffdb_storage_api::CommandDerivedIndexKindV1::AuditRequest,
+        &exact,
+    );
+    let locator_value = crate::command_locators::encode_value(
+        riffdb_storage_api::CommandDerivedIndexKindV1::AuditRequest,
+        &crate::transient::CommandDerivedLocator {
+            segment_first: CommitSequence::new(1).unwrap(),
+            command_ordinal: 0,
+            member: riffdb_storage_api::CommandDerivedMemberV1::AuditStarted,
+            member_ordinal: 0,
+        },
+    );
+    {
+        let database = redb::Database::open(&path).unwrap();
+        let write = database.begin_write().unwrap();
+        write
+            .open_table(crate::layout::COMMAND_LOCATORS)
+            .unwrap()
+            .insert(locator_key.as_slice(), locator_value.as_slice())
+            .unwrap();
+        write.commit().unwrap();
+    }
+    let error = owner
+        .apply_promotion_cutover(&record)
+        .expect_err("request ID colliding with COMMAND_LOCATORS must be refused");
+    assert_eq!(error.kind(), StorageErrorKind::CorruptData);
+}

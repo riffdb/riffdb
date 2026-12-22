@@ -71,6 +71,16 @@ pub(crate) enum Diagnostic<'a> {
         rebuild_ms: u64,
         activate_ms: u64,
     },
+    /// Closed per-stage timings for a live follower promotion cutover and
+    /// reconciliation. Integer counters only — no user or key material.
+    PromotionStages {
+        designated: bool,
+        drain_ms: u64,
+        read_state_ms: u64,
+        cutover_ms: u64,
+        reconcile_ms: u64,
+        total_ms: u64,
+    },
 }
 
 impl Diagnostic<'_> {
@@ -149,6 +159,17 @@ impl Diagnostic<'_> {
                 activate_ms,
             } => format!(
                 "riffdb-bootstrap-receiver-v1\tpages={pages}\ttransfer_commits={transfer_commits}\tmaterialize_commits={materialize_commits}\ttransfer_ms={transfer_ms}\tmaterialize_ms={materialize_ms}\trebuild_ms={rebuild_ms}\tactivate_ms={activate_ms}"
+            ),
+            Self::PromotionStages {
+                designated,
+                drain_ms,
+                read_state_ms,
+                cutover_ms,
+                reconcile_ms,
+                total_ms,
+            } => format!(
+                "riffdb-promotion-stages-v1\tdesignated={}\tdrain_ms={drain_ms}\tread_state_ms={read_state_ms}\tcutover_ms={cutover_ms}\treconcile_ms={reconcile_ms}\ttotal_ms={total_ms}",
+                u8::from(*designated)
             ),
             Self::DebugProfile => "riffdb-census-profile-warning-v1\tdebug build: stage costs are inflated unevenly against I/O; use a release build for performance evidence".to_owned(),
         }

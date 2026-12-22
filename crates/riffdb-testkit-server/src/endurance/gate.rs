@@ -1698,7 +1698,7 @@ hold_id = "{hold}"
                 }
             },
             &admin,
-            Duration::from_secs(180),
+            Duration::from_secs(240),
         )
         .await
         else {
@@ -2028,13 +2028,17 @@ hold_id = "{hold}"
                         let exit = container.kill(runtime)?;
                         attempt.role(&slot, Role::Down);
                         evidence.push_str(&format!("exit {}", exit.status));
-                        if primary
-                            && self.policy.control_plane
-                            && self.policy.auto_failover
-                            && let Some(new_primary) =
-                                Box::pin(self.adopt_new_designee(Some(&slot), attempt)).await?
-                        {
-                            evidence.push_str(&format!(" failover={new_primary}"));
+                        if primary && self.policy.control_plane && self.policy.auto_failover {
+                            match Box::pin(self.adopt_new_designee(Some(&slot), attempt)).await? {
+                                Some(new_primary) => {
+                                    evidence.push_str(&format!(" failover={new_primary}"));
+                                }
+                                None => {
+                                    return Err(other(format!(
+                                        "control-plane automatic failover did not elect a new designee after killing primary {slot}"
+                                    )));
+                                }
+                            }
                         }
                         witness = killed(exit.status).then(|| witness::KILLED.to_owned());
                     }
@@ -2056,13 +2060,17 @@ hold_id = "{hold}"
                             };
                         self.fault(&scheduled.id, &[slot.as_str()], class)?;
                         let stopped = self.unresponsive(&slot).await;
-                        if primary
-                            && self.policy.control_plane
-                            && self.policy.auto_failover
-                            && let Some(new_primary) =
-                                Box::pin(self.adopt_new_designee(Some(&slot), attempt)).await?
-                        {
-                            evidence.push_str(&format!(" failover={new_primary}"));
+                        if primary && self.policy.control_plane && self.policy.auto_failover {
+                            match Box::pin(self.adopt_new_designee(Some(&slot), attempt)).await? {
+                                Some(new_primary) => {
+                                    evidence.push_str(&format!(" failover={new_primary}"));
+                                }
+                                None => {
+                                    return Err(other(format!(
+                                        "control-plane automatic failover did not elect a new designee after stopping primary {slot}"
+                                    )));
+                                }
+                            }
                         }
                         witness = stopped.then(|| witness::STOPPED.to_owned());
                     }

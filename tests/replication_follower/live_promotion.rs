@@ -306,6 +306,157 @@ fn verify_retry_audit(fixture: &Fixture, receipt: &v1::FollowerPromotionReceipt)
     assert_eq!(owner.promotion_receipts().unwrap(), before);
 }
 
+// Live promotion must not execute a redundant full follower startup validation
+// walk after draining a running follower, nor repeat full retained-history and
+// COMMITS segment-decode scans during cutover and retirement.
+// req: REP-005, REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_promotion_avoids_redundant_startup_and_history_walks() {
+    use riffdb_ticketdesk::{CreateOrganizationInput, CreateOrganizationOutcome, TicketDeskClient};
+    use std::time::Instant;
+
+    let fixture = Fixture::new();
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    workload::deploy(&mut client, &admin).await;
+    let fence_token = primary_fence::create_fence_capability(&mut client, &admin).await;
+    let target = v1::ReplicationFollowerTarget {
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        hold_id: vec![1; 16],
+    };
+    let Some(v1::register_follower_response::Result::Receipt(registered)) = client
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: request_id(190),
+                target: Some(target.clone()),
+                hold_budget_sequences: 100,
+                expires_at_application_sequence: None,
+            },
+            &admin,
+        )
+        .await
+        .unwrap()
+        .result
+    else {
+        panic!("registered follower")
+    };
+    fixture.configure_follower(lineage, &replication);
+    let mut follower = fixture.start("follower", Some("follower"));
+
+    let app_meta = workload::authority_with_seed(&mut client, &admin, 9).await;
+    let total_orgs: u32 = 2_000;
+    let workers: u32 = 8;
+    let mut handles = Vec::new();
+    for worker in 0..workers {
+        let app_client = fixture.application_client().await;
+        let worker_meta = app_meta.clone();
+        handles.push(tokio::spawn(async move {
+            let mut td =
+                TicketDeskClient::new(app_client, worker_meta, AttemptBudget::new(4).unwrap());
+            let mut max_seq = 0_u64;
+            let mut idx = worker;
+            while idx < total_orgs {
+                let org_uuid = format!("00000000-0000-4000-9000-{idx:012x}");
+                let result = td
+                    .create_organization(CreateOrganizationInput {
+                        name: format!("Promote Org {idx:06}"),
+                        organization_id: org_uuid,
+                        idempotency_key: format!("promote-org-{idx:06}"),
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    result.outcome,
+                    CreateOrganizationOutcome::Created { .. }
+                ));
+                max_seq = max_seq.max(result.commit_sequence.unwrap());
+                idx += workers;
+            }
+            max_seq
+        }));
+    }
+    let mut last_commit = 0_u64;
+    for handle in handles {
+        last_commit = last_commit.max(handle.await.unwrap());
+    }
+    super::wait_for_commit(&fixture, &admin, last_commit).await;
+
+    let before_stderr = std::fs::read_to_string(fixture.stderr_log("follower")).unwrap_or_default();
+    let before_diag_count = before_stderr
+        .lines()
+        .filter(|line| line.contains("[riffdbd-diag] trigger=startup"))
+        .count();
+
+    let fence = client
+        .fence_replication_primary(
+            v1::FenceReplicationPrimaryRequest {
+                request_id: request_id(191),
+                operation_id: request_id(192),
+                target: Some(target.clone()),
+                registration_generation: registered.registration_generation,
+            },
+            &CallMetadata::authenticated(BearerCredential::new(&fence_token).unwrap()),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        fence.result,
+        Some(v1::fence_replication_primary_response::Result::Receipt(_))
+    ));
+
+    let started = Instant::now();
+    let mut promoted = fixture.client("follower").await;
+    let result = promoted
+        .promote_follower(
+            v1::PromoteFollowerRequest {
+                request_id: request_id(193),
+                operation_id: request_id(194),
+                fence_operation_id: request_id(192),
+                target: Some(target),
+                registration_generation: registered.registration_generation,
+                lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
+            },
+            &admin,
+        )
+        .await
+        .expect("live promotion must succeed");
+    let elapsed = started.elapsed();
+    assert!(result.receipt.is_some());
+
+    drop(promoted);
+    stop(&mut follower);
+    drop(client);
+    stop(&mut primary);
+
+    let after_stderr = std::fs::read_to_string(fixture.stderr_log("follower")).unwrap();
+    let after_diag_count = after_stderr
+        .lines()
+        .filter(|line| line.contains("[riffdbd-diag] trigger=startup"))
+        .count();
+    let promotion_full_walks = after_diag_count.saturating_sub(before_diag_count);
+    let stages_line = after_stderr
+        .lines()
+        .find(|line| line.contains("riffdb-promotion-stages-v1"));
+    eprintln!(
+        "LIVE_PROMOTION_TIMING total_orgs={total_orgs} elapsed={elapsed:?} promotion_full_walks={promotion_full_walks} stages={stages_line:?}"
+    );
+    assert!(
+        stages_line.is_some(),
+        "live promotion must emit closed riffdb-promotion-stages-v1 diagnostic"
+    );
+    assert!(
+        promotion_full_walks <= 1,
+        "live promotion ran {promotion_full_walks} full startup validation walks (expected <= 1); elapsed={elapsed:?}"
+    );
+}
+
 pub(super) fn set_profile(fixture: &Fixture, name: &str, profile: &str) {
     let path = fixture.config(name);
     let document = std::fs::read_to_string(&path).unwrap().replacen(

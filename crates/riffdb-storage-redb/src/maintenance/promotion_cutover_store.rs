@@ -240,8 +240,7 @@ impl RedbMaintenanceStorage {
             .map_err(table_error)?
             .insert(anchor_key.as_slice(), encoded_receipt.as_slice())
             .map_err(precommit_storage_error)?;
-        if crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)?
-            != Some(after)
+        if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)? != Some(after)
         {
             return Err(corrupt());
         }
@@ -317,7 +316,7 @@ fn inspect_cutover(
     engine.validate_follower_open(path, crate::RedbCommitProfile::Standard)?;
     let transaction = engine.begin_read()?;
     let before =
-        crate::changelog_v3_roots::validate_retained_history_for_registry_completion(&transaction)?
+        crate::changelog_v3_roots::read_checkpoint_roots_for_registry_completion(&transaction)?
             .ok_or_else(corrupt)?;
     crate::RedbFollowerStore::verify_journal_empty_at_frontier(path, before)?;
     let selected = record.attempt().selection().ok_or_else(corrupt)?;
@@ -340,7 +339,7 @@ fn inspect_cutover(
     } else {
         Some(promotion_inheritance_fact(&transaction, before, record)?)
     };
-    {
+    let deferred_watermark = {
         let meta = transaction.open_table(META).map_err(table_error)?;
         let follower = decode_replication_follower_state_v3(
             meta.get(key(N::ReplicationFollowerState)?)
@@ -355,13 +354,15 @@ fn inspect_cutover(
         {
             return Err(corrupt());
         }
-    }
+        crate::deferred_rows::read_watermark(&meta)?
+    };
     let tables = table_inventory(&transaction)?;
     // A request ID must never acquire another lifecycle, including command
     // audits represented by command segments instead of physical audit rows.
     let prefix = crate::keys::encode_audit_by_request_prefix(record.attempt().request_id());
     if !tables.contains(redb::TableHandle::name(&crate::layout::AUDIT_BY_REQUEST))
         || !tables.contains(redb::TableHandle::name(&crate::layout::COMMITS))
+        || !tables.contains(redb::TableHandle::name(&crate::layout::COMMAND_LOCATORS))
     {
         return Err(corrupt());
     }
@@ -381,25 +382,44 @@ fn inspect_cutover(
         }
     }
     {
+        let locator_prefix = crate::command_locators::encode_key(
+            riffdb_storage_api::CommandDerivedIndexKindV1::AuditRequest,
+            &prefix,
+        );
+        let locators = transaction
+            .open_table(crate::layout::COMMAND_LOCATORS)
+            .map_err(table_error)?;
+        if let Some(row) = locators
+            .range(locator_prefix.as_slice()..)
+            .map_err(precommit_storage_error)?
+            .next()
+        {
+            let (key, _) = row.map_err(precommit_storage_error)?;
+            if key.value().starts_with(&locator_prefix) {
+                return Err(corrupt());
+            }
+        }
+    }
+    if let Some(first) = deferred_watermark
+        .and_then(|watermark| watermark.checked_add(1))
+        .and_then(riffdb_types::CommitSequence::new)
+    {
+        let start = crate::keys::encode_application_sequence_key(first);
         let commits = transaction
             .open_table(crate::layout::COMMITS)
             .map_err(table_error)?;
-        for entry in commits.iter().map_err(precommit_storage_error)? {
+        for entry in commits
+            .range(start.as_slice()..)
+            .map_err(precommit_storage_error)?
+        {
             let (_, value) = entry.map_err(precommit_storage_error)?;
-            let segment = match crate::history_stub::decode_segment_value(value.value()) {
-                Ok(segment) => segment,
-                Err(error)
-                    if error.kind()
-                        == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
-                {
-                    continue;
-                }
-                Err(_) => return Err(corrupt()),
-            };
-            if segment.value().manifest().entries().iter().any(|row| {
-                row.kind() == riffdb_storage_api::CommandDerivedIndexKindV1::AuditRequest
-                    && row.exact_key().starts_with(&prefix)
-            }) {
+            let resolved = crate::history_stub::resolve_commits_value(value.value())?;
+            if let Some(segment) = crate::command_locators::decode_commits_segment(&resolved)?
+                && segment.manifest().entries().iter().any(|row| {
+                    row.kind() == riffdb_storage_api::CommandDerivedIndexKindV1::AuditRequest
+                        && row.exact_key().starts_with(&prefix)
+                })
+            {
                 return Err(corrupt());
             }
         }

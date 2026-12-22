@@ -800,16 +800,25 @@ fn storage_evidence_samples_keep_their_line_in_text_and_json_modes() {
                 rebuild_ms: 570,
                 activate_ms: 806,
             });
+            super::diagnostics::emit(super::diagnostics::Diagnostic::PromotionStages {
+                designated: true,
+                drain_ms: 12,
+                read_state_ms: 3,
+                cutover_ms: 45,
+                reconcile_ms: 1200,
+                total_ms: 1260,
+            });
         });
         drop(guard);
         let raw = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
-        assert_eq!(lines.len(), cases.len() + 4, "{raw}");
+        assert_eq!(lines.len(), cases.len() + 5, "{raw}");
         let expected = cases.iter().map(|(_, line)| *line).chain([
             "riffdb-storage-evidence-dropped-v1\tdropped=3\tunregistered_stores=1",
             "riffdb-online-cutover-ended-v1\treason=deadline_before_proposal\tended_attempts=2\tin_phase=holds\tgate_drain_ms=1\tholds_ms=1450\taudits_ms=0\tfreeze_ms=0\tstage_ms=0\tstage_flush_ms=0\tstage_open_ms=0\tstage_delta_ms=0\tstage_converged_ms=0\tstage_compose_ms=0\tsettle_ms=0\ttotal_ms=1451",
             "riffdb-bootstrap-source-v1\tpages=102\tbuild_commits=2\tbuild_ms=899",
             "riffdb-bootstrap-receiver-v1\tpages=102\ttransfer_commits=2\tmaterialize_commits=2\ttransfer_ms=1026\tmaterialize_ms=396\trebuild_ms=570\tactivate_ms=806",
+            "riffdb-promotion-stages-v1\tdesignated=1\tdrain_ms=12\tread_state_ms=3\tcutover_ms=45\treconcile_ms=1200\ttotal_ms=1260",
         ]);
         for (line, expected) in lines.iter().zip(expected) {
             match format {

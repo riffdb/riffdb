@@ -154,7 +154,7 @@ pub(in crate::maintenance) fn commit_promotion_retirement(
         .set_durability(Durability::Immediate)
         .map_err(|_| invariant())?;
     retirement_edge("opened");
-    let before = crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)?
+    let before = crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
         .ok_or_else(corrupt)?;
     if before.lineage() != lineage {
         return Err(corrupt());
@@ -239,8 +239,7 @@ pub(in crate::maintenance) fn commit_promotion_retirement(
         meta.remove(META_CLEAN_CLOSE_LIFECYCLE)
             .map_err(precommit_storage_error)?;
     }
-    if crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)? != Some(after)
-    {
+    if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)? != Some(after) {
         return Err(corrupt());
     }
     retirement_edge("roots");

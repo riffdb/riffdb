@@ -8,10 +8,9 @@ use riffdb_policy::{
 };
 use riffdb_service::{FollowerPromotionPortError, PromoteFollowerResult};
 use riffdb_storage_api::{
-    CapabilityLifecycleV1, CapabilityReader, PrimaryFenceRequestV1,
-    ReplicationPromotionFailureV1 as Failure, ReplicationPromotionPhaseV1 as Phase,
-    ReplicationPromotionReceiptV1 as Receipt, ReplicationPromotionSelectionV1 as Selection,
-    ReplicationPromotionStepV1 as Step,
+    CapabilityLifecycleV1, PrimaryFenceRequestV1, ReplicationPromotionFailureV1 as Failure,
+    ReplicationPromotionPhaseV1 as Phase, ReplicationPromotionReceiptV1 as Receipt,
+    ReplicationPromotionSelectionV1 as Selection, ReplicationPromotionStepV1 as Step,
 };
 use riffdb_types::ServiceIngressKindV1;
 
@@ -384,7 +383,10 @@ async fn execute(
     if frozen.is_none() {
         designated_epoch(initial.evidence().fence().lineage().leadership_epoch())?;
     }
+    let total_started = std::time::Instant::now();
     take_offline(generation, routes, hosted_mcp, hosted_http, &owner, attempt).await?;
+    let drain_ms = u64::try_from(total_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let read_started = std::time::Instant::now();
     let path = database.database_path().to_path_buf();
     let commit_profile = config.redb_commit_profile();
     let extent_profile = database.limits().extent_profile();
@@ -398,43 +400,27 @@ async fn execute(
         if let Some(marker) = matching_prepared_marker {
             designated::commit_follower_prepared_marker_closed(
                 &path,
-                inputs.clone(),
+                inputs,
                 commit_profile,
                 extent_profile,
                 &marker,
             )?;
         }
-        let checked = crate::startup::open_redb_follower_startup_with_profiles_cancellable(
-            &path,
-            inputs,
-            commit_profile,
-            extent_profile,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .map_err(|_| Failure::ValidationFailed)?;
-        let dropped_cutover = if let Some(op_id) = dropped_cutover_op {
-            let candidate_hash = checked
-                .applier
-                .read_online_migration_prepare_sync(op_id)
-                .map_err(|_| Failure::StorageUnavailable)?
-                .map(|prepare| prepare.artifacts().candidate());
-            Some((op_id, candidate_hash))
-        } else {
-            None
-        };
-        let (_, state, snapshot) = checked
-            .applier
-            .capture_read_progress_snapshot()
-            .map_err(|_| Failure::StorageUnavailable)?;
-        let current = snapshot
-            .read_capability(capability)
-            .map_err(|_| Failure::StorageUnavailable)?;
-        drop(snapshot);
-        checked.applier.close().map_err(|_| Failure::DrainFailed)?;
+        let (_, state, current, candidate_hash) =
+            riffdb_storage_redb::RedbFollowerStore::read_drained_promotion_state(
+                &path,
+                commit_profile,
+                extent_profile,
+                Some(capability),
+                dropped_cutover_op,
+            )
+            .map_err(|_| Failure::ValidationFailed)?;
+        let dropped_cutover = dropped_cutover_op.map(|op_id| (op_id, candidate_hash));
         Ok::<_, Failure>((state, current, dropped_cutover))
     })
     .await
     .map_err(|_| Failure::StorageUnavailable)??;
+    let read_state_ms = u64::try_from(read_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (_, applied, _) = state.attached_state().ok_or(Failure::FenceInvalid)?;
     let final_proof = riffdb_commit::seam_ports::timeout(
         Duration::from_secs(30),
@@ -512,6 +498,7 @@ async fn execute(
         prepared,
         maintenance,
         dropped_cutover,
+        (drain_ms, read_state_ms, total_started),
     )
     .await?;
     let mut result = PromoteFollowerResult::from_committed_record(&record, false)
@@ -595,6 +582,7 @@ async fn cut_over(
         riffdb_types::ContractMigrationOperationId,
         Option<riffdb_types::ContractBundleHash>,
     )>,
+    (drain_ms, read_state_ms, total_started): (u64, u64, std::time::Instant),
 ) -> Result<riffdb_storage_api::StoredPromotionAdministrationV1, Failure> {
     let owner = maintenance.storage();
     let designated = selection.is_designated();
@@ -639,42 +627,58 @@ async fn cut_over(
     let owner = maintenance.storage();
     let inputs = prepared.startup_inputs.clone();
     let profile = config.redb_commit_profile();
-    let startup = riffdb_commit::seam_ports::spawn_blocking(move || {
-        let mut owner_slot = owner.write().map_err(|_| Failure::StorageUnavailable)?;
-        let mut owner = owner_slot
-            .ordinary_mut()
-            .map_err(|_| Failure::StorageUnavailable)?;
-        owner
-            .apply_promotion_cutover(&record)
-            .map_err(|_| Failure::StorageUnavailable)?;
-        #[cfg(feature = "test-fixtures")]
-        crate::maintenance_status_probe::observe(
-            crate::maintenance_status_probe::MaintenanceStatusTestPoint::PromotionCutover,
-        );
-        super::promotion_retry::edge("live-cutover-committed");
-        let store_instance = owner
-            .read_store_instance_id()
-            .map_err(|_| Failure::StorageUnavailable)?;
-        let startup = crate::startup::promotion::reconcile_promoted_redb_startup(
-            &mut owner,
-            &record,
-            inputs,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            profile,
-        )
-        .map_err(|_| Failure::ValidationFailed)?;
-        // The receiver is drained and the cutover is committed: whatever
-        // migration this follower was still staging belongs to the lineage it
-        // just left.
-        crate::startup::promotion::discard_abandoned_follower_migration_stages_with_dropped(
-            owner.ordinary_ref().configured_database_file(),
-            dropped_cutover,
-        );
-        Ok((startup, store_instance))
-    })
-    .await
-    .map_err(|_| Failure::StorageUnavailable)??;
-    let (startup, store_instance) = startup;
+    let (startup, store_instance, cutover_ms, reconcile_ms) =
+        riffdb_commit::seam_ports::spawn_blocking(move || {
+            let mut owner_slot = owner.write().map_err(|_| Failure::StorageUnavailable)?;
+            let mut owner = owner_slot
+                .ordinary_mut()
+                .map_err(|_| Failure::StorageUnavailable)?;
+            let cutover_started = std::time::Instant::now();
+            owner
+                .apply_promotion_cutover(&record)
+                .map_err(|_| Failure::StorageUnavailable)?;
+            let cutover_ms =
+                u64::try_from(cutover_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            #[cfg(feature = "test-fixtures")]
+            crate::maintenance_status_probe::observe(
+                crate::maintenance_status_probe::MaintenanceStatusTestPoint::PromotionCutover,
+            );
+            super::promotion_retry::edge("live-cutover-committed");
+            let store_instance = owner
+                .read_store_instance_id()
+                .map_err(|_| Failure::StorageUnavailable)?;
+            let reconcile_started = std::time::Instant::now();
+            let startup = crate::startup::promotion::reconcile_promoted_redb_startup(
+                &mut owner,
+                &record,
+                inputs,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                profile,
+            )
+            .map_err(|_| Failure::ValidationFailed)?;
+            let reconcile_ms =
+                u64::try_from(reconcile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            // The receiver is drained and the cutover is committed: whatever
+            // migration this follower was still staging belongs to the lineage it
+            // just left.
+            crate::startup::promotion::discard_abandoned_follower_migration_stages_with_dropped(
+                owner.ordinary_ref().configured_database_file(),
+                dropped_cutover,
+            );
+            Ok((startup, store_instance, cutover_ms, reconcile_ms))
+        })
+        .await
+        .map_err(|_| Failure::StorageUnavailable)??;
+    crate::operational_logging::diagnostics::emit(
+        crate::operational_logging::diagnostics::Diagnostic::PromotionStages {
+            designated,
+            drain_ms,
+            read_state_ms,
+            cutover_ms,
+            reconcile_ms,
+            total_ms: u64::try_from(total_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        },
+    );
     crate::replication_role_state::persist_role_state(
         database.database_path(),
         database.alias(),

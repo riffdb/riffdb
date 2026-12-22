@@ -781,30 +781,28 @@ async fn execute(
         .ok_or(Failure::StorageUnavailable)?
         .clone();
     let owner = maintenance.storage();
+    let total_started = std::time::Instant::now();
     take_offline(generation, routes, hosted_mcp, hosted_http, &owner, attempt).await?;
+    let drain_ms = u64::try_from(total_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let read_started = std::time::Instant::now();
     let path = database.database_path().to_path_buf();
     let commit_profile = config.redb_commit_profile();
     let extent_profile = database.limits().extent_profile();
-    let inputs = prepared.startup_inputs.clone();
     let (history, state) = riffdb_commit::seam_ports::spawn_blocking(move || {
-        let checked = crate::startup::open_redb_follower_startup_with_profiles_cancellable(
-            &path,
-            inputs,
-            commit_profile,
-            extent_profile,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .map_err(|_| Failure::ValidationFailed)?;
-        let (history, state, snapshot) = checked
-            .applier
-            .capture_read_progress_snapshot()
-            .map_err(|_| Failure::StorageUnavailable)?;
-        drop(snapshot);
-        checked.applier.close().map_err(|_| Failure::DrainFailed)?;
+        let (history, state, _, _) =
+            riffdb_storage_redb::RedbFollowerStore::read_drained_promotion_state(
+                &path,
+                commit_profile,
+                extent_profile,
+                None,
+                None,
+            )
+            .map_err(|_| Failure::ValidationFailed)?;
         Ok::<_, Failure>((history, state))
     })
     .await
     .map_err(|_| Failure::StorageUnavailable)??;
+    let read_state_ms = u64::try_from(read_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     // The drained store's tail must still be the designation's anchor.
     if history.lineage() != evidence.source_history().lineage()
         || history.tail() != evidence.applied()
@@ -840,6 +838,7 @@ async fn execute(
         prepared,
         maintenance,
         None,
+        (drain_ms, read_state_ms, total_started),
     )
     .await
     .map(drop)
