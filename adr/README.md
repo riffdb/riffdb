@@ -470,6 +470,7 @@ record with no front matter.
 | [0435](0435-compressed-journal-extent-frames-fallocate-preparation-and-bounded-overlay-memory.md) | Compressed Journal Extent Frames, Fallocate Preparation, And Bounded Overlay Memory | Accepted | guarantee |
 | [0436](0436-bounded-server-streaming-named-query-cursor-rpc.md) | Bounded Server-Streaming Named Query Cursor RPC | Accepted | surface |
 | [0437](0437-exact-provider-snapshot-ownership-is-isolated-from-protected-rebuild-budgets.md) | Exact Provider Snapshot Ownership Is Isolated From Protected Rebuild Budgets | Accepted | guarantee |
+| [0438](0438-registry-completion-decoupled-from-oversized-prefix-checkpoints.md) | Registry Completion Decoupled From Oversized Prefix Checkpoints | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
