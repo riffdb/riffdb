@@ -600,10 +600,26 @@ fn write_checkpoint_with_completion(
         &mut rows_walked,
         completion,
     )?;
-    let receipt = if v3 {
-        plan_checkpoint_receipt_with_completion(&transaction, &checkpoint, completion)?
+    let (receipt, skipped_prefix_checkpoint) = if v3 {
+        match plan_checkpoint_receipt_with_completion(&transaction, &checkpoint, completion) {
+            Ok(receipt) => (receipt, false),
+            Err(error) if error.kind() == StorageErrorKind::LimitExceeded => {
+                if let Some(proof) = completion {
+                    // ADR-0438: required current-registry completion stays bounded
+                    // to one RecordRegistry mutation when the optional prefix head
+                    // delta exceeds MAX_CHANGELOG_FRAME_BYTES / ENTRIES.
+                    (
+                        plan_registry_only_completion_receipt(&transaction, &checkpoint, proof)?,
+                        true,
+                    )
+                } else {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
     } else {
-        None
+        (None, false)
     };
     drop(transaction);
     shared.note_checkpoint_count_rows_walked(rows_walked);
@@ -622,6 +638,9 @@ fn write_checkpoint_with_completion(
             shared.before_test_commit(RedbTestOperation::ValidatedPrefixCheckpoint)?;
             prepared.commit(shared)?;
             shared.after_test_commit(RedbTestOperation::ValidatedPrefixCheckpoint)?;
+        }
+        if skipped_prefix_checkpoint {
+            shared.note_checkpoint_write_failure();
         }
         return Ok(());
     }
@@ -882,17 +901,11 @@ pub(crate) fn plan_checkpoint_receipt(
     plan_checkpoint_receipt_with_completion(transaction, checkpoint, None)
 }
 
-fn plan_checkpoint_receipt_with_completion(
+fn verify_checkpoint_history_binding(
     transaction: &ReadTransaction,
     checkpoint: &StoredValidatedPrefixCheckpointV2,
-    completion: Option<&crate::startup::CompleteRegistryValidation>,
-) -> Result<Option<riffdb_storage_api::AuthoritativeTransactionV3>, StorageError> {
-    use riffdb_storage_api::{
-        AuthoritativeMutationV3, AuthoritativeNamespaceV1 as N, AuthoritativeTransactionBindingV3,
-        AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogV3Error,
-    };
-    let history = crate::changelog_v3_roots::read_checkpoint_roots(transaction)?
-        .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
+    history: &riffdb_storage_api::ChangelogHistoryStateV3,
+) -> Result<(), StorageError> {
     let base = checkpoint.base();
     let frontier = history.tail().frontier();
     if base.database_id() != history.lineage().database_id()
@@ -914,6 +927,71 @@ fn plan_checkpoint_receipt_with_completion(
     {
         return Err(storage_error(StorageErrorKind::InvariantViolation));
     }
+    Ok(())
+}
+
+/// Plans a bounded single-mutation `RecordRegistry` completion receipt when the
+/// optional `ValidatedPrefixEntityHeads` delta exceeds a single V3 frame
+/// (`ADR-0438`). Retains every `ADR-0275` Decision 3/4 proof and lineage check.
+fn plan_registry_only_completion_receipt(
+    transaction: &ReadTransaction,
+    checkpoint: &StoredValidatedPrefixCheckpointV2,
+    completion: &crate::startup::CompleteRegistryValidation,
+) -> Result<Option<riffdb_storage_api::AuthoritativeTransactionV3>, StorageError> {
+    use riffdb_storage_api::{
+        AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3, ChangelogAttributionV3,
+        ChangelogV3Error,
+    };
+    let history = crate::changelog_v3_roots::read_checkpoint_roots(transaction)?
+        .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
+    verify_checkpoint_history_binding(transaction, checkpoint, &history)?;
+    let Some(mutation) = completion.plan_registry_mutation(transaction, checkpoint)? else {
+        return Ok(None);
+    };
+    let invalid = |error| {
+        storage_error(match error {
+            ChangelogV3Error::LimitExceeded => StorageErrorKind::LimitExceeded,
+            ChangelogV3Error::SequenceExhausted => StorageErrorKind::SequenceExhausted,
+            _ => StorageErrorKind::CorruptData,
+        })
+    };
+    let frontier = history.tail().frontier();
+    let (sequence, _) = history
+        .expected_allocator()
+        .allocate_one()
+        .map_err(invalid)?;
+    let receipt = AuthoritativeTransactionV3::new_for_catalog(
+        AuthoritativeTransactionBindingV3 {
+            database_id: history.lineage().database_id(),
+            history_incarnation: history.lineage().history_incarnation(),
+            predecessor: Some(history.tail().sequence()),
+            sequence,
+            predecessor_frontier: frontier,
+            covered_frontier: frontier,
+            prior_history_hash: history.tail().history_hash(),
+        },
+        ChangelogAttributionV3::ValidatedPrefixCheckpoint,
+        vec![mutation],
+        history.lineage().catalog_digest(),
+    )
+    .map_err(invalid)?;
+    Ok(Some(receipt))
+}
+
+fn plan_checkpoint_receipt_with_completion(
+    transaction: &ReadTransaction,
+    checkpoint: &StoredValidatedPrefixCheckpointV2,
+    completion: Option<&crate::startup::CompleteRegistryValidation>,
+) -> Result<Option<riffdb_storage_api::AuthoritativeTransactionV3>, StorageError> {
+    use riffdb_storage_api::{
+        AuthoritativeMutationV3, AuthoritativeNamespaceV1 as N, AuthoritativeTransactionBindingV3,
+        AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogV3Error,
+    };
+    let history = crate::changelog_v3_roots::read_checkpoint_roots(transaction)?
+        .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
+    verify_checkpoint_history_binding(transaction, checkpoint, &history)?;
+    let base = checkpoint.base();
+    let frontier = history.tail().frontier();
     let mut changes = plan_checkpoint_head_changes(transaction, checkpoint)?;
     if let Some(completion) = completion
         && let Some(mutation) = completion.plan_registry_mutation(transaction, checkpoint)?

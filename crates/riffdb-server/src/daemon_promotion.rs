@@ -634,9 +634,14 @@ async fn cut_over(
                 .ordinary_mut()
                 .map_err(|_| Failure::StorageUnavailable)?;
             let cutover_started = std::time::Instant::now();
-            owner
-                .apply_promotion_cutover(&record)
-                .map_err(|_| Failure::StorageUnavailable)?;
+            owner.apply_promotion_cutover(&record).map_err(|error| {
+                emit_promotion_failed(
+                    designated,
+                    "cutover",
+                    storage_error_kind_label(error.kind()),
+                );
+                Failure::StorageUnavailable
+            })?;
             let cutover_ms =
                 u64::try_from(cutover_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             #[cfg(feature = "test-fixtures")]
@@ -644,9 +649,14 @@ async fn cut_over(
                 crate::maintenance_status_probe::MaintenanceStatusTestPoint::PromotionCutover,
             );
             super::promotion_retry::edge("live-cutover-committed");
-            let store_instance = owner
-                .read_store_instance_id()
-                .map_err(|_| Failure::StorageUnavailable)?;
+            let store_instance = owner.read_store_instance_id().map_err(|error| {
+                emit_promotion_failed(
+                    designated,
+                    "read_store_instance",
+                    storage_error_kind_label(error.kind()),
+                );
+                Failure::StorageUnavailable
+            })?;
             let reconcile_started = std::time::Instant::now();
             let startup = crate::startup::promotion::reconcile_promoted_redb_startup(
                 &mut owner,
@@ -655,7 +665,10 @@ async fn cut_over(
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 profile,
             )
-            .map_err(|_| Failure::ValidationFailed)?;
+            .map_err(|error| {
+                emit_promotion_failed(designated, "reconcile", redb_startup_error_label(&error));
+                Failure::ValidationFailed
+            })?;
             let reconcile_ms =
                 u64::try_from(reconcile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             // The receiver is drained and the cutover is committed: whatever
@@ -773,6 +786,44 @@ fn lossless_fence_applied(evidence: &riffdb_storage_api::PrimaryFenceSourceEvide
     evidence.application_rpo() == 0
         && applied.sequence() > fence.observed().sequence()
         && applied.frontier().administration() >= Some(fence.administration_sequence())
+}
+
+fn emit_promotion_failed(designated: bool, stage: &'static str, reason: &'static str) {
+    crate::operational_logging::diagnostics::emit(
+        crate::operational_logging::diagnostics::Diagnostic::PromotionFailed {
+            designated,
+            stage,
+            reason,
+        },
+    );
+}
+
+fn storage_error_kind_label(kind: riffdb_storage_api::StorageErrorKind) -> &'static str {
+    use riffdb_storage_api::StorageErrorKind as K;
+    match kind {
+        K::Unavailable => "storage_unavailable",
+        K::CommitStatusUnknown => "storage_commit_status_unknown",
+        K::CorruptData => "storage_corrupt_data",
+        K::IncompatibleFormat => "storage_incompatible_format",
+        K::LimitExceeded => "storage_limit_exceeded",
+        K::InvariantViolation => "storage_invariant_violation",
+        K::SequenceExhausted => "storage_sequence_exhausted",
+        K::HistoryPruned => "storage_history_pruned",
+        K::RequestConflict => "storage_request_conflict",
+        K::SourceUnavailable => "storage_source_unavailable",
+    }
+}
+
+fn redb_startup_error_label(error: &crate::startup::RedbStartupError) -> &'static str {
+    match error {
+        crate::startup::RedbStartupError::Format(_) => "format",
+        crate::startup::RedbStartupError::Storage(storage) => {
+            storage_error_kind_label(storage.kind())
+        }
+        crate::startup::RedbStartupError::Catalog(_) => "catalog",
+        crate::startup::RedbStartupError::Identifier(_) => "identifier",
+        crate::startup::RedbStartupError::Integrity(_) => "integrity",
+    }
 }
 
 /// An attempt whose record the allocator cannot assign is exhausted, as

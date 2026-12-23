@@ -1900,10 +1900,14 @@ hold_id = "{hold}"
                     FaultClass::Other
                 };
                 self.fault(&scheduled.id, &ids, class)?;
-                if other_voters_severed
-                    && let Some(new_primary) =
+                if other_voters_severed {
+                    let Some(new_primary) =
                         Box::pin(self.adopt_new_designee(Some(&old_primary), attempt)).await?
-                {
+                    else {
+                        return Err(other(format!(
+                            "control-plane automatic failover did not elect a new designee after severing primary {old_primary} from all other voters"
+                        )));
+                    };
                     let before_w = self.counts.writes_ok;
                     let write_deadline = Instant::now() + Duration::from_secs(300);
                     while Instant::now() < write_deadline {

@@ -2801,7 +2801,35 @@ async fn run_multi_database_server(
                                     ));
                                 }
                             },
-                            Err(_) => quarantine_multi_database_generation(database_index, &routes, &hosted_mcp, &hosted_http, &mut graphs).await?,
+                            Err(error) => {
+                                let retry_follower = matches!(
+                                    &error,
+                                    DaemonError::Replication(failure)
+                                        if follower::start_retried(*failure)
+                                ) && graphs.get(database_index).is_some_and(|graph| {
+                                    graph.graph.is_none()
+                                        && graph.follower.is_none()
+                                        && !graph.deprovisioned
+                                });
+                                quarantine_multi_database_generation(
+                                    database_index,
+                                    &routes,
+                                    &hosted_mcp,
+                                    &hosted_http,
+                                    &mut graphs,
+                                )
+                                .await?;
+                                if retry_follower {
+                                    promotion::designated::spawn_follower_restart(
+                                        &config,
+                                        database_index,
+                                        0,
+                                        &mut graphs,
+                                        &mut monitors,
+                                        &event_sender,
+                                    );
+                                }
+                            }
                         }
                         continue;
                     }

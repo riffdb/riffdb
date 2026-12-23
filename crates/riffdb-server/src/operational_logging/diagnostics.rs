@@ -81,6 +81,13 @@ pub(crate) enum Diagnostic<'a> {
         reconcile_ms: u64,
         total_ms: u64,
     },
+    /// Closed failure diagnostic for live follower promotion cutover or
+    /// reconciliation. Static stage and closed error-kind labels only.
+    PromotionFailed {
+        designated: bool,
+        stage: &'static str,
+        reason: &'static str,
+    },
 }
 
 impl Diagnostic<'_> {
@@ -169,6 +176,14 @@ impl Diagnostic<'_> {
                 total_ms,
             } => format!(
                 "riffdb-promotion-stages-v1\tdesignated={}\tdrain_ms={drain_ms}\tread_state_ms={read_state_ms}\tcutover_ms={cutover_ms}\treconcile_ms={reconcile_ms}\ttotal_ms={total_ms}",
+                u8::from(*designated)
+            ),
+            Self::PromotionFailed {
+                designated,
+                stage,
+                reason,
+            } => format!(
+                "riffdb-promotion-failed-v1\tdesignated={}\tstage={stage}\treason={reason}",
                 u8::from(*designated)
             ),
             Self::DebugProfile => "riffdb-census-profile-warning-v1\tdebug build: stage costs are inflated unevenly against I/O; use a release build for performance evidence".to_owned(),

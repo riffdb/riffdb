@@ -12,9 +12,11 @@ amends:
 supersedes: []
 requirements: [REC-005, REC-006, STO-030, REP-005]
 packages: [WP-975]
-# OBL-0438-1 (listed in Checks) is bound in the implementation commit alongside
-# its public-boundary proof under the 2026-09-21 proof-at-acceptance cutover.
-obligations: []
+obligations:
+  - id: OBL-0438-1
+    package: WP-975
+    proof: registry_completion_succeeds_when_prefix_head_delta_exceeds_frame_limit
+    says: 'When a newly stamped history_incarnation finishes complete startup validation and the optional ValidatedPrefixEntityHeads delta exceeds MAX_CHANGELOG_FRAME_BYTES, registry completion commits a bounded single-mutation RecordRegistry receipt under ChangelogAttributionV3::ValidatedPrefixCheckpoint, records checkpoint_write_failures, passes offline integrity scrub, and admits bounded-dirty startup on subsequent reopen.'
 review_triggers:
   - Registry completion is again coupled fatally to the optional validated-prefix entity-head delta size.
   - A registry-only completion receipt is written without the exact CompleteRegistryValidation proof, prior_registry preimage, or durable_commit_epoch check.
