@@ -149,7 +149,7 @@ crc32c = { version = "=0.6.9", default-features = false }
 # is the only runtime feature. The leader-id mode, `leader_id_std`, is chosen in
 # the type configuration, not by a feature. Pinned exact: WP-980's tests pin
 # each behaviour ADR-0387 relies on before the pin may move within 0.10.x.
-openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt"] }
+openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt"] }
 
 # h2 v0.4.20 plus two commits, proposed upstream as hyperium/h2#980 (issue #979):
 # trailers queued behind a chained DATA frame are written in the same vectored
