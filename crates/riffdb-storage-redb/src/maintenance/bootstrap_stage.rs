@@ -19,11 +19,11 @@ use std::{ffi::OsStr, fs::File, path::Path};
 const PAGES: TableDefinition<u32, &[u8]> = TableDefinition::new("bootstrap_pages_v1");
 const RECEIPT: TableDefinition<u8, &[u8]> = TableDefinition::new("bootstrap_receipt_v1");
 const FILE: &str = "transfer.redb";
-const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum number of bootstrap pages grouped into one bounded durable batch.
-pub(super) const MAX_BOOTSTRAP_BATCH_PAGES: usize = 128;
+pub(super) const MAX_BOOTSTRAP_BATCH_PAGES: usize = 512;
 /// Maximum encoded payload bytes grouped into one bounded durable batch.
-pub(super) const MAX_BOOTSTRAP_BATCH_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_BOOTSTRAP_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 #[path = "bootstrap_build.rs"]
 mod build;

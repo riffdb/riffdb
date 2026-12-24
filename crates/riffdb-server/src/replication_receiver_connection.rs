@@ -359,11 +359,11 @@ impl BootstrapReceiverConnection {
         let limit = if crate::control_plane_host::fixture::bootstrap_hold_active("transfer") {
             1
         } else {
-            max_pages.clamp(1, 64)
+            max_pages.clamp(1, 256)
         };
         #[cfg(not(feature = "test-fixtures"))]
-        let limit = max_pages.clamp(1, 64);
-        const MAX_RECEIVE_BATCH_BYTES: usize = 8 * 1024 * 1024;
+        let limit = max_pages.clamp(1, 256);
+        const MAX_RECEIVE_BATCH_BYTES: usize = 32 * 1024 * 1024;
         let mut stream = self.stream.take().ok_or_else(busy)?;
         let initial_progress = transfer.progress().map_err(storage)?;
         let manifest_pages = initial_progress.manifest().page_count();

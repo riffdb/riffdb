@@ -35,7 +35,7 @@ pub use publication::RedbPublishedBootstrapCandidate;
 const PROGRESS: TableDefinition<u8, &[u8]> = TableDefinition::new("bootstrap_receipt_v1");
 const FILE: &str = "follower.redb";
 const LOCK: &str = "construction.lock";
-const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Exclusive, resumable owner of an unpublished follower construction.
 pub struct RedbBootstrapMaterializer {

@@ -238,7 +238,7 @@ impl BootstrapReceiverTransferJob {
     pub async fn append_batch(&mut self, pages: Vec<Vec<u8>>) -> Result<Progress, StorageError> {
         let owner = self.owner.take().ok_or_else(unavailable)?;
         if pages.is_empty()
-            || pages.len() > 128
+            || pages.len() > 256
             || pages
                 .iter()
                 .any(|bytes| bytes.is_empty() || bytes.len() > MAX_REPLICATION_BOOTSTRAP_PAGE_BYTES)

@@ -61,7 +61,7 @@ const SEALED_ARTIFACT_SUFFIX: &str = ".riffextent";
 /// A backup never names more sealed extents than its manifest can checksum.
 pub(crate) const MAX_SEALED_ARTIFACTS: usize = MAX_BACKUP_ARTIFACT_CHECKSUMS - 3;
 const MANIFEST_MAX_BYTES: usize = 32 * 1024 * 1024;
-const COPY_BUFFER_BYTES: usize = 64 * 1024;
+const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_STAGING_ATTEMPTS: u16 = 256;
 const SHA256_BYTES: usize = 32;
 #[cfg(unix)]
@@ -4644,7 +4644,7 @@ pub(crate) fn sha256_reader(
     mut reader: impl Read,
 ) -> Result<BackupIntegrityChecksumV1, StorageError> {
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; COPY_BUFFER_BYTES];
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
     loop {
         let read = reader.read(&mut buffer).map_err(io_unavailable)?;
         if read == 0 {

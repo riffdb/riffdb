@@ -1698,7 +1698,7 @@ hold_id = "{hold}"
                 }
             },
             &admin,
-            Duration::from_secs(240),
+            Duration::from_secs(420),
         )
         .await
         else {

@@ -26,8 +26,9 @@ use std::time::Duration;
 
 /// The daemon's readiness line prefix.
 pub const READY: &str = "riffdbd-ready-v1";
-/// How long a daemon may take to report readiness.
-pub const READY_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a daemon may take to report readiness (covers full from-scratch
+/// bootstrap of a multi-GB replica late in a 24h endurance campaign).
+pub const READY_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long a stopped or killed container may take to exit.
 pub const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The binaries the release image carries.

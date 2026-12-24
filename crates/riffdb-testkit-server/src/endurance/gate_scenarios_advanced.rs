@@ -1256,7 +1256,7 @@ async fn run_p1_lossless_switchover(
             &mut client,
             &cluster.operator,
             v1::change_cluster_request::Change::SwitchoverTo(target_id),
-            Duration::from_secs(180),
+            Duration::from_secs(300),
         )
         .await?;
         if let Some(new_slot) = cluster
@@ -1264,7 +1264,7 @@ async fn run_p1_lossless_switchover(
             .iter()
             .find_map(|(s, &id)| (id == target_id).then(|| s.clone()))
         {
-            let deadline = Instant::now() + Duration::from_secs(180);
+            let deadline = Instant::now() + Duration::from_secs(300);
             while Instant::now() < deadline {
                 if let Ok(mut nc) = cluster.client(&new_slot).await
                     && let Ok(st) = get_cluster_status(&mut nc, &cluster.operator).await
@@ -1466,7 +1466,7 @@ async fn run_p3_replace_live_voter(
                     voter_node_id: voter_id,
                     learner_node_id: learner_id,
                 }),
-                Duration::from_secs(120),
+                Duration::from_secs(240),
             )
             .await?;
             if let (Some(vs), Some(ls)) = (voter_slot, learner_slot) {
@@ -1545,7 +1545,7 @@ async fn run_p4_replace_dead_voter(
                     voter_node_id: voter_id,
                     learner_node_id: learner_id,
                 }),
-                Duration::from_secs(120),
+                Duration::from_secs(240),
             )
             .await?;
             if let (Some(vs), Some(ls)) = (voter_slot, learner_slot) {

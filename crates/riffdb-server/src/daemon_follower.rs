@@ -1015,7 +1015,7 @@ pub(super) async fn open_managed_with_maintenance(
     let mut transfer = jobs.connect_managed(peer, request).await?;
     let pages = transfer.progress()?.manifest().page_count();
     let mut transfer_commits = 0_u64;
-    while !transfer.receive_batch(64).await? {
+    while !transfer.receive_batch(256).await? {
         transfer_commits = transfer_commits.saturating_add(1);
     }
     let transfer_ms = u64::try_from(transfer_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1029,7 +1029,7 @@ pub(super) async fn open_managed_with_maintenance(
     let mut rebuild_started = None;
     loop {
         let was_copying = build.is_copying();
-        let done = build.advance_batch(128).await.map_err(storage)?;
+        let done = build.advance_batch(512).await.map_err(storage)?;
         if was_copying {
             materialize_commits = materialize_commits.saturating_add(1);
             if !build.is_copying() {
@@ -1127,7 +1127,7 @@ async fn rebuild_from_designee(
     let mut transfer = jobs.connect_managed(peer, request).await.map_err(failed)?;
     let pages = transfer.progress().map_err(failed)?.manifest().page_count();
     let mut transfer_commits = 0_u64;
-    while !transfer.receive_batch(64).await.map_err(failed)? {
+    while !transfer.receive_batch(256).await.map_err(failed)? {
         transfer_commits = transfer_commits.saturating_add(1);
     }
     let transfer_ms = u64::try_from(transfer_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1154,7 +1154,7 @@ async fn rebuild_from_designee(
     loop {
         let was_copying = build.is_copying();
         let done = build
-            .advance_batch(128)
+            .advance_batch(512)
             .await
             .map_err(|error| failed(storage(error)))?;
         if was_copying {

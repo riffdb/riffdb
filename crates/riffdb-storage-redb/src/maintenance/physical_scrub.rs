@@ -101,7 +101,7 @@ impl PhysicalScrubCopy {
                 .create_new_read_write_file(std::ffi::OsStr::new("primary.redb"))?
                 .into_std(),
         );
-        owner.copy_source()?;
+        let source_checksum = owner.copy_source()?;
         owner.verify_source()?;
         let copy = owner.copy.as_mut().ok_or_else(corrupt)?;
         copy.seek(SeekFrom::Start(0)).map_err(unavailable)?;
@@ -112,7 +112,7 @@ impl PhysicalScrubCopy {
             }
             .take(owner.maximum_bytes),
         )?;
-        if copied_checksum != owner.source_checksum()? {
+        if copied_checksum != source_checksum {
             return Err(corrupt());
         }
         owner.checksum = Some(copied_checksum);
@@ -121,26 +121,29 @@ impl PhysicalScrubCopy {
         Ok(owner)
     }
 
-    fn copy_source(&mut self) -> Result<(), StorageError> {
+    fn copy_source(&mut self) -> Result<BackupIntegrityChecksumV1, StorageError> {
+        use sha2::{Digest as _, Sha256};
         self.source.seek(SeekFrom::Start(0)).map_err(unavailable)?;
         let copy = self.copy.as_mut().ok_or_else(corrupt)?;
         let mut remaining = self.maximum_bytes;
-        let mut buffer = [0_u8; 64 * 1024];
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        let mut hasher = Sha256::new();
         while remaining != 0 {
             cancelled(&self.cancellation)?;
             let count = usize::try_from(remaining.min(buffer.len() as u64)).map_err(unavailable)?;
             self.source
                 .read_exact(&mut buffer[..count])
                 .map_err(unavailable)?;
+            hasher.update(&buffer[..count]);
             // Dense bounded writes allocate the admitted artifact before engine
             // allocation. A sparse length change is not disk-space admission.
+            // This verification copy is strictly disposable and unlinked on
+            // finish/drop (or discarded if stale), so no fsync is needed.
             copy.write_all(&buffer[..count]).map_err(unavailable)?;
             remaining -= count as u64;
         }
-        copy.sync_all().map_err(unavailable)?;
-        self.directory.sync()?;
         self.source.seek(SeekFrom::Start(0)).map_err(unavailable)?;
-        Ok(())
+        BackupIntegrityChecksumV1::new(hasher.finalize().to_vec()).map_err(|_| corrupt())
     }
 
     fn verify_source(&mut self) -> Result<(), StorageError> {

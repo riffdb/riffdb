@@ -1528,6 +1528,10 @@ pub(crate) fn apply_bootstrap_page(
     if table_name == crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS.name() {
         crate::saga::invalidate_all_saga_coordinators();
     }
+    if namespace.class() != riffdb_storage_api::ReplicationAuthorityClassV1::ReplicatedAuthoritative
+    {
+        return Err(storage_error(StorageErrorKind::CorruptData));
+    }
     let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(table_name);
     {
         let mut table = transaction.open_table(definition).map_err(table_error)?;
@@ -1535,14 +1539,18 @@ pub(crate) fn apply_bootstrap_page(
             if row.namespace() != namespace {
                 return Err(storage_error(StorageErrorKind::CorruptData));
             }
-            let mutation =
-                AuthoritativeMutationV3::put(row.namespace(), row.key(), None, row.value())
-                    .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
-            let value = mutation
-                .value()
-                .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+            let key = row.key();
+            let value = row.value();
+            if key.is_empty()
+                || 44_usize
+                    .checked_add(key.len())
+                    .and_then(|bytes| bytes.checked_add(value.len()))
+                    .is_none_or(|bytes| bytes > riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES)
+            {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
             if table
-                .insert(mutation.key(), value)
+                .insert(key, value)
                 .map_err(precommit_storage_error)?
                 .is_some()
             {
@@ -1551,8 +1559,19 @@ pub(crate) fn apply_bootstrap_page(
         }
     }
     if table_name == crate::layout::COMMITS.name() {
+        let mut locator_rows = Vec::new();
+        let mut event_keys = Vec::new();
         for row in page.rows() {
-            apply_commits_locators(transaction, None, Some(row.value()))?;
+            if let Some(rows) = crate::command_locators::commits_value_rows(row.value())? {
+                event_keys.extend(crate::outbox_pending::segment_event_keys(&rows));
+                locator_rows.extend(rows);
+            }
+        }
+        if !locator_rows.is_empty() {
+            crate::command_locators::insert_segment_rows(transaction, &locator_rows)?;
+        }
+        if !event_keys.is_empty() {
+            crate::outbox_pending::insert_from_status(transaction, &event_keys)?;
         }
     } else if table_name == crate::layout::OUTBOX.name() {
         for row in page.rows() {
