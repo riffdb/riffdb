@@ -34,13 +34,13 @@ riffdb-service = { version = "0.2.5", path = "../riffdb-service", default-featur
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false, optional = true }
 tonic = { version = "=0.14.9", default-features = false, features = ["codegen"] }
 tonic-prost = { version = "=0.14.9", default-features = false }
-tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt", "sync", "time"], optional = true }
+tokio = { version = "=1.55.0", default-features = false, features = ["macros", "rt", "sync", "time"], optional = true }
 
 [build-dependencies]
-prost = { version = "=0.14.4", default-features = false, features = ["std"] }
-prost-types = { version = "=0.14.4", default-features = false, features = ["std"] }
+prost = { version = "=0.14.6", default-features = false, features = ["std"] }
+prost-types = { version = "=0.14.6", default-features = false, features = ["std"] }
 riffdb-proto = { version = "0.2.5", path = "../riffdb-proto", default-features = false }
-tonic-prost-build = { version = "=0.14.9", default-features = false, features = ["transport"] }
+tonic-prost-build = { version = "=0.14.11", default-features = false, features = ["transport"] }
 
 [dev-dependencies]
 riffdb-client-rust = { version = "0.2.5", path = "../riffdb-client-rust", default-features = false, features = ["test-fixtures"] }
@@ -50,7 +50,7 @@ riffdb-proto = { version = "0.2.5", path = "../riffdb-proto", default-features =
 riffdb-service = { version = "0.2.5", path = "../riffdb-service", default-features = false, features = ["test-fixtures"] }
 riffdb-testkit = { version = "0.2.5", path = "../riffdb-testkit", default-features = false }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
-tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["macros", "rt-multi-thread", "sync"] }
 
 [[test]]
 name = "grpc_end_to_end"
