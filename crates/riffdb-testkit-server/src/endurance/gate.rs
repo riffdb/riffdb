@@ -757,7 +757,7 @@ projections_root = "{data_dir}/projections"
 "#,
             port = node.port
         ));
-        if self.retention_enabled && !node.follower {
+        if self.retention_enabled {
             doc.push_str(
                 r#"
 [maintenance.retention]
@@ -1021,7 +1021,7 @@ hold_id = "{hold}"
             0xb0
         };
         element[8..16].copy_from_slice(&index.to_be_bytes());
-        let key = format!("gate-{}-{index}", self.database);
+        let key = format!("gate_{}_{index}", self.database);
         let input_digest = sha256_hex(format!("{log}|{}|{key}", hex(&element)).as_bytes());
         let request = self.append_request(element, log, &key)?;
         let primary = self.policy.primary.clone();
@@ -1274,7 +1274,7 @@ hold_id = "{hold}"
             let log = u8::try_from(index % u64::from(KEYS)).unwrap_or(0);
             let mut element = [0xc0_u8; 16];
             element[8..16].copy_from_slice(&index.to_be_bytes());
-            let key = format!("gate-{}-{index}", comp.database);
+            let key = format!("gate_{}_{index}", comp.database);
             let input_digest = sha256_hex(format!("{log}|{}|{key}", hex(&element)).as_bytes());
             let mut fields = [
                 ("element_id", v1::value::Kind::UuidValue(element.to_vec())),
@@ -2035,6 +2035,15 @@ hold_id = "{hold}"
                         if primary && self.policy.control_plane && self.policy.auto_failover {
                             match Box::pin(self.adopt_new_designee(Some(&slot), attempt)).await? {
                                 Some(new_primary) => {
+                                    let before_w = self.counts.writes_ok;
+                                    let write_deadline = Instant::now() + Duration::from_secs(300);
+                                    while Instant::now() < write_deadline {
+                                        let _ = self.write().await;
+                                        if self.counts.writes_ok > before_w {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(200)).await;
+                                    }
                                     evidence.push_str(&format!(" failover={new_primary}"));
                                 }
                                 None => {
@@ -2067,6 +2076,15 @@ hold_id = "{hold}"
                         if primary && self.policy.control_plane && self.policy.auto_failover {
                             match Box::pin(self.adopt_new_designee(Some(&slot), attempt)).await? {
                                 Some(new_primary) => {
+                                    let before_w = self.counts.writes_ok;
+                                    let write_deadline = Instant::now() + Duration::from_secs(300);
+                                    while Instant::now() < write_deadline {
+                                        let _ = self.write().await;
+                                        if self.counts.writes_ok > before_w {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(200)).await;
+                                    }
                                     evidence.push_str(&format!(" failover={new_primary}"));
                                 }
                                 None => {
@@ -2191,7 +2209,13 @@ hold_id = "{hold}"
             }
             LocalMechanism::Operator { slot, database, op } => {
                 let (obs, detail) = Box::pin(super::gate_scenarios::execute_operator(
-                    self, &slot, &database, op, runtime, attempt,
+                    self,
+                    &scheduled.id,
+                    &slot,
+                    &database,
+                    op,
+                    runtime,
+                    attempt,
                 ))
                 .await?;
                 witness = obs;

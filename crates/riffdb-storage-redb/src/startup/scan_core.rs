@@ -50,6 +50,7 @@ pub(super) struct EvidenceScanCoreV1<O: EvidenceScanReadOwnerV1 = Arc<SharedRedb
     /// owns overlapping read transactions.
     pub(super) validation_read: Option<ReadTransaction>,
     pub(super) historical_tables: Option<HistoricalMaterializationTables>,
+    pub(super) structural_read_cache: Option<StructuralReadCache>,
     pub(super) structural_cursors: Option<StructuralCursors>,
     /// The bounded command history of the complete walk: a compact derived
     /// audit index plus on-demand command resolution (never the decoded
@@ -173,6 +174,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             }
             self.structural_finished = true;
             self.source_components = None;
+            self.structural_read_cache = None;
             self.structural_cursors = None;
             self.entity_chains = None;
             self.publication_audits = None;
@@ -1072,9 +1074,12 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             .map(authoritative));
         }
         if phase == 11 {
+            self.ensure_structural_read_cache()?;
             let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
+            let read_cache = self.structural_read_cache.as_ref().ok_or_else(invariant)?;
             return inspect_provenance_row(
                 transaction,
+                read_cache,
                 &self.command_history,
                 &self.binding_bundles,
                 key,
@@ -1351,9 +1356,12 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         // every clean restart decode and clone the entire retained command
         // history merely to skip already-proved prefix outcomes.
         self.ensure_command_cache()?;
+        self.ensure_structural_read_cache()?;
         let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
+        let read_cache = self.structural_read_cache.as_ref().ok_or_else(invariant)?;
         let finding = inspect_terminal_row(
             transaction,
+            read_cache,
             &self.command_history,
             &self.binding_bundles,
             &self.inputs,
@@ -1362,6 +1370,16 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             record,
         )?;
         Ok(finding)
+    }
+
+    pub(super) fn ensure_structural_read_cache(&mut self) -> Result<(), StorageError> {
+        if self.structural_read_cache.is_none() {
+            let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
+            let pending_empty = self.full_structural_counts[9] == 0;
+            self.structural_read_cache =
+                Some(StructuralReadCache::open(transaction, pending_empty)?);
+        }
+        Ok(())
     }
 
     pub(super) fn inspect_entity_row_with_chains(

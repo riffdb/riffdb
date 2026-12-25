@@ -70,6 +70,14 @@ enum AuditInspection {
         key: Vec<u8>,
         value: Vec<u8>,
     },
+    Terminal {
+        key: Vec<u8>,
+        record: Result<IdempotencyRecordV1, StructuralFindingCode>,
+    },
+    Provenance {
+        key: Vec<u8>,
+        record: riffdb_storage_api::StoredProvenanceRecordV1,
+    },
 }
 
 impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
@@ -90,7 +98,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             return Ok(None);
         };
         let phase = cursors.phase;
-        if !matches!(phase, 21 | 22) {
+        if !matches!(phase, 8 | 11 | 21 | 22) {
             return Ok(None);
         }
         let remaining = self.structural_counts[phase]
@@ -98,6 +106,10 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             .ok_or_else(invariant)?;
         if remaining == 0 {
             return Ok(None);
+        }
+        if matches!(phase, 8 | 11) {
+            self.ensure_command_cache()?;
+            self.ensure_structural_read_cache()?;
         }
         let count = requested.min(remaining).min(MAX_ROWS as u64) as usize;
         let mut rows = Vec::with_capacity(count);
@@ -141,7 +153,56 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 .checked_add(key.len())
                 .and_then(|v| v.checked_add(value.len()))
                 .ok_or_else(limit_exceeded)?;
-            if phase == 21 {
+            if phase == 8 {
+                let record = decoded(codec::decode_idempotency_record_v1(&value));
+                if matches!(record, Ok(IdempotencyRecordV1::ExecutionFailed(_))) {
+                    self.terminal_execution_failure_rows =
+                        self.terminal_execution_failure_rows.saturating_add(1);
+                }
+                if matches!(record, Ok(IdempotencyRecordV1::CommandLocator(_))) {
+                    let read = self.validation_read.as_ref().ok_or_else(invariant)?;
+                    let read_cache = self.structural_read_cache.as_ref().ok_or_else(invariant)?;
+                    let res = inspect_terminal_row(
+                        read,
+                        read_cache,
+                        &self.command_history,
+                        &self.binding_bundles,
+                        &self.inputs,
+                        self.database_id,
+                        &key,
+                        record,
+                    );
+                    let failed = res.is_err();
+                    rows.push(AuditInspection::Ready(res));
+                    if failed {
+                        break;
+                    }
+                } else {
+                    rows.push(AuditInspection::Terminal { key, record });
+                }
+            } else if phase == 11 {
+                match decoded(codec::decode_provenance_record_v1(&value)) {
+                    Ok(record) => rows.push(AuditInspection::Provenance { key, record }),
+                    Err(_) => {
+                        let read = self.validation_read.as_ref().ok_or_else(invariant)?;
+                        let read_cache =
+                            self.structural_read_cache.as_ref().ok_or_else(invariant)?;
+                        let res = inspect_provenance_row(
+                            read,
+                            read_cache,
+                            &self.command_history,
+                            &self.binding_bundles,
+                            &key,
+                            &value,
+                        );
+                        let failed = res.is_err();
+                        rows.push(AuditInspection::Ready(res));
+                        if failed {
+                            break;
+                        }
+                    }
+                }
+            } else if phase == 21 {
                 let inspect_index = keys::decode_audit_key(&key)
                     .map(|sequence| sequence.get().saturating_sub(1))
                     .unwrap_or(index);
@@ -168,6 +229,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             }
         }
         let read = self.validation_read.as_ref().ok_or_else(invariant)?;
+        let read_cache = self.structural_read_cache.as_ref();
         let context = StructuralInspectContext {
             engine: &self.shared,
             inputs: &self.inputs,
@@ -183,6 +245,32 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             }
             match &rows[index] {
                 AuditInspection::Ready(result) => result.clone(),
+                AuditInspection::Terminal { key, record } => {
+                    let read_cache = read_cache.ok_or_else(invariant)?;
+                    let mut scope = context.engine.begin_evidence_read_scope()?;
+                    let result = inspect_materialized_terminal_row(
+                        read_cache,
+                        context.binding_bundles,
+                        context.inputs,
+                        context.database_id,
+                        key,
+                        record.clone(),
+                    );
+                    scope.finish()?;
+                    result
+                }
+                AuditInspection::Provenance { key, record } => {
+                    let read_cache = read_cache.ok_or_else(invariant)?;
+                    let mut scope = context.engine.begin_evidence_read_scope()?;
+                    let result = inspect_materialized_provenance_row(
+                        read_cache,
+                        context.binding_bundles,
+                        key,
+                        record,
+                    );
+                    scope.finish()?;
+                    result
+                }
                 AuditInspection::Row { index, key, value } => {
                     let mut scope = context.engine.begin_evidence_read_scope()?;
                     let result =

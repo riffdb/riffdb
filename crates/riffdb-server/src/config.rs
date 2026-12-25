@@ -297,18 +297,17 @@ impl DatabaseConfig {
 
     /// Effective outbox destination for this database (`ADR-0338`).
     ///
-    /// Returns the explicit `outbox` when configured; otherwise, on a primary
-    /// database (`follower.is_none()`) with online sequence retention
-    /// (`RetentionTarget::RetainSequences(_)`), returns an automatic
-    /// `ConfiguredOutbox::DurableLocal` at `<database_path>.riffoutbox` with
-    /// [`DEFAULT_AUTO_OUTBOX_ARCHIVE_QUOTA_BYTES`] (256 MiB).
+    /// Returns the explicit `outbox` when configured; otherwise, when online
+    /// sequence retention (`RetentionTarget::RetainSequences(_)`) is enabled,
+    /// returns an automatic `ConfiguredOutbox::DurableLocal` at
+    /// `<database_path>.riffoutbox` with
+    /// [`DEFAULT_AUTO_OUTBOX_ARCHIVE_QUOTA_BYTES`] (256 MiB) so both initial
+    /// primaries and promoted followers can archive and prune events.
     pub(crate) fn effective_outbox(&self) -> Option<ConfiguredOutbox> {
         if let Some(outbox) = &self.outbox {
             return Some(outbox.clone());
         }
-        if self.follower.is_none()
-            && matches!(self.retention.target(), RetentionTarget::RetainSequences(_))
-        {
+        if matches!(self.retention.target(), RetentionTarget::RetainSequences(_)) {
             return Some(ConfiguredOutbox::DurableLocal {
                 directory: self.default_outbox_root(),
                 quota: std::num::NonZeroU64::new(DEFAULT_AUTO_OUTBOX_ARCHIVE_QUOTA_BYTES)

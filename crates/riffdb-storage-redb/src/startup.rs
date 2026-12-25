@@ -2,7 +2,9 @@
 
 mod derived_row_validation;
 mod offline_integrity;
+mod read_cache;
 mod scan_core;
+use read_cache::StructuralReadCache;
 mod source_row_commitment;
 mod source_validation;
 mod source_validation_admission;
@@ -1185,6 +1187,7 @@ impl RedbStore {
                     saw_v1_index: false,
                     validation_read: Some(validation_read),
                     historical_tables: None,
+                    structural_read_cache: None,
                     structural_cursors: None,
                     command_history: command_history::CommandHistory::empty(),
                     command_audit_bytes: 0,
@@ -1395,6 +1398,7 @@ impl RedbStore {
                 saw_v1_index: false,
                 validation_read: Some(validation_read),
                 historical_tables: None,
+                structural_read_cache: None,
                 structural_cursors: None,
                 command_history: command_history::CommandHistory::empty(),
                 command_audit_bytes: 0,
@@ -1512,6 +1516,7 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
         }
         let registry_completion = self.registry_completion_proof()?;
         self.scan.historical_tables = None;
+        self.scan.structural_read_cache = None;
         self.scan.validation_read = None;
         drop(self.open_snapshot_read()?);
         let lease = self.scan.lease.take().ok_or_else(invariant)?;
@@ -1704,6 +1709,7 @@ impl RedbStructuralEvidenceSession {
         }
         let registry_completion = self.registry_completion_proof()?;
         self.scan.historical_tables = None;
+        self.scan.structural_read_cache = None;
         let read = self.scan.validation_read.take().ok_or_else(invariant)?;
         // Complete validation and its handoff retain the SAME immutable read.
         // A new read can establish continuity but cannot replace that proof pin.
@@ -1739,6 +1745,7 @@ impl RedbStructuralEvidenceSession {
     ) -> Result<(), StorageError> {
         self.verify_background_completion(&structural_end, &historical_end)?;
         self.scan.historical_tables = None;
+        self.scan.structural_read_cache = None;
         self.scan.validation_read = None;
         Ok(())
     }
@@ -3477,12 +3484,14 @@ fn inspect_epoch_row(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[expect(
     clippy::mutable_key_type,
     reason = "Schema identity ordering uses immutable lineage text, version and bundle hash; accounting is nonsemantic."
 )]
 fn inspect_terminal_row(
     transaction: &ReadTransaction,
+    read_cache: &StructuralReadCache,
     commands: &dyn CommandLookup,
     binding_bundles: &BTreeSet<riffdb_storage_api::DurableKeySchemaBindingV1>,
     inputs: &StartupValidationInputs,
@@ -3538,7 +3547,7 @@ fn inspect_terminal_row(
         )));
     }
     let terminal_plan_exists = plan_bundle_is_bound(binding_bundles, &plan);
-    let pending_exists = raw_exists(transaction, IDEMPOTENCY_PENDING, key)?;
+    let pending_exists = read_cache.idempotency_pending_exists(key)?;
     if !terminal_plan_exists || pending_exists {
         return Ok(Some(authoritative(StructuralFindingCode::MissingCrossLink)));
     }
@@ -3550,13 +3559,66 @@ fn inspect_terminal_row(
                     && provenance_matches(outcome, capsule.commit(), capsule.provenance())
                     && command_capsule_graph_is_reciprocal(transaction, &capsule)?
             }
-            None => outcome_graph_is_reciprocal(transaction, outcome)?,
+            None => read_cache.outcome_graph_is_reciprocal(outcome)?,
         };
         if !reciprocal {
             return Ok(Some(authoritative(
                 StructuralFindingCode::CrossLinkMismatch,
             )));
         }
+    }
+    Ok(None)
+}
+
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Schema identity ordering uses immutable lineage text, version and bundle hash; accounting is nonsemantic."
+)]
+fn inspect_materialized_terminal_row(
+    read_cache: &StructuralReadCache,
+    binding_bundles: &BTreeSet<riffdb_storage_api::DurableKeySchemaBindingV1>,
+    inputs: &StartupValidationInputs,
+    database_id: DatabaseId,
+    key: &[u8],
+    record: Result<IdempotencyRecordV1, StructuralFindingCode>,
+) -> Result<Option<StructuralFinding>, StorageError> {
+    let Ok(physical) = keys::decode_idempotency_key(key) else {
+        return Ok(Some(authoritative(StructuralFindingCode::MalformedRecord)));
+    };
+    let record = match record {
+        Ok(value) => value,
+        Err(code) => return Ok(Some(authoritative(code))),
+    };
+    let (identity, plan, outcome) = match &record {
+        IdempotencyRecordV1::StoredOutcome(value) => (value.identity(), value.plan(), Some(value)),
+        IdempotencyRecordV1::ExecutionFailed(value) => {
+            (value.pending().identity(), value.pending().plan(), None)
+        }
+        IdempotencyRecordV1::CommandLocator(_) => return Err(invariant()),
+    };
+    if identity.storage_key().ok().as_ref() != Some(&physical)
+        || identity.database_id() != database_id
+    {
+        return Ok(Some(authoritative(
+            StructuralFindingCode::CrossLinkMismatch,
+        )));
+    }
+    if !idempotency_digest_is_readable(inputs, identity.caller_key_digest()) {
+        return Ok(Some(authoritative(
+            StructuralFindingCode::DigestUnavailable,
+        )));
+    }
+    let terminal_plan_exists = plan_bundle_is_bound(binding_bundles, plan);
+    let pending_exists = read_cache.idempotency_pending_exists(key)?;
+    if !terminal_plan_exists || pending_exists {
+        return Ok(Some(authoritative(StructuralFindingCode::MissingCrossLink)));
+    }
+    if let Some(outcome) = outcome
+        && !read_cache.outcome_graph_is_reciprocal(outcome)?
+    {
+        return Ok(Some(authoritative(
+            StructuralFindingCode::CrossLinkMismatch,
+        )));
     }
     Ok(None)
 }
@@ -3680,6 +3742,7 @@ fn inspect_commit_row(
 )]
 fn inspect_provenance_row(
     transaction: &ReadTransaction,
+    read_cache: &StructuralReadCache,
     commands: &dyn CommandLookup,
     binding_bundles: &BTreeSet<riffdb_storage_api::DurableKeySchemaBindingV1>,
     key: &[u8],
@@ -3712,8 +3775,28 @@ fn inspect_provenance_row(
             &record == capsule.provenance()
                 && provenance_matches(capsule.outcome(), capsule.commit(), &record)
         }
-        None => provenance_graph_is_reciprocal(transaction, &record)?,
+        None => read_cache.provenance_graph_is_reciprocal(&record)?,
     };
+    Ok((record.provenance_id() != id
+        || !plan_bundle_is_bound(binding_bundles, record.plan())
+        || !reciprocal)
+        .then(|| authoritative(StructuralFindingCode::CrossLinkMismatch)))
+}
+
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Schema identity ordering uses immutable lineage text, version and bundle hash; accounting is nonsemantic."
+)]
+fn inspect_materialized_provenance_row(
+    read_cache: &StructuralReadCache,
+    binding_bundles: &BTreeSet<riffdb_storage_api::DurableKeySchemaBindingV1>,
+    key: &[u8],
+    record: &riffdb_storage_api::StoredProvenanceRecordV1,
+) -> Result<Option<StructuralFinding>, StorageError> {
+    let Ok(id) = keys::decode_provenance_key(key) else {
+        return Ok(Some(authoritative(StructuralFindingCode::MalformedRecord)));
+    };
+    let reciprocal = read_cache.provenance_graph_is_reciprocal(record)?;
     Ok((record.provenance_id() != id
         || !plan_bundle_is_bound(binding_bundles, record.plan())
         || !reciprocal)
@@ -6162,35 +6245,6 @@ fn get_outbox(
     }
 }
 
-fn outcome_graph_is_reciprocal(
-    transaction: &ReadTransaction,
-    outcome: &riffdb_storage_api::StoredOutcomeV1,
-) -> Result<bool, StorageError> {
-    let Some(commit) = get_commit(transaction, outcome.commit_sequence())? else {
-        // Idempotency terminal records are retained across prune; the commit
-        // body below the watermark is tombstone-covered absence (ADR-0085
-        // A2). The retained provenance record must still reciprocate.
-        let watermark = retention_watermark_sequence(transaction)?;
-        if crate::retention::sequence_covered_by_watermark(
-            outcome.commit_sequence().get(),
-            watermark,
-        ) {
-            return Ok(
-                get_provenance(transaction, outcome.provenance_id())?.is_some_and(|provenance| {
-                    provenance.commit_sequence() == outcome.commit_sequence()
-                        && provenance.identity() == outcome.identity()
-                }),
-            );
-        }
-        return Ok(false);
-    };
-    let Some(provenance) = get_provenance(transaction, outcome.provenance_id())? else {
-        return Ok(false);
-    };
-    Ok(outcome_matches_commit(outcome, &commit)
-        && provenance_matches(outcome, &commit, &provenance))
-}
-
 fn commit_graph_is_reciprocal(
     transaction: &ReadTransaction,
     commit: &riffdb_storage_api::StoredCommitRecordV1,
@@ -7420,31 +7474,6 @@ fn entity_history_matches_chain(
         Some(chain) => entity_row_matches_chain(chain, current),
         None => false,
     }
-}
-
-fn provenance_graph_is_reciprocal(
-    transaction: &ReadTransaction,
-    provenance: &riffdb_storage_api::StoredProvenanceRecordV1,
-) -> Result<bool, StorageError> {
-    let Some(commit) = get_commit(transaction, provenance.commit_sequence())? else {
-        // Provenance is retained across prune; commit bodies below the watermark
-        // are intentionally absent (tombstone-covered). Terminal outcome remains.
-        let watermark = retention_watermark_sequence(transaction)?;
-        if crate::retention::sequence_covered_by_watermark(
-            provenance.commit_sequence().get(),
-            watermark,
-        ) {
-            return Ok(get_terminal(transaction, provenance.identity())?
-                .is_some_and(|record| matches!(record, IdempotencyRecordV1::StoredOutcome(_))));
-        }
-        return Ok(false);
-    };
-    let Some(IdempotencyRecordV1::StoredOutcome(outcome)) =
-        get_terminal(transaction, provenance.identity())?
-    else {
-        return Ok(false);
-    };
-    Ok(provenance_matches(&outcome, &commit, provenance))
 }
 
 fn event_graph_is_reciprocal(

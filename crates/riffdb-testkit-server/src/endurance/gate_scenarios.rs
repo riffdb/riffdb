@@ -147,6 +147,7 @@ pub(super) const CONTRACT_V2_FOR_M6: &str = r#"contract HistoryAppend version 2 
 /// and returns its closed-vocabulary witness observation and evidence detail.
 pub(super) async fn execute_operator(
     cluster: &mut Cluster,
+    action_id: &str,
     slot: &str,
     _database: &str,
     op: OperatorOp,
@@ -218,7 +219,7 @@ pub(super) async fn execute_operator(
         }
         other_op => {
             Box::pin(super::gate_scenarios_advanced::execute_advanced_operator(
-                cluster, slot, _database, other_op, runtime, attempt,
+                cluster, action_id, slot, _database, other_op, runtime, attempt,
             ))
             .await
         }
@@ -284,7 +285,7 @@ async fn run_c2_idempotency_conflict(
     // Use the most recently committed write's idempotency key so C2 stays
     // valid across all 4 laps of a 24h campaign even after R1/R2 retention pruning.
     let key = cluster.last_committed_write.as_ref().map_or_else(
-        || format!("gate-{}-0", cluster.database),
+        || format!("gate_{}_0", cluster.database),
         |(k, _, _, _)| k.clone(),
     );
     // Each C2 lap must use a distinct conflicting element so the offline

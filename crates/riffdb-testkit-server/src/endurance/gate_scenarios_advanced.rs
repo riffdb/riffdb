@@ -19,7 +19,7 @@ use super::gate_scenarios::{extract_operation_id, run_operator_cli, wait_backup_
 use super::receipt::Role;
 use super::schedule::OperatorOp;
 use super::sha256_hex;
-use crate::history::record::{Migration, Record, Step};
+use crate::history::record::{FaultClass, Migration, Record, Step};
 use riffdb_client_rust::{app_v1, v1};
 use riffdb_errors::ApplicationErrorCode;
 use std::fs;
@@ -35,6 +35,7 @@ const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 /// multi-step operational workflows.
 pub(super) async fn execute_advanced_operator(
     cluster: &mut Cluster,
+    action_id: &str,
     slot: &str,
     database: &str,
     op: OperatorOp,
@@ -69,7 +70,7 @@ pub(super) async fn execute_advanced_operator(
             Box::pin(run_m9_offline_contract_apply(cluster, attempt)).await
         }
         OperatorOp::LosslessSwitchover => {
-            Box::pin(run_p1_lossless_switchover(cluster, attempt)).await
+            Box::pin(run_p1_lossless_switchover(cluster, action_id, attempt)).await
         }
         OperatorOp::ReplaceLiveVoter => {
             Box::pin(run_p3_replace_live_voter(cluster, runtime, attempt)).await
@@ -119,7 +120,10 @@ pub(super) async fn execute_advanced_operator(
         }
         OperatorOp::CertMissingCaRefusal => Box::pin(run_t3_cert_missing_ca_refusal(cluster)).await,
         OperatorOp::GracefulRollingRestart => {
-            Box::pin(run_k3_graceful_rolling_restart(cluster, runtime, attempt)).await
+            Box::pin(run_k3_graceful_rolling_restart(
+                cluster, action_id, runtime, attempt,
+            ))
+            .await
         }
         _ => Err(other(format!(
             "operator action {op:?} is handled by gate_scenarios"
@@ -1233,9 +1237,11 @@ async fn run_m9_offline_contract_apply(
 /// control plane is enabled, or verified lossless health/delta handoff).
 async fn run_p1_lossless_switchover(
     cluster: &mut Cluster,
+    action_id: &str,
     attempt: &mut Attempt,
 ) -> io::Result<(Option<String>, String)> {
     let old_primary = cluster.policy.primary.clone();
+    let mut switched = false;
     if cluster.policy.control_plane {
         let mut client = cluster.client(&old_primary).await?;
         let status = get_cluster_status(&mut client, &cluster.operator).await?;
@@ -1252,6 +1258,8 @@ async fn run_p1_lossless_switchover(
             })
             .ok_or_else(|| other("p1 no live alternate voter for switchover"))?;
         let target_id = target_member.node_id;
+        cluster.fault(action_id, &[old_primary.as_str()], FaultClass::Switchover)?;
+        switched = true;
         let _ = change_cluster_settled(
             &mut client,
             &cluster.operator,
@@ -1311,6 +1319,9 @@ async fn run_p1_lossless_switchover(
             let _ = cluster.wait_applied_health(&follower, cluster.head).await;
         }
         reattached = cluster.caught_up(&old_primary).await?.is_some();
+    }
+    if switched {
+        cluster.recovered(&old_primary, reattached)?;
     }
     Ok((
         reattached.then(|| witness::SWITCHOVER_REATTACHED.to_owned()),
@@ -2062,6 +2073,7 @@ client_ca = "{missing}"
 /// first, then primary), verifying readiness and frontier catch-up after each.
 async fn run_k3_graceful_rolling_restart(
     cluster: &mut Cluster,
+    action_id: &str,
     runtime: &Runtime,
     attempt: &mut Attempt,
 ) -> io::Result<(Option<String>, String)> {
@@ -2072,12 +2084,19 @@ async fn run_k3_graceful_rolling_restart(
         .map(|n| n.slot.clone())
         .collect();
     for slot in &followers {
+        cluster.fault(
+            &format!("{action_id}-{slot}"),
+            &[slot.as_str()],
+            FaultClass::Other,
+        )?;
         cluster.stop(slot, runtime, attempt)?;
         if let Some(node) = cluster.nodes.get_mut(slot) {
             node.restarts += 1;
         }
         cluster.start(slot, runtime, attempt)?;
-        if cluster.caught_up(slot).await?.is_none() {
+        let caught = cluster.caught_up(slot).await?.is_some();
+        cluster.recovered(slot, caught)?;
+        if !caught {
             return Err(other(format!("k3 follower {slot} did not catch up")));
         }
     }
@@ -2085,8 +2104,19 @@ async fn run_k3_graceful_rolling_restart(
     if cluster.policy.control_plane {
         // Production rolling restart switches leadership cleanly before
         // restarting the former primary as a follower.
-        let _ = run_p1_lossless_switchover(cluster, attempt).await?;
+        let _ = run_p1_lossless_switchover(cluster, &format!("{action_id}-switchover"), attempt)
+            .await?;
     }
+    let primary_class = if cluster.policy.control_plane {
+        FaultClass::Other
+    } else {
+        FaultClass::Restart
+    };
+    cluster.fault(
+        &format!("{action_id}-{old_primary}"),
+        &[old_primary.as_str()],
+        primary_class,
+    )?;
     cluster.stop(&old_primary, runtime, attempt)?;
     if let Some(node) = cluster.nodes.get_mut(&old_primary) {
         node.restarts += 1;
@@ -2101,6 +2131,7 @@ async fn run_k3_graceful_rolling_restart(
     } else {
         cluster.health(&old_primary).await.is_ok()
     };
+    cluster.recovered(&old_primary, ok)?;
     if !ok {
         return Err(other(format!(
             "k3 former primary {old_primary} did not recover cleanly"

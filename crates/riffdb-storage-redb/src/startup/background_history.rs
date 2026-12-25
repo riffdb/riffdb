@@ -131,6 +131,7 @@ impl RedbBackgroundScrubSession {
         }
         self.check_prefix_refresh_current()?;
         let root = root.try_into_value().map_err(|_| invariant())?;
+        self.session.scan.structural_read_cache = None;
         self.session.scan.validation_read = Some(root.into_transaction());
         self.retained_history_validated = true;
         Ok(())
@@ -148,6 +149,7 @@ impl RedbBackgroundScrubSession {
         self.session
             .verify_background_completion(&structural_end, &historical_end)?;
         self.session.scan.historical_tables = None;
+        self.session.scan.structural_read_cache = None;
         let read = self
             .session
             .scan
