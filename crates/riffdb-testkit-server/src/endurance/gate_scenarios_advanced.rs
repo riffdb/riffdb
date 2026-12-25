@@ -70,7 +70,12 @@ pub(super) async fn execute_advanced_operator(
             Box::pin(run_m9_offline_contract_apply(cluster, attempt)).await
         }
         OperatorOp::LosslessSwitchover => {
-            Box::pin(run_p1_lossless_switchover(cluster, action_id, attempt)).await
+            Box::pin(run_p1_lossless_switchover(
+                cluster,
+                Some(action_id),
+                attempt,
+            ))
+            .await
         }
         OperatorOp::ReplaceLiveVoter => {
             Box::pin(run_p3_replace_live_voter(cluster, runtime, attempt)).await
@@ -1237,11 +1242,13 @@ async fn run_m9_offline_contract_apply(
 /// control plane is enabled, or verified lossless health/delta handoff).
 async fn run_p1_lossless_switchover(
     cluster: &mut Cluster,
-    action_id: &str,
+    fault_id: Option<&str>,
     attempt: &mut Attempt,
 ) -> io::Result<(Option<String>, String)> {
     let old_primary = cluster.policy.primary.clone();
-    let mut switched = false;
+    if let Some(id) = fault_id {
+        cluster.fault(id, &[old_primary.as_str()], FaultClass::Switchover)?;
+    }
     if cluster.policy.control_plane {
         let mut client = cluster.client(&old_primary).await?;
         let status = get_cluster_status(&mut client, &cluster.operator).await?;
@@ -1258,8 +1265,6 @@ async fn run_p1_lossless_switchover(
             })
             .ok_or_else(|| other("p1 no live alternate voter for switchover"))?;
         let target_id = target_member.node_id;
-        cluster.fault(action_id, &[old_primary.as_str()], FaultClass::Switchover)?;
-        switched = true;
         let _ = change_cluster_settled(
             &mut client,
             &cluster.operator,
@@ -1320,7 +1325,7 @@ async fn run_p1_lossless_switchover(
         }
         reattached = cluster.caught_up(&old_primary).await?.is_some();
     }
-    if switched {
+    if fault_id.is_some() {
         cluster.recovered(&old_primary, reattached)?;
     }
     Ok((
@@ -2077,6 +2082,7 @@ async fn run_k3_graceful_rolling_restart(
     runtime: &Runtime,
     attempt: &mut Attempt,
 ) -> io::Result<(Option<String>, String)> {
+    cluster.fault(action_id, &[action_id], FaultClass::Other)?;
     let followers: Vec<String> = cluster
         .nodes
         .values()
@@ -2084,19 +2090,14 @@ async fn run_k3_graceful_rolling_restart(
         .map(|n| n.slot.clone())
         .collect();
     for slot in &followers {
-        cluster.fault(
-            &format!("{action_id}-{slot}"),
-            &[slot.as_str()],
-            FaultClass::Other,
-        )?;
         cluster.stop(slot, runtime, attempt)?;
         if let Some(node) = cluster.nodes.get_mut(slot) {
             node.restarts += 1;
         }
         cluster.start(slot, runtime, attempt)?;
         let caught = cluster.caught_up(slot).await?.is_some();
-        cluster.recovered(slot, caught)?;
         if !caught {
+            cluster.recovered(action_id, false)?;
             return Err(other(format!("k3 follower {slot} did not catch up")));
         }
     }
@@ -2104,19 +2105,8 @@ async fn run_k3_graceful_rolling_restart(
     if cluster.policy.control_plane {
         // Production rolling restart switches leadership cleanly before
         // restarting the former primary as a follower.
-        let _ = run_p1_lossless_switchover(cluster, &format!("{action_id}-switchover"), attempt)
-            .await?;
+        let _ = run_p1_lossless_switchover(cluster, None, attempt).await?;
     }
-    let primary_class = if cluster.policy.control_plane {
-        FaultClass::Other
-    } else {
-        FaultClass::Restart
-    };
-    cluster.fault(
-        &format!("{action_id}-{old_primary}"),
-        &[old_primary.as_str()],
-        primary_class,
-    )?;
     cluster.stop(&old_primary, runtime, attempt)?;
     if let Some(node) = cluster.nodes.get_mut(&old_primary) {
         node.restarts += 1;
@@ -2131,7 +2121,7 @@ async fn run_k3_graceful_rolling_restart(
     } else {
         cluster.health(&old_primary).await.is_ok()
     };
-    cluster.recovered(&old_primary, ok)?;
+    cluster.recovered(action_id, ok)?;
     if !ok {
         return Err(other(format!(
             "k3 former primary {old_primary} did not recover cleanly"

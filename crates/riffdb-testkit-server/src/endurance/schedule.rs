@@ -237,6 +237,20 @@ impl Action {
         }
     }
 
+    /// Whether an operator action injects and heals its own fault window
+    /// inside its single action interval (`P1` lossless switchover and `K3`
+    /// graceful rolling restart).
+    #[must_use]
+    pub const fn self_heals_fault(&self) -> bool {
+        matches!(
+            self,
+            Self::Operator {
+                op: OperatorOp::LosslessSwitchover | OperatorOp::GracefulRollingRestart,
+                ..
+            }
+        )
+    }
+
     /// What an injecting action's fault holds until it is healed: its links
     /// (a sever, a delay, a partition) or its slot (a kill, a stop, a storage
     /// stall, a clock step), each once. Empty for an action that injects

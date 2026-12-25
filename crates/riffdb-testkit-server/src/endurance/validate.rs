@@ -411,6 +411,26 @@ fn fault_time_findings(inputs: &Inputs<'_>, facts: &HistoryFacts, out: &mut Vec<
         let Some(action) = scheduled(&result.action) else {
             continue;
         };
+        if action.action.self_heals_fault()
+            && let Some((id, fault)) = facts.faults.get_key_value(result.action.as_str())
+        {
+            if fault.injected != 1 || fault.recovered != 1 {
+                bad(format!(
+                    "self-healing fault {id:.64} must be injected and recovered once"
+                ));
+                continue;
+            }
+            if !fault.injected_ns.is_some_and(|ns| inside(ns, result)) {
+                bad(format!(
+                    "fault {id:.64}'s injection lies outside its action's window"
+                ));
+            }
+            if !fault.recovered_ns.is_some_and(|ns| inside(ns, result)) {
+                bad(format!(
+                    "fault {id:.64}'s recovery lies outside its action's window"
+                ));
+            }
+        }
         if action.action.injects()
             && let Some((id, fault)) = facts.faults.get_key_value(result.action.as_str())
         {
@@ -591,20 +611,18 @@ fn evidence_findings(inputs: &Inputs<'_>, facts: &HistoryFacts, out: &mut Vec<Fi
     }
     // Faults: every history fault is an injecting action that ran, and every
     // injecting action that ran has its history fault.
-    let injected = inputs
-        .action_results
-        .iter()
-        .filter(|r| r.outcome == super::action::Outcome::Ok)
-        .filter(|r| {
-            inputs
-                .schedule
-                .document
-                .actions
-                .iter()
-                .any(|a| a.id == r.action && a.action.injects())
-        })
-        .map(|r| r.action.as_str())
-        .collect::<BTreeSet<_>>();
+    let injected =
+        inputs
+            .action_results
+            .iter()
+            .filter(|r| r.outcome == super::action::Outcome::Ok)
+            .filter(|r| {
+                inputs.schedule.document.actions.iter().any(|a| {
+                    a.id == r.action && (a.action.injects() || a.action.self_heals_fault())
+                })
+            })
+            .map(|r| r.action.as_str())
+            .collect::<BTreeSet<_>>();
     let recorded = facts
         .faults
         .keys()
@@ -1137,7 +1155,7 @@ fn scenario_classes(
         .document
         .actions
         .iter()
-        .filter(|a| a.action.injects())
+        .filter(|a| a.action.injects() || a.action.self_heals_fault())
         .filter(|a| {
             facts
                 .faults
