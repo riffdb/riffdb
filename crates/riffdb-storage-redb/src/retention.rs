@@ -1802,15 +1802,27 @@ fn staged_migration_frozen_frontier(
     let journal = transaction
         .open_table(CONTRACT_MIGRATION_JOURNAL)
         .map_err(table_error)?;
-    let mut min_frontier: Option<u64> = None;
+    let mut terminal_operations = BTreeSet::new();
+    let mut open_frontiers: Vec<(riffdb_types::ContractMigrationOperationId, u64)> = Vec::new();
     for entry in journal.iter().map_err(precommit_storage_error)? {
         let (key, value) = entry.map_err(precommit_storage_error)?;
-        let frontier = if crate::keys::is_contract_migration_journal_v2_key(key.value()) {
+        if crate::keys::is_contract_migration_journal_v2_key(key.value()) {
             let row = riffdb_storage_api::StoredContractMigrationJournalV2::decode_canonical(
                 value.value(),
             )
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-            row.frozen_application_frontier()
+            if row.step() == riffdb_storage_api::ContractMigrationJournalStepV1::Complete
+                || matches!(
+                    row.online_phase(),
+                    riffdb_storage_api::OnlineMigrationPhaseV1::Complete
+                        | riffdb_storage_api::OnlineMigrationPhaseV1::FailedClosed
+                        | riffdb_storage_api::OnlineMigrationPhaseV1::Aborted
+                )
+            {
+                terminal_operations.insert(row.operation_id());
+            } else if let Some(frontier) = row.frozen_application_frontier() {
+                open_frontiers.push((row.operation_id(), frontier.get()));
+            }
         } else if crate::keys::is_online_migration_sync_key(key.value()) {
             let sync = riffdb_storage_api::OnlineMigrationReplicationEventV1::decode_canonical(
                 value.value(),
@@ -1818,27 +1830,35 @@ fn staged_migration_frozen_frontier(
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
             match sync {
                 riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(prepare) => {
-                    prepare.anchor_v3_point().frontier().application()
+                    if let Some(frontier) = prepare.anchor_v3_point().frontier().application() {
+                        open_frontiers.push((prepare.operation_id(), frontier.get()));
+                    }
                 }
-                riffdb_storage_api::OnlineMigrationReplicationEventV1::Cutover(_)
-                | riffdb_storage_api::OnlineMigrationReplicationEventV1::Abort(_) => None,
+                riffdb_storage_api::OnlineMigrationReplicationEventV1::Cutover(cutover) => {
+                    terminal_operations.insert(cutover.operation_id());
+                }
+                riffdb_storage_api::OnlineMigrationReplicationEventV1::Abort(abort) => {
+                    terminal_operations.insert(abort.operation_id());
+                }
             }
         } else {
             let item = riffdb_storage_api::proto_codec::decode_contract_migration_journal_v1(
                 value.value(),
             )
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-            item.into_parts().0.frozen_application_frontier()
-        };
-        if let Some(frontier) = frontier {
-            let seq = frontier.get();
-            min_frontier = Some(match min_frontier {
-                None => seq,
-                Some(existing) => existing.min(seq),
-            });
+            let row = item.into_parts().0;
+            if row.step() == riffdb_storage_api::ContractMigrationJournalStepV1::Complete {
+                terminal_operations.insert(row.operation_id());
+            } else if let Some(frontier) = row.frozen_application_frontier() {
+                open_frontiers.push((row.operation_id(), frontier.get()));
+            }
         }
     }
-    Ok(min_frontier)
+    Ok(open_frontiers
+        .into_iter()
+        .filter(|(operation_id, _)| !terminal_operations.contains(operation_id))
+        .map(|(_, seq)| seq)
+        .min())
 }
 
 fn digest_and_count_range(

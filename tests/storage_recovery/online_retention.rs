@@ -360,6 +360,140 @@ fn online_retention_honors_a_staged_migration_frozen_frontier() {
     assert!(retention_tombstones(&path.0).is_empty());
 }
 
+/// Regression: a completed migration writes a terminal `Complete` V1 journal
+/// row (and for online migrations, a `Cutover` sync row while the stage's V2
+/// journal row remains in `CONTRACT_MIGRATION_JOURNAL`). Only *open*
+/// migrations may fence retention; completed or aborted migrations must never
+/// permanently pin online retention at their historical anchor frontier.
+// req: STO-030, STO-031, MIG-023
+#[test]
+fn online_retention_advances_past_completed_offline_and_online_migration_journals() {
+    use redb::TableDefinition;
+    use riffdb_storage_api::{
+        ContractMigrationArtifactsV1, ContractMigrationCutoverV1, ContractMigrationJournalStepV1,
+        IncrementalMigrationWitnessV1, MigrationScanCursor, OnlineMigrationPhaseV1,
+        OnlineMigrationReplicationEventV1, StoredContractMigrationJournalV1,
+        StoredContractMigrationJournalV2, StoredContractMigrationJournalV2Parts,
+    };
+    use riffdb_types::{
+        AdministrationSequence, ContractBundleHash, ContractMigrationInputHash,
+        ContractMigrationOperationId, MigrationBundleHash,
+    };
+    let path = TestDatabasePath::new("online-retention-completed-migration");
+    prepare_segmented_history(&path.0, true);
+
+    let completed_op =
+        ContractMigrationOperationId::from_unix_milliseconds_and_random(2, [0x25; 10])
+            .expect("completed op id");
+    let artifacts = ContractMigrationArtifactsV1::new(
+        ContractBundleHash::from_bytes([0x66; 32]),
+        ContractBundleHash::from_bytes([0x77; 32]),
+        MigrationBundleHash::from_bytes([0x88; 32]),
+    );
+    let frozen = Some(CommitSequence::new(GROUP / 2).expect("frozen frontier"));
+    let v1_complete = StoredContractMigrationJournalV1::new(
+        database_id(),
+        completed_op,
+        ContractMigrationInputHash::from_bytes([0x55; 32]),
+        artifacts,
+        ContractMigrationJournalStepV1::Complete,
+        MigrationScanCursor::start(),
+        0,
+        0,
+        1,
+        frozen,
+        Vec::new(),
+        None,
+    )
+    .expect("complete v1 journal");
+    let v2_leftover =
+        StoredContractMigrationJournalV2::new(StoredContractMigrationJournalV2Parts {
+            database_id: database_id(),
+            operation_id: completed_op,
+            input_hash: ContractMigrationInputHash::from_bytes([0x55; 32]),
+            artifacts,
+            online_phase: OnlineMigrationPhaseV1::CuttingOver,
+            step: ContractMigrationJournalStepV1::ReadyForCutover,
+            source_hold_id: None,
+            cursor: MigrationScanCursor::start(),
+            checked_rows: 0,
+            changed_rows: 0,
+            batch_count: 1,
+            delta_commits_applied: 0,
+            frozen_application_frontier: frozen,
+            required_projections: Vec::new(),
+            witness: IncrementalMigrationWitnessV1::initial(None, 0, 0, 0),
+            previous_hash: None,
+        })
+        .expect("leftover v2 journal");
+    let cutover_sync = OnlineMigrationReplicationEventV1::Cutover(ContractMigrationCutoverV1::new(
+        database_id(),
+        completed_op,
+        artifacts,
+        AdministrationSequence::new(1).expect("admin seq"),
+        frozen,
+    ));
+    {
+        let database = Database::open(&path.0).expect("open raw");
+        let write = database.begin_write().expect("write");
+        {
+            let mut table = write
+                .open_table(TableDefinition::<&[u8], &[u8]>::new(
+                    "contract_migration_journal",
+                ))
+                .expect("journal table");
+            let v1_bytes =
+                riffdb_storage_api::proto_codec::encode_contract_migration_journal_v1(&v1_complete)
+                    .expect("encode v1");
+            table
+                .insert(completed_op.into_bytes().as_slice(), v1_bytes.as_bytes())
+                .expect("insert v1");
+            let mut v2_key = [0_u8; 17];
+            v2_key[0] = 0x67;
+            v2_key[1..].copy_from_slice(&completed_op.into_bytes());
+            let v2_bytes = v2_leftover.encode_canonical().expect("encode v2");
+            table
+                .insert(v2_key.as_slice(), v2_bytes.as_slice())
+                .expect("insert v2");
+            let mut sync_key = [0_u8; 17];
+            sync_key[0] = 0x68;
+            sync_key[1..].copy_from_slice(&completed_op.into_bytes());
+            let sync_bytes = cutover_sync.encode_canonical().expect("encode sync");
+            table
+                .insert(sync_key.as_slice(), sync_bytes.as_slice())
+                .expect("insert sync");
+        }
+        write.commit().expect("commit completed migration rows");
+    }
+
+    let ports =
+        open_operational_completed_fixture(RedbStore::open(&path.0).expect("open post-migration"));
+    let step = ports
+        .online_retention_step(sequences(1), sequences(256))
+        .expect("retention step past completed migration");
+    let OnlineRetentionStep::Advanced {
+        through,
+        sequences: pruned,
+    } = step
+    else {
+        panic!("completed migration must not fence online retention, got {step:?}");
+    };
+    assert!(
+        through > GROUP / 2 && pruned > 0,
+        "retention must advance past the completed migration's historical frontier (through={through}, pruned={pruned})"
+    );
+    assert_pruned(&ports, 1);
+    assert_pruned(&ports, GROUP / 2);
+    drop(ports);
+    assert_eq!(
+        riffdb_storage_redb::RedbOfflineRetention::bind(&path.0)
+            .status()
+            .expect("retention status")
+            .watermark_sequence,
+        through,
+    );
+}
+
 /// A database promoted from follower holds the previous primary's `Prepare`
 /// with no receipt (`MIG-023`). That row pins retention at its anchor until
 /// primary start-up replaces it with an `Abort`; then the lane advances.

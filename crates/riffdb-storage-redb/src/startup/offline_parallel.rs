@@ -228,6 +228,23 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 rows.push(AuditInspection::Row { index, key, value });
             }
         }
+        if rows
+            .iter()
+            .all(|row| matches!(row, AuditInspection::Ready(_)))
+        {
+            let mut results = Vec::with_capacity(rows.len());
+            for row in rows {
+                if let AuditInspection::Ready(result) = row {
+                    results.push(result);
+                }
+            }
+            if phase == 21 {
+                self.walked_suffix_counts[phase] = self.walked_suffix_counts[phase]
+                    .checked_add(results.len() as u64)
+                    .ok_or_else(limit_exceeded)?;
+            }
+            return Ok(Some(results));
+        }
         let read = self.validation_read.as_ref().ok_or_else(invariant)?;
         let read_cache = self.structural_read_cache.as_ref();
         let context = StructuralInspectContext {
