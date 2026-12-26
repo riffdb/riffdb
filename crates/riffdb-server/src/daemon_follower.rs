@@ -381,7 +381,16 @@ async fn start_inner(
                 hints.push(hint);
             }
             if let DaemonError::Replication(failure) = error {
-                latest = Some(failure);
+                // Keep a designee's specific refusal (e.g. `Unavailable`,
+                // `NotMember`, `StaleEpoch`) visible in `RDB-LOG-0309` rather
+                // than letting a follower's subsequent `NotDesignee` in the
+                // same round overwrite it.
+                if latest.is_none()
+                    || !matches!(failure, ReplicationFailure::NotDesignee(_))
+                    || matches!(latest, Some(ReplicationFailure::NotDesignee(_)))
+                {
+                    latest = Some(failure);
+                }
             }
         }
         // ADR-0410 Amendment 7 decision 4: a round shows the file stale only

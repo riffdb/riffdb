@@ -1200,6 +1200,10 @@ impl RedbStore {
                     entity_chains: None,
                     prebuilt_entity_chains: None,
                     prebuilt_commit_plans: None,
+                    idempotency_plan_collector: None,
+                    provenance_plan_collector: None,
+                    prebuilt_idempotency_plans: None,
+                    prebuilt_provenance_plans: None,
                     reactive_publication_audit_decodes: 0,
                     pending_entity_orphan_findings: VecDeque::new(),
                     derived_rows: derived_row_validation::DerivedRowTally::default(),
@@ -1411,6 +1415,10 @@ impl RedbStore {
                 entity_chains: None,
                 prebuilt_entity_chains: None,
                 prebuilt_commit_plans: None,
+                idempotency_plan_collector: checkpoint.is_none().then(CommitPlanCollector::default),
+                provenance_plan_collector: checkpoint.is_none().then(CommitPlanCollector::default),
+                prebuilt_idempotency_plans: None,
+                prebuilt_provenance_plans: None,
                 reactive_publication_audit_decodes,
                 pending_entity_orphan_findings: VecDeque::new(),
                 derived_rows: derived_row_validation::DerivedRowTally::default(),
@@ -4549,10 +4557,33 @@ fn next_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+#[derive(Default)]
+struct PrecollectedPlanSources {
+    commits: Option<PrecollectedCommitPlans>,
+    idempotency: Option<PrecollectedCommitPlans>,
+    provenance: Option<PrecollectedCommitPlans>,
+}
+
+#[cfg(test)]
 fn build_historical_evidence_plan(
     transaction: &ReadTransaction,
     inputs: &StartupValidationInputs,
     commit_plans: Option<PrecollectedCommitPlans>,
+) -> Result<HistoricalEvidencePlan, StorageError> {
+    build_historical_evidence_plan_with_precollected(
+        transaction,
+        inputs,
+        PrecollectedPlanSources {
+            commits: commit_plans,
+            ..Default::default()
+        },
+    )
+}
+
+fn build_historical_evidence_plan_with_precollected(
+    transaction: &ReadTransaction,
+    inputs: &StartupValidationInputs,
+    plans: PrecollectedPlanSources,
 ) -> Result<HistoricalEvidencePlan, StorageError> {
     let mut ordered: std::collections::BTreeMap<Vec<u8>, EvidenceLocator> =
         std::collections::BTreeMap::new();
@@ -4577,7 +4608,7 @@ fn build_historical_evidence_plan(
 
         collect_bundle_locators(transaction, &mut insert)?;
         collect_contract_migration_edge_locators(transaction, &mut insert)?;
-        collect_plan_locators(transaction, commit_plans, &mut insert)?;
+        collect_plan_locators(transaction, plans, &mut insert)?;
         collect_active_catalog_locator(transaction, &mut insert)?;
         collect_capability_partition_locators(transaction, inputs, &mut insert)?;
     }
@@ -4698,7 +4729,7 @@ fn collect_bundle_locators(
 
 fn collect_plan_locators(
     transaction: &ReadTransaction,
-    commit_plans: Option<PrecollectedCommitPlans>,
+    plans: PrecollectedPlanSources,
     insert: &mut dyn FnMut(Vec<u8>, EvidenceLocator) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     let mut push_plan = |plan: riffdb_storage_api::ExecutablePlanRef| -> Result<(), StorageError> {
@@ -4708,28 +4739,43 @@ fn collect_plan_locators(
             EvidenceLocator::PlanReference(plan),
         )
     };
-    let terminal = transaction.open_table(IDEMPOTENCY).map_err(table_error)?;
-    for entry in terminal.iter().map_err(precommit_storage_error)? {
-        let (key, value) = entry.map_err(precommit_storage_error)?;
-        let physical = keys::decode_idempotency_key(key.value()).map_err(|_| corrupt())?;
-        let record =
-            decoded(codec::decode_idempotency_record_v1(value.value())).map_err(|_| corrupt())?;
-        let (identity, plan) = match &record {
-            IdempotencyRecordV1::StoredOutcome(value) => {
-                (value.identity().clone(), value.plan().clone())
+    match plans.idempotency {
+        // ADR-0440: the complete structural walk already read every IDEMPOTENCY
+        // row from this pinned snapshot in table order and stopped on the first
+        // corruption refusal.
+        Some(precollected) => {
+            for plan in precollected.plans {
+                push_plan(plan)?;
             }
-            IdempotencyRecordV1::ExecutionFailed(value) => (
-                value.pending().identity().clone(),
-                value.pending().plan().clone(),
-            ),
-            // Successful command plans are collected once from COMMITS below;
-            // structural evidence already proved every locator reciprocal.
-            IdempotencyRecordV1::CommandLocator(_) => continue,
-        };
-        if identity.storage_key().ok().as_ref() != Some(&physical) {
-            return Err(corrupt());
+            if let Some(error) = precollected.error {
+                return Err(error);
+            }
         }
-        push_plan(plan)?;
+        None => {
+            let terminal = transaction.open_table(IDEMPOTENCY).map_err(table_error)?;
+            for entry in terminal.iter().map_err(precommit_storage_error)? {
+                let (key, value) = entry.map_err(precommit_storage_error)?;
+                let physical = keys::decode_idempotency_key(key.value()).map_err(|_| corrupt())?;
+                let record = decoded(codec::decode_idempotency_record_v1(value.value()))
+                    .map_err(|_| corrupt())?;
+                let (identity, plan) = match &record {
+                    IdempotencyRecordV1::StoredOutcome(value) => {
+                        (value.identity().clone(), value.plan().clone())
+                    }
+                    IdempotencyRecordV1::ExecutionFailed(value) => (
+                        value.pending().identity().clone(),
+                        value.pending().plan().clone(),
+                    ),
+                    // Successful command plans are collected once from COMMITS below;
+                    // structural evidence already proved every locator reciprocal.
+                    IdempotencyRecordV1::CommandLocator(_) => continue,
+                };
+                if identity.storage_key().ok().as_ref() != Some(&physical) {
+                    return Err(corrupt());
+                }
+                push_plan(plan)?;
+            }
+        }
     }
     let pending = transaction
         .open_table(IDEMPOTENCY_PENDING)
@@ -4744,7 +4790,7 @@ fn collect_plan_locators(
         }
         push_plan(record.plan().clone())?;
     }
-    match commit_plans {
+    match plans.commits {
         // ADR-0287: the walk's single COMMITS pass already read every row's
         // plans from this snapshot, in this order, and stopped where this
         // loop would have stopped.
@@ -4769,22 +4815,37 @@ fn collect_plan_locators(
             }
         }
     }
-    let provenance = transaction.open_table(PROVENANCE).map_err(table_error)?;
-    for entry in provenance.iter().map_err(precommit_storage_error)? {
-        let (key, value) = entry.map_err(precommit_storage_error)?;
-        let id = keys::decode_provenance_key(key.value()).map_err(|_| corrupt())?;
-        let record = match decoded(codec::decode_provenance_record_v1(value.value())) {
-            Ok(record) => record,
-            Err(_) => {
-                let _locator = decoded(codec::decode_command_locator_v1(value.value()))
-                    .map_err(|_| corrupt())?;
-                continue;
+    match plans.provenance {
+        // ADR-0440: the complete structural walk already read every PROVENANCE
+        // row from this pinned snapshot in table order and stopped on the first
+        // corruption refusal.
+        Some(precollected) => {
+            for plan in precollected.plans {
+                push_plan(plan)?;
             }
-        };
-        if record.provenance_id() != id {
-            return Err(corrupt());
+            if let Some(error) = precollected.error {
+                return Err(error);
+            }
         }
-        push_plan(record.plan().clone())?;
+        None => {
+            let provenance = transaction.open_table(PROVENANCE).map_err(table_error)?;
+            for entry in provenance.iter().map_err(precommit_storage_error)? {
+                let (key, value) = entry.map_err(precommit_storage_error)?;
+                let id = keys::decode_provenance_key(key.value()).map_err(|_| corrupt())?;
+                let record = match decoded(codec::decode_provenance_record_v1(value.value())) {
+                    Ok(record) => record,
+                    Err(_) => {
+                        let _locator = decoded(codec::decode_command_locator_v1(value.value()))
+                            .map_err(|_| corrupt())?;
+                        continue;
+                    }
+                };
+                if record.provenance_id() != id {
+                    return Err(corrupt());
+                }
+                push_plan(record.plan().clone())?;
+            }
+        }
     }
     Ok(())
 }
@@ -4946,6 +5007,7 @@ struct PrecollectedCommitPlans {
 /// exceed the evidence-index ceiling.
 #[derive(Default)]
 struct CommitPlanCollector {
+    seen_plans: BTreeSet<riffdb_storage_api::ExecutablePlanRef>,
     seen: BTreeSet<Vec<u8>>,
     plans: Vec<riffdb_storage_api::ExecutablePlanRef>,
     bytes: usize,
@@ -4969,12 +5031,92 @@ impl CommitPlanCollector {
         match commit_row_plans(key, value, events, segments) {
             Ok(Some(plans)) => {
                 for plan in plans {
-                    self.push(plan);
+                    self.push(&plan);
                 }
             }
             Ok(None) => {}
             Err(error) => self.error = Some(error),
         }
+    }
+
+    /// Records a plan from a row whose key, payload, and key-binding check
+    /// already passed on this pinned snapshot (ADR-0440).
+    fn push_valid(&mut self, plan: &riffdb_storage_api::ExecutablePlanRef) {
+        if self.abandoned || self.error.is_some() {
+            return;
+        }
+        self.push(plan);
+    }
+
+    /// Evaluates an already-decoded `IDEMPOTENCY` row with the exact predicates
+    /// of [`collect_plan_locators`] without decoding the payload a second time
+    /// (ADR-0440).
+    fn idempotency_record(
+        &mut self,
+        key: &[u8],
+        record: Result<&IdempotencyRecordV1, StructuralFindingCode>,
+    ) {
+        if self.abandoned || self.error.is_some() {
+            return;
+        }
+        let Ok(physical) = keys::decode_idempotency_key(key) else {
+            self.error = Some(corrupt());
+            return;
+        };
+        let Ok(record) = record else {
+            self.error = Some(corrupt());
+            return;
+        };
+        let (identity, plan) = match record {
+            IdempotencyRecordV1::StoredOutcome(value) => (value.identity(), value.plan()),
+            IdempotencyRecordV1::ExecutionFailed(value) => {
+                (value.pending().identity(), value.pending().plan())
+            }
+            IdempotencyRecordV1::CommandLocator(_) => return,
+        };
+        if identity.storage_key().ok().as_ref() != Some(&physical) {
+            self.error = Some(corrupt());
+            return;
+        }
+        self.push(plan);
+    }
+
+    /// Evaluates one `IDEMPOTENCY` row with the exact predicates of
+    /// [`collect_plan_locators`] (used by tests and fallback paths; ADR-0440).
+    #[cfg(test)]
+    fn idempotency_row(&mut self, key: &[u8], value: &[u8]) {
+        if self.abandoned || self.error.is_some() {
+            return;
+        }
+        let record = decoded(codec::decode_idempotency_record_v1(value));
+        self.idempotency_record(key, record.as_ref().map_err(|&code| code));
+    }
+
+    /// Evaluates one `PROVENANCE` row with the exact predicates of
+    /// [`collect_plan_locators`] (used for corrupt/command-locator rows and
+    /// single-threaded walks; ADR-0440).
+    fn provenance_row(&mut self, key: &[u8], value: &[u8]) {
+        if self.abandoned || self.error.is_some() {
+            return;
+        }
+        let Ok(id) = keys::decode_provenance_key(key) else {
+            self.error = Some(corrupt());
+            return;
+        };
+        let record = match decoded(codec::decode_provenance_record_v1(value)) {
+            Ok(record) => record,
+            Err(_) => {
+                if decoded(codec::decode_command_locator_v1(value)).is_err() {
+                    self.error = Some(corrupt());
+                }
+                return;
+            }
+        };
+        if record.provenance_id() != id {
+            self.error = Some(corrupt());
+            return;
+        }
+        self.push(record.plan());
     }
 
     /// Records a row-iteration failure, which the historical plan's own loop
@@ -4985,24 +5127,31 @@ impl CommitPlanCollector {
         }
     }
 
-    fn push(&mut self, plan: riffdb_storage_api::ExecutablePlanRef) {
+    fn push(&mut self, plan: &riffdb_storage_api::ExecutablePlanRef) {
+        if self.seen_plans.contains(plan) {
+            return;
+        }
+        let owned = plan.clone();
         let order_key =
-            historical_order_key(&HistoricalSemanticEvidence::PlanReference(plan.clone()));
+            historical_order_key(&HistoricalSemanticEvidence::PlanReference(owned.clone()));
         if self.seen.contains(&order_key) {
+            self.seen_plans.insert(owned);
             return;
         }
         let charge = order_key
             .len()
-            .saturating_add(EvidenceLocator::PlanReference(plan.clone()).retained_bytes());
+            .saturating_add(EvidenceLocator::PlanReference(owned.clone()).retained_bytes());
         self.bytes = self.bytes.saturating_add(charge);
         if self.bytes > MAX_STARTUP_EVIDENCE_INDEX_BYTES {
             self.abandoned = true;
+            self.seen_plans = BTreeSet::new();
             self.seen = BTreeSet::new();
             self.plans = Vec::new();
             return;
         }
+        self.seen_plans.insert(owned.clone());
         self.seen.insert(order_key);
-        self.plans.push(plan);
+        self.plans.push(owned);
     }
 
     fn finish(self) -> Option<PrecollectedCommitPlans> {

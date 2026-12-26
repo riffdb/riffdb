@@ -81,6 +81,13 @@ pub(super) struct EvidenceScanCoreV1<O: EvidenceScanReadOwnerV1 = Arc<SharedRedb
     /// `COMMITS` plan references from the same pass, read by the historical
     /// evidence plan over this snapshot (ADR-0287).
     pub(super) prebuilt_commit_plans: Option<PrecollectedCommitPlans>,
+    /// Single-pass `IDEMPOTENCY` and `PROVENANCE` plan collectors populated
+    /// during full structural walks and finalized at structural `ExactEnd`
+    /// (ADR-0440).
+    pub(super) idempotency_plan_collector: Option<CommitPlanCollector>,
+    pub(super) provenance_plan_collector: Option<CommitPlanCollector>,
+    pub(super) prebuilt_idempotency_plans: Option<PrecollectedCommitPlans>,
+    pub(super) prebuilt_provenance_plans: Option<PrecollectedCommitPlans>,
     /// Non-command `AUDIT` rows decoded for publication proofs this session.
     /// One whole physical pass serves every catalog, query-module, and reactive
     /// module check; the counter excludes command locators skipped by dispatch.
@@ -121,7 +128,9 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
     pub(super) fn walk_complete_structural(
         &mut self,
     ) -> Result<RedbStructuralEvidenceEnd, StorageError> {
-        let limit = EvidencePageLimit::new(64).ok_or_else(limit_exceeded)?;
+        let page_items = u32::try_from(riffdb_storage_api::MAX_INTEGRITY_FINDINGS)
+            .map_err(|_| limit_exceeded())?;
+        let limit = EvidencePageLimit::new(page_items).ok_or_else(limit_exceeded)?;
         let mut cursor = StructuralEvidenceCursor::start(self.database_id, self.open_session_id);
         loop {
             match self.read_structural_evidence(cursor, limit)? {
@@ -168,11 +177,21 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             if !self.pending_entity_orphan_findings.is_empty() {
                 return Err(invariant());
             }
+            let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
+            self.verify_structural_continuity(transaction)?;
             self.verify_checkpoint_prefix_counts()?;
             if !self.bounded_dirty_startup {
                 self.verify_source_commitment_work_end()?;
             }
             self.structural_finished = true;
+            self.prebuilt_idempotency_plans = self
+                .idempotency_plan_collector
+                .take()
+                .and_then(CommitPlanCollector::finish);
+            self.prebuilt_provenance_plans = self
+                .provenance_plan_collector
+                .take()
+                .and_then(CommitPlanCollector::finish);
             self.source_components = None;
             self.structural_read_cache = None;
             self.structural_cursors = None;
@@ -312,10 +331,14 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 }
                 plan
             } else {
-                build_historical_evidence_plan(
+                build_historical_evidence_plan_with_precollected(
                     transaction,
                     &self.inputs,
-                    self.prebuilt_commit_plans.take(),
+                    PrecollectedPlanSources {
+                        commits: self.prebuilt_commit_plans.take(),
+                        idempotency: self.prebuilt_idempotency_plans.take(),
+                        provenance: self.prebuilt_provenance_plans.take(),
+                    },
                 )?
             };
             self.note_recovery_owned_bytes(plan.retained_bytes);
@@ -532,8 +555,12 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
     pub(super) fn ensure_historical_read(&mut self) -> Result<(), StorageError> {
         self.check_cancellation()?;
         if self.validation_read.is_none() {
-            // Commit plans read from an earlier snapshot never describe this one.
+            // Plan sets read from an earlier snapshot never describe this one.
             self.prebuilt_commit_plans = None;
+            self.idempotency_plan_collector = None;
+            self.provenance_plan_collector = None;
+            self.prebuilt_idempotency_plans = None;
+            self.prebuilt_provenance_plans = None;
             self.validation_read = Some(self.open_snapshot_read()?);
         }
         if self.historical_tables.is_none() {
@@ -571,7 +598,14 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         let Some(transaction) = self.validation_read.as_ref() else {
             return Err(invariant());
         };
-        self.verify_structural_continuity(transaction)
+        // `self.validation_read` is a single immutable redb MVCC snapshot
+        // already verified against `full_structural_counts` and
+        // `retained_metadata` at session open (and re-verified at ExactEnd and
+        // on any `open_snapshot_read()`). Checking epoch continuity and any
+        // private restore binding on intermediate pages preserves fail-closed
+        // continuity without reopening all 41 tables every 64 rows.
+        self.shared.validate_scan_binding(transaction)?;
+        Ok(())
     }
 
     pub(super) fn verify_structural_continuity(
@@ -1077,14 +1111,18 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             self.ensure_structural_read_cache()?;
             let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
             let read_cache = self.structural_read_cache.as_ref().ok_or_else(invariant)?;
-            return inspect_provenance_row(
+            let finding = inspect_provenance_row(
                 transaction,
                 read_cache,
                 &self.command_history,
                 &self.binding_bundles,
                 key,
                 value,
-            );
+            )?;
+            if let Some(collector) = self.provenance_plan_collector.as_mut() {
+                collector.provenance_row(key, value);
+            }
+            return Ok(finding);
         }
         if phase == 12 {
             let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
@@ -1118,6 +1156,9 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         }
         if phase == 21 {
             self.ensure_command_cache()?;
+            self.ensure_structural_read_cache()?;
+        } else if phase == 22 {
+            self.ensure_structural_read_cache()?;
         }
         if phase == 21
             && let Some(finding) = inspect_cached_command_audit_row(
@@ -1147,6 +1188,25 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             publication_audits: self.publication_audits.as_ref().ok_or_else(invariant)?,
             database_id: self.database_id,
         };
+        if phase == 21 {
+            let read_cache = self.structural_read_cache.as_ref().ok_or_else(invariant)?;
+            return read_cache.inspect_audit_row_cached(
+                transaction,
+                &context,
+                inspect_index,
+                key,
+                value,
+            );
+        }
+        if phase == 22 {
+            let read_cache = self.structural_read_cache.as_ref().ok_or_else(invariant)?;
+            return read_cache.inspect_audit_by_request_row_cached(
+                transaction,
+                context.segments,
+                key,
+                value,
+            );
+        }
         let finding =
             inspect_table_row_from_bytes(transaction, &context, phase, inspect_index, key, value)?;
         Ok(finding)
@@ -1359,6 +1419,9 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         self.ensure_structural_read_cache()?;
         let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
         let read_cache = self.structural_read_cache.as_ref().ok_or_else(invariant)?;
+        if let Some(collector) = self.idempotency_plan_collector.as_mut() {
+            collector.idempotency_record(key, record.as_ref().map_err(|&code| code));
+        }
         let finding = inspect_terminal_row(
             transaction,
             read_cache,

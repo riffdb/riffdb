@@ -6430,6 +6430,172 @@ fn single_commit_pass_matches_the_separate_passes_and_decodes_each_row_once() {
     }
 }
 
+// req: REC-005, REC-006, STO-031
+#[test]
+fn precollected_idempotency_and_provenance_plans_match_fallback_oracle() {
+    let path = TestDatabasePath::new("adr0440-plan-oracle");
+    let id = database_id(0x95);
+    let store = fresh_store(&path, id);
+    let plan_a = oracle_plan_ref(0x51);
+    let plan_b = oracle_plan_ref(0x52);
+
+    let commit_1 = oracle_commit(CommitSequence::first(), plan_a.clone());
+    let commit_2 = oracle_commit(CommitSequence::new(2).expect("seq"), plan_b.clone());
+
+    let make_pair = |commit: &StoredCommitRecordV1,
+                     seed_byte: u8,
+                     outcome_plan: ExecutablePlanRef,
+                     prov_plan: ExecutablePlanRef| {
+        let identity = IdempotencyIdentity::new(
+            id,
+            Environment::new("test").expect("environment"),
+            TenantScope::Global,
+            commit.actor().principal_id().clone(),
+            outcome_plan.contract_lineage().clone(),
+            outcome_plan.command_id(),
+            IdempotencyKeyDigest::from_hmac_bytes(
+                DigestKeyId::new(1).expect("digest key"),
+                [seed_byte; 32],
+            ),
+        );
+        let mut partition = PartitionKeyBuilder::new(AggregateTypeId::first());
+        partition.push_u64(1).expect("partition");
+        let partition_key = partition.finish().expect("partition key");
+        let outcome = StoredOutcomeV1::new(
+            identity.clone(),
+            commit.commit_sequence(),
+            commit.admission_request_id(),
+            outcome_plan,
+            commit.canonical_input_hash(),
+            commit.actor().clone(),
+            commit.logical_time(),
+            partition_key,
+            commit.partition_hash(),
+            commit.conflict_hashes().to_vec(),
+            commit.declared_outcome().clone(),
+            StoredAdmittedProvenanceClaimsV1::default(),
+            commit.provenance_id(),
+            commit.durability_mode(),
+        )
+        .expect("outcome");
+        let provenance = StoredProvenanceRecordV1::new(
+            commit.provenance_id(),
+            commit.commit_sequence(),
+            identity,
+            commit.admission_request_id(),
+            prov_plan,
+            commit.canonical_input_hash(),
+            commit.actor().clone(),
+            commit.logical_time(),
+            commit.partition_hash(),
+            commit.conflict_hashes().to_vec(),
+            commit.declared_outcome().outcome_id(),
+            Vec::new(),
+            commit.outbox_event_ids().to_vec(),
+            StoredAdmittedProvenanceClaimsV1::default(),
+        )
+        .expect("provenance");
+        (outcome, provenance)
+    };
+
+    let (outcome_1, prov_1) = make_pair(&commit_1, 0x11, plan_a.clone(), plan_a.clone());
+    let (outcome_2, prov_2) = make_pair(&commit_2, 0x12, plan_b.clone(), plan_b.clone());
+
+    {
+        let write = store.shared.database.begin_write().expect("begin write");
+        {
+            let mut idem = write.open_table(IDEMPOTENCY).expect("open idem");
+            for outcome in [&outcome_1, &outcome_2] {
+                let key = outcome.identity().storage_key().expect("key");
+                let encoded = codec::encode_stored_outcome_v1(outcome).expect("encode outcome");
+                idem.insert(key.as_bytes(), encoded.as_bytes())
+                    .expect("insert outcome");
+            }
+        }
+        {
+            let mut prov = write.open_table(PROVENANCE).expect("open prov");
+            for p in [&prov_1, &prov_2] {
+                let key = keys::encode_provenance_key(p.provenance_id());
+                let encoded = codec::encode_provenance_record_v1(p).expect("encode prov");
+                prov.insert(key.as_slice(), encoded.as_bytes())
+                    .expect("insert prov");
+            }
+        }
+        write.commit().expect("commit rows");
+    }
+
+    // 1. Valid rows: precollected plans match fallback table scan byte-for-byte.
+    let read = store.shared.database.begin_read().expect("begin read");
+    let mut idem_collector = CommitPlanCollector::default();
+    let idem_tbl = read.open_table(IDEMPOTENCY).expect("open idem");
+    for entry in idem_tbl.iter().expect("iter idem") {
+        let (k, v) = entry.expect("row");
+        idem_collector.idempotency_row(k.value(), v.value());
+    }
+    let mut prov_collector = CommitPlanCollector::default();
+    let prov_tbl = read.open_table(PROVENANCE).expect("open prov");
+    for entry in prov_tbl.iter().expect("iter prov") {
+        let (k, v) = entry.expect("row");
+        prov_collector.provenance_row(k.value(), v.value());
+    }
+    let fallback_plan =
+        build_historical_evidence_plan(&read, &inputs(), None).expect("fallback plan");
+    let precollected_plan = build_historical_evidence_plan_with_precollected(
+        &read,
+        &inputs(),
+        PrecollectedPlanSources {
+            commits: None,
+            idempotency: idem_collector.finish(),
+            provenance: prov_collector.finish(),
+        },
+    )
+    .expect("precollected plan");
+    assert_eq!(
+        historical_plan_entries(&precollected_plan),
+        historical_plan_entries(&fallback_plan),
+        "precollected IDEMPOTENCY and PROVENANCE plans must match fallback oracle byte-for-byte"
+    );
+    drop(read);
+
+    // 2. Corrupt PROVENANCE payload: precollected path returns the exact same
+    //    CorruptData refusal as the fallback table scan.
+    {
+        let write = store.shared.database.begin_write().expect("begin write");
+        {
+            let mut tbl = write.open_table(PROVENANCE).expect("open prov");
+            tbl.insert(
+                keys::encode_provenance_key(prov_2.provenance_id()).as_slice(),
+                b"not-a-valid-provenance-record".as_slice(),
+            )
+            .expect("insert corrupt prov");
+        }
+        write.commit().expect("commit corrupt prov");
+    }
+    let read = store.shared.database.begin_read().expect("begin read");
+    let mut prov_collector = CommitPlanCollector::default();
+    let prov_tbl = read.open_table(PROVENANCE).expect("open prov");
+    for entry in prov_tbl.iter().expect("iter prov") {
+        let (k, v) = entry.expect("row");
+        prov_collector.provenance_row(k.value(), v.value());
+    }
+    let fallback_err = build_historical_evidence_plan(&read, &inputs(), None)
+        .err()
+        .expect("fallback must fail on corrupt provenance");
+    let precollected_err = build_historical_evidence_plan_with_precollected(
+        &read,
+        &inputs(),
+        PrecollectedPlanSources {
+            commits: None,
+            idempotency: None,
+            provenance: prov_collector.finish(),
+        },
+    )
+    .err()
+    .expect("precollected must fail on corrupt provenance");
+    assert_eq!(fallback_err.kind(), StorageErrorKind::CorruptData);
+    assert_eq!(precollected_err.kind(), StorageErrorKind::CorruptData);
+}
+
 #[path = "native_source_capture_budget_tests.rs"]
 mod native_source_capture_budget;
 

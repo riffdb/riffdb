@@ -380,11 +380,14 @@ fn eligible(
         .as_ref()
         .map_or(0, |watermark| watermark.watermark_sequence());
     if footer.entries.iter().any(|entry| {
-        application_reference_survives(
-            entry.predecessor_sequence,
-            entry.covered_sequence,
-            watermark,
-        )
+        // ADR-0422 decision 10: follower `ReceivedReceipts` frames never back
+        // history stubs or source streams, so they hold no COMMITS reference.
+        entry.kind != journal::JournalFrameKind::ReceivedReceipts
+            && application_reference_survives(
+                entry.predecessor_sequence,
+                entry.covered_sequence,
+                watermark,
+            )
     }) {
         return Ok(false);
     }
@@ -395,6 +398,15 @@ fn eligible(
         return Err(integrity());
     }
     for entry in &footer.entries {
+        if entry.kind == journal::JournalFrameKind::ReceivedReceipts {
+            // ADR-0422: a follower `ReceivedReceipts` frame carries no primary
+            // changelog binding and backs no history stub. Refuse any corrupt
+            // entry that claims a changelog binding.
+            if entry.changelog.is_some() {
+                return Err(integrity());
+            }
+            continue;
+        }
         let binding = entry.changelog.ok_or_else(integrity)?;
         if binding.assigned_sequence().get() >= history.minimum_resume().sequence().get() {
             return Ok(false);
@@ -599,5 +611,110 @@ mod tests {
             assert!(successor.same_allocation(&shared.capture_checkpoint_root().unwrap()));
         }
         assert_eq!(shared.extent_roots.lock().unwrap().len(), 1);
+    }
+
+    // req: STO-030, STO-031, REP-005
+    #[test]
+    fn eligible_allows_received_receipts_without_changelog_and_refuses_malformed_entries() {
+        let (_scope, ports, _) = crate::changelog_v3_control_tests::fixture();
+        let read = ports.begin_read().unwrap();
+        let history = crate::changelog_v3_roots::read_checkpoint_roots(&read)
+            .unwrap()
+            .unwrap();
+        let binding = crate::journal::FrameChangelogBinding::new(
+            &riffdb_storage_api::AuthoritativeTransactionBindingV3 {
+                database_id: history.lineage().database_id(),
+                history_incarnation: history.lineage().history_incarnation(),
+                predecessor: None,
+                sequence: history.tail().sequence(),
+                predecessor_frontier: riffdb_types::DualFrontier::INITIAL,
+                covered_frontier: history.tail().frontier(),
+                prior_history_hash: [0; 32],
+            },
+            history.lineage().catalog_digest(),
+        );
+        let entry = |kind, covered, changelog| crate::journal::SealedFrameEntry {
+            placement: crate::journal::FramePlacement {
+                position: crate::journal::EXTENT_DATA_OFFSET,
+                padded_len: 4096,
+                frame_hash: [0x11; 32],
+            },
+            kind,
+            predecessor_sequence: None,
+            covered_sequence: covered,
+            predecessor_administration_sequence: None,
+            covered_administration_sequence: None,
+            changelog,
+        };
+        let footer = |entries| crate::journal::SealedExtentFooter {
+            generation: 1,
+            origin: (None, None, [0; 32]),
+            entries,
+        };
+
+        // Pure pre-promotion follower extent with ReceivedReceipts (`changelog: None`):
+        // holds neither COMMITS stubs nor primary changelog receipts.
+        assert!(
+            super::eligible(
+                &read,
+                &footer(vec![entry(
+                    crate::journal::JournalFrameKind::ReceivedReceipts,
+                    riffdb_types::CommitSequence::new(10),
+                    None,
+                )]),
+            )
+            .unwrap()
+        );
+
+        // Mixed extent (pre-promotion ReceivedReceipts + post-promotion Command still
+        // retained in HISTORY): stays held until the primary frame is no longer referenced.
+        assert!(
+            !super::eligible(
+                &read,
+                &footer(vec![
+                    entry(
+                        crate::journal::JournalFrameKind::ReceivedReceipts,
+                        riffdb_types::CommitSequence::new(10),
+                        None,
+                    ),
+                    entry(
+                        crate::journal::JournalFrameKind::Command,
+                        None,
+                        Some(binding),
+                    ),
+                ]),
+            )
+            .unwrap()
+        );
+
+        // Corrupt ReceivedReceipts claiming a primary changelog binding must refuse.
+        assert_eq!(
+            super::eligible(
+                &read,
+                &footer(vec![entry(
+                    crate::journal::JournalFrameKind::ReceivedReceipts,
+                    riffdb_types::CommitSequence::new(10),
+                    Some(binding),
+                )]),
+            )
+            .unwrap_err()
+            .kind(),
+            StorageErrorKind::CorruptData
+        );
+
+        // Corrupt non-ReceivedReceipts frame missing its changelog binding must refuse.
+        assert_eq!(
+            super::eligible(
+                &read,
+                &footer(vec![entry(
+                    crate::journal::JournalFrameKind::Command,
+                    None,
+                    None,
+                )]),
+            )
+            .unwrap_err()
+            .kind(),
+            StorageErrorKind::CorruptData
+        );
     }
 }

@@ -3,7 +3,7 @@ use super::*;
 use crate::error::storage_error;
 use riffdb_storage_api::{StorageError, StorageErrorKind};
 
-pub(super) const MAX_ROWS: usize = 64;
+pub(super) const MAX_ROWS: usize = riffdb_storage_api::MAX_INTEGRITY_FINDINGS;
 const WORKERS: usize = 4;
 
 pub(super) fn inspect_rows<T: Send>(
@@ -70,14 +70,29 @@ enum AuditInspection {
         key: Vec<u8>,
         value: Vec<u8>,
     },
+    RawTerminal {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    RawProvenance {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+}
+
+enum ParallelOutcome {
+    Ready(RowInspection),
     Terminal {
-        key: Vec<u8>,
-        record: Result<IdempotencyRecordV1, StructuralFindingCode>,
+        finding: Option<StructuralFinding>,
+        plan: Result<Option<riffdb_storage_api::ExecutablePlanRef>, ()>,
+        is_execution_failed: bool,
     },
+    TerminalCommandLocator(Box<IdempotencyRecordV1>),
     Provenance {
-        key: Vec<u8>,
-        record: riffdb_storage_api::StoredProvenanceRecordV1,
+        finding: Option<StructuralFinding>,
+        plan: Result<riffdb_storage_api::ExecutablePlanRef, ()>,
     },
+    ProvenanceNeedsOwner,
 }
 
 impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
@@ -107,8 +122,10 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         if remaining == 0 {
             return Ok(None);
         }
-        if matches!(phase, 8 | 11) {
-            self.ensure_command_cache()?;
+        if matches!(phase, 8 | 11 | 21 | 22) {
+            if matches!(phase, 8 | 11 | 21) {
+                self.ensure_command_cache()?;
+            }
             self.ensure_structural_read_cache()?;
         }
         let count = requested.min(remaining).min(MAX_ROWS as u64) as usize;
@@ -116,8 +133,8 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         let mut bytes = 0usize;
         // Each copied key/value is bounded before allocation by the common
         // structural reader. Admit its maximum combined charge before reading
-        // another row. Thus this page owns at most 64 MiB of input, not 64
-        // maximum-sized envelopes. Worker outputs remain at most 64 findings.
+        // another row. Thus this page owns at most 64 MiB of input, not 256
+        // maximum-sized envelopes. Worker outputs remain at most 256 findings.
         const MAX_ONE_ROW: usize = 2 * riffdb_storage_api::MAX_DURABLE_ENCODED_CONTENT_BYTES;
         const MAX_PAGE_INPUT: usize = 2 * MAX_ONE_ROW;
         for offset in 0..count {
@@ -154,54 +171,9 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 .and_then(|v| v.checked_add(value.len()))
                 .ok_or_else(limit_exceeded)?;
             if phase == 8 {
-                let record = decoded(codec::decode_idempotency_record_v1(&value));
-                if matches!(record, Ok(IdempotencyRecordV1::ExecutionFailed(_))) {
-                    self.terminal_execution_failure_rows =
-                        self.terminal_execution_failure_rows.saturating_add(1);
-                }
-                if matches!(record, Ok(IdempotencyRecordV1::CommandLocator(_))) {
-                    let read = self.validation_read.as_ref().ok_or_else(invariant)?;
-                    let read_cache = self.structural_read_cache.as_ref().ok_or_else(invariant)?;
-                    let res = inspect_terminal_row(
-                        read,
-                        read_cache,
-                        &self.command_history,
-                        &self.binding_bundles,
-                        &self.inputs,
-                        self.database_id,
-                        &key,
-                        record,
-                    );
-                    let failed = res.is_err();
-                    rows.push(AuditInspection::Ready(res));
-                    if failed {
-                        break;
-                    }
-                } else {
-                    rows.push(AuditInspection::Terminal { key, record });
-                }
+                rows.push(AuditInspection::RawTerminal { key, value });
             } else if phase == 11 {
-                match decoded(codec::decode_provenance_record_v1(&value)) {
-                    Ok(record) => rows.push(AuditInspection::Provenance { key, record }),
-                    Err(_) => {
-                        let read = self.validation_read.as_ref().ok_or_else(invariant)?;
-                        let read_cache =
-                            self.structural_read_cache.as_ref().ok_or_else(invariant)?;
-                        let res = inspect_provenance_row(
-                            read,
-                            read_cache,
-                            &self.command_history,
-                            &self.binding_bundles,
-                            &key,
-                            &value,
-                        );
-                        let failed = res.is_err();
-                        rows.push(AuditInspection::Ready(res));
-                        if failed {
-                            break;
-                        }
-                    }
-                }
+                rows.push(AuditInspection::RawProvenance { key, value });
             } else if phase == 21 {
                 let inspect_index = keys::decode_audit_key(&key)
                     .map(|sequence| sequence.get().saturating_sub(1))
@@ -256,47 +228,171 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             database_id: self.database_id,
         };
         let cancellation = self.cancellation.as_deref();
-        let results = inspect_rows(rows.len(), |index| {
+        let outcomes = inspect_rows(rows.len(), |index| {
             if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err(storage_error(StorageErrorKind::Unavailable));
             }
             match &rows[index] {
-                AuditInspection::Ready(result) => result.clone(),
-                AuditInspection::Terminal { key, record } => {
+                AuditInspection::Ready(result) => Ok(ParallelOutcome::Ready(result.clone())),
+                AuditInspection::RawTerminal { key, value } => {
+                    let record = decoded(codec::decode_idempotency_record_v1(value));
+                    if matches!(record, Ok(IdempotencyRecordV1::CommandLocator(_))) {
+                        let Ok(locator) = record else {
+                            return Err(invariant());
+                        };
+                        return Ok(ParallelOutcome::TerminalCommandLocator(Box::new(locator)));
+                    }
+                    let is_execution_failed =
+                        matches!(record, Ok(IdempotencyRecordV1::ExecutionFailed(_)));
+                    let plan = match (&record, keys::decode_idempotency_key(key)) {
+                        (Ok(IdempotencyRecordV1::StoredOutcome(v)), Ok(physical))
+                            if v.identity().storage_key().ok().as_ref() == Some(&physical) =>
+                        {
+                            Ok(Some(v.plan().clone()))
+                        }
+                        (Ok(IdempotencyRecordV1::ExecutionFailed(v)), Ok(physical))
+                            if v.pending().identity().storage_key().ok().as_ref()
+                                == Some(&physical) =>
+                        {
+                            Ok(Some(v.pending().plan().clone()))
+                        }
+                        _ => Err(()),
+                    };
                     let read_cache = read_cache.ok_or_else(invariant)?;
                     let mut scope = context.engine.begin_evidence_read_scope()?;
-                    let result = inspect_materialized_terminal_row(
+                    let finding = inspect_materialized_terminal_row(
                         read_cache,
                         context.binding_bundles,
                         context.inputs,
                         context.database_id,
                         key,
-                        record.clone(),
-                    );
+                        record,
+                    )?;
                     scope.finish()?;
-                    result
+                    Ok(ParallelOutcome::Terminal {
+                        finding,
+                        plan,
+                        is_execution_failed,
+                    })
                 }
-                AuditInspection::Provenance { key, record } => {
+                AuditInspection::RawProvenance { key, value } => {
+                    let Ok(record) = decoded(codec::decode_provenance_record_v1(value)) else {
+                        return Ok(ParallelOutcome::ProvenanceNeedsOwner);
+                    };
+                    let plan = match keys::decode_provenance_key(key) {
+                        Ok(id) if record.provenance_id() == id => Ok(record.plan().clone()),
+                        _ => Err(()),
+                    };
                     let read_cache = read_cache.ok_or_else(invariant)?;
                     let mut scope = context.engine.begin_evidence_read_scope()?;
-                    let result = inspect_materialized_provenance_row(
+                    let finding = inspect_materialized_provenance_row(
                         read_cache,
                         context.binding_bundles,
                         key,
-                        record,
-                    );
+                        &record,
+                    )?;
                     scope.finish()?;
-                    result
+                    Ok(ParallelOutcome::Provenance { finding, plan })
                 }
                 AuditInspection::Row { index, key, value } => {
                     let mut scope = context.engine.begin_evidence_read_scope()?;
-                    let result =
-                        inspect_table_row_from_bytes(read, &context, phase, *index, key, value);
+                    let result = if phase == 21 {
+                        let read_cache = read_cache.ok_or_else(invariant)?;
+                        read_cache.inspect_audit_row_cached(read, &context, *index, key, value)
+                    } else if phase == 22 {
+                        let read_cache = read_cache.ok_or_else(invariant)?;
+                        read_cache.inspect_audit_by_request_row_cached(
+                            read,
+                            context.segments,
+                            key,
+                            value,
+                        )
+                    } else {
+                        inspect_table_row_from_bytes(read, &context, phase, *index, key, value)
+                    };
                     scope.finish()?;
-                    result
+                    Ok(ParallelOutcome::Ready(result))
                 }
             }
         })?;
+        let mut results = Vec::with_capacity(outcomes.len());
+        for (row, outcome) in rows.into_iter().zip(outcomes) {
+            match outcome {
+                Err(error) => {
+                    results.push(Err(error));
+                }
+                Ok(ParallelOutcome::Ready(result)) => {
+                    results.push(result);
+                }
+                Ok(ParallelOutcome::Terminal {
+                    finding,
+                    plan,
+                    is_execution_failed,
+                }) => {
+                    if is_execution_failed {
+                        self.terminal_execution_failure_rows =
+                            self.terminal_execution_failure_rows.saturating_add(1);
+                    }
+                    if let Some(collector) = self.idempotency_plan_collector.as_mut() {
+                        match plan {
+                            Ok(Some(plan)) => collector.push_valid(&plan),
+                            Ok(None) => {}
+                            Err(()) => collector.fail(corrupt()),
+                        }
+                    }
+                    results.push(Ok(finding));
+                }
+                Ok(ParallelOutcome::TerminalCommandLocator(record)) => {
+                    let AuditInspection::RawTerminal { key, .. } = row else {
+                        return Err(invariant());
+                    };
+                    if let Some(collector) = self.idempotency_plan_collector.as_mut() {
+                        collector.idempotency_record(&key, Ok(record.as_ref()));
+                    }
+                    let read = self.validation_read.as_ref().ok_or_else(invariant)?;
+                    let read_cache = self.structural_read_cache.as_ref().ok_or_else(invariant)?;
+                    let res = inspect_terminal_row(
+                        read,
+                        read_cache,
+                        &self.command_history,
+                        &self.binding_bundles,
+                        &self.inputs,
+                        self.database_id,
+                        &key,
+                        Ok(*record),
+                    );
+                    results.push(res);
+                }
+                Ok(ParallelOutcome::Provenance { finding, plan }) => {
+                    if let Some(collector) = self.provenance_plan_collector.as_mut() {
+                        match plan {
+                            Ok(plan) => collector.push_valid(&plan),
+                            Err(()) => collector.fail(corrupt()),
+                        }
+                    }
+                    results.push(Ok(finding));
+                }
+                Ok(ParallelOutcome::ProvenanceNeedsOwner) => {
+                    let AuditInspection::RawProvenance { key, value } = row else {
+                        return Err(invariant());
+                    };
+                    let read = self.validation_read.as_ref().ok_or_else(invariant)?;
+                    let read_cache = self.structural_read_cache.as_ref().ok_or_else(invariant)?;
+                    let res = inspect_provenance_row(
+                        read,
+                        read_cache,
+                        &self.command_history,
+                        &self.binding_bundles,
+                        &key,
+                        &value,
+                    );
+                    if let Some(collector) = self.provenance_plan_collector.as_mut() {
+                        collector.provenance_row(&key, &value);
+                    }
+                    results.push(res);
+                }
+            }
+        }
         if phase == 21 {
             self.walked_suffix_counts[phase] = self.walked_suffix_counts[phase]
                 .checked_add(results.len() as u64)

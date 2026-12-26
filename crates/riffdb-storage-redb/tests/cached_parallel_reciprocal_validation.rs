@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use redb::{ReadableTableMetadata, TableDefinition};
+use redb::{ReadableTable, ReadableTableMetadata, TableDefinition};
 use riffdb_catalog::ValidatedContractBundle;
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_storage_api::{
@@ -52,6 +52,9 @@ static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(1);
 
 const PROVENANCE_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("provenance");
 const IDEMPOTENCY_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("idempotency");
+const AUDIT_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("audit");
+const AUDIT_BY_REQUEST_TABLE: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("audit_by_request");
 
 const ITEM_CONTRACT: &str = r#"
 contract ParallelReciprocalProof version 1 {
@@ -601,5 +604,150 @@ fn cached_parallel_reciprocal_validation_preserves_fail_closed_scrub() {
     let err = RedbOfflineIntegrityScrub::from_inputs(&missing_idem, startup_inputs())
         .run()
         .expect_err("missing materialized idempotency row must fail closed");
+    assert_eq!(err.kind(), StorageErrorKind::CorruptData);
+}
+
+// req: REC-005, REC-006, STO-031, REP-005
+#[test]
+fn cached_audit_parallel_decode_and_single_pass_plan_collection_preserve_fail_closed_scrub() {
+    let guard = TempDirGuard::new("adr0440-audit-plans");
+    let db_path = guard.path("store.redb");
+    let db_id = DatabaseId::from_bytes(ordinal_uuid_bytes(0xa4, 1)).expect("db id");
+
+    {
+        let mut store = RedbStore::open_with_commit_profile(&db_path, RedbCommitProfile::Hardened)
+            .expect("open uninitialized hardened store");
+        assert_eq!(
+            store.initialize_database(db_id).expect("initialize"),
+            DatabaseInitializationResult::Installed(db_id)
+        );
+    }
+
+    let mut ports = open_hardened_operational(&db_path, db_id);
+    let compiled = compile_contract_source(ITEM_CONTRACT).expect("compile contract");
+    let bundle = ValidatedContractBundle::from_compiler_bundle(compiled).expect("validate bundle");
+    let stored_bundle: StoredContractBundleV1 = bundle.to_stored().expect("stored bundle");
+    ports
+        .activate_catalog(&CatalogActivationIntentV1::new(
+            None,
+            stored_bundle,
+            RequestId::from_bytes(ordinal_uuid_bytes(0x44, 1)).expect("catalog req"),
+            operator_principal(),
+            Timestamp::new(1_700_000_000, 0).expect("catalog ts"),
+            None,
+        ))
+        .expect("activate catalog");
+
+    // Write 300 single-command commits and prune 280 so materialized phases 8,
+    // 11, 21, and 22 each span multiple 256-row parallel pages (> MAX_ROWS)
+    // alongside unpruned CommandLocator suffix rows.
+    let mut committed = Vec::new();
+    for ordinal in 1..=300_u64 {
+        let prepared = prepare_item_command(&bundle, db_id, ordinal);
+        committed.push(commit_single_item(&ports, prepared));
+    }
+
+    let mut pruned = 0_u64;
+    for _ in 0..4 {
+        if let OnlineRetentionStep::Advanced { through, .. } = ports
+            .online_retention_step(NonZeroU64::new(20).unwrap(), NonZeroU64::new(512).unwrap())
+            .expect("online retention step")
+        {
+            pruned = through;
+            if pruned == 280 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        pruned, 280,
+        "expected online retention to prune sequences 1..=280"
+    );
+    drop(ports);
+
+    // 1. Valid 300-commit pruned store passes offline integrity scrub across
+    //    cached phases 8, 11, 21, and 22 + single-pass plan collection.
+    RedbOfflineIntegrityScrub::from_inputs(&db_path, startup_inputs())
+        .run()
+        .expect("valid pruned store must pass offline integrity scrub");
+
+    // 2. Removing an AUDIT_BY_REQUEST row for a pruned command must fail closed
+    //    with CorruptData in cached phase 21 (service_audit_request_index_exists).
+    let missing_audit_idx = guard.path("missing-audit-by-req.redb");
+    copy_database_bundle(&db_path, &missing_audit_idx);
+    {
+        let db = redb::Database::open(&missing_audit_idx).expect("open copy for audit_by_request");
+        let write_tx = db.begin_write().expect("begin write");
+        {
+            let mut tbl = write_tx
+                .open_table(AUDIT_BY_REQUEST_TABLE)
+                .expect("open audit_by_request");
+            let victim_key = {
+                let mut iter = tbl.iter().expect("iter audit_by_request");
+                iter.nth(20)
+                    .expect("pruned audit_by_request row")
+                    .expect("entry")
+                    .0
+                    .value()
+                    .to_vec()
+            };
+            assert!(
+                tbl.remove(victim_key.as_slice())
+                    .expect("remove audit_by_request")
+                    .is_some()
+            );
+        }
+        write_tx.commit().expect("commit audit_by_request delete");
+    }
+    let err = RedbOfflineIntegrityScrub::from_inputs(&missing_audit_idx, startup_inputs())
+        .run()
+        .expect_err("missing pruned AUDIT_BY_REQUEST row must fail closed");
+    assert_eq!(err.kind(), StorageErrorKind::CorruptData);
+
+    // 3. Corrupting a pruned AUDIT row (breaking AUDIT_BY_REQUEST reciprocity)
+    //    must fail closed with CorruptData in cached phase 21/22.
+    let corrupt_audit = guard.path("corrupt-audit.redb");
+    copy_database_bundle(&db_path, &corrupt_audit);
+    {
+        let db = redb::Database::open(&corrupt_audit).expect("open copy for audit corrupt");
+        let write_tx = db.begin_write().expect("begin write");
+        {
+            let mut tbl = write_tx.open_table(AUDIT_TABLE).expect("open audit");
+            let victim_key = {
+                let mut iter = tbl.iter().expect("iter audit");
+                iter.nth(25)
+                    .expect("pruned audit row")
+                    .expect("entry")
+                    .0
+                    .value()
+                    .to_vec()
+            };
+            tbl.insert(victim_key.as_slice(), b"corrupt-audit-bytes".as_slice())
+                .expect("corrupt audit row");
+        }
+        write_tx.commit().expect("commit audit corrupt");
+    }
+    let err = RedbOfflineIntegrityScrub::from_inputs(&corrupt_audit, startup_inputs())
+        .run()
+        .expect_err("corrupt pruned AUDIT row must fail closed");
+    assert_eq!(err.kind(), StorageErrorKind::CorruptData);
+
+    // 4. Corrupting a materialized IDEMPOTENCY value below the watermark must
+    //    fail closed with CorruptData through parallel decode + plan collector.
+    let corrupt_idem = guard.path("corrupt-idem.redb");
+    copy_database_bundle(&db_path, &corrupt_idem);
+    {
+        let db = redb::Database::open(&corrupt_idem).expect("open copy for idem corrupt");
+        let write_tx = db.begin_write().expect("begin write");
+        {
+            let mut idem = write_tx.open_table(IDEMPOTENCY_TABLE).expect("open idem");
+            idem.insert(committed[15].1.as_slice(), b"corrupt-idem-bytes".as_slice())
+                .expect("corrupt idem row");
+        }
+        write_tx.commit().expect("commit idem corrupt");
+    }
+    let err = RedbOfflineIntegrityScrub::from_inputs(&corrupt_idem, startup_inputs())
+        .run()
+        .expect_err("corrupt materialized IDEMPOTENCY row must fail closed");
     assert_eq!(err.kind(), StorageErrorKind::CorruptData);
 }

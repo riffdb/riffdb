@@ -1495,3 +1495,255 @@ async fn a_switchover_on_a_quiet_cluster_hands_over_at_its_first_attempt_through
     voters.stop(1);
     voters.stop(2);
 }
+
+// req: REP-005, STO-030, STO-031
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switchover_with_online_retention_then_replace_voter_and_readmit_learner() {
+    use super::failover::{LEARNER, await_designee};
+    use std::io::Write as _;
+    use v1::change_cluster_request::Change;
+
+    let deadline = Instant::now() + 12 * GROUP_TIMEOUT;
+    let binary = super::cluster_cli::riffdb_binary();
+    let mut voters = Voters::prepare_with_learner(0xc1).await;
+    for id in [1, 2, 3, LEARNER] {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(voters.fixture.config(name(id)))
+            .unwrap();
+        writeln!(
+            file,
+            "\n[maintenance.limits]\nextent_profile = \"compact\"\n\n[maintenance.retention]\nretained_sequences = 8\nsequences_per_epoch = 256"
+        )
+        .unwrap();
+    }
+    voters.form(&[], deadline).await;
+
+    async fn write_batch(
+        voters: &Voters,
+        primary: u64,
+        prefix: &str,
+        count: u32,
+        pad: usize,
+    ) -> u64 {
+        let app = voters.application.clone();
+        let connection = voters.fixture.application_client_for(name(primary)).await;
+        let mut td = riffdb_ticketdesk::TicketDeskClient::new(
+            connection,
+            app,
+            riffdb_client_rust::AttemptBudget::new(3).unwrap(),
+        );
+        let padding = "x".repeat(pad);
+        let mut last = 0u64;
+        for i in 0..count {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            id[4..8].copy_from_slice(prefix.as_bytes().get(..4).unwrap_or(b"tst1"));
+            let out = td
+                .create_organization(riffdb_ticketdesk::CreateOrganizationInput {
+                    name: format!("{prefix}-{i}-{padding}"),
+                    organization_id: riffdb_app_baseline_core::format_uuid(id),
+                    idempotency_key: format!("{prefix}-{i}"),
+                })
+                .await
+                .unwrap();
+            last = out.commit_sequence.unwrap();
+        }
+        last
+    }
+
+    let seq1 = write_batch(&voters, 1, "b001", 80, 40).await;
+    super::deposed::applied_by_both(&voters, seq1, deadline).await;
+
+    // Failover (kill primary 1 -> survivor promotes by Fork, restart 1 as follower).
+    voters.kill(1);
+    let (after_fork, _) = await_designee(&voters, None, deadline);
+    let seq2 = write_batch(&voters, after_fork, "b002", 80, 40).await;
+    voters.start(1, &[]);
+    super::failover::applied_through(&voters, 1, seq2, deadline).await;
+
+    // Lossless switchover (P1) to the other live voter.
+    let target = if after_fork == 2 { 3 } else { 2 };
+    let switched = loop {
+        match switchover(&voters, after_fork, target, fresh_request_id())
+            .await
+            .expect("switchover rpc")
+        {
+            Ok(status) => break status,
+            Err(v1::ClusterRefusal::InProgress | v1::ClusterRefusal::TargetBehind) => {
+                assert!(Instant::now() < deadline, "switchover timed out");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => panic!("switchover refused: {err:?}"),
+        }
+    };
+    assert_eq!(switched.designated_node_id, target);
+    let (new_primary, _) = primary_among(&voters, &[target], deadline).await;
+    assert_eq!(new_primary, target);
+
+    // Commit enough volume on the switched-over primary (compact 8 MiB extent)
+    // to force in-place checkpoints, fullness extent rotation (`rotations_fullness >= 1`),
+    // online retention prune frames, and V3 source reclamation frames.
+    let seq3 = write_batch(&voters, new_primary, "b003", 200, 40).await;
+    super::failover::applied_through(&voters, after_fork, seq3, deadline).await;
+    super::failover::applied_through(&voters, LEARNER, seq3, deadline).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let seq3b = write_batch(&voters, new_primary, "b03b", 200, 40).await;
+    super::failover::applied_through(&voters, after_fork, seq3b, deadline).await;
+    super::failover::applied_through(&voters, LEARNER, seq3b, deadline).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // P3: Replace live voter `after_fork` with `LEARNER`.
+    let replaced = loop {
+        match super::membership::change(
+            &voters,
+            new_primary,
+            Some(Change::ReplaceVoter(v1::ClusterVoterReplacement {
+                voter_node_id: after_fork,
+                learner_node_id: LEARNER,
+            })),
+        )
+        .await
+        {
+            Ok(status) => break status,
+            Err(v1::ClusterRefusal::LearnerBehind | v1::ClusterRefusal::InProgress) => {
+                assert!(Instant::now() < deadline, "replace voter timed out");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => panic!("replace voter refused: {err:?}"),
+        }
+    };
+    assert!(replaced.members.iter().all(|m| m.node_id != after_fork));
+
+    // Stop replaced voter, wipe its data & backup dirs, re-add via `cluster member add --join-file`,
+    // and start it fresh as a learner with a real `[server.replication.control_plane]` config.
+    voters.stop(after_fork);
+    let db_path = voters.fixture.database(name(after_fork));
+    let data_dir = db_path.parent().unwrap().to_path_buf();
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let backup_dir = voters
+        .fixture
+        .root()
+        .join(format!("{}-backups", name(after_fork)));
+    let _ = std::fs::remove_dir_all(&backup_dir);
+    std::fs::create_dir_all(&backup_dir).unwrap();
+
+    let join_path = voters.fixture.root().join("rejoin.json");
+    let cluster_port = voters.cluster(after_fork);
+    let member_endpoint = format!("https://127.0.0.1:{cluster_port}");
+    let cli = super::cluster_cli::Cli {
+        binary,
+        endpoint: voters.fixture.endpoint(name(new_primary)),
+        trust_root: voters.fixture.root().join("ca.crt"),
+        credential: voters.fixture.root().join("admin.token"),
+    };
+    let added = loop {
+        match cli.once(&[
+            "member",
+            "add",
+            "--member-endpoint",
+            &member_endpoint,
+            "--tls-identity",
+            &identity(after_fork),
+            "--join-file",
+            join_path.to_str().unwrap(),
+        ]) {
+            Ok(val) => break val,
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => panic!("member add after replace voter: {err}"),
+        }
+    };
+    assert!(
+        added["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tls_identity"].as_str() == Some(identity(after_fork).as_str()))
+    );
+    let leaf = &voters.certificates.nodes[usize::try_from(after_fork - 1).unwrap()];
+    let cfg_path = voters.fixture.config(name(after_fork));
+    let mut cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg_text.push_str(&format!(
+        "\n[server.replication.control_plane]\n\
+         listen = \"127.0.0.1:{cluster_port}\"\n\
+         endpoint = \"{member_endpoint}\"\n\
+         tls_identity = \"{tls_id}\"\n\
+         member_ca = \"{ca}\"\n\
+         certificate_chain = \"{cert}\"\n\
+         private_key = \"{key}\"\n\
+         credential_file = \"{cred}\"\n\
+         lease_duration_ms = 2000\n\
+         join_file = \"{join}\"\n",
+        tls_id = identity(after_fork),
+        ca = voters.certificates.ca.display(),
+        cert = leaf.certificate.display(),
+        key = leaf.key.display(),
+        cred = voters.fixture.root().join("replication.token").display(),
+        join = join_path.display(),
+    ));
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+    let restarted_err = voters.fixture.stderr_log("restarted");
+    let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd")).unwrap();
+    spec = spec
+        .stderr_log(&restarted_err)
+        .arg("--config")
+        .unwrap()
+        .arg(&cfg_path)
+        .unwrap()
+        .arg("--mode")
+        .unwrap()
+        .arg("follower")
+        .unwrap();
+    let restarted = ChildProcessController::spawn(&spec).unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(35);
+    let mut ready_seen = false;
+    let mut restarted_lines = Vec::new();
+    while Instant::now() < ready_deadline {
+        match super::failover::seen(&restarted, Duration::from_millis(200)) {
+            super::failover::Seen::Line(line) => {
+                let is_ready = line.contains("riffdbd-ready-v1\t");
+                restarted_lines.push(line);
+                if is_ready {
+                    ready_seen = true;
+                    break;
+                }
+            }
+            super::failover::Seen::Quiet => {}
+            super::failover::Seen::Exited => break,
+        }
+    }
+    if !ready_seen {
+        let stderr_text = std::fs::read_to_string(&restarted_err).unwrap_or_default();
+        eprintln!(
+            "=== restarted (after_fork={after_fork}) stdout ===\n{}\n=== restarted stderr ===\n{stderr_text}",
+            restarted_lines.join("\n")
+        );
+        panic!("restarted learner did not become ready");
+    }
+    voters.nodes[usize::try_from(after_fork - 1).unwrap()] = Some(restarted);
+
+    let seq4 = write_batch(&voters, new_primary, "b004", 20, 40).await;
+    super::failover::applied_through(&voters, after_fork, seq4, deadline).await;
+
+    for id in [1, 2, 3, LEARNER] {
+        if id != new_primary {
+            voters.stop(id);
+        }
+    }
+    let primary_stderr_path = voters.fixture.stderr_log(name(new_primary));
+    voters.stop(new_primary);
+    let primary_stderr = std::fs::read_to_string(&primary_stderr_path).unwrap_or_default();
+    assert!(
+        !primary_stderr.contains("RDB-LOG-0302"),
+        "switched-over primary refused online retention:\n{primary_stderr}"
+    );
+    assert!(
+        primary_stderr.contains("online_retention=idle")
+            || primary_stderr.contains("online_retention=advancing")
+            || primary_stderr.contains("online_retention=cancelled"),
+        "expected online retention lane healthy on switched-over primary:\n{primary_stderr}"
+    );
+}
