@@ -472,6 +472,7 @@ record with no front matter.
 | [0437](0437-exact-provider-snapshot-ownership-is-isolated-from-protected-rebuild-budgets.md) | Exact Provider Snapshot Ownership Is Isolated From Protected Rebuild Budgets | Accepted | guarantee |
 | [0438](0438-registry-completion-decoupled-from-oversized-prefix-checkpoints.md) | Registry Completion Decoupled From Oversized Prefix Checkpoints | Accepted | guarantee |
 | [0439](0439-cached-snapshot-tables-and-parallel-reciprocal-validation.md) | Cached Snapshot Tables and Parallel Reciprocal Validation for Complete Structural Scans | Accepted | guarantee |
+| [0440](0440-cached-audit-reciprocity-parallel-materialized-decode-and-single-pass-historical-plan-collection.md) | Cached Audit Reciprocity, Parallel Materialized Decode, and Single-Pass Historical Plan Collection | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
