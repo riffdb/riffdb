@@ -103,8 +103,38 @@ pub(crate) fn reconcile_promoted_redb_startup(
     })?;
     let mut checked =
         complete_promoted_redb_startup(store, inputs, cancellation, publication, reader)?;
+    if let Some(selection) = record.attempt().selection() {
+        retire_pre_promotion_bootstrap_scratch(
+            owner.ordinary_ref().configured_database_file(),
+            selection.source_history(),
+        );
+    }
     checked.promotion = Some(record.clone());
     Ok(checked)
+}
+
+/// Retires any pending follower bootstrap attachment scratch beside `database`
+/// once a promotion has reconciled. A follower promoted before a tail stream
+/// with `claim_pending` retired `<db>.riffreceiver/transfer/` would otherwise
+/// retain an older-incarnation transfer manifest; if later deposed and rebuilt
+/// via `DeposedStart::Rebuild`, `connect_managed` would recover that obsolete
+/// manifest and fail with `ForeignLineage`.
+fn retire_pre_promotion_bootstrap_scratch(
+    database: &std::path::Path,
+    source_history: riffdb_storage_api::ChangelogHistoryStateV3,
+) {
+    let mut receiver_root = database.as_os_str().to_os_string();
+    receiver_root.push(".riffreceiver");
+    let receiver_root = std::path::PathBuf::from(receiver_root);
+    if !receiver_root.exists() {
+        return;
+    }
+    if let Ok(repository) =
+        riffdb_storage_redb::RedbBootstrapReceiverRepository::open(&receiver_root)
+        && matches!(repository.attachment_manifest(), Ok(Some(_)))
+    {
+        let _ = repository.retire_before_fork_crossing(database, source_history);
+    }
 }
 
 /// Starts a primary whose current promotion is retired (`ADR-0379`). The
@@ -124,6 +154,12 @@ pub(crate) fn open_retired_promoted_redb_startup(
     })?;
     let mut checked =
         complete_promoted_redb_startup(store, inputs, cancellation, publication, reader)?;
+    if let Some(selection) = record.attempt().selection() {
+        retire_pre_promotion_bootstrap_scratch(
+            owner.ordinary_ref().configured_database_file(),
+            selection.source_history(),
+        );
+    }
     checked.promotion = Some(record.clone());
     Ok(checked)
 }

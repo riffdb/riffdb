@@ -114,6 +114,9 @@ pub trait SourceMaintenanceAccessV1:
     fn recover_primary_history_state(
         &self,
     ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError>;
+    /// Clears prior-epoch external primary promotion receipts after a deposed
+    /// primary re-attaches as a follower via sibling-store rebuild.
+    fn clear_prior_primary_promotion_receipts(&mut self) -> Result<(), StorageError>;
     /// Delegates the existing checked ordinary operation without changing ownership.
     fn persist_promotion_receipt(
         &mut self,
@@ -318,6 +321,9 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
     ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
         RedbMaintenanceStorage::recover_primary_history_state(self)
     }
+    fn clear_prior_primary_promotion_receipts(&mut self) -> Result<(), StorageError> {
+        RedbMaintenanceStorage::clear_prior_primary_promotion_receipts(self)
+    }
     fn persist_promotion_receipt(
         &mut self,
         receipt: &riffdb_storage_api::ReplicationPromotionReceiptV1,
@@ -514,6 +520,9 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
         &self,
     ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
         self.owner.recover_primary_history_state()
+    }
+    fn clear_prior_primary_promotion_receipts(&mut self) -> Result<(), StorageError> {
+        self.owner.clear_prior_primary_promotion_receipts()
     }
     fn persist_promotion_receipt(
         &mut self,

@@ -780,6 +780,18 @@ pub(super) async fn open_managed_with_maintenance(
             let _ = crate::control_plane_host::take_fork_crossing();
             remove_suffix_intent(&path, &source.database).await?;
             if let Some(local) = local {
+                let maint_cleanup = maint.clone();
+                let _ = riffdb_commit::seam_ports::spawn_blocking(move || {
+                    if let Ok(mut slot) = maint_cleanup.write()
+                        && let Ok(mut owner) = slot.ordinary_mut()
+                    {
+                        let _ = owner.clear_prior_primary_promotion_receipts();
+                        let _ = owner
+                            .ordinary_ref()
+                            .discard_all_online_contract_migration_state();
+                    }
+                })
+                .await;
                 lineage = local.lineage();
             }
         }
@@ -874,6 +886,30 @@ pub(super) async fn open_managed_with_maintenance(
         }
     }
     if let Some(local) = rebuilding {
+        // Defense in depth: if a deposed primary still carries an unretired
+        // pre-promotion bootstrap transfer from an incarnation strictly older
+        // than its own primary history, discard it so `connect_managed` starts
+        // a fresh rebuild rather than rejecting the obsolete manifest as
+        // `ForeignLineage`.
+        if rebuilding_primary {
+            let repo = repository.clone();
+            let local_incarnation = local.lineage().history_incarnation();
+            let _ = riffdb_commit::seam_ports::spawn_blocking(move || {
+                if let Ok(Some(stage)) = repo.recover_transfer()
+                    && stage
+                        .progress()
+                        .manifest()
+                        .fence()
+                        .history()
+                        .lineage()
+                        .history_incarnation()
+                        < local_incarnation
+                {
+                    let _ = repo.discard_transfer(stage);
+                }
+            })
+            .await;
+        }
         let intent_path = path.clone();
         let rebuilt = rebuild_from_designee(
             jobs,
@@ -901,17 +937,22 @@ pub(super) async fn open_managed_with_maintenance(
             })
             .await;
         }
-        // ADR-0380 decision 14: a deposed primary that re-attaches via rebuild
-        // discards its online-migration receipts, sidecars, and stages.
+        // ADR-0380 decision 14 & prior-epoch promotion receipt cleanup: a
+        // deposed primary that re-attaches via sibling-store rebuild clears
+        // prior-epoch external promotion receipts (mirroring in-place demotion)
+        // and discards its online-migration receipts, sidecars, and stages.
         if rebuilt.is_ok()
             && rebuilding_primary
             && let Some(maint) = maintenance_storage.cloned()
         {
             let _ = riffdb_commit::seam_ports::spawn_blocking(move || {
-                if let Ok(slot) = maint.read()
-                    && let Ok(owner) = slot.ordinary_ref()
+                if let Ok(mut slot) = maint.write()
+                    && let Ok(mut owner) = slot.ordinary_mut()
                 {
-                    let _ = owner.discard_all_online_contract_migration_state();
+                    let _ = owner.clear_prior_primary_promotion_receipts();
+                    let _ = owner
+                        .ordinary_ref()
+                        .discard_all_online_contract_migration_state();
                 }
             })
             .await;

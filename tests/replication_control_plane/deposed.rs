@@ -1802,3 +1802,140 @@ async fn a_runtime_promoted_primary_stalled_and_deposed_converts_and_participate
     voters.stop(promoted);
     voters.stop(bystander);
 }
+
+/// Regression: a follower promoted to primary writes a `Phase::Succeeded`
+/// receipt under `backups/.maintenance/replication_promotion/`. If that
+/// primary is later deposed and re-attaches via `DeposedStart::Rebuild`
+/// (sibling store swap), stale prior-epoch promotion receipts must be cleared
+/// just as `demotion_cutover_store::cleanup_demoted_follower_artifacts` clears
+/// them on in-place demotion; otherwise a subsequent promotion of the same node
+/// fails in `apply_promotion_cutover` (`CorruptData` -> `Uncertain(StorageUnavailable)`).
+// req: REP-005, CPC-011, CPC-028
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deposed_promoted_primary_rebuilt_as_follower_can_promote_again() {
+    async fn wait_applied(voters: &Voters, id: u64, target: u64, deadline: Instant) {
+        while Instant::now() < deadline {
+            if let Some(mut client) = voters.fixture.try_client(name(id)).await
+                && let Ok(stats) = client
+                    .stats(
+                        v1::StatsRequest {
+                            request_id: fresh_request_id(),
+                        },
+                        &voters.admin,
+                    )
+                    .await
+                && let Some(v1::frontier_position::Position::AppliedThrough(through)) = stats
+                    .replication
+                    .and_then(|replication| replication.applied_frontier)
+                    .and_then(|frontier| frontier.application)
+                    .and_then(|position| position.position)
+                && through >= target
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("node {id} never applied commit {target}");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut voters = Voters::prepare(0x8a).await;
+    voters.form(&[], deadline).await;
+    let first = released_on(&voters, 1, 0x91, deadline).await;
+    applied_by_both(&voters, first.commit_sequence.unwrap(), deadline).await;
+
+    // 1. Kill initial primary (node 1) so node 2 or 3 promotes via Fork and
+    //    persists a Phase::Succeeded promotion receipt in replication_promotion/.
+    voters.kill(1);
+    let (promoted, _) = await_designee(&voters, None, deadline);
+    let other = 5 - promoted;
+    let stream = voters.fixture.root().join("rebuild-stream.hold");
+    let stream_path = stream.to_str().unwrap().to_owned();
+    let held = [("RIFFDB_TEST_STREAM_HOLD", stream_path.as_str())];
+    voters.stop(other);
+    voters.start(1, &held);
+    voters.start(other, &held);
+    let second = released_on(&voters, promoted, 0x92, deadline).await;
+    let second_seq = second.commit_sequence.unwrap();
+    for id in [1, other] {
+        wait_applied(&voters, id, second_seq, deadline).await;
+    }
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "followers never matched promoted={promoted} head"
+        );
+        let primary_head = super::fences::head_of(
+            &super::fences::report_by(&voters, other, promoted, deadline).await,
+        );
+        let held_heads = [
+            super::fences::head_of(&super::fences::report_by(&voters, promoted, 1, deadline).await),
+            super::fences::head_of(
+                &super::fences::report_by(&voters, promoted, other, deadline).await,
+            ),
+        ];
+        let after = super::fences::head_of(
+            &super::fences::report_by(&voters, other, promoted, deadline).await,
+        );
+        if held_heads.iter().all(|head| *head == primary_head) && after == primary_head {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2. Hold replication on both followers and send an unreleased write to
+    //    `promoted` so it holds a non-source-only suffix past the fork point
+    //    and MUST re-attach via DeposedStart::Rebuild (sibling store swap).
+    std::fs::write(&stream, b"").unwrap();
+    super::failover::unreleased_on(&voters, promoted, 0x93, deadline).await;
+    for id in [1, other] {
+        expect_line(
+            voters.node(id),
+            &format!("{OBSERVED}\tstream-held\t"),
+            deadline,
+        );
+    }
+    for id in [promoted, 1, other] {
+        voters.kill(id);
+    }
+    std::fs::remove_file(&stream).unwrap();
+    voters.start(1, &[]);
+    voters.start(other, &[]);
+    let successor = super::failover::await_designee_among(&voters, &[1, other], deadline);
+    let third = released_on(&voters, successor, 0x94, deadline).await;
+    let third_seq = third.commit_sequence.unwrap();
+
+    // Restart `promoted` and prove it re-attached via DeposedStart::Rebuild.
+    voters.start(promoted, &[]);
+    expect_line(
+        voters.node(promoted),
+        &format!("{OBSERVED}\trebuilt"),
+        deadline,
+    );
+    wait_applied(&voters, promoted, third_seq, deadline).await;
+
+    // 3. Switch leadership back to `promoted` via SwitchoverTo(promoted) without
+    //    restarting it. Unpatched, its stale Phase::Succeeded receipt from step 1
+    //    stays in backups/.maintenance/replication_promotion/ and causes
+    //    apply_promotion_cutover to fail with CorruptData.
+    let switched = super::switchover::switchover(&voters, successor, promoted, request_id(0x95))
+        .await
+        .expect("SwitchoverTo(promoted) RPC must succeed");
+    assert!(
+        switched.is_ok(),
+        "SwitchoverTo(promoted) must succeed, got {switched:?}"
+    );
+
+    let switched_deadline = Instant::now() + Duration::from_secs(30);
+    expect_line(
+        voters.node(promoted),
+        &format!("{OBSERVED}\tdesignation\t"),
+        switched_deadline,
+    );
+    let fourth = released_on(&voters, promoted, 0x96, switched_deadline).await;
+    assert!(!fourth.replayed);
+
+    for id in [1, 2, 3] {
+        voters.stop(id);
+    }
+}

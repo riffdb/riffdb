@@ -428,6 +428,20 @@ impl RedbMaintenanceStorage {
         // Clear any prior-epoch external primary promotion receipts from the
         // local maintenance directory; authoritative promotion history remains
         // permanently recorded in the replicated AUDIT table.
+        self.clear_prior_primary_promotion_receipts()?;
+        // ADR-0380 decision 14: a deposed primary discards its source stage,
+        // proposal sidecar, and online migration receipts before re-attaching
+        // as a follower.
+        self.discard_all_online_contract_migration_state()?;
+        Ok(())
+    }
+
+    /// Clears prior-epoch external primary promotion receipts from the local
+    /// maintenance directory after a deposed primary re-attaches as a follower
+    /// (in-place demotion or sibling-store rebuild). Authoritative promotion
+    /// history remains permanently recorded in the replicated `AUDIT` table.
+    pub fn clear_prior_primary_promotion_receipts(&mut self) -> Result<(), StorageError> {
+        self.verify_path_custody()?;
         self.reconciled_promotion = None;
         if let Some(directory) = &self.promotion_directory_guard {
             let mut names = Vec::new();
@@ -445,10 +459,6 @@ impl RedbMaintenanceStorage {
             }
             directory.sync()?;
         }
-        // ADR-0380 decision 14: a deposed primary discards its source stage,
-        // proposal sidecar, and online migration receipts before re-attaching
-        // as a follower.
-        self.discard_all_online_contract_migration_state()?;
         Ok(())
     }
 
