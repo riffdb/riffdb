@@ -6919,10 +6919,16 @@ chooses another frontier, increments the counters again or rejoins the old
 source. A missing or contradictory receipt fences readiness. External attempt
 evidence remains available for audit and is not silently discarded on failure. A
 promotion completes by retirement: once recovery has durably published the
-terminal Succeeded receipt and completed the full validation of the promoted
-source, the same exclusive owner records, as the first transaction after the
-promotion anchor, an audited retirement of the exact promotion control record,
-and only then is the source ready. Readiness of a source whose current promotion
+terminal Succeeded receipt and completed promotion validation of the promoted
+source (either complete offline validation, or for a catalog V3 promotion whose
+predecessor lineage holds a current completed record-registry certification per
+ADR-0442, the ADR-0182 bounded root, anchor, retention, and catalog proof backed
+by fail-closed first-access row validation and the post-readiness background
+complete scrub), the same exclusive owner records, as the first transaction
+after the promotion anchor, an audited retirement of the exact promotion control
+record, and only then is the source ready. Uncertified stores, backup restores,
+and offline conversions continue to require complete offline validation before
+retirement. Readiness of a source whose current promotion
 is retired no longer depends on the presence of the external receipt; it depends
 on ordinary source validation and on the retirement matching the retained
 control record exactly. A present receipt that contradicts the retirement or the
@@ -6949,7 +6955,9 @@ is authorized.
   MUST be corruption at source open and in scrub.
 - `PRT-002`: A catalog V3 promotion MUST NOT report completion or readiness
   before its retirement is durable, written only after the matching receipt is
-  durably Succeeded and complete validation passed in the same owner, and a
+  durably Succeeded and required promotion validation (bounded for a
+  record-registry-certified V3 lineage per ADR-0442, or complete offline
+  validation otherwise) passed in the same owner, and a
   process cut before the receipt, between it and the retirement, and after the
   retirement MUST converge to one retired, ready primary.
 - `PRT-003`: After a catalog V3 promotion an online contract migration MUST

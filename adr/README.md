@@ -474,6 +474,7 @@ record with no front matter.
 | [0439](0439-cached-snapshot-tables-and-parallel-reciprocal-validation.md) | Cached Snapshot Tables and Parallel Reciprocal Validation for Complete Structural Scans | Accepted | guarantee |
 | [0440](0440-cached-audit-reciprocity-parallel-materialized-decode-and-single-pass-historical-plan-collection.md) | Cached Audit Reciprocity, Parallel Materialized Decode, and Single-Pass Historical Plan Collection | Accepted | guarantee |
 | [0441](0441-promotion-registry-completion-fast-service-audit-cache-skip-and-parallel-entity-index-validation.md) | Promotion Registry Completion, Fast Service Audit Cache Skip, and Parallel Entity Index Validation | Accepted | guarantee |
+| [0442](0442-bounded-recovery-for-attached-v3-followers-and-certified-v3-promotions.md) | Bounded Recovery for Attached V3 Followers and Certified V3 Promotions | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
