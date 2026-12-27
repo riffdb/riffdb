@@ -600,3 +600,136 @@ fn registry_completion_succeeds_when_prefix_head_delta_exceeds_frame_limit() {
     );
     drop(ports_reopen);
 }
+
+#[test]
+fn online_prefix_refresh_skips_oversized_checkpoint_without_retiring_source_admission() {
+    let guard = TempDirGuard::new("oversized-online-refresh");
+    let db_path = guard.db_path();
+    let db_id = DatabaseId::from_bytes(ordinal_uuid_bytes(0xa2, 1)).expect("db id");
+
+    let mut store = RedbStore::open(&db_path).expect("open uninitialized store");
+    assert_eq!(
+        store.initialize_database(db_id).expect("initialize"),
+        DatabaseInitializationResult::Installed(db_id)
+    );
+    drop(store);
+
+    let (mut ports, _) = open_operational(&db_path, db_id);
+    let compiled = compile_contract_source(LARGE_KEY_CONTRACT).expect("compile contract");
+    let bundle = ValidatedContractBundle::from_compiler_bundle(compiled).expect("validate bundle");
+    let stored_bundle: StoredContractBundleV1 = bundle.to_stored().expect("stored bundle");
+    ports
+        .activate_catalog(&CatalogActivationIntentV1::new(
+            None,
+            stored_bundle,
+            RequestId::from_bytes(ordinal_uuid_bytes(0x42, 1)).expect("catalog req"),
+            operator_principal(),
+            Timestamp::new(1_700_000_000, 0).expect("catalog ts"),
+            None,
+        ))
+        .expect("activate catalog");
+
+    const TOTAL_ENTITIES: u64 = 4_800;
+    const BATCH_SIZE: u64 = 16;
+    let padding = "k".repeat(3_680);
+    let mut next_ordinal = 1_u64;
+    while next_ordinal <= TOTAL_ENTITIES {
+        let end = (next_ordinal + BATCH_SIZE - 1).min(TOTAL_ENTITIES);
+        commit_blob_batch(&ports, &bundle, db_id, next_ordinal..=end, &padding);
+        next_ordinal = end + 1;
+    }
+    drop(ports);
+
+    // Stamp incarnation 2 and reopen via ADR-0438 registry-only completion so
+    // META_VALIDATED_PREFIX_CHECKPOINT is absent on the active primary.
+    stamp_history_incarnation(
+        &db_path,
+        2,
+        StoreInstanceId::from_bytes(ordinal_uuid_bytes(0xb3, 2)).expect("store instance id"),
+    )
+    .expect("stamp history incarnation 2");
+    let (ports_inc2, bounded_inc2) = open_operational(&db_path, db_id);
+    assert!(!bounded_inc2);
+    assert_eq!(ports_inc2.checkpoint_write_failures(), 1);
+
+    // Run online retention until it prunes at least one sequence, invalidating
+    // the predecessor incarnation's optional META_VALIDATED_PREFIX_CHECKPOINT
+    // exactly as on a promoted primary running online retention.
+    let lane = ports_inc2.online_retention_lane();
+    let mut pruned = false;
+    for _ in 0..32 {
+        match lane
+            .step(
+                NonZeroU64::new(8).expect("retain"),
+                NonZeroU64::new(64).expect("max"),
+            )
+            .expect("online retention step")
+        {
+            riffdb_storage_redb::OnlineRetentionStep::Advanced { .. } => {
+                pruned = true;
+                break;
+            }
+            riffdb_storage_redb::OnlineRetentionStep::Held(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+    assert!(
+        pruned,
+        "online retention must advance and invalidate the old prefix checkpoint"
+    );
+    drop(lane);
+    // Close and reopen cleanly so the Standard-profile journal suffix from the
+    // retention prune is materialized and drained while META_VALIDATED_PREFIX_CHECKPOINT
+    // remains absent (bounded-dirty reopen after ADR-0438).
+    drop(ports_inc2);
+    let (ports_inc2, bounded_after_prune) = open_operational(&db_path, db_id);
+    assert!(
+        bounded_after_prune,
+        "reopen after retention prune with completed registry must admit bounded-dirty startup"
+    );
+    let failures_before_refresh = ports_inc2.checkpoint_write_failures();
+    let lane = ports_inc2.online_retention_lane();
+
+    // Online retention calls `refresh_validated_prefix` when idle and
+    // META_VALIDATED_PREFIX_CHECKPOINT is absent. An oversized optional
+    // entity-head delta must be skipped non-fatally (not return LimitExceeded,
+    // which would terminate the retention worker and retire source admission).
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    lane.refresh_validated_prefix(startup_inputs(), std::sync::Arc::clone(&cancel))
+        .expect("oversized optional prefix refresh must not fail with LimitExceeded");
+    assert_eq!(
+        ports_inc2.checkpoint_write_failures(),
+        failures_before_refresh + 1,
+        "first oversized online prefix refresh must record checkpoint_write_failures"
+    );
+
+    // A second idle refresh must short-circuit without re-running the scrub or
+    // re-recording the failure on every idle tick.
+    lane.refresh_validated_prefix(startup_inputs(), std::sync::Arc::clone(&cancel))
+        .expect("memoized oversized online prefix refresh must short-circuit cleanly");
+    assert_eq!(
+        ports_inc2.checkpoint_write_failures(),
+        failures_before_refresh + 1,
+        "subsequent idle refresh must not re-run and re-fail once oversized is memoized"
+    );
+
+    // Source bootstrap custody must remain alive and able to prepare and verify
+    // a new bootstrap transfer.
+    let repo_dir = db_path
+        .parent()
+        .expect("parent")
+        .join("bootstrap-source-repo");
+    let repo = ports_inc2
+        .bootstrap_repository(&repo_dir)
+        .expect("open bootstrap repository");
+    let hold_id = riffdb_storage_api::ReplicationSourceHoldIdV1::new([0x51; 16]).expect("hold id");
+    let mut build = repo.begin(hold_id).expect("begin bootstrap");
+    while !build.advance_batch(512).expect("advance bootstrap") {}
+    let held = build.finish().expect("finish bootstrap");
+    held.verify_private_identity()
+        .expect("bootstrap custody must remain admitted after oversized prefix refresh");
+    drop(held);
+    drop(repo);
+    drop(ports_inc2);
+}

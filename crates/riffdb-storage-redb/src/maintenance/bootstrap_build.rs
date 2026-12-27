@@ -60,6 +60,14 @@ impl SourceBuild {
         self.build_commits
     }
 
+    pub(in crate::maintenance) fn resumed_manifest(&self) -> Option<Manifest> {
+        match self.state.as_ref()? {
+            State::Copy(_) => None,
+            State::Verify(verification) => Some(verification.stage.manifest),
+            State::Complete(transfer) => Some(transfer.manifest()),
+        }
+    }
+
     pub(in crate::maintenance) fn advance(&mut self) -> Result<bool, StorageError> {
         // Take before doing work: a failed step drops all non-durable owners
         // and leaves a fused handle, including when a commit is uncertain.

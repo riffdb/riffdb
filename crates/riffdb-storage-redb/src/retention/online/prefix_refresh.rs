@@ -15,6 +15,12 @@ impl RedbOnlineRetentionLane {
         inputs: StartupValidationInputs,
         cancellation: Arc<AtomicBool>,
     ) -> Result<u64, StorageError> {
+        if self
+            .prefix_refresh_oversized
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(0);
+        }
         let (scrub, captured_us) = crate::store::PendingPrefixRefresh::begin_if_needed(
             &self.shared,
             inputs,
@@ -62,6 +68,17 @@ impl RedbOnlineRetentionLane {
                     && stale.load(std::sync::atomic::Ordering::Acquire)
                     && !cancellation.load(std::sync::atomic::Ordering::Acquire) =>
             {
+                Ok(captured_us)
+            }
+            // ADR-0438 parity: the validated-prefix checkpoint is optional. When
+            // the live ValidatedPrefixEntityHeads delta exceeds one V3 frame
+            // (MAX_CHANGELOG_FRAME_BYTES / ENTRIES), record the skipped optional
+            // checkpoint and memoize for this open rather than refusing the
+            // online retention lane and retiring source admission.
+            Err(error) if error.kind() == StorageErrorKind::LimitExceeded => {
+                self.prefix_refresh_oversized
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.shared.note_checkpoint_write_failure();
                 Ok(captured_us)
             }
             result => result,

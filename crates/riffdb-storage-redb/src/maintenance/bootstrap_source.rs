@@ -52,6 +52,13 @@ impl RedbBootstrapSourceBuild {
         self.build.build_commits()
     }
 
+    /// Fixed manifest recovered when resuming an already-sealed artifact;
+    /// `None` while copying a fresh snapshot.
+    #[must_use]
+    pub fn resumed_manifest(&self) -> Option<Manifest> {
+        self.build.resumed_manifest()
+    }
+
     /// Registers the exact durable hold before exposing any manifest or page.
     /// An uncertain registration retains the private artifact for safe resume.
     pub fn finish(self) -> Result<RedbHeldBootstrapSource, Refusal> {
@@ -350,6 +357,9 @@ impl RedbOperationalPorts {
         path: &Path,
         id: HoldId,
     ) -> Result<RedbBootstrapSourceBuild, Refusal> {
+        if self.shared.mutation_gate.source_admission_retired()? {
+            return Err(unavailable().into());
+        }
         let snapshot = self.published_changelog_snapshot_v3()?;
         let input = snapshot.authoritative_state_v3()?;
         let fence = Fence::new(id, input.history());
@@ -369,6 +379,9 @@ impl RedbOperationalPorts {
         path: &Path,
         id: HoldId,
     ) -> Result<RedbBootstrapSourceBuild, Refusal> {
+        if self.shared.mutation_gate.source_admission_retired()? {
+            return Err(unavailable().into());
+        }
         Ok(RedbBootstrapSourceBuild {
             build: SourceBuild::resume(path, id)?,
             ports: RedbOperationalPorts {

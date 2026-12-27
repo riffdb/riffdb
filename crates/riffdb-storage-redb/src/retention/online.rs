@@ -176,6 +176,10 @@ pub struct RedbOnlineRetentionLane {
     logical_bytes: Arc<std::sync::Mutex<super::eligible_bytes::Observer>>,
     physical_bytes:
         Arc<std::sync::Mutex<crate::store::extent_reclamation::physical_bytes::Observer>>,
+    /// True once online prefix-checkpoint refresh observed `LimitExceeded` for
+    /// this lane (optional entity-head delta exceeds one V3 frame), avoiding
+    /// repeated full background scrubs on every idle tick.
+    prefix_refresh_oversized: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RedbOnlineRetentionLane {
@@ -661,6 +665,7 @@ impl RedbOperationalPorts {
             logical_bytes: Arc::new(std::sync::Mutex::new(
                 super::eligible_bytes::Observer::default(),
             )),
+            prefix_refresh_oversized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 

@@ -1214,3 +1214,96 @@ async fn carrying_commit_during_an_open_proposal(quorum_acknowledgement: bool) {
     );
     drop(freeze);
 }
+
+// req: REP-003, REP-006
+#[tokio::test]
+async fn bootstrap_open_defers_artifact_build_to_stream_lifetime() {
+    let (_scope, path) = crate::real_storage_support::temporary_database_scope("bootstrap-defer");
+    let key = ReadableDigestKey::v1(DigestKeyId::new(1).unwrap());
+    let startup = crate::startup::open_redb_startup(
+        &path,
+        StartupValidationInputs::new(
+            riffdb_types::Timestamp::new(1000, 0).unwrap(),
+            ReadableCapabilityDigestInventory::new(vec![key]).unwrap(),
+            ReadableIdempotencyDigestInventory::new(vec![key]).unwrap(),
+        ),
+        &crate::identifiers::ProductionIdentifierSources::new().database_ids(),
+    )
+    .unwrap();
+    let (_, _, _, _, _, ports) = startup.into_parts();
+    let root = path.parent().unwrap().join("source-artifacts");
+    let jobs = BootstrapSourceJobs::from_repository(ports.bootstrap_repository(&root).unwrap());
+    let (publisher, publications) = ReplicationPublication::channel();
+    let pin = ports.published_changelog_snapshot_v3().unwrap();
+    let history = pin.authoritative_state_v3().unwrap().history();
+    publisher.observe_published_snapshot_v3(pin);
+    let source = PublishedReplicationSource::new(publications, jobs);
+    let request = ReplicationRequest {
+        cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
+        database_id: history.lineage().database_id(),
+        phase: ReplicationPhase::Bootstrap {
+            hold_id: [0x73; 16],
+            resume_manifest: vec![],
+            after_page: 0,
+        },
+        history_incarnation: history.lineage().history_incarnation(),
+        leadership_epoch: history.lineage().leadership_epoch().get(),
+        after_sequence: 0,
+        after_hash: [0; 32],
+        after_frontier: DualFrontier::INITIAL,
+        readable_format: ChangelogFrameV3::IDENTITY.to_owned(),
+        catalog_digest: history.lineage().catalog_digest(),
+        maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
+        maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+    };
+
+    // Opening the bootstrap stream must establish in bounded O(1) time without
+    // synchronously building the full artifact and committing the bootstrap
+    // hold receipt before stream establishment (which is bounded by the unary
+    // request deadline rather than the stream's 15-minute lifetime).
+    let mut stream = source.open(request).await.unwrap();
+    let after_open = ports
+        .published_changelog_snapshot_v3()
+        .unwrap()
+        .authoritative_state_v3()
+        .unwrap()
+        .history();
+    assert_eq!(
+        after_open.tail().sequence(),
+        history.tail().sequence(),
+        "bootstrap artifact build and hold registration must run on stream pull, not during open establishment"
+    );
+
+    // First pull builds the artifact, registers the durable bootstrap hold,
+    // and emits the exact manifest.
+    let Some(ReplicationItem::BootstrapManifest {
+        manifest: bytes, ..
+    }) = stream.next_item().await.unwrap()
+    else {
+        panic!("expected bootstrap manifest on first pull");
+    };
+    let manifest = Manifest::decode(&bytes).unwrap();
+    assert_eq!(manifest.fence().history(), history);
+    let after_first_pull = ports
+        .published_changelog_snapshot_v3()
+        .unwrap()
+        .authoritative_state_v3()
+        .unwrap()
+        .history();
+    assert!(
+        after_first_pull.tail().sequence() > history.tail().sequence(),
+        "first pull must register the durable bootstrap hold receipt"
+    );
+    let mut transcript = ReplicationBootstrapTranscriptV3::new(manifest.fence());
+    for ordinal in 1..=manifest.page_count() {
+        let Some(ReplicationItem::BootstrapPage(bytes)) = stream.next_item().await.unwrap() else {
+            panic!("expected bootstrap page {ordinal}");
+        };
+        let page = Page::decode(&bytes).unwrap();
+        assert_eq!(page.ordinal(), ordinal);
+        transcript.observe(&page).unwrap();
+    }
+    transcript.verify_manifest(manifest).unwrap();
+    assert_eq!(stream.next_item().await.unwrap(), None);
+}

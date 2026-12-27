@@ -578,6 +578,15 @@ impl BootstrapSourceJob {
             .map_or(0, |owner| owner.value.build_commits())
     }
 
+    /// Fixed manifest recovered when resuming an already-sealed artifact;
+    /// `None` while copying a fresh snapshot.
+    #[must_use]
+    pub fn resumed_manifest(&self) -> Option<Manifest> {
+        self.owner
+            .as_ref()
+            .and_then(|owner| owner.value.resumed_manifest())
+    }
+
     /// Registers the hold in one source-control operation. A cancellation or
     /// deadline during registration never removes a possibly durable hold.
     pub async fn finish(mut self) -> Result<HeldBootstrapSourceJob, Refusal> {
