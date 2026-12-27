@@ -3257,55 +3257,59 @@ pub(super) async fn bring_up(
                     .find(|v| *v != &primary)
                     .and_then(|v| cluster.node_ids.get(v).copied().map(|id| (v.clone(), id)))
             {
-                let _ = super::control_plane::change_cluster_settled(
-                    &mut admin_client,
-                    &cluster.operator,
-                    v1::change_cluster_request::Change::SwitchoverTo(second_id),
-                    Duration::from_secs(60),
-                )
-                .await?;
-                let _ = super::control_plane::wait_for_designee(
-                    std::slice::from_ref(&second_voter),
-                    |slot| {
-                        let secrets = cluster.secrets.clone();
-                        let addr = cluster.client_links.get(slot).copied();
-                        async move {
-                            let addr = addr.ok_or_else(|| other("missing client link"))?;
-                            let config = tls_config(&secrets, addr)?;
-                            RiffDbClient::connect_verified_tls(&config)
-                                .await
-                                .map_err(|e| client_error("connect", &e))
+                for (source_slot, target_slot, target_id) in [
+                    (primary.as_str(), second_voter.as_str(), second_id),
+                    (second_voter.as_str(), primary.as_str(), primary_node_id),
+                ] {
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    let mut last_attempt = Instant::now() - Duration::from_secs(10);
+                    let mut switched = false;
+                    while Instant::now() < deadline {
+                        if let Ok(mut tc) = cluster.client(target_slot).await
+                            && let Ok(st) =
+                                super::control_plane::get_cluster_status(&mut tc, &cluster.operator)
+                                    .await
+                            && st.designated_node_id == target_id
+                        {
+                            switched = true;
+                            break;
                         }
-                    },
-                    &cluster.operator,
-                    Duration::from_secs(45),
-                )
-                .await?;
-                let mut second_client = cluster.client(&second_voter).await?;
-                let _ = super::control_plane::change_cluster_settled(
-                    &mut second_client,
-                    &cluster.operator,
-                    v1::change_cluster_request::Change::SwitchoverTo(primary_node_id),
-                    Duration::from_secs(60),
-                )
-                .await?;
-                let _ = super::control_plane::wait_for_designee(
-                    std::slice::from_ref(&primary),
-                    |slot| {
-                        let secrets = cluster.secrets.clone();
-                        let addr = cluster.client_links.get(slot).copied();
-                        async move {
-                            let addr = addr.ok_or_else(|| other("missing client link"))?;
-                            let config = tls_config(&secrets, addr)?;
-                            RiffDbClient::connect_verified_tls(&config)
-                                .await
-                                .map_err(|e| client_error("connect", &e))
+                        if last_attempt.elapsed() >= Duration::from_millis(500) {
+                            last_attempt = Instant::now();
+                            if let Ok(mut sc) = cluster.client(source_slot).await {
+                                let _ = super::control_plane::change_cluster(
+                                    &mut sc,
+                                    &cluster.operator,
+                                    v1::change_cluster_request::Change::SwitchoverTo(target_id),
+                                )
+                                .await;
+                            }
                         }
-                    },
-                    &cluster.operator,
-                    Duration::from_secs(45),
-                )
-                .await?;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    if !switched {
+                        return Err(other(format!(
+                            "setup switchover from {source_slot} to {target_slot} timed out"
+                        )));
+                    }
+                    let _ = super::control_plane::wait_for_designee(
+                        std::slice::from_ref(&target_slot.to_owned()),
+                        |slot| {
+                            let secrets = cluster.secrets.clone();
+                            let addr = cluster.client_links.get(slot).copied();
+                            async move {
+                                let addr = addr.ok_or_else(|| other("missing client link"))?;
+                                let config = tls_config(&secrets, addr)?;
+                                RiffDbClient::connect_verified_tls(&config)
+                                    .await
+                                    .map_err(|e| client_error("connect", &e))
+                            }
+                        },
+                        &cluster.operator,
+                        Duration::from_secs(45),
+                    )
+                    .await?;
+                }
                 // Commit one write in the quorum+auto_failover epoch and let
                 // voters catch up so every voter's frontier is in that epoch.
                 cluster.write().await?;
