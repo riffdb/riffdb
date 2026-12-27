@@ -769,6 +769,10 @@ impl SharedRedb {
         self.open_mode.is_follower()
     }
 
+    pub(crate) fn is_private_promotion_mode(&self) -> bool {
+        matches!(self.open_mode, OpenMode::PrivatePromotion(_))
+    }
+
     pub(crate) fn is_source_mode(&self) -> bool {
         self.open_mode == OpenMode::Source
     }

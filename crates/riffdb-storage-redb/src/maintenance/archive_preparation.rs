@@ -29,7 +29,7 @@ pub(super) fn rebuild_projection_state(
     cancelled(&cancellation)?;
     verify_file(stage, file)?;
     let store = stage.open_archive_follower_store()?;
-    let session = store.begin_projection_recovery(inputs, Arc::clone(&cancellation))?;
+    let session = store.begin_archive_projection_recovery(inputs, Arc::clone(&cancellation))?;
     let owner = rebuilder.rebuild(session, Arc::clone(&cancellation))?;
     if owner.materialized_history()? != expected {
         return Err(corrupt());

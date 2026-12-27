@@ -81,7 +81,11 @@ struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(label: &str) -> Self {
         let ordinal = NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = riffdb_bench_root::test_data_root(
+            "storage-redb-registry-completion",
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        )
+        .join(format!(
             "riffdb-adr0438-{label}-{}-{ordinal}",
             std::process::id()
         ));

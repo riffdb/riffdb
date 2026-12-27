@@ -35,7 +35,8 @@ mod promotion;
 pub(crate) use archive_private::validate_private_archive;
 use command_history::{CommandLookup, MapCommandLookup};
 pub(crate) use promotion::{
-    stamp_validated_promotion_registry, validate_committed_promotion, validate_reconciled_promotion,
+    stamp_validated_promotion_registry, validate_committed_promotion,
+    validate_committed_promotion_live, validate_reconciled_promotion,
 };
 
 mod archive_follower;
@@ -581,6 +582,45 @@ fn startup_registry_is_supported(digest: riffdb_types::SchemaHash) -> bool {
         || digest == crate::changelog_v3_activation::PRE_V3_REGISTRY
 }
 
+/// If the store sits at an exact Fork promotion anchor (`history.tail() ==
+/// history.anchor()` at sequence 1), reconstructs and verifies the Fork anchor
+/// from `AUDIT`'s promotion control row and `SourceInheritance` fact via
+/// `promotion_cutover::current_record` + `receipt_with` + `fork_anchor` (which
+/// works identically on both promoted primaries and fork-crossed followers whose
+/// `HISTORY` table is empty) and returns its exact predecessor
+/// `history_incarnation` (`ADR-0442` decisions 1 and 2).
+/// Returns `Ok(None)` for non-fork anchors or stores past their anchor.
+pub(super) fn fork_anchor_predecessor_incarnation(
+    transaction: &ReadTransaction,
+    v3_history: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
+) -> Result<Option<u64>, StorageError> {
+    let Some(history) = v3_history else {
+        return Ok(None);
+    };
+    if history.tail() != history.anchor() || history.anchor().sequence().get() != 1 {
+        return Ok(None);
+    }
+    let Some(record) = crate::promotion_cutover::current_record(transaction)? else {
+        return Ok(None);
+    };
+    let Some(inheritance_seq) = record.inheritance_sequence() else {
+        return Ok(None);
+    };
+    let audit = transaction.open_table(AUDIT).map_err(table_error)?;
+    let Some(fact) = audit
+        .get(keys::encode_audit_key(inheritance_seq).as_slice())
+        .map_err(precommit_storage_error)?
+    else {
+        return Err(corrupt());
+    };
+    let receipt = crate::promotion_cutover::receipt_with(&record, Some(fact.value()))?;
+    let anchor = crate::promotion_cutover::fork_anchor(&receipt)?;
+    if anchor.successor != history.lineage() || anchor.point != history.anchor() {
+        return Err(corrupt());
+    }
+    Ok(Some(anchor.predecessor.lineage().history_incarnation()))
+}
+
 fn exclusive_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix.to_vec();
     let position = end.iter().rposition(|byte| *byte != u8::MAX)?;
@@ -1080,27 +1120,42 @@ impl RedbStore {
         };
         let current_digest = riffdb_storage_api::current_record_registry_digest();
         let registry_is_current = registry.digest() == current_digest;
+        let incarnation = snapshot.retained_metadata.history_incarnation();
+        let fork_predecessor_certified = if !purpose.is_restore_readiness()
+            && registry_is_current
+            && (self.shared.is_follower_mode() || self.shared.is_private_promotion_mode())
+            && !registry.completed_for(database_id, incarnation, current_digest)
+        {
+            fork_anchor_predecessor_incarnation(transaction, v3_history)?
+                .is_some_and(|pred| registry.completed_for(database_id, pred, current_digest))
+        } else {
+            false
+        };
+        let follower_attached_ok = if self.shared.is_follower_mode() {
+            crate::follower_lifecycle::is_attached(transaction)?
+        } else {
+            true
+        };
         let checkpoint_admits_bounded = if purpose.is_restore_readiness() {
             let incarnation = match purpose {
                 EvidenceOpenPurpose::PublishedRestoreReadiness { backup_incarnation } => {
                     backup_incarnation
                 }
-                _ => snapshot.retained_metadata.history_incarnation(),
+                _ => incarnation,
             };
             registry_is_current && registry.completed_for(database_id, incarnation, current_digest)
         } else {
             registry_is_current
-                && (registry.completed_for(
-                    database_id,
-                    snapshot.retained_metadata.history_incarnation(),
-                    current_digest,
-                ) || crate::validated_prefix::load_active_checkpoint(
-                    transaction,
-                    database_id,
-                    snapshot.retained_metadata.history_incarnation(),
-                    &full_structural_counts,
-                )
-                .is_ok())
+                && follower_attached_ok
+                && (registry.completed_for(database_id, incarnation, current_digest)
+                    || fork_predecessor_certified
+                    || crate::validated_prefix::load_active_checkpoint(
+                        transaction,
+                        database_id,
+                        incarnation,
+                        &full_structural_counts,
+                    )
+                    .is_ok())
         };
         if purpose.is_restore_readiness()
             && (!v3_active || !checkpoint_admits_bounded || self.shared.is_follower_mode())
@@ -1110,7 +1165,7 @@ impl RedbStore {
         if (purpose == EvidenceOpenPurpose::Startup || purpose.is_restore_readiness())
             && v3_active
             && checkpoint_admits_bounded
-            && !self.shared.is_follower_mode()
+            && (!self.shared.is_follower_mode() || purpose == EvidenceOpenPurpose::Startup)
         {
             self.shared
                 .validate_bounded_dirty_roots(transaction, database_id)?;
@@ -1525,8 +1580,8 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
         let registry_completion = self.registry_completion_proof()?;
-        self.scan.historical_tables = None;
         self.scan.structural_read_cache = None;
+        self.scan.historical_tables = None;
         self.scan.validation_read = None;
         drop(self.open_snapshot_read()?);
         let lease = self.scan.lease.take().ok_or_else(invariant)?;
@@ -1754,8 +1809,8 @@ impl RedbStructuralEvidenceSession {
         historical_end: RedbHistoricalEvidenceEnd,
     ) -> Result<(), StorageError> {
         self.verify_background_completion(&structural_end, &historical_end)?;
-        self.scan.historical_tables = None;
         self.scan.structural_read_cache = None;
+        self.scan.historical_tables = None;
         self.scan.validation_read = None;
         Ok(())
     }

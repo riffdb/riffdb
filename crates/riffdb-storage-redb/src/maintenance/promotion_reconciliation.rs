@@ -878,9 +878,11 @@ impl RedbMaintenanceStorage {
         edge("committed-receipt");
         let mut completion_proof = None;
         if validates {
-            // A decoded Validated phase is never substituted for a new complete
-            // walk after interruption. No journal or local writer exists here.
-            completion_proof = crate::startup::validate_committed_promotion(
+            // Certified catalog V3 promotions use ADR-0442 bounded promotion
+            // validation; uncertified stores fall back to the full offline
+            // scrub. A decoded Validated phase is never substituted for
+            // in-process validation after interruption.
+            completion_proof = crate::startup::validate_committed_promotion_live(
                 &self.database_file,
                 &file,
                 Arc::clone(&binding),

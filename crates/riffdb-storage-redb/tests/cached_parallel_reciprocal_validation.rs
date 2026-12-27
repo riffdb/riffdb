@@ -105,7 +105,11 @@ struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(label: &str) -> Self {
         let ordinal = NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = riffdb_bench_root::test_data_root(
+            "storage-redb-parallel-reciprocal",
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        )
+        .join(format!(
             "riffdb-adr0439-{label}-{}-{ordinal}",
             std::process::id()
         ));
@@ -1506,4 +1510,661 @@ fn fork_promotion_stamps_registry_completion_once_and_preserves_fail_closed_serv
             .catalog_digest()
     );
     drop(promoted_ports);
+}
+
+fn build_fork_promotion_record(
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+    history: ChangelogHistoryStateV3,
+    follower_instance: StoreInstanceId,
+    owner: &mut RedbMaintenanceStorage,
+) -> StoredPromotionAdministrationV1 {
+    let target = ReplicationFollowerAuditTargetV1::new(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch(),
+        ReplicationSourceHoldIdV1::new([0x74; 16]).expect("hold id"),
+    )
+    .expect("target");
+    let observed = ChangelogHistoryPointV3::new(
+        history.tail().sequence().checked_next().expect("next seq"),
+        [9; 32],
+        DualFrontier::new(
+            history.tail().frontier().application(),
+            Some(
+                history
+                    .tail()
+                    .frontier()
+                    .administration()
+                    .map_or(AdministrationSequence::first(), |s| {
+                        s.checked_next().expect("next admin")
+                    }),
+            ),
+        ),
+    );
+    let fence_admin_seq = observed
+        .frontier()
+        .administration()
+        .expect("admin")
+        .checked_next()
+        .expect("fence admin seq");
+    let fence = StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+        lineage,
+        fence_admin_seq,
+        Timestamp::new(1_700_000_050, 0).expect("fence ts"),
+        ReplicationFenceOperationId::from_unix_milliseconds_and_random(1234, [3; 10])
+            .expect("fence op"),
+        RequestId::from_unix_milliseconds_and_random(1234, [4; 10]).expect("fence req"),
+        operator_principal(),
+        None,
+        target,
+        history.anchor().sequence(),
+        observed,
+    )
+    .expect("fence");
+    let fenced = ChangelogHistoryPointV3::new(
+        observed.sequence().checked_next().expect("fenced seq"),
+        [5; 32],
+        DualFrontier::new(
+            history.tail().frontier().application(),
+            Some(fence.administration_sequence()),
+        ),
+    );
+    let source_history = ChangelogHistoryStateV3::new_unstepped_for_test(
+        lineage,
+        history.anchor(),
+        fenced,
+        history.minimum_resume(),
+    )
+    .expect("source history");
+    let promo_req = ReplicationPromotionRequestV1::new(
+        ReplicationPromotionOperationId::from_unix_milliseconds_and_random(1234, [6; 10])
+            .expect("promo op"),
+        fence.operation_id(),
+        target,
+        fence.generation(),
+    );
+    let selection = ReplicationPromotionSelectionV1::new_at_next_epoch(
+        promo_req,
+        ReplicationFollowerStateV3::attached(follower_instance, lineage, history.tail(), None)
+            .expect("attached follower"),
+        PrimaryFenceSourceEvidenceV1::new(fence, history.tail(), source_history)
+            .expect("fence evidence"),
+    )
+    .expect("selection");
+    let mut attempt = ReplicationPromotionReceiptV1::attempted(
+        promo_req,
+        RequestId::from_unix_milliseconds_and_random(1234, [7; 10]).expect("promo req id"),
+        operator_principal(),
+        None,
+        Timestamp::new(1_700_000_051, 0).expect("attempt ts"),
+    );
+    owner
+        .persist_promotion_receipt(&attempt)
+        .expect("persist attempted");
+    for phase in [
+        ReplicationPromotionPhaseV1::Draining,
+        ReplicationPromotionPhaseV1::Offline,
+    ] {
+        attempt
+            .advance(ReplicationPromotionStepV1::Phase(phase))
+            .expect("advance phase");
+        owner
+            .persist_promotion_receipt(&attempt)
+            .expect("persist phase");
+    }
+    attempt
+        .record_selection(selection)
+        .expect("record selection");
+    owner
+        .persist_promotion_receipt(&attempt)
+        .expect("persist selection");
+    attempt
+        .advance(ReplicationPromotionStepV1::Phase(
+            ReplicationPromotionPhaseV1::CutoverPending,
+        ))
+        .expect("advance cutover pending");
+    owner
+        .persist_promotion_receipt(&attempt)
+        .expect("persist cutover pending");
+    StoredPromotionAdministrationV1::new(
+        attempt,
+        Timestamp::new(1_700_000_052, 0).expect("record ts"),
+        ServiceIngressKindV1::Grpc,
+    )
+    .expect("promotion record")
+}
+
+fn populate_certified_v3_primary(
+    guard: &TempDirGuard,
+    db_path: &std::path::Path,
+    db_id: DatabaseId,
+    item_count: u64,
+) -> RedbOperationalPorts {
+    {
+        let mut store = RedbStore::open_with_commit_profile(db_path, RedbCommitProfile::Hardened)
+            .expect("open uninitialized hardened store");
+        assert_eq!(
+            store.initialize_database(db_id).expect("initialize"),
+            DatabaseInitializationResult::Installed(db_id)
+        );
+    }
+    let mut ports = open_hardened_operational(db_path, db_id);
+    let compiled = compile_contract_source(INDEXED_ITEM_CONTRACT).expect("compile contract");
+    let bundle = ValidatedContractBundle::from_compiler_bundle(compiled).expect("validate bundle");
+    let stored_bundle: StoredContractBundleV1 = bundle.to_stored().expect("stored bundle");
+    ports
+        .activate_catalog(&CatalogActivationIntentV1::new(
+            None,
+            stored_bundle,
+            RequestId::from_bytes(ordinal_uuid_bytes(0x45, 1)).expect("catalog req"),
+            operator_principal(),
+            Timestamp::new(1_700_000_000, 0).expect("catalog ts"),
+            None,
+        ))
+        .expect("activate catalog");
+    for ordinal in 1..=item_count {
+        let prepared = prepare_indexed_item_command(&bundle, db_id, ordinal);
+        commit_single_item(&ports, prepared);
+    }
+    let _ = guard;
+    ports
+}
+
+// req: REC-005, REC-006, STO-031, REP-005
+#[test]
+fn attached_v3_follower_reopen_and_fork_anchor_crossing_use_bounded_startup_and_preserve_bootstrap_scrub()
+ {
+    use redb::ReadableDatabase as _;
+    let guard = TempDirGuard::new("adr-0442-follower-bounded");
+    let source_path = guard.path("source.redb");
+    let db_id = DatabaseId::from_bytes(ordinal_uuid_bytes(0xa6, 1)).expect("db id");
+    let source_ports = populate_certified_v3_primary(&guard, &source_path, db_id, 40);
+    let transfer = source_ports
+        .prepare_replication_bootstrap_v3(
+            &guard.path("bootstrap-source"),
+            ReplicationSourceHoldIdV1::new([0x74; 16]).expect("hold id"),
+        )
+        .expect("prepare bootstrap");
+    let manifest = transfer.manifest();
+    let history = manifest.fence().history();
+    let lineage = history.lineage();
+    assert_eq!(lineage.database_id(), db_id);
+
+    let materialize_follower = |name: &str, inst_byte: u8| -> std::path::PathBuf {
+        let mut stage = RedbBootstrapStage::create(&guard.path(&format!("{name}-stage")), manifest)
+            .expect("create stage");
+        for ordinal in 1..=manifest.page_count() {
+            stage
+                .append(
+                    &transfer
+                        .read_page(ordinal)
+                        .expect("read page")
+                        .encode()
+                        .expect("encode page"),
+                )
+                .expect("append page");
+        }
+        let cand_dir = guard.path(&format!("{name}-cand"));
+        let mut mat = RedbBootstrapMaterializer::create(
+            &cand_dir,
+            stage.into_materialization_input().expect("input"),
+        )
+        .expect("materializer");
+        while mat.copy_next_page().expect("copy page").is_some() {}
+        riffdb_storage_redb::reset_complete_history_validations_for_test();
+        let validated = mat
+            .finish(
+                StoreInstanceId::from_unix_milliseconds_and_random(1, [inst_byte; 10])
+                    .expect("instance"),
+            )
+            .expect("finish")
+            .validate(startup_inputs())
+            .expect("bootstrap scrub must pass");
+        // ADR-0093 complete bootstrap scrub MUST still run before attachment.
+        assert!(
+            riffdb_storage_redb::complete_history_validations_for_test() >= 1,
+            "bootstrap scrub must execute the complete ADR-0093 validation walk"
+        );
+        drop(validated);
+        cand_dir.join("follower.redb")
+    };
+
+    let follower_a_path = materialize_follower("follower-a", 0x5a);
+    let follower_b_path = materialize_follower("follower-b", 0x5b);
+    drop(transfer);
+    drop(source_ports);
+
+    // 1. Reopen attached follower A: projection recovery + startup must both be bounded (0 complete history walks).
+    riffdb_storage_redb::reset_complete_history_validations_for_test();
+    let follower_a = RedbFollowerStore::open(&follower_a_path).expect("open attached follower");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut proj_session = follower_a
+        .begin_projection_recovery(startup_inputs(), Arc::clone(&cancel))
+        .expect("begin projection recovery");
+    let (_proj_catalog, proj_end) = riffdb_catalog::validate_catalog_history(&mut proj_session)
+        .expect("bounded projection catalog preflight")
+        .into_parts();
+    let follower_a = proj_session
+        .finish_preflight(proj_end)
+        .expect("finish projection preflight")
+        .finish_rebuild()
+        .expect("finish projection rebuild");
+    let mut session = follower_a
+        .begin_structural_evidence_cancellable(startup_inputs(), Arc::clone(&cancel))
+        .expect("begin follower structural evidence");
+    assert!(
+        session.bounded_dirty_startup_path(),
+        "already-attached certified V3 follower must use bounded dirty startup"
+    );
+    assert_eq!(
+        riffdb_storage_redb::complete_history_validations_for_test(),
+        0,
+        "attached follower reopen must not run a complete history walk"
+    );
+    let limit = EvidencePageLimit::new(64).expect("limit");
+    let mut cursor =
+        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+    let structural_end = loop {
+        match session
+            .read_structural_evidence(cursor, limit)
+            .expect("read bounded follower structural page")
+        {
+            StructuralEvidencePage::Page { findings, next, .. } => {
+                assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+                cursor = next;
+            }
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (_catalog, historical_end) = session
+        .validate_startup_catalog_history()
+        .expect("validate follower bounded catalog history")
+        .into_parts();
+    let opened = session
+        .finish(structural_end, historical_end)
+        .expect("finish follower bounded startup");
+    let (_, _, _, dormant) = opened.into_parts();
+    let applier = dormant
+        .into_follower_after_catalog_validation()
+        .expect("bounded follower startup must release follower applier");
+    assert_eq!(
+        applier.journal_tail_position().expect("tail"),
+        history.tail()
+    );
+    applier.close().expect("close applier");
+
+    // 2. Promote follower B (Fork) to obtain a real Fork anchor receipt, then cross follower A across it.
+    let mut owner_b = RedbMaintenanceStorage::open_for_promotion_recovery(
+        &follower_b_path,
+        guard.path("follower-b-backups"),
+    )
+    .expect("open promotion owner b");
+    let record_b = build_fork_promotion_record(
+        lineage,
+        history,
+        StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5b; 10]).expect("inst b"),
+        &mut owner_b,
+    );
+    owner_b
+        .apply_promotion_cutover(&record_b)
+        .expect("apply fork cutover on follower b");
+    let fork_anchor_bytes = {
+        let db = redb::Database::open(&follower_b_path).expect("open promoted b raw");
+        let read = db.begin_read().expect("read b");
+        let hist_table = read
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                riffdb_storage_api::AuthoritativeNamespaceV1::ChangelogHistory.table(),
+            ))
+            .expect("open history table");
+        let (_, val) = hist_table
+            .iter()
+            .expect("iter history")
+            .next_back()
+            .expect("fork anchor row")
+            .expect("anchor entry");
+        val.value().to_vec()
+    };
+
+    // Capture META_RECORD_REGISTRY on follower A before fork crossing.
+    let registry_before = {
+        let db = redb::Database::open(&follower_a_path).expect("open follower a raw");
+        let read = db.begin_read().expect("read a");
+        let meta = read
+            .open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+            .expect("meta");
+        meta.get("record_registry/v2")
+            .expect("get registry")
+            .expect("registry present")
+            .value()
+            .to_vec()
+    };
+    let mut owner_a = RedbMaintenanceStorage::open_for_promotion_recovery(
+        &follower_a_path,
+        guard.path("follower-a-backups"),
+    )
+    .expect("open maint owner a");
+    let crossed_lineage = owner_a
+        .advance_attached_follower_across_fork_anchor(&fork_anchor_bytes)
+        .expect("cross fork anchor");
+    assert_eq!(
+        crossed_lineage.history_incarnation(),
+        lineage.history_incarnation() + 1
+    );
+    drop(owner_a);
+
+    // META_RECORD_REGISTRY must NOT be mutated by fork crossing.
+    let registry_after = {
+        let db = redb::Database::open(&follower_a_path).expect("open follower a raw");
+        let read = db.begin_read().expect("read a");
+        let meta = read
+            .open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+            .expect("meta");
+        meta.get("record_registry/v2")
+            .expect("get registry")
+            .expect("registry present")
+            .value()
+            .to_vec()
+    };
+    assert_eq!(
+        registry_before, registry_after,
+        "fork-anchor crossing must not mutate META_RECORD_REGISTRY before tailing the primary's frame"
+    );
+
+    // Reopen fork-crossed follower A at history.tail == history.anchor: must STILL use bounded startup!
+    riffdb_storage_redb::reset_complete_history_validations_for_test();
+    let follower_a = RedbFollowerStore::open(&follower_a_path).expect("reopen crossed follower");
+    let mut session = follower_a
+        .begin_structural_evidence_cancellable(startup_inputs(), Arc::clone(&cancel))
+        .expect("begin crossed follower evidence");
+    assert!(
+        session.bounded_dirty_startup_path(),
+        "fork-crossed attached follower at anchor must take bounded dirty startup via predecessor registry witness"
+    );
+    assert_eq!(
+        riffdb_storage_redb::complete_history_validations_for_test(),
+        0
+    );
+    let mut cursor =
+        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+    let structural_end = loop {
+        match session
+            .read_structural_evidence(cursor, limit)
+            .expect("read crossed follower structural page")
+        {
+            StructuralEvidencePage::Page { findings, next, .. } => {
+                assert!(findings.is_empty());
+                cursor = next;
+            }
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (_catalog, historical_end) = session
+        .validate_startup_catalog_history()
+        .expect("validate crossed follower catalog history")
+        .into_parts();
+    let opened = session
+        .finish(structural_end, historical_end)
+        .expect("finish crossed follower startup");
+    let (_, _, _, dormant) = opened.into_parts();
+    let applier = dormant
+        .into_follower_after_catalog_validation()
+        .expect("release crossed follower applier");
+    applier.close().expect("close crossed applier");
+
+    // 3. Corrupt a bounded root on follower A and verify reopen fails closed.
+    {
+        let db = redb::Database::open(&follower_a_path).expect("open follower a for corruption");
+        let write = db.begin_write().expect("begin write");
+        {
+            let mut meta = write
+                .open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+                .expect("meta");
+            meta.insert("history_incarnation/v1", b"corrupt-incarnation".as_slice())
+                .expect("corrupt bounded root");
+        }
+        write.commit().expect("commit corruption");
+    }
+    let corrupted_follower = RedbFollowerStore::open(&follower_a_path);
+    let failed = match corrupted_follower {
+        Err(_) => true,
+        Ok(store) => store
+            .begin_structural_evidence_cancellable(startup_inputs(), Arc::clone(&cancel))
+            .is_err(),
+    };
+    assert!(
+        failed,
+        "corrupted bounded root on an attached follower must fail closed"
+    );
+}
+
+// req: REC-005, REC-006, STO-031, REP-005, PRT-002
+#[test]
+fn certified_v3_promotion_uses_bounded_validation_with_registry_only_stamp_and_background_scrub() {
+    use redb::ReadableDatabase as _;
+    let guard = TempDirGuard::new("adr-0442-promotion-bounded");
+    let source_path = guard.path("source.redb");
+    let db_id = DatabaseId::from_bytes(ordinal_uuid_bytes(0xa7, 1)).expect("db id");
+    let source_ports = populate_certified_v3_primary(&guard, &source_path, db_id, 40);
+    let transfer = source_ports
+        .prepare_replication_bootstrap_v3(
+            &guard.path("bootstrap-source"),
+            ReplicationSourceHoldIdV1::new([0x74; 16]).expect("hold id"),
+        )
+        .expect("prepare bootstrap");
+    let manifest = transfer.manifest();
+    let history = manifest.fence().history();
+    let lineage = history.lineage();
+    assert_eq!(lineage.database_id(), db_id);
+
+    let materialize = |name: &str, inst_byte: u8| -> std::path::PathBuf {
+        let mut stage = RedbBootstrapStage::create(&guard.path(&format!("{name}-stage")), manifest)
+            .expect("create stage");
+        for ordinal in 1..=manifest.page_count() {
+            stage
+                .append(
+                    &transfer
+                        .read_page(ordinal)
+                        .expect("read page")
+                        .encode()
+                        .expect("encode page"),
+                )
+                .expect("append page");
+        }
+        let cand_dir = guard.path(&format!("{name}-cand"));
+        let mut mat = RedbBootstrapMaterializer::create(
+            &cand_dir,
+            stage.into_materialization_input().expect("input"),
+        )
+        .expect("materializer");
+        while mat.copy_next_page().expect("copy page").is_some() {}
+        let validated = mat
+            .finish(
+                StoreInstanceId::from_unix_milliseconds_and_random(1, [inst_byte; 10])
+                    .expect("instance"),
+            )
+            .expect("finish")
+            .validate(startup_inputs())
+            .expect("validate bootstrap");
+        drop(validated);
+        cand_dir.join("follower.redb")
+    };
+
+    let certified_path = materialize("certified", 0x5c);
+    let uncertified_path = materialize("uncertified", 0x5d);
+    drop(transfer);
+    drop(source_ports);
+
+    // 1. Certified Fork promotion: bounded validation (0 complete history walks),
+    // registry-only completion stamp (NO validated-prefix checkpoint fabricated for incarnation 2),
+    // bounded dirty primary startup, and working background scrub.
+    let mut owner = RedbMaintenanceStorage::open_for_promotion_recovery(
+        &certified_path,
+        guard.path("certified-backups"),
+    )
+    .expect("open certified owner");
+    let record = build_fork_promotion_record(
+        lineage,
+        history,
+        StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5c; 10]).expect("inst c"),
+        &mut owner,
+    );
+    owner
+        .apply_promotion_cutover(&record)
+        .expect("apply certified cutover");
+    riffdb_storage_redb::reset_complete_history_validations_for_test();
+    let promoted_store = owner
+        .reconcile_committed_promotion(
+            &record,
+            startup_inputs(),
+            Arc::new(AtomicBool::new(false)),
+            RedbCommitProfile::Hardened,
+            Arc::new(NoopPublication),
+        )
+        .expect("reconcile certified promotion");
+    assert_eq!(
+        riffdb_storage_redb::complete_history_validations_for_test(),
+        0,
+        "certified live V3 promotion must use bounded promotion validation with 0 complete history walks"
+    );
+
+    let mut session = promoted_store
+        .begin_structural_evidence(startup_inputs())
+        .expect("begin promoted startup");
+    assert!(
+        session.bounded_dirty_startup_path(),
+        "promoted Fork primary must take bounded dirty startup after registry-only stamp"
+    );
+    assert_eq!(
+        riffdb_storage_redb::complete_history_validations_for_test(),
+        0
+    );
+    let limit = EvidencePageLimit::new(64).expect("limit");
+    let mut cursor =
+        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+    let structural_end = loop {
+        match session
+            .read_structural_evidence(cursor, limit)
+            .expect("read promoted structural page")
+        {
+            StructuralEvidencePage::Page { findings, next, .. } => {
+                assert!(findings.is_empty());
+                cursor = next;
+            }
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (_catalog, historical_end) = session
+        .validate_startup_catalog_history()
+        .expect("validate promoted catalog")
+        .into_parts();
+    let opened = session
+        .finish(structural_end, historical_end)
+        .expect("finish promoted startup");
+    let (_, _, _, dormant) = opened.into_parts();
+    let promoted_ports = dormant
+        .into_operational_after_catalog_validation()
+        .expect("activate promoted primary");
+    // Background / online integrity scrub must run and pass cleanly on the promoted primary.
+    promoted_ports
+        .shared_ports()
+        .run_online_integrity_scrub(startup_inputs())
+        .expect("online integrity scrub must succeed on clean promoted primary");
+    drop(promoted_ports);
+
+    // Verify META_RECORD_REGISTRY is completed for incarnation 2 and NO prefix checkpoint was fabricated for incarnation 2.
+    {
+        let db = redb::Database::open(&certified_path).expect("open certified raw");
+        let read = db.begin_read().expect("read certified");
+        let meta = read
+            .open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+            .expect("meta");
+        let reg_bytes = meta
+            .get("record_registry/v2")
+            .expect("get registry")
+            .expect("registry present");
+        let reg =
+            riffdb_storage_api::decode_record_registry(reg_bytes.value()).expect("decode registry");
+        let new_incarnation = lineage.history_incarnation() + 1;
+        assert!(
+            reg.value().completed_for(
+                db_id,
+                new_incarnation,
+                riffdb_storage_api::current_record_registry_digest(),
+            ),
+            "Fork promotion must carry forward registry completion for the new incarnation"
+        );
+        if let Some(cp_bytes) = meta
+            .get("validated_prefix_checkpoint/v1")
+            .expect("get checkpoint")
+        {
+            let cp = riffdb_storage_api::decode_validated_prefix_checkpoint_v2(cp_bytes.value())
+                .expect("decode checkpoint");
+            assert_ne!(
+                cp.value().base().history_incarnation(),
+                new_incarnation,
+                "bounded promotion must never fabricate a validated-prefix checkpoint for the new incarnation without a full walk"
+            );
+        }
+    }
+
+    // 2. Uncertified store fallback: replace META_RECORD_REGISTRY with an uncompleted
+    // current-digest record AND plant non-root ENTITIES corruption. Reconcile MUST fall back
+    // to complete OfflineIntegrityScrub and refuse synchronously.
+    {
+        let db = redb::Database::open(&uncertified_path).expect("open uncertified raw");
+        let write = db.begin_write().expect("begin write");
+        {
+            let mut meta = write
+                .open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+                .expect("meta");
+            let uncertified = riffdb_storage_api::encode_record_registry_v3(
+                riffdb_storage_api::StoredRecordRegistry::pending(
+                    riffdb_storage_api::current_record_registry_digest(),
+                ),
+            )
+            .expect("encode uncertified registry");
+            meta.insert("record_registry/v2", uncertified.as_bytes())
+                .expect("write uncertified registry");
+            let mut entities = write
+                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("entities"))
+                .expect("entities");
+            entities
+                .insert(
+                    b"malformed-uncertified-entity".as_slice(),
+                    b"malformed-value".as_slice(),
+                )
+                .expect("plant corruption");
+        }
+        write.commit().expect("commit uncertified corruption");
+    }
+    let mut owner_u = RedbMaintenanceStorage::open_for_promotion_recovery(
+        &uncertified_path,
+        guard.path("uncertified-backups"),
+    )
+    .expect("open uncertified owner");
+    let record_u = build_fork_promotion_record(
+        lineage,
+        history,
+        StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5d; 10]).expect("inst d"),
+        &mut owner_u,
+    );
+    owner_u
+        .apply_promotion_cutover(&record_u)
+        .expect("apply uncertified cutover");
+    riffdb_storage_redb::reset_complete_history_validations_for_test();
+    let res = owner_u.reconcile_committed_promotion(
+        &record_u,
+        startup_inputs(),
+        Arc::new(AtomicBool::new(false)),
+        RedbCommitProfile::Hardened,
+        Arc::new(NoopPublication),
+    );
+    assert!(
+        res.is_err(),
+        "uncertified store must fall back to complete OfflineIntegrityScrub and refuse non-root corruption synchronously"
+    );
+    assert!(
+        riffdb_storage_redb::complete_history_validations_for_test() >= 1,
+        "uncertified promotion must invoke the complete history validation walk"
+    );
 }

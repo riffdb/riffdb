@@ -718,7 +718,10 @@ fn follower_uses_existing_structural_and_catalog_validators_without_local_receip
             let mut session = follower.begin_structural_evidence(inputs()).unwrap();
             let shared = Arc::clone(&session.scan.shared);
             let structural = finish_structural(&mut session);
-            assert_eq!(session.scan.checkpoint_verified, prefix);
+            // ADR-0442: an attached V3 follower admitted by its validated-prefix
+            // checkpoint takes bounded dirty startup instead of a population walk.
+            assert_eq!(session.bounded_dirty_startup_path(), prefix);
+            assert!(!session.scan.checkpoint_verified);
             let (catalog, historical) =
                 validate_catalog_history(&mut session).unwrap().into_parts();
             let opened = session.finish(structural, historical).unwrap();
@@ -815,7 +818,10 @@ fn newly_materialized_follower_preserves_validated_prefix_and_reopens_with_uncha
         let mut session = follower.begin_structural_evidence(inputs()).unwrap();
         let shared = Arc::clone(&session.scan.shared);
         let structural = finish_structural(&mut session);
-        assert_eq!(session.scan.checkpoint_verified, prefix);
+        // ADR-0442: an attached V3 follower admitted by its validated-prefix
+        // checkpoint takes bounded dirty startup instead of a population walk.
+        assert_eq!(session.bounded_dirty_startup_path(), prefix);
+        assert!(!session.scan.checkpoint_verified);
         let (catalog, historical) = validate_catalog_history(&mut session).unwrap().into_parts();
         let opened = session.finish(structural, historical).unwrap();
         let (database, session_id, _, dormant) = opened.into_parts();

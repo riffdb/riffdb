@@ -37,7 +37,30 @@ pub struct RedbFollowerProjectionRecovery {
 impl RedbFollowerStore {
     /// Starts historical validation before restoring lagging local projections.
     /// Neither this preflight nor its derived writer grants startup readiness.
+    /// Certified attached V3 followers take the bounded catalog preflight
+    /// (`ADR-0442` decision 1); uncertified stores fall back to the complete
+    /// historical walk.
     pub fn begin_projection_recovery(
+        self,
+        inputs: StartupValidationInputs,
+        cancellation: Arc<AtomicBool>,
+    ) -> Result<RedbFollowerRecoveryCatalogSession, StorageError> {
+        if cancellation.load(Ordering::Acquire) {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let shared = Arc::clone(&self.0.shared);
+        let mut session = self.0.begin_structural_evidence(inputs)?;
+        session.set_cancellation(Arc::clone(&cancellation));
+        Ok(RedbFollowerRecoveryCatalogSession {
+            session,
+            shared,
+            cancellation,
+        })
+    }
+
+    /// Starts offline archive projection recovery under the unconditional
+    /// complete `OfflineIntegrityScrub` gate (`ADR-0442` decision 1).
+    pub(crate) fn begin_archive_projection_recovery(
         self,
         inputs: StartupValidationInputs,
         cancellation: Arc<AtomicBool>,

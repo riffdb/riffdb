@@ -1274,28 +1274,46 @@ async fn run_p1_lossless_switchover(
             })
             .ok_or_else(|| other("p1 no live alternate voter for switchover"))?;
         let target_id = target_member.node_id;
-        let _ = change_cluster_settled(
-            &mut client,
-            &cluster.operator,
-            v1::change_cluster_request::Change::SwitchoverTo(target_id),
-            Duration::from_secs(300),
-        )
-        .await?;
-        if let Some(new_slot) = cluster
+        let new_slot = cluster
             .node_ids
             .iter()
-            .find_map(|(s, &id)| (id == target_id).then(|| s.clone()))
-        {
-            let deadline = Instant::now() + Duration::from_secs(300);
-            while Instant::now() < deadline {
-                if let Ok(mut nc) = cluster.client(&new_slot).await
-                    && let Ok(st) = get_cluster_status(&mut nc, &cluster.operator).await
-                    && st.designated_node_id == target_id
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(120)).await;
+            .find_map(|(s, &id)| (id == target_id).then(|| s.clone()));
+        // Trigger SwitchoverTo on the current primary and immediately poll
+        // `new_slot` for leadership handoff rather than blocking on
+        // `old_primary` while it demotes and reopens as a follower.
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut last_switchover_attempt = Instant::now() - Duration::from_secs(10);
+        let mut switched = false;
+        while Instant::now() < deadline {
+            if let Some(ref slot) = new_slot
+                && let Ok(mut nc) = cluster.client(slot).await
+                && let Ok(st) = get_cluster_status(&mut nc, &cluster.operator).await
+                && st.designated_node_id == target_id
+            {
+                switched = true;
+                break;
             }
+            if last_switchover_attempt.elapsed() >= Duration::from_millis(500) {
+                last_switchover_attempt = Instant::now();
+                let _ = super::control_plane::change_cluster(
+                    &mut client,
+                    &cluster.operator,
+                    v1::change_cluster_request::Change::SwitchoverTo(target_id),
+                )
+                .await;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        if !switched {
+            let _ = change_cluster_settled(
+                &mut client,
+                &cluster.operator,
+                v1::change_cluster_request::Change::SwitchoverTo(target_id),
+                Duration::from_secs(30),
+            )
+            .await?;
+        }
+        if let Some(new_slot) = new_slot {
             if let Some(n) = cluster.nodes.get_mut(&old_primary) {
                 n.follower = true;
             }

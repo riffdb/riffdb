@@ -663,6 +663,53 @@ fn write_checkpoint_with_completion(
     shared.after_test_commit(RedbTestOperation::ValidatedPrefixCheckpoint)
 }
 
+/// Persists only the bounded `ADR-0438` single-mutation `RecordRegistry`
+/// completion receipt without writing a `META_VALIDATED_PREFIX_CHECKPOINT`
+/// (`ADR-0442` decision 2).
+pub(crate) fn write_registry_only_completion(
+    shared: &SharedRedb,
+    retained: &riffdb_storage_api::RetainedMetadataV1,
+    proof: crate::startup::CompleteRegistryValidation,
+) -> Result<(), StorageError> {
+    proof.check_epoch(shared)?;
+    let transaction = shared.database.begin_read().map_err(transaction_error)?;
+    if !crate::changelog_v3_journal::has_recovery_roots(&transaction)? {
+        return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+    }
+    crate::changelog_v3_roots::read_checkpoint_roots(&transaction)?
+        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    if crate::follower_lifecycle::preserve_attached_lifecycle(
+        &transaction,
+        retained.database_id(),
+        retained.history_incarnation(),
+    )? {
+        return Ok(());
+    }
+    let mut rows_walked = 0_u64;
+    let checkpoint = build_checkpoint_from_snapshot_with_completion(
+        &transaction,
+        retained,
+        CheckpointCountSource::DurableLengths {
+            execution_failed_rows: 0,
+        },
+        &mut rows_walked,
+        Some(&proof),
+    )?;
+    let receipt = plan_registry_only_completion_receipt(&transaction, &checkpoint, &proof)?;
+    drop(transaction);
+    if let Some(receipt) = receipt {
+        let prepared = crate::changelog_v3_write::PreparedImmediateReceipt::apply(
+            &shared.database,
+            crate::store::RedbCommitProfile::Hardened,
+            &receipt,
+        )?;
+        shared.before_test_commit(RedbTestOperation::ValidatedPrefixCheckpoint)?;
+        prepared.commit(shared)?;
+        shared.after_test_commit(RedbTestOperation::ValidatedPrefixCheckpoint)?;
+    }
+    Ok(())
+}
+
 /// Returns true only when the already validated V2 proof describes the exact
 /// current durable view. Startup established the snapshot contents and
 /// fingerprints for this process generation; frontiers and complete O(1)
