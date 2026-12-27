@@ -133,6 +133,9 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         let limit = EvidencePageLimit::new(page_items).ok_or_else(limit_exceeded)?;
         let mut cursor = StructuralEvidenceCursor::start(self.database_id, self.open_session_id);
         loop {
+            if self.try_drain_parallel_phase_scoped(&mut cursor)? {
+                continue;
+            }
             match self.read_structural_evidence(cursor, limit)? {
                 StructuralEvidencePage::Page { findings, next, .. } => {
                     if !findings.is_empty() {

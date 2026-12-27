@@ -1233,9 +1233,8 @@ hold_id = "{hold}"
             .collect()
     }
 
-    /// One workload step: an append, then `reads_per_write` linearizable/causal
-    /// reads, plus one step on every companion database declared for this profile.
-    pub(super) async fn step(&mut self) -> io::Result<()> {
+    /// One workload step on the primary cluster database (`desk` / `gate_*`).
+    pub(super) async fn step_desk(&mut self) -> io::Result<()> {
         let primary_up = self
             .nodes
             .get(&self.policy.primary)
@@ -1257,6 +1256,34 @@ hold_id = "{hold}"
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Issues one live write + primary read on the main database if at least
+    /// 2 seconds have elapsed since `last_tick`, preventing artificial
+    /// `WorkloadSparse` gaps during long online operator actions (`P3`, `P4`,
+    /// `P1` reattach, `M1..M8`, `B1..B5`, `R3`).
+    pub(super) async fn tick_desk_if_due(&mut self, last_tick: &mut Instant) -> io::Result<()> {
+        if last_tick.elapsed() < Duration::from_secs(2) || self.head == 0 {
+            return Ok(());
+        }
+        *last_tick = Instant::now();
+        let primary_up = self
+            .nodes
+            .get(&self.policy.primary)
+            .is_some_and(|n| n.container.is_some());
+        if primary_up {
+            let _ = self.write().await;
+            let primary = self.policy.primary.clone();
+            let _ = self.read(&primary, ReadPolicy::Primary, 0).await;
+        }
+        Ok(())
+    }
+
+    /// One workload step: an append, then `reads_per_write` linearizable/causal
+    /// reads, plus one step on every companion database declared for this profile.
+    pub(super) async fn step(&mut self) -> io::Result<()> {
+        self.step_desk().await?;
         self.step_companions().await?;
         Ok(())
     }
@@ -1266,179 +1293,7 @@ hold_id = "{hold}"
         let max_ops = self.max_operations;
         let reads_per_write = self.reads_per_write;
         for comp in &mut self.companions {
-            if comp.container.is_none() || comp.next_element >= max_ops {
-                continue;
-            }
-            let index = comp.next_element;
-            comp.next_element += 1;
-            let log = u8::try_from(index % u64::from(KEYS)).unwrap_or(0);
-            let mut element = [0xc0_u8; 16];
-            element[8..16].copy_from_slice(&index.to_be_bytes());
-            let key = format!("gate_{}_{index}", comp.database);
-            let input_digest = sha256_hex(format!("{log}|{}|{key}", hex(&element)).as_bytes());
-            let mut fields = [
-                ("element_id", v1::value::Kind::UuidValue(element.to_vec())),
-                ("idempotency_key", v1::value::Kind::StringValue(key.clone())),
-                ("log_id", v1::value::Kind::UuidValue(vec![log; 16])),
-                (
-                    "organization_id",
-                    v1::value::Kind::UuidValue(vec![ORGANIZATION; 16]),
-                ),
-            ]
-            .into_iter()
-            .map(|(name, kind)| v1::ValueField {
-                name: name.into(),
-                field_id: None,
-                value: Some(v1::Value { kind: Some(kind) }),
-            })
-            .collect::<Vec<_>>();
-            fields.sort_by(|a, b| a.name.cmp(&b.name));
-            let request = v1::ExecuteCommandRequest {
-                request_id: request_id()?,
-                command_name: "Append".into(),
-                expected_contract_version: Some(1),
-                input: Some(v1::Value {
-                    kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord { fields })),
-                }),
-            };
-            let addr = SocketAddr::from(([127, 0, 0, 1], comp.port));
-            let mut client = match comp.client.take() {
-                Some(c) => c,
-                None => {
-                    let cfg = tls_config(&secrets, addr)?;
-                    RiffDbClient::connect_verified_tls(&cfg)
-                        .await
-                        .map_err(|e| client_error("companion connect", &e))?
-                }
-            };
-            let invoke = monotonic_ns();
-            let result = client.execute(request, &comp.caller).await;
-            if result.is_ok() {
-                comp.client = Some(client);
-            }
-            let db_name = comp.database.clone();
-            let slot_name = comp.slot.clone();
-            comp.recorder.finish(|returned| {
-                let mut write = Write {
-                    op: format!("w{index}"),
-                    attempt: 0,
-                    invoke_ns: invoke,
-                    return_ns: returned,
-                    node: slot_name.clone(),
-                    database: db_name,
-                    key: format!("log-{log:02x}"),
-                    element: hex(&element),
-                    idempotency_key: key.clone(),
-                    input_digest,
-                    result: ResultClass::Ok,
-                    error: None,
-                    commit_sequence: None,
-                    incarnation: None,
-                    contract_version: None,
-                    replayed: false,
-                    outcome_digest: None,
-                    position: None,
-                };
-                match &result {
-                    Ok(response) => {
-                        write.commit_sequence = Some(response.commit_sequence);
-                        write.incarnation = Some(response.history_incarnation);
-                        write.contract_version = Some(response.contract_version);
-                        write.replayed = response.status
-                            == v1::execute_command_response::CompletionStatus::Replayed as i32;
-                        write.outcome_digest = Some(sha256_hex(
-                            format!("{}|{:?}", response.outcome_type, response.outcome).as_bytes(),
-                        ));
-                        write.position = appended_length(response);
-                    }
-                    Err(error) => {
-                        let code = error_code(error);
-                        write.result = classify::class_of(code).unwrap_or(ResultClass::Unknown);
-                        write.error = Some(code.into());
-                    }
-                }
-                Record::Write(write)
-            })?;
-            if let Ok(response) = result {
-                comp.writes_ok += 1;
-                comp.head = comp.head.max(response.commit_sequence);
-            }
-
-            // Companion linearizable reads (matches the profile's read:write ratio).
-            for r_offset in 0..u64::from(reads_per_write) {
-                let r_log =
-                    u8::try_from(index.wrapping_add(r_offset) % u64::from(KEYS)).unwrap_or(0);
-                let query = log_query(
-                    r_log,
-                    QueryOptions::new().at_least_admission_head(),
-                    comp.module,
-                    "ReadLog",
-                )?;
-                let mut app_client = match comp.app_client.take() {
-                    Some(c) => c,
-                    None => {
-                        let cfg = tls_config(&secrets, addr)?;
-                        StableApplicationClient::connect_verified_tls(&cfg)
-                            .await
-                            .map_err(|e| client_error("companion app connect", &e))?
-                    }
-                };
-                let r_invoke = monotonic_ns();
-                let r_res = app_client.execute_named_query(query, &comp.caller).await;
-                if r_res.is_ok() {
-                    comp.app_client = Some(app_client);
-                }
-                let shape = r_res.as_ref().ok().map(read_shape).transpose()?;
-                let r_db = comp.database.clone();
-                let r_slot = comp.slot.clone();
-                let r_op = format!("r{}", comp.reads_ok);
-                comp.recorder.finish(|returned| {
-                    let mut read = Read {
-                        op: r_op,
-                        attempt: 0,
-                        invoke_ns: r_invoke,
-                        return_ns: returned,
-                        node: r_slot,
-                        database: r_db,
-                        key: format!("log-{r_log:02x}"),
-                        policy: ReadPolicy::Primary,
-                        token_sequence: None,
-                        result: ResultClass::Ok,
-                        error: None,
-                        snapshot: None,
-                        contract_version: None,
-                        length: None,
-                        window: WINDOW,
-                        tail: Vec::new(),
-                    };
-                    match (&r_res, shape) {
-                        (Ok(res), Some((length, tail))) => {
-                            read.snapshot = Some(res.application_head);
-                            read.contract_version = Some(res.identity.contract_version);
-                            read.length = Some(length);
-                            read.tail = tail;
-                        }
-                        (Err(error), _) => {
-                            read.result = ResultClass::Failed;
-                            read.error = Some(
-                                error
-                                    .semantic_error()
-                                    .map_or(ApplicationErrorCode::OutcomeUnknown, |e| e.code())
-                                    .as_str()
-                                    .into(),
-                            );
-                        }
-                        (Ok(_), None) => {
-                            read.result = ResultClass::Failed;
-                            read.error = Some(ApplicationErrorCode::OutcomeUnknown.as_str().into());
-                        }
-                    }
-                    Record::Read(read)
-                })?;
-                if r_res.is_ok() {
-                    comp.reads_ok += 1;
-                }
-            }
+            step_one_companion(comp, &secrets, max_ops, reads_per_write).await?;
         }
         Ok(())
     }
@@ -1788,13 +1643,17 @@ hold_id = "{hold}"
         Ok(false)
     }
 
-    pub(super) async fn wait_applied_health(&self, slot: &str, target: u64) -> bool {
+    pub(super) async fn wait_applied_health(&mut self, slot: &str, target: u64) -> bool {
         let deadline = Instant::now() + Duration::from_secs(300);
+        let mut last_tick = Instant::now();
         while Instant::now() < deadline {
             if let Ok(applied) = self.applied(slot).await
                 && applied >= target
             {
                 return true;
+            }
+            if slot != self.policy.primary {
+                let _ = self.tick_desk_if_due(&mut last_tick).await;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -3783,34 +3642,45 @@ pub(super) async fn workload(
     };
     let mut pace = tokio::time::interval(step_interval);
     pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    for action in &actions {
-        let due = Duration::from_secs(u64::from(action.at_second));
-        while started.elapsed() < due {
+    let companions = CompanionDrivers::spawn(cluster, step_interval);
+    let loop_res: io::Result<bool> = async {
+        for action in &actions {
+            let due = Duration::from_secs(u64::from(action.at_second));
+            while started.elapsed() < due {
+                if attempt.must_tear_down(DELETION_MS) {
+                    attempt.stop(StopReason::Deadline, phase);
+                    return Ok(true);
+                }
+                pace.tick().await;
+                cluster.step_desk().await?;
+            }
+            let result = Box::pin(cluster.execute(
+                action,
+                &documents.catalog,
+                closed_packages,
+                runtime,
+                attempt,
+            ))
+            .await?;
+            attempt.action(&result)?;
+            cluster.observe(runtime, attempt).await?;
+        }
+        while started.elapsed() < measured_minimum {
             if attempt.must_tear_down(DELETION_MS) {
                 attempt.stop(StopReason::Deadline, phase);
-                return Ok(());
+                return Ok(true);
             }
             pace.tick().await;
-            cluster.step().await?;
+            cluster.step_desk().await?;
         }
-        let result = Box::pin(cluster.execute(
-            action,
-            &documents.catalog,
-            closed_packages,
-            runtime,
-            attempt,
-        ))
-        .await?;
-        attempt.action(&result)?;
-        cluster.observe(runtime, attempt).await?;
+        Ok(false)
     }
-    while started.elapsed() < measured_minimum {
-        if attempt.must_tear_down(DELETION_MS) {
-            attempt.stop(StopReason::Deadline, phase);
-            return Ok(());
-        }
-        pace.tick().await;
-        cluster.step().await?;
+    .await;
+    let join_res = companions.join(cluster).await;
+    let stopped_early = loop_res?;
+    join_res?;
+    if stopped_early {
+        return Ok(());
     }
     // Ensure every database (including companion databases) records an
     // operation at or past `measured_minimum` even if the final scheduled
@@ -3818,6 +3688,257 @@ pub(super) async fn workload(
     cluster.step().await?;
     cluster.checkpoint().await?;
     cluster.observe(runtime, attempt).await
+}
+
+/// Runs one workload step (1 append + `reads_per_write` linearizable reads) on
+/// one standalone companion database (`orders`, `wide`).
+async fn step_one_companion(
+    comp: &mut CompanionDb,
+    secrets: &Path,
+    max_ops: u64,
+    reads_per_write: u32,
+) -> io::Result<()> {
+    if comp.container.is_none() || comp.next_element >= max_ops {
+        return Ok(());
+    }
+    let index = comp.next_element;
+    comp.next_element += 1;
+    let log = u8::try_from(index % u64::from(KEYS)).unwrap_or(0);
+    let mut element = [0xc0_u8; 16];
+    element[8..16].copy_from_slice(&index.to_be_bytes());
+    let key = format!("gate_{}_{index}", comp.database);
+    let input_digest = sha256_hex(format!("{log}|{}|{key}", hex(&element)).as_bytes());
+    let mut fields = [
+        ("element_id", v1::value::Kind::UuidValue(element.to_vec())),
+        ("idempotency_key", v1::value::Kind::StringValue(key.clone())),
+        ("log_id", v1::value::Kind::UuidValue(vec![log; 16])),
+        (
+            "organization_id",
+            v1::value::Kind::UuidValue(vec![ORGANIZATION; 16]),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, kind)| v1::ValueField {
+        name: name.into(),
+        field_id: None,
+        value: Some(v1::Value { kind: Some(kind) }),
+    })
+    .collect::<Vec<_>>();
+    fields.sort_by(|a, b| a.name.cmp(&b.name));
+    let request = v1::ExecuteCommandRequest {
+        request_id: request_id()?,
+        command_name: "Append".into(),
+        expected_contract_version: Some(1),
+        input: Some(v1::Value {
+            kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord { fields })),
+        }),
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], comp.port));
+    let mut client = match comp.client.take() {
+        Some(c) => c,
+        None => {
+            let cfg = tls_config(secrets, addr)?;
+            RiffDbClient::connect_verified_tls(&cfg)
+                .await
+                .map_err(|e| client_error("companion connect", &e))?
+        }
+    };
+    let invoke = monotonic_ns();
+    let result = client.execute(request, &comp.caller).await;
+    if result.is_ok() {
+        comp.client = Some(client);
+    }
+    let db_name = comp.database.clone();
+    let slot_name = comp.slot.clone();
+    comp.recorder.finish(|returned| {
+        let mut write = Write {
+            op: format!("w{index}"),
+            attempt: 0,
+            invoke_ns: invoke,
+            return_ns: returned,
+            node: slot_name.clone(),
+            database: db_name,
+            key: format!("log-{log:02x}"),
+            element: hex(&element),
+            idempotency_key: key.clone(),
+            input_digest,
+            result: ResultClass::Ok,
+            error: None,
+            commit_sequence: None,
+            incarnation: None,
+            contract_version: None,
+            replayed: false,
+            outcome_digest: None,
+            position: None,
+        };
+        match &result {
+            Ok(response) => {
+                write.commit_sequence = Some(response.commit_sequence);
+                write.incarnation = Some(response.history_incarnation);
+                write.contract_version = Some(response.contract_version);
+                write.replayed = response.status
+                    == v1::execute_command_response::CompletionStatus::Replayed as i32;
+                write.outcome_digest = Some(sha256_hex(
+                    format!("{}|{:?}", response.outcome_type, response.outcome).as_bytes(),
+                ));
+                write.position = appended_length(response);
+            }
+            Err(error) => {
+                let code = error_code(error);
+                write.result = classify::class_of(code).unwrap_or(ResultClass::Unknown);
+                write.error = Some(code.into());
+            }
+        }
+        Record::Write(write)
+    })?;
+    if let Ok(response) = result {
+        comp.writes_ok += 1;
+        comp.head = comp.head.max(response.commit_sequence);
+    }
+
+    // Companion linearizable reads (matches the profile's read:write ratio).
+    for r_offset in 0..u64::from(reads_per_write) {
+        let r_log = u8::try_from(index.wrapping_add(r_offset) % u64::from(KEYS)).unwrap_or(0);
+        let query = log_query(
+            r_log,
+            QueryOptions::new().at_least_admission_head(),
+            comp.module,
+            "ReadLog",
+        )?;
+        let mut app_client = match comp.app_client.take() {
+            Some(c) => c,
+            None => {
+                let cfg = tls_config(secrets, addr)?;
+                StableApplicationClient::connect_verified_tls(&cfg)
+                    .await
+                    .map_err(|e| client_error("companion app connect", &e))?
+            }
+        };
+        let r_invoke = monotonic_ns();
+        let r_res = app_client.execute_named_query(query, &comp.caller).await;
+        if r_res.is_ok() {
+            comp.app_client = Some(app_client);
+        }
+        let shape = r_res.as_ref().ok().map(read_shape).transpose()?;
+        let r_db = comp.database.clone();
+        let r_slot = comp.slot.clone();
+        let r_op = format!("r{}", comp.reads_ok);
+        comp.recorder.finish(|returned| {
+            let mut read = Read {
+                op: r_op,
+                attempt: 0,
+                invoke_ns: r_invoke,
+                return_ns: returned,
+                node: r_slot,
+                database: r_db,
+                key: format!("log-{r_log:02x}"),
+                policy: ReadPolicy::Primary,
+                token_sequence: None,
+                result: ResultClass::Ok,
+                error: None,
+                snapshot: None,
+                contract_version: None,
+                length: None,
+                window: WINDOW,
+                tail: Vec::new(),
+            };
+            match (&r_res, shape) {
+                (Ok(res), Some((length, tail))) => {
+                    read.snapshot = Some(res.application_head);
+                    read.contract_version = Some(res.identity.contract_version);
+                    read.length = Some(length);
+                    read.tail = tail;
+                }
+                (Err(error), _) => {
+                    read.result = ResultClass::Failed;
+                    read.error = Some(
+                        error
+                            .semantic_error()
+                            .map_or(ApplicationErrorCode::OutcomeUnknown, |e| e.code())
+                            .as_str()
+                            .into(),
+                    );
+                }
+                (Ok(_), None) => {
+                    read.result = ResultClass::Failed;
+                    read.error = Some(ApplicationErrorCode::OutcomeUnknown.as_str().into());
+                }
+            }
+            Record::Read(read)
+        })?;
+        if r_res.is_ok() {
+            comp.reads_ok += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Drives each standalone companion database (`orders`, `wide`) on its own
+/// paced tokio task so long `desk` actions never pause independent companion
+/// workloads or cause artificial `WorkloadSparse` gaps.
+pub(super) struct CompanionDrivers {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handles: Vec<tokio::task::JoinHandle<(CompanionDb, io::Result<()>)>>,
+}
+
+impl CompanionDrivers {
+    pub(super) fn spawn(cluster: &mut Cluster, step_interval: Duration) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let companions = std::mem::take(&mut cluster.companions);
+        let secrets = cluster.secrets.clone();
+        let max_ops = cluster.max_operations;
+        let reads_per_write = cluster.reads_per_write;
+        let mut handles = Vec::with_capacity(companions.len());
+        for mut comp in companions {
+            let stop_flag = std::sync::Arc::clone(&stop);
+            let secrets = secrets.clone();
+            handles.push(tokio::spawn(async move {
+                let mut pace = tokio::time::interval(step_interval);
+                pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut result = Ok(());
+                while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    pace.tick().await;
+                    if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(err) =
+                        step_one_companion(&mut comp, &secrets, max_ops, reads_per_write).await
+                    {
+                        result = Err(err);
+                        break;
+                    }
+                }
+                (comp, result)
+            }));
+        }
+        Self { stop, handles }
+    }
+
+    pub(super) async fn join(self, cluster: &mut Cluster) -> io::Result<()> {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let mut first_err: Option<io::Error> = None;
+        for handle in self.handles {
+            match handle.await {
+                Ok((comp, res)) => {
+                    cluster.companions.push(comp);
+                    if let Err(err) = res
+                        && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(other("companion workload task panicked"));
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Runs the local exit gate and returns the validator's verdict on its

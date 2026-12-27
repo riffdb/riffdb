@@ -653,9 +653,26 @@ pub(crate) fn reconciled_history(
     let retirement = retirement_of(record, &audit, &index)
         .unwrap()
         .expect("a reconciled catalog V3 promotion is retired");
-    initial
+    let retired = initial
         .advance(&retirement_receipt(&retirement).unwrap())
-        .unwrap()
+        .unwrap();
+    // ADR-0441 decision 2: after PromotionRetirement, an in-process validated
+    // fork promotion commits one ValidatedPrefixCheckpoint transaction stamping
+    // CompleteRegistryValidation for the promoted incarnation.
+    if let Some(next_seq) = retired.tail().sequence().checked_next()
+        && let Ok(history_table) = read.open_table(crate::changelog_v3_activation::HISTORY)
+        && let Some(raw) = history_table
+            .get(next_seq.get().to_be_bytes().as_slice())
+            .unwrap()
+    {
+        let receipt = riffdb_storage_api::AuthoritativeTransactionV3::decode(raw.value()).unwrap();
+        if receipt.attribution()
+            == riffdb_storage_api::ChangelogAttributionV3::ValidatedPrefixCheckpoint
+        {
+            return retired.advance(&receipt).unwrap();
+        }
+    }
+    retired
 }
 
 /// [`history`] for a promotion read from a store (see [`receipt_in`]).

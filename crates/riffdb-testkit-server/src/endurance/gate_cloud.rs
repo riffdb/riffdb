@@ -392,45 +392,56 @@ async fn run_cloud_profile_workload(
     let mut pace = tokio::time::interval(step_interval);
     pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_obs = Instant::now();
-    for action in &actions {
-        let due = Duration::from_secs(u64::from(action.at_second));
-        while phase_started.elapsed() < due {
-            if attempt.must_tear_down(30_000) {
-                attempt.stop(StopReason::Deadline, phase);
-                return Ok(());
+    let companions = super::gate::CompanionDrivers::spawn(cluster, step_interval);
+    let loop_res: io::Result<bool> = async {
+        for action in &actions {
+            let due = Duration::from_secs(u64::from(action.at_second));
+            while phase_started.elapsed() < due {
+                if attempt.must_tear_down(30_000) {
+                    attempt.stop(StopReason::Deadline, phase);
+                    return Ok(true);
+                }
+                pace.tick().await;
+                cluster.step_desk().await?;
+                if last_obs.elapsed() >= Duration::from_secs(600) {
+                    cluster.observe(runtime, attempt).await?;
+                    last_obs = Instant::now();
+                }
+            }
+            let result = Box::pin(cluster.execute(
+                action,
+                &documents.catalog,
+                closed_packages,
+                runtime,
+                attempt,
+            ))
+            .await?;
+            attempt.action(&result)?;
+            cluster.observe(runtime, attempt).await?;
+            last_obs = Instant::now();
+        }
+        // Wait until every database's measured span (from `measured_origin`) reaches
+        // `measured_minimum + 2s` while staying safely before the phase deadline.
+        let target = measured_minimum + Duration::from_secs(2);
+        while measured_origin.elapsed() < target {
+            if attempt.must_tear_down(15_000) {
+                break;
             }
             pace.tick().await;
-            cluster.step().await?;
+            cluster.step_desk().await?;
             if last_obs.elapsed() >= Duration::from_secs(600) {
                 cluster.observe(runtime, attempt).await?;
                 last_obs = Instant::now();
             }
         }
-        let result = Box::pin(cluster.execute(
-            action,
-            &documents.catalog,
-            closed_packages,
-            runtime,
-            attempt,
-        ))
-        .await?;
-        attempt.action(&result)?;
-        cluster.observe(runtime, attempt).await?;
-        last_obs = Instant::now();
+        Ok(false)
     }
-    // Wait until every database's measured span (from `measured_origin`) reaches
-    // `measured_minimum + 2s` while staying safely before the phase deadline.
-    let target = measured_minimum + Duration::from_secs(2);
-    while measured_origin.elapsed() < target {
-        if attempt.must_tear_down(15_000) {
-            break;
-        }
-        pace.tick().await;
-        cluster.step().await?;
-        if last_obs.elapsed() >= Duration::from_secs(600) {
-            cluster.observe(runtime, attempt).await?;
-            last_obs = Instant::now();
-        }
+    .await;
+    let join_res = companions.join(cluster).await;
+    let stopped_early = loop_res?;
+    join_res?;
+    if stopped_early {
+        return Ok(());
     }
     cluster.step().await?;
     cluster.checkpoint().await?;

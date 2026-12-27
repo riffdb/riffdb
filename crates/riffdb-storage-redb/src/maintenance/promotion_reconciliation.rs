@@ -876,10 +876,11 @@ impl RedbMaintenanceStorage {
             self.persist_promotion_receipt(&attempt)?;
         }
         edge("committed-receipt");
+        let mut completion_proof = None;
         if validates {
             // A decoded Validated phase is never substituted for a new complete
             // walk after interruption. No journal or local writer exists here.
-            crate::startup::validate_committed_promotion(
+            completion_proof = crate::startup::validate_committed_promotion(
                 &self.database_file,
                 &file,
                 Arc::clone(&binding),
@@ -925,6 +926,13 @@ impl RedbMaintenanceStorage {
                 return Err(corrupt());
             }
             let store = self.open_retired_promotion_source(profile, publication)?;
+            if let Some(proof) = completion_proof {
+                crate::startup::stamp_validated_promotion_registry(
+                    &self.database_file,
+                    &store,
+                    proof,
+                )?;
+            }
             edge("source-opened");
             return Ok(store);
         }

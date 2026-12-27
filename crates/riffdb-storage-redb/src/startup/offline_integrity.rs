@@ -245,6 +245,40 @@ impl CompleteLogicalValidation {
         drop(self);
         Ok(OfflineIntegrityScrubReceiptV1 { _private: () })
     }
+
+    /// Consumes a verified in-process complete logical validation of a
+    /// committed promotion and mints a crate-private registry completion proof
+    /// only when `META_RECORD_REGISTRY` matches the current digest (`ADR-0441`
+    /// decision 2).
+    pub(super) fn into_promotion_registry_proof(
+        self,
+    ) -> Result<Option<super::promotion::PromotionRegistryCompletionProof>, StorageError> {
+        self.verify()?;
+        let proof = {
+            let meta = self.snapshot.read.open_table(META).map_err(table_error)?;
+            if let Some(prior) = meta
+                .get(META_RECORD_REGISTRY)
+                .map_err(precommit_storage_error)?
+            {
+                let registry = riffdb_storage_api::decode_record_registry(prior.value())
+                    .map_err(crate::error::codec_error)?;
+                if registry.value().digest() == riffdb_storage_api::current_record_registry_digest()
+                {
+                    Some(super::promotion::PromotionRegistryCompletionProof::new(
+                        self.snapshot.database_id,
+                        self.snapshot.retained_metadata.history_incarnation(),
+                        self.snapshot.terminal_execution_failure_rows,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        drop(self);
+        Ok(proof)
+    }
 }
 
 /// Exclusive offline complete-integrity scrub over one database file.

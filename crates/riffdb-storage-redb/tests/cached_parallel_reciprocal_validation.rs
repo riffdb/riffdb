@@ -10,7 +10,8 @@
 
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use redb::{ReadableTable, ReadableTableMetadata, TableDefinition};
 use riffdb_catalog::ValidatedContractBundle;
@@ -18,34 +19,46 @@ use riffdb_contract_compiler::compile_contract_source;
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, AffectedEntityV1, AffectedEpochCurrentState, AffectedIndexEpochTargets,
     ApplicationCommandTransactionPort, AssignedCommandSequence, AtomicCommandRecordSet,
-    AuditPrincipalV1, CandidateAdmissionResult, CandidateCapacityResult, CatalogActivationIntentV1,
-    CatalogActivationResult, CatalogAdministrationRepository, CommandCandidateAdmission,
-    CommandCandidateAffectedEpochRead, CommandCandidateAwaitingCapacity,
-    CommandCandidateAwaitingValidation, CommandCandidateCapacityReserved,
-    CommandCandidateSequenceAssigned, CommandCandidateStateRead, CommandServiceAuditTransitionV1,
-    CommandWriteSetPlanV1, CommitIntent, CommittedEntityMutationV1, CommittedEntityReferenceV2,
+    AuditPrincipalV1, AuthoritativeStateCatalogV3, CandidateAdmissionResult,
+    CandidateCapacityResult, CatalogActivationIntentV1, CatalogActivationResult,
+    CatalogAdministrationRepository, ChangelogHistoryPointV3, ChangelogHistoryStateV3,
+    ChangelogPublicationPort, CommandCandidateAdmission, CommandCandidateAffectedEpochRead,
+    CommandCandidateAwaitingCapacity, CommandCandidateAwaitingValidation,
+    CommandCandidateCapacityReserved, CommandCandidateSequenceAssigned, CommandCandidateStateRead,
+    CommandServiceAuditTransitionV1, CommandWriteSetPlanV1, CommitIntent,
+    CommittedEntityMutationV1, CommittedEntityReferenceV2, CurrentIndexGenerationObservation,
     DatabaseIdentityProbe, DatabaseIdentityProbePort, DatabaseInitializationResult,
-    DeclaredOutcome, DurabilityMode, DurableKeySchemaBindingV1, EmptyCommandBatch,
-    EncodedWriteSetUpperBoundResultV1, EntityMutation, EntityObservation, EntityPostImage,
-    EntityTarget, EvaluationBudget, EvidencePageLimit, ExecutablePlanRef, ExpectedEntityState,
-    IdempotencyIdentity, IdempotencyKeyDigest, IdempotencyLookupCandidatesV1, NonEmptyCommandBatch,
-    PreEvaluationCommitContext, ReadSnapshot, ReadableCapabilityDigestInventory, ReadableDigestKey,
-    ReadableIdempotencyDigestInventory, ServiceAuditAppendIntentV1, SnapshotRequest,
-    StartupValidationInputs, StorageErrorKind, StoredContractBundleV1, StoredEntityRecordV1,
-    StoredOutcomeV1, StoredPendingAdmissionV1, StoredProvenanceRecordV1, StoredReadDependenciesV1,
-    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
-    StructuralEvidenceSession, command_write_set_upper_bound_v1,
+    DeclaredOutcome, DurabilityMode, DurableIndexSchemaBindingV1, DurableKeySchemaBindingV1,
+    EmptyCommandBatch, EncodedWriteSetUpperBoundResultV1, EntityMutation, EntityObservation,
+    EntityPostImage, EntityTarget, EvaluationBudget, EvidencePageLimit, ExecutablePlanRef,
+    ExpectedEntityState, IdempotencyIdentity, IdempotencyKeyDigest, IdempotencyLookupCandidatesV1,
+    IndexEntryMutationV1, IndexEpochAdvanceV1, IndexLayoutEpoch, NonEmptyCommandBatch,
+    PartitionIndexTarget, PreEvaluationCommitContext, PrimaryFenceSourceEvidenceV1,
+    PublishedFrontierAdvancement, ReadSnapshot, ReadableCapabilityDigestInventory,
+    ReadableDigestKey, ReadableIdempotencyDigestInventory, ReplicationFollowerStateV3,
+    ReplicationPromotionPhaseV1, ReplicationPromotionReceiptV1, ReplicationPromotionRequestV1,
+    ReplicationPromotionSelectionV1, ReplicationPromotionStepV1, ReplicationSourceHoldIdV1,
+    ServiceAuditAppendIntentV1, SnapshotRequest, StartupValidationInputs, StorageErrorKind,
+    StoredContractBundleV1, StoredEntityRecordV1, StoredIndexEntryV2, StoredOutcomeV1,
+    StoredPendingAdmissionV1, StoredPrimaryFenceAdministrationV1, StoredPromotionAdministrationV1,
+    StoredProvenanceRecordV1, StoredReadDependenciesV1, StructuralEvidenceCursor,
+    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
+    command_write_set_upper_bound_v1,
 };
 use riffdb_storage_redb::{
-    OnlineRetentionStep, RedbCommitProfile, RedbOfflineIntegrityScrub, RedbOperationalPorts,
+    OnlineRetentionStep, RedbBootstrapMaterializer, RedbBootstrapStage, RedbCommitProfile,
+    RedbFollowerStore, RedbMaintenanceStorage, RedbOfflineIntegrityScrub, RedbOperationalPorts,
     RedbStore,
 };
 use riffdb_types::{
-    ActorId, ActorKind, AdmittedActorContext, AggregateTypeId, CanonicalInputHash, CanonicalRecord,
-    CanonicalValue, CapabilityId, CommitSequence, DatabaseId, DigestKeyId, EntityKeyBuilder,
-    EntityTypeId, EntityVersion, Environment, FieldId, LogicalTime, OutcomeId, PartitionKeyBuilder,
-    ProvenanceId, RequestId, ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceAuditTargetsV1,
-    ServiceIngressKindV1, ServiceOperationV1, TenantId, TenantScope, Timestamp, hash_partition_key,
+    ActorId, ActorKind, AdministrationSequence, AdmittedActorContext, AggregateTypeId,
+    CanonicalInputHash, CanonicalRecord, CanonicalValue, CapabilityId, CommitSequence, DatabaseId,
+    DigestKeyId, DualFrontier, EntityKeyBuilder, EntityTypeId, EntityVersion, Environment, FieldId,
+    IndexEntryKeyBuilder, IndexEpochPosition, IndexId, LogicalTime, OutcomeId, PartitionKeyBuilder,
+    ProvenanceId, ReplicationFenceOperationId, ReplicationFollowerAuditTargetV1,
+    ReplicationPromotionOperationId, RequestId, ServiceAuditLinkV1, ServiceAuditPhaseV1,
+    ServiceAuditTargetsV1, ServiceIngressKindV1, ServiceOperationV1, StoreInstanceId, TenantId,
+    TenantScope, Timestamp, hash_partition_key,
 };
 
 static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(1);
@@ -55,6 +68,9 @@ const IDEMPOTENCY_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("i
 const AUDIT_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("audit");
 const AUDIT_BY_REQUEST_TABLE: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("audit_by_request");
+const ENTITIES_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entities");
+const SECONDARY_INDEXES_TABLE: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("secondary_indexes");
 
 const ITEM_CONTRACT: &str = r#"
 contract ParallelReciprocalProof version 1 {
@@ -441,7 +457,7 @@ fn commit_single_item(
     ports: &RedbOperationalPorts,
     prepared: PreparedItemCommand,
 ) -> (ProvenanceId, Vec<u8>) {
-    let empty_targets = AffectedIndexEpochTargets::new(vec![]).expect("empty targets");
+    let affected_targets = prepared.write_plan.affected_targets().clone();
     let provenance_id = prepared.provenance_id;
     let idempotency_key = prepared.idempotency_key;
 
@@ -457,7 +473,7 @@ fn commit_single_item(
     };
     let (candidate, _) = candidate.read_transaction_current().expect("read current");
     let candidate = candidate
-        .plan_validated(empty_targets)
+        .plan_validated(affected_targets)
         .read_affected_epoch_current()
         .expect("read epoch");
     let CandidateCapacityResult::Reserved(candidate) = candidate
@@ -750,4 +766,744 @@ fn cached_audit_parallel_decode_and_single_pass_plan_collection_preserve_fail_cl
         .run()
         .expect_err("corrupt materialized IDEMPOTENCY row must fail closed");
     assert_eq!(err.kind(), StorageErrorKind::CorruptData);
+}
+
+const INDEXED_ITEM_CONTRACT: &str = r#"
+contract ParallelIndexedProof version 1 {
+  entity Item {
+    key (id: string<64>)
+    field seq: u64
+    index by_seq (seq)
+  }
+
+  aggregate Items {
+    root Item
+    partition_by id
+    conflict_key (id)
+  }
+
+  command PutItem {
+    input idempotency_key: string<128>
+    input id: string<64>
+    input seq: u64
+
+    idempotency_key idempotency_key
+    create Item(id) as item
+      else ItemAlreadyExists { id: id }
+
+    set item.seq = seq
+    return ItemSaved { seq: seq }
+  }
+}
+"#;
+
+#[derive(Debug)]
+struct NoopPublication;
+
+impl ChangelogPublicationPort for NoopPublication {
+    fn observe_published_advancement(&self, _advancement: PublishedFrontierAdvancement) {}
+}
+
+fn prepare_indexed_item_command(
+    bundle: &ValidatedContractBundle,
+    db_id: DatabaseId,
+    ordinal: u64,
+) -> PreparedItemCommand {
+    let command = bundle.bundle().commands().first().expect("PutItem command");
+    let plan = ExecutablePlanRef::new(
+        bundle.lineage().clone(),
+        bundle.contract_version(),
+        bundle.bundle_hash(),
+        command.command_id(),
+        command.plan_hash(),
+    );
+    let sequence = CommitSequence::new(ordinal).expect("commit sequence");
+    let entity_type_id = EntityTypeId::new(1).expect("Item entity id");
+    let item_id = format!("item-{ordinal:08}");
+    let mut key_builder = EntityKeyBuilder::new(entity_type_id);
+    key_builder.push_str(&item_id).expect("push string key");
+    let entity_key = key_builder.finish().expect("entity key");
+    let target = EntityTarget::new(entity_type_id, entity_key.clone()).expect("entity target");
+
+    let index_id = IndexId::new(1).expect("by_seq index id");
+    let mut index_builder = IndexEntryKeyBuilder::new(index_id);
+    index_builder.push_u64(ordinal).expect("push u64 index");
+    let index_key = index_builder.finish(entity_key).expect("index key");
+
+    let fields = CanonicalRecord::new(vec![
+        (
+            FieldId::new(1).expect("id"),
+            CanonicalValue::string(item_id.clone()).expect("id string"),
+        ),
+        (FieldId::new(2).expect("seq"), CanonicalValue::U64(ordinal)),
+    ])
+    .expect("fields");
+
+    let tenant_scope = TenantScope::Tenant(TenantId::new("tenant-a").expect("tenant"));
+    let principal = ActorId::new("writer-a").expect("actor");
+    let actor = AdmittedActorContext::new(
+        principal.clone(),
+        ActorKind::Human,
+        tenant_scope.clone(),
+        None,
+    );
+    let mut idem_bytes = [0x61_u8; 32];
+    idem_bytes[0..8].copy_from_slice(&ordinal.to_be_bytes());
+    let identity = IdempotencyIdentity::new(
+        db_id,
+        Environment::new("test").expect("env"),
+        tenant_scope,
+        principal,
+        plan.contract_lineage().clone(),
+        plan.command_id(),
+        IdempotencyKeyDigest::from_hmac_bytes(DigestKeyId::new(1).expect("key"), idem_bytes),
+    );
+    let idempotency_key = identity
+        .storage_key()
+        .expect("storage key")
+        .as_bytes()
+        .to_vec();
+    let request_id = RequestId::from_bytes(ordinal_uuid_bytes(0x62, ordinal)).expect("req id");
+    let provenance_id =
+        ProvenanceId::from_bytes(ordinal_uuid_bytes(0x72, ordinal)).expect("prov id");
+    let logical_time = LogicalTime::new(Timestamp::new(1_700_000_010, 0).expect("logical ts"));
+    let mut partition_builder =
+        PartitionKeyBuilder::new(AggregateTypeId::new(1).expect("Items aggregate"));
+    partition_builder
+        .push_str(&item_id)
+        .expect("partition string");
+    let partition = partition_builder.finish().expect("partition key");
+    let pending = StoredPendingAdmissionV1::new(
+        identity.clone(),
+        CanonicalInputHash::from_bytes([0x43; 32]),
+        request_id,
+        plan.clone(),
+        logical_time,
+        actor.clone(),
+        partition.clone(),
+        Default::default(),
+    )
+    .expect("pending");
+
+    let snapshot_req = SnapshotRequest::new(plan.clone(), vec![target.clone()], vec![], vec![])
+        .expect("snapshot req");
+    let snapshot = ReadSnapshot::new(
+        &snapshot_req,
+        None,
+        vec![EntityObservation::Absent(target.clone())],
+        vec![],
+        vec![],
+    )
+    .expect("snapshot");
+    let post_image = EntityPostImage::new(target.clone(), plan.contract_version(), fields.clone())
+        .expect("post image");
+    let outcome_payload = CanonicalRecord::new(vec![(
+        FieldId::new(1).expect("seq"),
+        CanonicalValue::U64(ordinal),
+    )])
+    .expect("outcome payload");
+    let declared_outcome =
+        DeclaredOutcome::new(OutcomeId::new(1).expect("outcome"), outcome_payload)
+            .expect("declared outcome");
+    let evaluated = riffdb_storage_api::EvaluatedCommand::new(
+        &snapshot,
+        vec![EntityMutation::Create(post_image)],
+        vec![],
+        declared_outcome.clone(),
+        EvaluationBudget::v1(),
+    )
+    .expect("evaluated");
+    let partition_hash = hash_partition_key(partition.as_bytes());
+    let context =
+        PreEvaluationCommitContext::new(pending.clone(), partition_hash, vec![]).expect("context");
+    let candidates =
+        IdempotencyLookupCandidatesV1::new(vec![identity.clone()]).expect("candidates");
+    let intent = CommitIntent::new_for_vacant_terminal_admission(
+        context,
+        candidates,
+        evaluated,
+        provenance_id,
+    )
+    .expect("commit intent");
+
+    let stored_entity = StoredEntityRecordV1::new(
+        target,
+        EntityVersion::first(),
+        plan.contract_version(),
+        DurableKeySchemaBindingV1::from_plan(&plan),
+        fields,
+    )
+    .expect("stored entity");
+    let committed_mutation =
+        CommittedEntityMutationV1::new(ExpectedEntityState::Absent, stored_entity)
+            .expect("committed mutation");
+
+    let entity_schema = bundle
+        .bundle()
+        .schema()
+        .entity(entity_type_id)
+        .expect("entity schema");
+    let index_schema = entity_schema
+        .indexes()
+        .iter()
+        .find(|idx| idx.id() == index_id)
+        .expect("index schema");
+    let layout_epoch = riffdb_catalog::compute_index_layout_epoch_v1(
+        bundle.bundle().schema(),
+        entity_schema,
+        index_schema,
+    )
+    .expect("layout epoch");
+    let index_entry = StoredIndexEntryV2::new(
+        index_key,
+        DurableIndexSchemaBindingV1::new(
+            bundle.lineage().clone(),
+            entity_type_id,
+            index_id,
+            IndexLayoutEpoch::new(layout_epoch),
+        ),
+        CanonicalRecord::new(vec![]).expect("empty cover"),
+        partition.clone(),
+    )
+    .expect("index entry");
+    let index_mutations = vec![IndexEntryMutationV1::Put(index_entry)];
+    let generation = PartitionIndexTarget::new(partition.clone(), index_id);
+    let affected_targets =
+        AffectedIndexEpochTargets::new(vec![generation.clone()]).expect("affected targets");
+    let affected_current = AffectedEpochCurrentState::new(
+        &affected_targets,
+        vec![CurrentIndexGenerationObservation::new(
+            generation.clone(),
+            IndexEpochPosition::BeforeFirst,
+        )],
+    )
+    .expect("affected current");
+    let epoch_advance = IndexEpochAdvanceV1::new(
+        generation,
+        DurableKeySchemaBindingV1::from_plan(&plan),
+        IndexEpochPosition::BeforeFirst,
+    )
+    .expect("epoch advance");
+    let EncodedWriteSetUpperBoundResultV1::Fits(bound) = command_write_set_upper_bound_v1(
+        &intent,
+        &index_mutations,
+        std::slice::from_ref(&epoch_advance),
+    )
+    .expect("upper bound") else {
+        panic!("write set fits");
+    };
+    let write_plan = CommandWriteSetPlanV1::new(
+        &intent,
+        affected_targets,
+        affected_current,
+        index_mutations,
+        vec![epoch_advance],
+        bound,
+    )
+    .expect("write plan");
+
+    let stored_outcome = StoredOutcomeV1::new(
+        identity.clone(),
+        sequence,
+        request_id,
+        plan.clone(),
+        pending.canonical_input_hash(),
+        actor.clone(),
+        logical_time,
+        partition,
+        partition_hash,
+        vec![],
+        declared_outcome.clone(),
+        Default::default(),
+        provenance_id,
+        DurabilityMode::Sync,
+    )
+    .expect("outcome");
+    let provenance = StoredProvenanceRecordV1::new(
+        provenance_id,
+        sequence,
+        identity,
+        request_id,
+        plan.clone(),
+        pending.canonical_input_hash(),
+        actor.clone(),
+        logical_time,
+        partition_hash,
+        vec![],
+        declared_outcome.outcome_id(),
+        vec![AffectedEntityV1::from_record(
+            committed_mutation.post_image(),
+        )],
+        vec![],
+        Default::default(),
+    )
+    .expect("provenance");
+    let commit = riffdb_storage_api::StoredCommitRecordV1::new(
+        sequence,
+        request_id,
+        plan,
+        pending.canonical_input_hash(),
+        actor,
+        logical_time,
+        partition_hash,
+        vec![],
+        StoredReadDependenciesV1::from_live(snapshot.read_dependencies()).expect("deps"),
+        CommittedEntityReferenceV2::from_live_mutation(&committed_mutation)
+            .expect("entity ref")
+            .into_iter()
+            .collect(),
+        vec![],
+        declared_outcome,
+        provenance_id,
+        vec![],
+        DurabilityMode::Sync,
+    )
+    .expect("commit");
+    let records = AtomicCommandRecordSet::new(
+        AssignedCommandSequence::from_assigned(sequence),
+        vec![committed_mutation],
+        write_plan.clone(),
+        stored_outcome,
+        provenance,
+        commit,
+    )
+    .expect("records");
+    let audit_principal = operator_principal();
+    let started = ServiceAuditAppendIntentV1::new(
+        request_id,
+        Timestamp::new(1_700_000_011, 0).expect("started ts"),
+        ServiceOperationV1::ExecuteCommand,
+        ServiceAuditPhaseV1::Started,
+        audit_principal.clone(),
+        ServiceIngressKindV1::Grpc,
+        ServiceAuditTargetsV1::empty(),
+        None,
+        ServiceAuditLinkV1::None,
+    )
+    .expect("started audit");
+    let terminal = ServiceAuditAppendIntentV1::new(
+        request_id,
+        Timestamp::new(1_700_000_012, 0).expect("terminal ts"),
+        ServiceOperationV1::ExecuteCommand,
+        ServiceAuditPhaseV1::Succeeded,
+        audit_principal,
+        ServiceIngressKindV1::Grpc,
+        ServiceAuditTargetsV1::empty(),
+        None,
+        ServiceAuditLinkV1::Command {
+            commit_sequence: sequence,
+            provenance_id,
+        },
+    )
+    .expect("terminal audit");
+    let audit =
+        CommandServiceAuditTransitionV1::started_and_terminal(started, terminal).expect("audit");
+    PreparedItemCommand {
+        intent,
+        write_plan,
+        records,
+        audit,
+        provenance_id,
+        idempotency_key,
+    }
+}
+
+// req: REC-005, REC-006, STO-031, REP-005
+#[test]
+fn fork_promotion_stamps_registry_completion_once_and_preserves_fail_closed_service_audit_and_entity_index_scrub()
+ {
+    let guard = TempDirGuard::new("adr0441-promotion-parallel");
+    let db_path = guard.path("source.redb");
+    let db_id = DatabaseId::from_bytes(ordinal_uuid_bytes(0xa5, 1)).expect("db id");
+
+    {
+        let mut store = RedbStore::open_with_commit_profile(&db_path, RedbCommitProfile::Hardened)
+            .expect("open uninitialized hardened store");
+        assert_eq!(
+            store.initialize_database(db_id).expect("initialize"),
+            DatabaseInitializationResult::Installed(db_id)
+        );
+    }
+
+    let mut ports = open_hardened_operational(&db_path, db_id);
+    let compiled = compile_contract_source(INDEXED_ITEM_CONTRACT).expect("compile contract");
+    let bundle = ValidatedContractBundle::from_compiler_bundle(compiled).expect("validate bundle");
+    let stored_bundle: StoredContractBundleV1 = bundle.to_stored().expect("stored bundle");
+    ports
+        .activate_catalog(&CatalogActivationIntentV1::new(
+            None,
+            stored_bundle,
+            RequestId::from_bytes(ordinal_uuid_bytes(0x45, 1)).expect("catalog req"),
+            operator_principal(),
+            Timestamp::new(1_700_000_000, 0).expect("catalog ts"),
+            None,
+        ))
+        .expect("activate catalog");
+
+    // Commit 300 indexed entities (> MAX_ROWS = 256) and prune 280 so AUDIT holds
+    // 560+ materialized V3 compact ServiceAudit rows and phases 5 & 6 each span
+    // multiple 256-row parallel pages.
+    for ordinal in 1..=300_u64 {
+        let prepared = prepare_indexed_item_command(&bundle, db_id, ordinal);
+        commit_single_item(&ports, prepared);
+    }
+
+    let mut pruned = 0_u64;
+    for _ in 0..4 {
+        if let OnlineRetentionStep::Advanced { through, .. } = ports
+            .online_retention_step(NonZeroU64::new(20).unwrap(), NonZeroU64::new(512).unwrap())
+            .expect("online retention step")
+        {
+            pruned = through;
+            if pruned == 280 {
+                break;
+            }
+        }
+    }
+    assert_eq!(pruned, 280, "expected retention to prune 1..=280");
+
+    // Materialize a follower from this pruned store before closing primary ports.
+    let hold_id = ReplicationSourceHoldIdV1::new([0x74; 16]).expect("hold id");
+    let held = ports
+        .prepare_replication_bootstrap_v3(&guard.path("source-transfer"), hold_id)
+        .expect("prepare replication bootstrap");
+    let mut stage = RedbBootstrapStage::create(&guard.path("receiver-transfer"), held.manifest())
+        .expect("create receiver stage");
+    for ordinal in 1..=held.manifest().page_count() {
+        stage
+            .append(
+                &held
+                    .read_page(ordinal)
+                    .expect("read page")
+                    .encode()
+                    .expect("encode page"),
+            )
+            .expect("append page");
+    }
+    let transfer = stage
+        .into_materialization_input()
+        .expect("materialization input");
+    let history = transfer.manifest().fence().history();
+    let follower_dir = guard.path("follower-candidate");
+    let mut materializer =
+        RedbBootstrapMaterializer::create(&follower_dir, transfer).expect("create materializer");
+    while materializer.copy_next_page().expect("copy page").is_some() {}
+    drop(
+        materializer
+            .finish(
+                StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5b; 10]).expect("inst"),
+            )
+            .expect("finish materialize")
+            .validate(startup_inputs())
+            .expect("validate follower"),
+    );
+    drop(held);
+    drop(ports);
+
+    // 1. Offline scrub passes across parallel phases 5, 6, 8, 11, 21, 22, and
+    //    begin_structural_evidence skips V3 compact ServiceAudit rows in
+    //    build_publication_audit_cache (decoding << 560 rows).
+    RedbOfflineIntegrityScrub::from_inputs(&db_path, startup_inputs())
+        .run()
+        .expect("valid 300-row indexed pruned store must pass offline scrub");
+    let follower_db = follower_dir.join("follower.redb");
+    {
+        let follower_copy = guard.path("follower-audit-skip.redb");
+        copy_database_bundle(&follower_db, &follower_copy);
+        let store = RedbFollowerStore::open(&follower_copy).expect("open follower copy");
+        let session = store
+            .begin_structural_evidence_cancellable(
+                startup_inputs(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .expect("begin follower structural evidence");
+        assert!(
+            session.reactive_publication_audit_decodes() < 20,
+            "build_publication_audit_cache must fast-skip V3 compact ServiceAudit rows (decoded {})",
+            session.reactive_publication_audit_decodes()
+        );
+    }
+
+    // 2. Corrupting a materialized V3 compact ServiceAudit payload while preserving
+    //    its 8-byte V3 compact header must STILL fail closed in phase 21.
+    let corrupt_v3_service = guard.path("corrupt-v3-service.redb");
+    copy_database_bundle(&db_path, &corrupt_v3_service);
+    {
+        const SERVICE_COMPACT_PREFIX: [u8; 7] = [b'R', b'D', b'B', b'2', 2, 22, 0];
+        let db = redb::Database::open(&corrupt_v3_service).expect("open copy");
+        let write_tx = db.begin_write().expect("begin write");
+        {
+            let mut tbl = write_tx.open_table(AUDIT_TABLE).expect("open audit");
+            let (victim_key, mut victim_val) = {
+                let mut found = None;
+                for entry in tbl.iter().expect("iter audit") {
+                    let (k, v) = entry.expect("entry");
+                    if v.value().len() >= 8
+                        && v.value().starts_with(&SERVICE_COMPACT_PREFIX)
+                        && matches!(v.value()[7], 2..=5)
+                    {
+                        found = Some((k.value().to_vec(), v.value().to_vec()));
+                        break;
+                    }
+                }
+                found.expect("expected a materialized compact ServiceAudit row")
+            };
+            let last = victim_val.len() - 1;
+            victim_val[last] ^= 0xff;
+            tbl.insert(victim_key.as_slice(), victim_val.as_slice())
+                .expect("corrupt service audit payload");
+        }
+        write_tx.commit().expect("commit service audit corrupt");
+    }
+    let err = RedbOfflineIntegrityScrub::from_inputs(&corrupt_v3_service, startup_inputs())
+        .run()
+        .expect_err("corrupted V3 compact ServiceAudit row must fail closed in phase 21");
+    assert_eq!(err.kind(), StorageErrorKind::CorruptData);
+
+    // 3. Corrupting an ENTITIES row must fail closed in parallel phase 5.
+    let corrupt_entity = guard.path("corrupt-entity.redb");
+    copy_database_bundle(&db_path, &corrupt_entity);
+    {
+        let db = redb::Database::open(&corrupt_entity).expect("open copy");
+        let write_tx = db.begin_write().expect("begin write");
+        {
+            let mut tbl = write_tx.open_table(ENTITIES_TABLE).expect("open entities");
+            let victim_key = tbl
+                .iter()
+                .expect("iter entities")
+                .nth(270)
+                .expect("entity row on second parallel page")
+                .expect("entry")
+                .0
+                .value()
+                .to_vec();
+            tbl.insert(victim_key.as_slice(), b"corrupt-entity-bytes".as_slice())
+                .expect("corrupt entity");
+        }
+        write_tx.commit().expect("commit entity corrupt");
+    }
+    let err = RedbOfflineIntegrityScrub::from_inputs(&corrupt_entity, startup_inputs())
+        .run()
+        .expect_err("corrupt ENTITIES row must fail closed in parallel phase 5");
+    assert_eq!(err.kind(), StorageErrorKind::CorruptData);
+
+    // 4. Corrupting a SECONDARY_INDEXES row must fail closed in parallel phase 6.
+    let corrupt_index = guard.path("corrupt-index.redb");
+    copy_database_bundle(&db_path, &corrupt_index);
+    {
+        let db = redb::Database::open(&corrupt_index).expect("open copy");
+        let write_tx = db.begin_write().expect("begin write");
+        {
+            let mut tbl = write_tx
+                .open_table(SECONDARY_INDEXES_TABLE)
+                .expect("open secondary_indexes");
+            let victim_key = tbl
+                .iter()
+                .expect("iter secondary_indexes")
+                .nth(270)
+                .expect("index row on second parallel page")
+                .expect("entry")
+                .0
+                .value()
+                .to_vec();
+            tbl.insert(victim_key.as_slice(), b"corrupt-index-bytes".as_slice())
+                .expect("corrupt index");
+        }
+        write_tx.commit().expect("commit index corrupt");
+    }
+    let err = RedbOfflineIntegrityScrub::from_inputs(&corrupt_index, startup_inputs())
+        .run()
+        .expect_err("corrupt SECONDARY_INDEXES row must fail closed in parallel phase 6");
+    assert_eq!(err.kind(), StorageErrorKind::CorruptData);
+
+    // 5. Fork promotion (new history_incarnation) validates once before retirement
+    //    and stamps CompleteRegistryValidation immediately after PromotionRetirement,
+    //    so the promoted store's startup session enters bounded dirty startup without
+    //    a second complete validation walk.
+    let lineage = history.lineage();
+    let target = ReplicationFollowerAuditTargetV1::new(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch(),
+        hold_id,
+    )
+    .expect("target");
+    let observed = ChangelogHistoryPointV3::new(
+        history.tail().sequence().checked_next().expect("next seq"),
+        [9; 32],
+        DualFrontier::new(
+            history.tail().frontier().application(),
+            Some(
+                history
+                    .tail()
+                    .frontier()
+                    .administration()
+                    .map_or(AdministrationSequence::first(), |s| {
+                        s.checked_next().expect("next admin")
+                    }),
+            ),
+        ),
+    );
+    let fence_admin_seq = observed
+        .frontier()
+        .administration()
+        .expect("admin")
+        .checked_next()
+        .expect("fence admin seq");
+    let fence = StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+        lineage,
+        fence_admin_seq,
+        Timestamp::new(1_700_000_050, 0).expect("fence ts"),
+        ReplicationFenceOperationId::from_unix_milliseconds_and_random(1234, [3; 10])
+            .expect("fence op"),
+        RequestId::from_unix_milliseconds_and_random(1234, [4; 10]).expect("fence req"),
+        operator_principal(),
+        None,
+        target,
+        history.anchor().sequence(),
+        observed,
+    )
+    .expect("fence");
+    let fenced = ChangelogHistoryPointV3::new(
+        observed.sequence().checked_next().expect("fenced seq"),
+        [5; 32],
+        DualFrontier::new(
+            history.tail().frontier().application(),
+            Some(fence.administration_sequence()),
+        ),
+    );
+    let source_history = ChangelogHistoryStateV3::new_unstepped_for_test(
+        lineage,
+        history.anchor(),
+        fenced,
+        history.minimum_resume(),
+    )
+    .expect("source history");
+    let promo_req = ReplicationPromotionRequestV1::new(
+        ReplicationPromotionOperationId::from_unix_milliseconds_and_random(1234, [6; 10])
+            .expect("promo op"),
+        fence.operation_id(),
+        target,
+        fence.generation(),
+    );
+    let selection = ReplicationPromotionSelectionV1::new_at_next_epoch(
+        promo_req,
+        ReplicationFollowerStateV3::attached(
+            StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5b; 10]).expect("inst"),
+            lineage,
+            history.tail(),
+            None,
+        )
+        .expect("attached follower"),
+        PrimaryFenceSourceEvidenceV1::new(fence, history.tail(), source_history)
+            .expect("fence evidence"),
+    )
+    .expect("selection");
+    assert_eq!(
+        selection.published_lineage().history_incarnation(),
+        lineage.history_incarnation() + 1,
+        "test must exercise a Fork promotion that advances history_incarnation"
+    );
+    let mut owner = RedbMaintenanceStorage::open_for_promotion_recovery(
+        &follower_db,
+        guard.path("follower-backups"),
+    )
+    .expect("open promotion owner");
+    let mut attempt = ReplicationPromotionReceiptV1::attempted(
+        promo_req,
+        RequestId::from_unix_milliseconds_and_random(1234, [7; 10]).expect("promo req id"),
+        operator_principal(),
+        None,
+        Timestamp::new(1_700_000_051, 0).expect("attempt ts"),
+    );
+    owner
+        .persist_promotion_receipt(&attempt)
+        .expect("persist attempted");
+    for phase in [
+        ReplicationPromotionPhaseV1::Draining,
+        ReplicationPromotionPhaseV1::Offline,
+    ] {
+        attempt
+            .advance(ReplicationPromotionStepV1::Phase(phase))
+            .expect("advance phase");
+        owner
+            .persist_promotion_receipt(&attempt)
+            .expect("persist phase");
+    }
+    attempt
+        .record_selection(selection)
+        .expect("record selection");
+    owner
+        .persist_promotion_receipt(&attempt)
+        .expect("persist selection");
+    attempt
+        .advance(ReplicationPromotionStepV1::Phase(
+            ReplicationPromotionPhaseV1::CutoverPending,
+        ))
+        .expect("advance cutover pending");
+    owner
+        .persist_promotion_receipt(&attempt)
+        .expect("persist cutover pending");
+    let record = StoredPromotionAdministrationV1::new(
+        attempt,
+        Timestamp::new(1_700_000_052, 0).expect("record ts"),
+        ServiceIngressKindV1::Grpc,
+    )
+    .expect("promotion record");
+    owner
+        .apply_promotion_cutover(&record)
+        .expect("apply promotion cutover");
+    let promoted_store = owner
+        .reconcile_committed_promotion(
+            &record,
+            startup_inputs(),
+            Arc::new(AtomicBool::new(false)),
+            RedbCommitProfile::Hardened,
+            Arc::new(NoopPublication),
+        )
+        .expect("reconcile committed promotion");
+    let mut session = promoted_store
+        .begin_structural_evidence(startup_inputs())
+        .expect("begin promoted startup evidence");
+    assert!(
+        session.bounded_dirty_startup_path(),
+        "promoted Fork primary must take bounded dirty startup without a second full validation walk"
+    );
+    let db_id_promoted = session.database_id();
+    let open_session_id = session.open_session_id();
+    let limit = EvidencePageLimit::new(64).expect("limit");
+    let mut cursor = StructuralEvidenceCursor::start(db_id_promoted, open_session_id);
+    let structural_end = loop {
+        match session
+            .read_structural_evidence(cursor, limit)
+            .expect("read bounded structural page")
+        {
+            StructuralEvidencePage::Page { findings, next, .. } => {
+                assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+                cursor = next;
+            }
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (_catalog, historical_end) = session
+        .validate_startup_catalog_history()
+        .expect("validate promoted catalog history")
+        .into_parts();
+    let opened = session
+        .finish(structural_end, historical_end)
+        .expect("finish promoted startup");
+    let (_, _, _, dormant) = opened.into_parts();
+    let promoted_ports = dormant
+        .into_operational_after_catalog_validation()
+        .expect("activate promoted primary ports");
+    assert_eq!(
+        AuthoritativeStateCatalogV3.digest(),
+        record
+            .attempt()
+            .selection()
+            .expect("selection")
+            .published_lineage()
+            .catalog_digest()
+    );
+    drop(promoted_ports);
 }

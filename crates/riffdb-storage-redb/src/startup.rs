@@ -34,7 +34,9 @@ mod command_history;
 mod promotion;
 pub(crate) use archive_private::validate_private_archive;
 use command_history::{CommandLookup, MapCommandLookup};
-pub(crate) use promotion::{validate_committed_promotion, validate_reconciled_promotion};
+pub(crate) use promotion::{
+    stamp_validated_promotion_registry, validate_committed_promotion, validate_reconciled_promotion,
+};
 
 mod archive_follower;
 pub(crate) use archive_follower::{open_validated_archive_follower, validate_archive_follower};
@@ -2554,6 +2556,14 @@ fn build_publication_audit_cache_impl<O: EvidenceAuditReadOwnerV1>(
             cache.valid = false;
             break;
         };
+        // ADR-0441 decision 1: PublicationAuditCache retains only Catalog,
+        // QueryModule, and ReactiveModule rows; skip V3 compact ServiceAudit
+        // payloads without protobuf decoding. Phase 21 validates every row in full.
+        if crate::source_validation_pin::ValidationSource::is_service_audit_v3_compact_header(
+            value.value(),
+        ) {
+            continue;
+        }
         if let Some(owner) = owner
             && owner.checked_native_origin_row(transaction, key.value(), value.value())?
         {

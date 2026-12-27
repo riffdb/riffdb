@@ -30,9 +30,10 @@ pub(crate) enum ValidationSource {
 
 impl ValidationSource {
     pub(crate) fn is_service_audit_v3_compact_header(encoded: &[u8]) -> bool {
-        const SERVICE_AUDIT_V3_HEADER_PREFIX: [u8; 8] = [b'R', b'D', b'B', b'2', 2, 22, 0, 3];
+        const SERVICE_AUDIT_HEADER_PREFIX: [u8; 7] = [b'R', b'D', b'B', b'2', 2, 22, 0];
         encoded.len() >= riffdb_proto::envelope::COMPACT_RECORD_HEADER_V2_BYTES
-            && encoded.starts_with(&SERVICE_AUDIT_V3_HEADER_PREFIX)
+            && encoded.starts_with(&SERVICE_AUDIT_HEADER_PREFIX)
+            && matches!(encoded[7], 2..=5)
     }
 
     pub(crate) fn checkpoint_pin(&self) -> &crate::checkpoint_root::CheckpointRootOwner {

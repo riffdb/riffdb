@@ -67,7 +67,7 @@ pub(super) async fn execute_advanced_operator(
             Box::pin(run_m8_pause_resume_abort(cluster, runtime, attempt)).await
         }
         OperatorOp::OfflineContractApply => {
-            Box::pin(run_m9_offline_contract_apply(cluster, attempt)).await
+            Box::pin(run_m9_offline_contract_apply(cluster, action_id, attempt)).await
         }
         OperatorOp::LosslessSwitchover => {
             Box::pin(run_p1_lossless_switchover(
@@ -457,7 +457,11 @@ async fn advance_contract_version(
     }
     let deadline = Instant::now() + Duration::from_secs(600);
     let mut last_status = String::from("no poll response yet");
+    let mut last_tick = Instant::now();
     loop {
+        if !offline {
+            let _ = cluster.tick_desk_if_due(&mut last_tick).await;
+        }
         let poll_res = client
             .get_contract_migration_operation(
                 v1::GetContractMigrationOperationRequest {
@@ -1229,9 +1233,14 @@ async fn run_m8_pause_resume_abort(
 /// M9: Offline contract apply verifying quorum hold and clean cutover.
 async fn run_m9_offline_contract_apply(
     cluster: &mut Cluster,
+    action_id: &str,
     attempt: &mut Attempt,
 ) -> io::Result<(Option<String>, String)> {
-    let (to, _) = advance_contract_version(cluster, true, attempt).await?;
+    cluster.fault(action_id, &[action_id], FaultClass::Other)?;
+    let res = advance_contract_version(cluster, true, attempt).await;
+    let recovered_ok = res.is_ok();
+    cluster.recovered(action_id, recovered_ok)?;
+    let (to, _) = res?;
     Ok((
         Some(witness::OFFLINE_APPLY_QUORUM_ADMITTED.to_owned()),
         format!("m9 offline contract apply activated v{to}"),
@@ -1315,6 +1324,13 @@ async fn run_p1_lossless_switchover(
         }
     }
     cluster.write().await?;
+    // Close the ADR-0385 switchover write-pause fault window as soon as the
+    // new primary acknowledges a quorum write; continue waiting for followers
+    // and the demoted former primary to reattach (while `wait_applied_health`
+    // keeps `desk` serving live traffic).
+    if fault_id.is_some() {
+        cluster.recovered(&old_primary, true)?;
+    }
     let mut reattached = true;
     if cluster.policy.control_plane {
         // Wait for every live follower (not just the former primary) to
@@ -1324,9 +1340,6 @@ async fn run_p1_lossless_switchover(
             let _ = cluster.wait_applied_health(&follower, cluster.head).await;
         }
         reattached = cluster.caught_up(&old_primary).await?.is_some();
-    }
-    if fault_id.is_some() {
-        cluster.recovered(&old_primary, reattached)?;
     }
     Ok((
         reattached.then(|| witness::SWITCHOVER_REATTACHED.to_owned()),

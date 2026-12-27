@@ -879,11 +879,12 @@ fn run_operator_cli_raw(
 }
 
 pub(super) async fn wait_backup_operation(
-    cluster: &Cluster,
+    cluster: &mut Cluster,
     slot: &str,
     op_id: &str,
 ) -> io::Result<serde_json::Value> {
     let deadline = Instant::now() + Duration::from_secs(300);
+    let mut last_tick = Instant::now();
     loop {
         let output = run_operator_cli_raw(cluster, slot, &["backup", "operation", op_id])?;
         let out = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -892,6 +893,7 @@ pub(super) async fn wait_backup_operation(
                 || out.contains("connection")
                 || out.contains("unavailable");
             if transient && Instant::now() < deadline {
+                let _ = cluster.tick_desk_if_due(&mut last_tick).await;
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 continue;
             }
@@ -920,6 +922,7 @@ pub(super) async fn wait_backup_operation(
         if Instant::now() >= deadline {
             return Err(other(format!("backup operation {op_id} timed out: {out}")));
         }
+        let _ = cluster.tick_desk_if_due(&mut last_tick).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 }
@@ -1027,7 +1030,9 @@ async fn run_b4_refuse_invalid_backups(
             return Err(other("no file in backup copy to corrupt for B4"));
         }
     }
+    let mut b4_tick = Instant::now();
     for name in ["shakedown-b4-corrupt", "shakedown-b4-incomplete"] {
+        let _ = cluster.tick_desk_if_due(&mut b4_tick).await;
         let output = run_operator_cli_raw(
             cluster,
             slot,

@@ -238,14 +238,16 @@ impl Action {
     }
 
     /// Whether an operator action injects and heals its own fault window
-    /// inside its single action interval (`P1` lossless switchover and `K3`
-    /// graceful rolling restart).
+    /// inside its single action interval (`P1` lossless switchover, `K3`
+    /// graceful rolling restart, and `M9` offline contract apply).
     #[must_use]
     pub const fn self_heals_fault(&self) -> bool {
         matches!(
             self,
             Self::Operator {
-                op: OperatorOp::LosslessSwitchover | OperatorOp::GracefulRollingRestart,
+                op: OperatorOp::LosslessSwitchover
+                    | OperatorOp::GracefulRollingRestart
+                    | OperatorOp::OfflineContractApply,
                 ..
             }
         )
