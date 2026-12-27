@@ -473,6 +473,7 @@ record with no front matter.
 | [0438](0438-registry-completion-decoupled-from-oversized-prefix-checkpoints.md) | Registry Completion Decoupled From Oversized Prefix Checkpoints | Accepted | guarantee |
 | [0439](0439-cached-snapshot-tables-and-parallel-reciprocal-validation.md) | Cached Snapshot Tables and Parallel Reciprocal Validation for Complete Structural Scans | Accepted | guarantee |
 | [0440](0440-cached-audit-reciprocity-parallel-materialized-decode-and-single-pass-historical-plan-collection.md) | Cached Audit Reciprocity, Parallel Materialized Decode, and Single-Pass Historical Plan Collection | Accepted | guarantee |
+| [0441](0441-promotion-registry-completion-fast-service-audit-cache-skip-and-parallel-entity-index-validation.md) | Promotion Registry Completion, Fast Service Audit Cache Skip, and Parallel Entity Index Validation | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
