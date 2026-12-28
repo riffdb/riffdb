@@ -48799,3 +48799,205 @@ work_packages:
     decisions_taken:
     - Added bounded (256-entry) immutable-key read-through cache for ActiveCatalogSnapshot::bind_query_program inside RiffDbServiceInner to avoid per-RPC QueryAccessProgramV1 deep clones without changing riffdb-catalog public APIs.
     - Used a composite key (org_id, project_id, rev) with covering index by_org_project on benchmark AdvProject so SearchTasksVectorJoin plans as a single-RPC WP-910 projected nearest + covering ExpansionIndex join.
+- id: WP-1043
+  name: Kubernetes operator ADR-0443, workspace scaffold, and frozen CRD schemas
+  tier: surface
+  depends_on: []
+  objective: Implement ADR-0443 Decision 1 and the CRD schema foundation of Decision 2 by
+    scaffolding crates/riffdb-operator (library + riffdb-operator binary), defining the five
+    riffdb.dev/v1alpha1 CustomResource types with strict bounded validation, committing golden
+    CRD YAML fixtures and scripts/check-operator-crds, and wiring workspace policy, crate-graph,
+    and cargo-deny checks.
+  requirements: []
+  required_adrs: [ADR-0443, ADR-0050, ADR-0063, ADR-0202, ADR-0387, ADR-0393, ADR-0414]
+  allowed_paths:
+  - Cargo.toml
+  - Cargo.lock
+  - deny.toml
+  - crates/riffdb-operator/**
+  - fixtures/operator/**
+  - scripts/check-workspace-policy
+  - scripts/check-crate-graph
+  - scripts/check-shipped-binary-features
+  - scripts/check-operator-crds
+  - governance/tiers.yaml
+  - adr/0443-kubernetes-operator-architecture-and-custom-resources.md
+  - work_packages.yaml
+  deliverables:
+  - crates/riffdb-operator library and riffdb-operator binary with forbid(unsafe_code), pinned rustls+ring kube/k8s-openapi/schemars dependencies, and zero test-fixtures leakage.
+  - Five validated riffdb.dev/v1alpha1 CRDs (RiffDBCluster, RiffDBDatabase, RiffDBBackup, RiffDBScheduledBackup, RiffDBRestore) with deterministic YAML emission and committed golden fixtures under fixtures/operator/crds/.
+  - scripts/check-operator-crds plus updated check-workspace-policy and check-crate-graph passing alongside cargo deny check and cargo machete.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1043
+  - ./scripts/check-operator-crds
+  exit_gate: crates/riffdb-operator compiles cleanly with clippy -D warnings, golden CRD schemas
+    match emitted CRDs byte-for-byte, and workspace policy, crate-graph, consensus confinement,
+    shipped-binary-features, cargo deny, and unit validation tests all pass.
+  standing_design_tests:
+    interface_safety: CRD validation refuses mutable image tags, shared App/Member CAs, member leaf durations over 90 days, invalid database/backup names, and unconfirmed in-place restores; no field exposes --accept-loss, forced unfencing, or raw epochs/terms.
+    scale: Bounded voter counts, bounded database counts (<= 512 standalone, 1 raft), bounded listener limits, and deterministic canonical CRD YAML generation.
+  human_review_triggers: *id001
+- id: WP-1044
+  name: Operator TLS provisioning (internal, cert-manager, external) and standalone multi-DB pools
+  tier: surface
+  depends_on: [WP-1043]
+  objective: Implement ADR-0443 Decisions 2 and 3 for standalone multi-database pools, all three
+    TLS modes (internal ECDSA P-256 disjoint CAs via riffdb-config::x509, cert-manager Issuers,
+    and external BYO Secrets), online zero-restart multi-database ConfigMap reconciliation,
+    managed loopback bootstrap and external Secret modes, lineage-preserving credential rotation,
+    and per-database EndpointSlice routing.
+  requirements: []
+  required_adrs: [ADR-0443, ADR-0063, ADR-0393]
+  allowed_paths:
+  - crates/riffdb-operator/**
+  - tests/**
+  - work_packages.yaml
+  deliverables:
+  - Disjoint App/Member TLS reconciler supporting internal (riffdb-config::x509), certManager, and external modes with <= 90d member leaf enforcement and auto-renewal.
+  - Standalone RiffDBCluster and RiffDBDatabase reconcilers managing ConfigMap online reload (1..=512 DBs), Pod+PVC provisioning, loopback bootstrap / external Secret handling, credential rotation, and per-DB Service + EndpointSlice routing.
+  - Deterministic mock-apiserver and mock-admin-port test suite proving online add/remove, immutable-field refusal, CA separation refusal, and secret redaction.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1044
+  exit_gate: Standalone multi-DB pool reconciliation, all three TLS modes, credential rotation,
+    and negative safety tests pass deterministically with zero secret leakage.
+  standing_design_tests:
+    interface_safety: Disjoint App/Member CA enforcement and immutable per-DB path/outbox refusal fail closed; bootstrap never weakens riffdbd loopback checks.
+    scale: Up to 512 databases per standalone pool in canonically sorted ConfigMap under 512 KiB; per-database EndpointSlice routing avoids unbounded Pod labels.
+  human_review_triggers: *id001
+- id: WP-1045
+  name: Operator Raft control-plane cluster lifecycle and primary EndpointSlice routing
+  tier: surface
+  depends_on: [WP-1044]
+  objective: Implement ADR-0443 Decisions 2 and 4 for mode=raft RiffDBClusters using bare Pod+PVC
+    instances with monotonic nextInstanceSequence identities, full ADR-0387/ADR-0414 bootstrap
+    and learner join/promote orchestration, stale join-file refresh, peer-scoped NetworkPolicies,
+    and per-database primary/follower EndpointSlice routing over riffdb-client-rust.
+  requirements: []
+  required_adrs: [ADR-0443, ADR-0387, ADR-0393, ADR-0414]
+  allowed_paths:
+  - crates/riffdb-operator/**
+  - tests/**
+  - work_packages.yaml
+  deliverables:
+  - Typed riffdb-client-rust AdminService adapter with bounded deadlines and redacted diagnostics.
+  - Raft cluster reconciler driving seed cluster init, seed restart, idempotent member add + join-file Secret, learner Pod+PVC launch, catch-up, member promote, quorum policy sync, peer NetworkPolicy sync, and per-DB EndpointSlice primary/follower routing.
+  - Deterministic state-machine and crash-restart idempotency tests covering every Raft bootstrap step and stale join-file recovery.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1045
+  exit_gate: Mocked and deterministic Raft cluster lifecycle tests prove zero duplicate learners,
+    strictly monotonic tls_identity allocation, and automatic EndpointSlice repointing on failover.
+  standing_design_tests:
+    interface_safety: Never reuses a removed member tls_identity, never uses StatefulSet ordinals, and enforces 1 DB per Raft cluster until multi-DB Raft lands.
+    scale: Bounded member count (3 or 5 voters + bounded learners), deterministic persisted request_id per in-flight ChangeCluster RPC, and bounded retry backoff.
+  human_review_triggers: *id001
+- id: WP-1046
+  name: Operator Day-2 Raft operations (rolling switchover, voter replacement, quarantine, PDB)
+  tier: surface
+  depends_on: [WP-1045]
+  objective: Implement ADR-0443 Decision 4 for zero-downtime Raft rolling upgrades via lossless
+    cluster switchover, declarative preferredPrimary switchover, explicit declarative voter
+    replacement onto fresh monotonic instances, rollback-quarantine detection without automatic
+    replacement, and quorum-aware PodDisruptionBudgets.
+  requirements: []
+  required_adrs: [ADR-0443, ADR-0387, ADR-0393]
+  allowed_paths:
+  - crates/riffdb-operator/**
+  - tests/**
+  - work_packages.yaml
+  deliverables:
+  - Follower-first rolling upgrade state machine with preflight/backup gating and lossless ChangeCluster(SwitchoverTo) orchestration.
+  - Explicit declarative replaceVoter reconciler allocating a fresh monotonic instance and PVC before ChangeCluster(ReplaceVoter), plus rollback-quarantine halt and RollbackQuarantined/MemberActionRequired status conditions.
+  - Quorum-aware PodDisruptionBudget reconciler and deterministic tests proving zero automatic voter replacement, zero automatic --accept-loss, and clean TARGET_BEHIND backoff.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1046
+  exit_gate: Rolling upgrade, planned switchover, explicit voter replacement, and rollback
+    quarantine safety proofs pass deterministically with zero unsafe automatic mutations.
+  standing_design_tests:
+    interface_safety: Refuses automatic voter replacement, automatic --accept-loss, and automatic follower rebootstrap; halts rollout on any rollback quarantine or degraded quorum.
+    scale: One member upgraded or replaced at a time with bounded backoff respecting lease_duration_ms.
+  human_review_triggers: *id001
+- id: WP-1047
+  name: Operator backup, scheduled backup, S3/RustFS sync agent, and restore/PITR
+  tier: surface
+  depends_on: [WP-1046]
+  objective: Implement ADR-0443 Decision 2 for RiffDBBackup, RiffDBScheduledBackup, and
+    RiffDBRestore plus the first-party read-only backup-sync-agent subcommand supporting
+    S3-compatible object storage (including RustFS), manifest-verified upload/download,
+    RetireOfflineBackup local PVC reclamation, and both newCluster DR/PITR and confirmed
+    inPlace standalone restores.
+  requirements: []
+  required_adrs: [ADR-0443, ADR-0050]
+  allowed_paths:
+  - crates/riffdb-operator/**
+  - tests/**
+  - work_packages.yaml
+  deliverables:
+  - riffdb-operator backup-sync-agent subcommand validating closed 5-file + sealed-extent backup inventories against manifest.riffdb, ignoring .maintenance/, and syncing over rustls S3-compatible HTTP.
+  - RiffDBBackup, RiffDBScheduledBackup, and RiffDBRestore reconcilers with persisted UUIDv7 operationId retry safety, MaintenanceBusy requeue, RetireOfflineBackup reclamation, and archive PITR stopAtSequence support.
+  - Deterministic unit and mock tests proving idempotent crash recovery, manifest checksum rejection on tamper, and refusal of in-place Raft restores or unconfirmed standalone restores.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1047
+  exit_gate: Backup, scheduled retention, S3/RustFS sync verification, local retirement, and
+    DR/PITR/inPlace restore tests pass deterministically without touching .maintenance/.
+  standing_design_tests:
+    interface_safety: Never deletes local backups directly on disk (always RetireOfflineBackup), never reads or writes .maintenance/, refuses in-place Raft restore, and requires confirmReplaceCurrentDatabase for nonempty standalone restore.
+    scale: Streaming chunked S3 upload/download with bounded memory and finite retention windows.
+  human_review_triggers: *id001
+- id: WP-1048
+  name: Operator container image, Helm chart (with optional starter CRs), and render checks
+  tier: surface
+  depends_on: [WP-1047]
+  objective: Implement ADR-0443 Decision 5 by adding release/container/Dockerfile.operator and
+    release/helm/riffdb-operator/ (installing the operator Deployment, CRDs, least-privilege RBAC,
+    and optional starter cluster/database CRs) with golden render verification while leaving
+    release/helm/riffdb/ untouched for operator-free standalone deployments.
+  requirements: []
+  required_adrs: [ADR-0443, ADR-0202]
+  allowed_paths:
+  - release/container/Dockerfile.operator
+  - release/helm/riffdb-operator/**
+  - scripts/check-operator-helm-render
+  - governance/tiers.yaml
+  - work_packages.yaml
+  deliverables:
+  - Non-root readOnlyRootFilesystem Dockerfile.operator shipping /usr/local/bin/riffdb-operator.
+  - release/helm/riffdb-operator/ Helm chart with committed golden renders, values.schema.json, least-privilege RBAC, leader election, and optional starter cluster/database CR templates.
+  - scripts/check-operator-helm-render wired into governance/tiers.yaml and ci-all while preserving release/helm/riffdb/ golden renders unchanged.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1048
+  - ./scripts/check-operator-helm-render
+  - ./scripts/check-helm-render
+  exit_gate: Operator Helm chart lints and matches its committed golden render byte-for-byte,
+    RBAC and security contexts pass static verification, and the standalone Helm chart stays intact.
+  standing_design_tests:
+    interface_safety: Chart runs non-root with dropped capabilities, readOnlyRootFilesystem, no host networking, and explicit optional RBAC separation for managed pods/exec bootstrap vs external Secrets.
+    scale: Bounded operator memory/CPU requests and finite reconciliation concurrency.
+  human_review_triggers: *id001
+- id: WP-1049
+  name: Real-cluster kind + RustFS E2E acceptance suite and operator handbook documentation
+  tier: surface
+  depends_on: [WP-1048]
+  objective: Prove the complete riffdb-operator lifecycle at the public Kubernetes boundary
+    against an ephemeral kind cluster and RustFS S3 store across standalone multi-DB pools,
+    3-node Raft HA clusters, failover, rolling switchover upgrades, rollback-quarantine
+    declarative replacement, and DR/PITR restore, and document the complete operator handbook.
+  requirements: []
+  required_adrs: [ADR-0443]
+  allowed_paths:
+  - tests/kubernetes_operator/**
+  - scripts/check-operator-e2e
+  - docs/operations/KUBERNETES-OPERATOR.md
+  - docs/SUMMARY.md
+  - work_packages.yaml
+  deliverables:
+  - scripts/check-operator-e2e and tests/kubernetes_operator/ covering standalone multi-DB online add/remove/backup/restore, 3-node Raft bootstrap/failover/EndpointSlice routing, rolling switchover upgrade, rollback quarantine + declarative replaceVoter, and RustFS DR/PITR restore.
+  - Complete operator guide at docs/operations/KUBERNETES-OPERATOR.md linked from docs/SUMMARY.md passing ./scripts/handbook check.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1049
+  - ./scripts/handbook check
+  exit_gate: All public-boundary kind + RustFS E2E scenarios pass cleanly against freshly built
+    riffdbd and riffdb-operator images and handbook checks pass.
+  standing_design_tests:
+    interface_safety: E2E tests exercise only public Kubernetes CRDs and public RiffDB gRPC/TLS surfaces with no privileged storage bypass.
+    scale: Bounded cluster sizes, bounded test deadlines, and deterministic cleanup of ephemeral kind and RustFS resources.
+  human_review_triggers: *id001
