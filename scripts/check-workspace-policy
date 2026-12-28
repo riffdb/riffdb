@@ -69,6 +69,7 @@ EXPECTED_PACKAGES = %w[
   riffdb-mcp-stdio
   riffdb-observability
   riffdb-operation-registry
+  riffdb-operator
   riffdb-outbox
   riffdb-policy
   riffdb-projection
@@ -103,6 +104,7 @@ EXPECTED_BINS = {
   "riffdb-driverd" => "riffdb-driver-host",
   "riffdb-operator-driverd" => "riffdb-driver-host",
   "riffdb-mcp" => "riffdb-mcp-stdio",
+  "riffdb-operator" => "riffdb-operator",
   "riffdbd" => "riffdb-server",
   "seed" => "riffdb-ticketdesk"
 }.freeze

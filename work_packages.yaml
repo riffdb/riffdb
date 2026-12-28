@@ -48837,6 +48837,20 @@ work_packages:
     interface_safety: CRD validation refuses mutable image tags, shared App/Member CAs, member leaf durations over 90 days, invalid database/backup names, and unconfirmed in-place restores; no field exposes --accept-loss, forced unfencing, or raw epochs/terms.
     scale: Bounded voter counts, bounded database counts (<= 512 standalone, 1 raft), bounded listener limits, and deterministic canonical CRD YAML generation.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-28'
+    requirements_satisfied: []
+    evidence: >-
+      crates/riffdb-operator compiles with forbid(unsafe_code) and zero warnings under clippy
+      -D warnings, 14/14 unit validation and canonical YAML tests pass, scripts/check-operator-crds
+      verifies all 5 golden CRD fixtures byte-for-byte, cargo deny check passes (with narrow
+      webpki-root-certs CDLA-Permissive-2.0 exception for kube rustls-platform-verifier),
+      cargo machete passes, and check-crate-graph, check-shipped-binary-features,
+      check-production-prints, and check-file-size-guard all pass.
+    decisions_taken:
+    - Implemented a zero-dependency deterministic YAML renderer over serde_json::Value so golden CRD manifests are byte-for-byte stable without adding an unmaintained YAML crate.
+    - Added a narrow crate-scoped CDLA-Permissive-2.0 license exception in deny.toml for webpki-root-certs pulled transitively by kube 5.3.0's rustls-platform-verifier.
 - id: WP-1044
   name: Operator TLS provisioning (internal, cert-manager, external) and standalone multi-DB pools
   tier: surface

@@ -84,6 +84,7 @@ rules:            # first match wins per file; a change's tier is the maximum ov
       - crates/riffdb-cli/src/cli.rs
       - crates/riffdb-cli/src/output.rs
       - crates/riffdb-config/**
+      - crates/riffdb-operator/**
       - clients/**
       - templates/**
       - fixtures/**
@@ -183,6 +184,8 @@ checks:           # path-triggered checks; `run` entries are executed in order; 
       ./scripts/check-production-prints --self-test, ./scripts/check-production-prints]
   - when: [release/container/**, release/kubernetes/**, release/helm/**, docs/operations/**]
     run: [./scripts/check-container-startup, ./scripts/check-helm-render]
+  - when: [crates/riffdb-operator/src/crd/**, crates/riffdb-operator/src/yaml.rs, fixtures/operator/crds/**, scripts/check-operator-crds]
+    run: [./scripts/check-operator-crds]
 always:
   - cargo fmt --all -- --check
 governance_paths:   # used by governance-cost

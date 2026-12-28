@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Verify that committed riffdb.dev/v1alpha1 CRD fixtures match `riffdb-operator crds` byte-for-byte."""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURES_DIR = ROOT / "fixtures" / "operator" / "crds"
+EXPECTED_FILES = (
+    "riffdbbackups.riffdb.dev.yaml",
+    "riffdbclusters.riffdb.dev.yaml",
+    "riffdbdatabases.riffdb.dev.yaml",
+    "riffdbrestores.riffdb.dev.yaml",
+    "riffdbscheduledbackups.riffdb.dev.yaml",
+)
+
+
+def emit_crds(target_dir: Path) -> None:
+    completed = subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--locked",
+            "--quiet",
+            "-p",
+            "riffdb-operator",
+            "--bin",
+            "riffdb-operator",
+            "--",
+            "crds",
+            "--output-dir",
+            str(target_dir),
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        raise SystemExit(
+            f"check-operator-crds: failed to emit CRDs:\n{completed.stderr or completed.stdout}"
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--write",
+        action="store_true",
+        help="Regenerate fixtures/operator/crds/ from riffdb-operator crds",
+    )
+    args = parser.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix="riffdb-operator-crds-") as scratch:
+        generated = Path(scratch)
+        emit_crds(generated)
+        actual_names = tuple(sorted(path.name for path in generated.iterdir() if path.is_file()))
+        if actual_names != EXPECTED_FILES:
+            print(
+                f"check-operator-crds: emitted CRD inventory {actual_names} != expected {EXPECTED_FILES}",
+                file=sys.stderr,
+            )
+            return 1
+
+        if args.write:
+            FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
+            for existing in list(FIXTURES_DIR.iterdir()):
+                if existing.is_file() and existing.name not in EXPECTED_FILES:
+                    existing.unlink()
+            for name in EXPECTED_FILES:
+                shutil.copyfile(generated / name, FIXTURES_DIR / name)
+            print(f"check-operator-crds: wrote {len(EXPECTED_FILES)} CRD fixtures to {FIXTURES_DIR.relative_to(ROOT)}")
+            return 0
+
+        if not FIXTURES_DIR.is_dir():
+            print(
+                f"check-operator-crds: missing {FIXTURES_DIR.relative_to(ROOT)}; run ./scripts/check-operator-crds --write",
+                file=sys.stderr,
+            )
+            return 1
+
+        committed_names = tuple(sorted(path.name for path in FIXTURES_DIR.iterdir() if path.is_file()))
+        if committed_names != EXPECTED_FILES:
+            print(
+                f"check-operator-crds: committed inventory {committed_names} != expected {EXPECTED_FILES}",
+                file=sys.stderr,
+            )
+            return 1
+
+        mismatches: list[str] = []
+        for name in EXPECTED_FILES:
+            expected_bytes = (generated / name).read_bytes()
+            actual_bytes = (FIXTURES_DIR / name).read_bytes()
+            if actual_bytes != expected_bytes:
+                mismatches.append(name)
+
+        if mismatches:
+            print(
+                "check-operator-crds: CRD fixture drift detected in: "
+                + ", ".join(mismatches)
+                + " (run ./scripts/check-operator-crds --write after reviewing schema changes)",
+                file=sys.stderr,
+            )
+            return 1
+
+    print(f"check-operator-crds: all {len(EXPECTED_FILES)} golden CRD fixtures match byte-for-byte.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

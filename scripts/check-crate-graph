@@ -28,7 +28,7 @@ LAYERS = [
   %w[riffdb-replication],
   %w[riffdb-service],
   %w[riffdb-api-grpc riffdb-api-mcp],
-  %w[riffdb-server riffdb-cli riffdb-mcp-stdio]
+  %w[riffdb-server riffdb-cli riffdb-mcp-stdio riffdb-operator]
 ].freeze
 
 SPECIAL = %w[riffdb-client-rust riffdb-driver-host riffdb-client-python-native].freeze

@@ -31,7 +31,12 @@ allow = [
 ]
 confidence-threshold = 0.93
 unused-allowed-license = "allow"
-exceptions = []
+exceptions = [
+    # ADR-0443: kube 5.3.0's rustls-platform-verifier pulls Mozilla root CA
+    # data from webpki-root-certs under the Linux Foundation CDLA-Permissive-2.0
+    # data license.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+]
 private = { ignore = true }
 
 [bans]
