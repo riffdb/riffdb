@@ -257,6 +257,144 @@ async fn write_capability_roundtrip(
     }
 }
 
+fn frontier_sequence(pos: Option<&v1::FrontierPosition>) -> Option<u64> {
+    match pos?.position.as_ref()? {
+        v1::frontier_position::Position::AppliedThrough(seq) => Some(*seq),
+        v1::frontier_position::Position::BeforeFirst(_) => Some(0),
+    }
+}
+
+async fn await_primary_admin_seq(
+    endpoint: &str,
+    ca_path: &Path,
+    alias: &str,
+    admin_token: &str,
+    deadline: Instant,
+) -> u64 {
+    loop {
+        match read_primary_admin_seq(endpoint, ca_path, alias, admin_token).await {
+            Ok(seq) => return seq,
+            Err(err) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out reading primary admin seq for {alias} on {endpoint}: {err}"
+                );
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn write_capability_settled(
+    endpoint: &str,
+    ca_path: &Path,
+    alias: &str,
+    admin_token: &str,
+    principal: &str,
+    cap_byte: u8,
+    deadline: Instant,
+) {
+    loop {
+        match write_capability_roundtrip(endpoint, ca_path, alias, admin_token, principal, cap_byte)
+            .await
+        {
+            Ok(()) => return,
+            Err(err) if err.contains("StorageUnavailable") || err.contains("OutcomeUnknown") => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out writing capability {principal} on {alias}@{endpoint}: {err}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => panic!("write capability {principal} on {alias}@{endpoint} failed: {err}"),
+        }
+    }
+}
+
+async fn read_primary_admin_seq(
+    endpoint: &str,
+    ca_path: &Path,
+    alias: &str,
+    admin_token: &str,
+) -> Result<u64, String> {
+    let mut client = RiffDbClient::connect_https(endpoint, Some(ca_path), Some("127.0.0.1"))
+        .await
+        .map_err(|e| format!("connect: {e:?}"))?;
+    let meta = CallMetadata::authenticated(BearerCredential::new(admin_token).unwrap())
+        .with_database(DatabaseAlias::new(alias).unwrap())
+        .with_request_deadline(Instant::now() + Duration::from_secs(5));
+    let health = client
+        .health(
+            v1::HealthRequest {
+                request_id: Some(fresh_request_id()),
+            },
+            &meta,
+        )
+        .await
+        .map_err(|e| format!("health: {e:?}"))?;
+    let Some(v1::health_response::Result::Authenticated(auth)) = health.result else {
+        return Err(format!("non-authenticated health: {health:?}"));
+    };
+    let repl = auth
+        .components
+        .iter()
+        .find(|c| c.component == v1::HealthComponentKind::Replication as i32)
+        .and_then(|c| c.replication.as_ref())
+        .ok_or_else(|| format!("missing replication health component: {auth:?}"))?;
+    if repl.role != v1::ReplicationRole::Primary as i32 {
+        return Err(format!("unexpected role: {:?}", repl.role));
+    }
+    frontier_sequence(
+        repl.applied_frontier
+            .as_ref()
+            .and_then(|f| f.administration.as_ref()),
+    )
+    .ok_or_else(|| format!("missing applied_frontier.administration: {repl:?}"))
+}
+
+async fn await_follower_admin_applied(
+    endpoint: &str,
+    ca_path: &Path,
+    alias: &str,
+    admin_token: &str,
+    min_admin_seq: u64,
+    deadline: Instant,
+) {
+    loop {
+        if let Ok(mut client) =
+            RiffDbClient::connect_https(endpoint, Some(ca_path), Some("127.0.0.1")).await
+        {
+            let meta = CallMetadata::authenticated(BearerCredential::new(admin_token).unwrap())
+                .with_database(DatabaseAlias::new(alias).unwrap())
+                .with_request_deadline(Instant::now() + Duration::from_secs(5));
+            if let Ok(stats) = client
+                .stats(
+                    v1::StatsRequest {
+                        request_id: fresh_request_id(),
+                    },
+                    &meta,
+                )
+                .await
+                && let Some(repl) = stats.replication
+                && repl.role == v1::ReplicationRole::Follower as i32
+                && frontier_sequence(
+                    repl.applied_frontier
+                        .as_ref()
+                        .and_then(|f| f.administration.as_ref()),
+                )
+                .is_some_and(|seq| seq >= min_admin_seq)
+            {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for follower {alias} on {endpoint} to apply admin_seq >= {min_admin_seq}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// ADR-0444 Decision 1 & 2 (`WP-1050` obligation proof):
 /// Three real `riffdbd` processes host two independent Raft databases (`alpha`
 /// and `beta`) sharing one mTLS cluster listener per node. `beta` switches over
@@ -1249,97 +1387,187 @@ async fn multi_db_raft_quarantine_and_partition_do_not_fence_sibling_database() 
         .expect("set quorum policy");
     }
 
-    // 4. Split primaries: alpha -> Node 3, beta -> Node 2.
-    let alpha_n3_str = alpha_n3_id.to_string();
-    let beta_n2_str = beta_n2_id.to_string();
-    assert_eq!(
-        n1_alpha
-            .settled(&["switchover", "--target", &alpha_n3_str], deadline)
-            .expect("switchover alpha -> n3")["designated_node_id"],
-        alpha_n3_id
-    );
-    assert_eq!(
-        n1_beta
-            .settled(&["switchover", "--target", &beta_n2_str], deadline)
-            .expect("switchover beta -> n2")["designated_node_id"],
-        beta_n2_id
-    );
+    async fn switchover_to(
+        from_cli: &MultiDbCli,
+        target_cli: &MultiDbCli,
+        target_id: u64,
+        deadline: Instant,
+    ) {
+        let target_str = target_id.to_string();
+        loop {
+            if let Ok(st) = target_cli.once(&["status"])
+                && st["designated_node_id"] == target_id
+            {
+                return;
+            }
+            if let Ok(st) = from_cli.once(&["switchover", "--target", &target_str])
+                && st["designated_node_id"] == target_id
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out completing switchover to {target_id} on {}",
+                target_cli.database
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        loop {
+            if let Ok(st) = target_cli.once(&["status"])
+                && st["designated_node_id"] == target_id
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for designation {target_id} on {}",
+                target_cli.database
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 
-    // 5. Snapshot ONLY alpha's store + control store on Node 1 while Node 1 is stopped.
+    // 4. Split primaries: alpha -> Node 3, beta -> Node 2.
+    let n3_alpha = make_cli(3, "alpha");
+    let n2_beta = make_cli(2, "beta");
+    switchover_to(&n1_alpha, &n3_alpha, alpha_n3_id, deadline).await;
+    switchover_to(&n1_beta, &n2_beta, beta_n2_id, deadline).await;
+
+    // Ensure Node 1 has fully demoted alpha to an attached follower and applied a
+    // commit from Node 3 before taking the rollback snapshot (matching rollback.rs).
+    let _ = await_primary_admin_seq(
+        &endpoints[2],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        deadline,
+    )
+    .await;
+    write_capability_settled(
+        &endpoints[2],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        "alpha-n3-before-snapshot",
+        0x50,
+        deadline,
+    )
+    .await;
+    let seq_before_snap = await_primary_admin_seq(
+        &endpoints[2],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        deadline,
+    )
+    .await;
+    await_follower_admin_applied(
+        &endpoints[0],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        seq_before_snap,
+        deadline,
+    )
+    .await;
+
+    // 5. Snapshot ONLY alpha's files (store, companions, control store, role state)
+    //    on Node 1 while Node 1 is stopped.
     stop(&mut node1);
     let snap_dir = root.join("alpha-n1-rollback-snapshot");
     std::fs::create_dir_all(&snap_dir).unwrap();
-    copy_file_if_exists(&n1_dir.join("alpha.redb"), &snap_dir.join("alpha.redb"));
-    copy_file_if_exists(
-        &n1_dir.join("alpha.control.redb"),
-        &snap_dir.join("alpha.control.redb"),
-    );
+    let is_alpha_data_file = |entry: &std::fs::DirEntry| -> bool {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        (name_str.starts_with("alpha.") || name_str.starts_with("alpha-"))
+            && entry.file_type().unwrap().is_file()
+    };
+    for entry in std::fs::read_dir(&n1_dir).unwrap() {
+        let entry = entry.unwrap();
+        if is_alpha_data_file(&entry) {
+            copy_file_if_exists(&entry.path(), &snap_dir.join(entry.file_name()));
+        }
+    }
 
     // Restart Node 1, advance alpha's term/epoch via switchover Node 3 -> Node 1 -> Node 3,
     // and commit writes on both alpha and beta so Node 1's alpha rollback counter advances.
     let mut node1 = spawn_multi_node(&root, 1, &n1_cfg);
     expect_line(&node1, "riffdbd-ready-v1\t", deadline);
-    let n3_alpha = make_cli(3, "alpha");
-    let alpha_n1_str = alpha_n1_id.to_string();
-    let _ = n3_alpha
-        .settled(&["switchover", "--target", &alpha_n1_str], deadline)
-        .expect("switchover alpha -> n1");
-    loop {
-        if let Ok(st) = n1_alpha.run(&["status"])
-            && st["designated_node_id"] == alpha_n1_id
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for alpha designation on Node 1"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    write_capability_roundtrip(
+    switchover_to(&n3_alpha, &n1_alpha, alpha_n1_id, deadline).await;
+    write_capability_settled(
         &endpoints[0],
         &app_ca,
         "alpha",
         &alpha_admin_token,
         "alpha-before-rollback",
         0x51,
+        deadline,
     )
-    .await
-    .expect("alpha write on Node 1");
-    let _ = n1_alpha
-        .settled(&["switchover", "--target", &alpha_n3_str], deadline)
-        .expect("switchover alpha -> n3 again");
-    loop {
-        if let Ok(st) = n3_alpha.run(&["status"])
-            && st["designated_node_id"] == alpha_n3_id
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for alpha designation back on Node 3"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    write_capability_roundtrip(
+    .await;
+    switchover_to(&n1_alpha, &n3_alpha, alpha_n3_id, deadline).await;
+    // Commit on alpha (Node 3) and wait for Node 1 to finish demoting and apply
+    // it so Node 1's rollback counter and follower state are cleanly settled.
+    let _ = await_primary_admin_seq(
+        &endpoints[2],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        deadline,
+    )
+    .await;
+    write_capability_settled(
+        &endpoints[2],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        "alpha-n3-after-switchback",
+        0x55,
+        deadline,
+    )
+    .await;
+    let seq_after_switchback = await_primary_admin_seq(
+        &endpoints[2],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        deadline,
+    )
+    .await;
+    await_follower_admin_applied(
+        &endpoints[0],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        seq_after_switchback,
+        deadline,
+    )
+    .await;
+    write_capability_settled(
         &endpoints[1],
         &app_ca,
         "beta",
         &beta_admin_token,
         "beta-before-rollback",
         0x52,
+        deadline,
     )
-    .await
-    .expect("beta write on Node 2");
+    .await;
 
-    // 6. Stop Node 1 and roll back ONLY alpha.redb + alpha.control.redb on Node 1
+    // 6. Stop Node 1 and roll back ONLY alpha's data files on Node 1
     //    (leaving alpha-backups/.maintenance/ and ALL of beta untouched).
     stop(&mut node1);
-    copy_file_if_exists(&snap_dir.join("alpha.redb"), &n1_dir.join("alpha.redb"));
-    copy_file_if_exists(
-        &snap_dir.join("alpha.control.redb"),
-        &n1_dir.join("alpha.control.redb"),
-    );
+    for entry in std::fs::read_dir(&n1_dir).unwrap() {
+        let entry = entry.unwrap();
+        if is_alpha_data_file(&entry) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    for entry in std::fs::read_dir(&snap_dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            copy_file_if_exists(&entry.path(), &n1_dir.join(entry.file_name()));
+        }
+    }
 
     // Starting Node 1 must fail closed with control_plane_rollback_detected.
     let rolled_back_node1 = spawn_multi_node(&root, 1, &n1_cfg);
