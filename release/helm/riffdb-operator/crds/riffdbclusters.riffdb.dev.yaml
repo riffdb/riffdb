@@ -526,9 +526,14 @@ spec:
               nullable: true
               properties:
                 clusterId:
-                  description: Raft cluster ID (32 lowercase hex characters once initialized).
+                  description: Raft cluster ID (32 lowercase hex characters once initialized; first database convenience field).
                   nullable: true
                   type: string
+                clusterIdsByDatabase:
+                  additionalProperties:
+                    type: string
+                  description: Per-database Raft cluster IDs (canonical alias -> 32 lowercase hex characters, `ADR-0444`).
+                  type: object
                 conditions:
                   description: Standard Kubernetes status conditions.
                   items:
@@ -562,14 +567,24 @@ spec:
                       - type
                     type: object
                   type: array
+                designatedPrimaryByDatabase:
+                  additionalProperties:
+                    type: string
+                  description: Per-database designated primary instance names (canonical alias -> instance name, `ADR-0444`).
+                  type: object
                 designatedPrimaryInstance:
-                  description: Current designated primary instance name (for single-DB Raft or standalone).
+                  description: Current designated primary instance name (for single-DB Raft, first DB, or standalone).
                   nullable: true
                   type: string
                 inFlightClusterRequestId:
                   description: Persisted UUIDv7 `request_id` for an in-flight `ChangeCluster` RPC to guarantee idempotent retry across controller restarts.
                   nullable: true
                   type: string
+                inFlightClusterRequestIdsByDatabase:
+                  additionalProperties:
+                    type: string
+                  description: Per-database persisted UUIDv7 `request_id` for in-flight `ChangeCluster` RPCs (`ADR-0444`).
+                  type: object
                 instances:
                   description: Inventory of active managed instances.
                   items:
@@ -579,11 +594,18 @@ spec:
                         description: Monotonic instance name (for example `prod-ha-01-1`).
                         type: string
                       nodeId:
-                        description: Raft node ID once assigned by `cluster init` or `member add`.
+                        description: Raft node ID once assigned by `cluster init` or `member add` (first database convenience field).
                         format: uint64
                         minimum: 0.0
                         nullable: true
                         type: integer
+                      nodeIdsByDatabase:
+                        additionalProperties:
+                          format: uint64
+                          minimum: 0.0
+                          type: integer
+                        description: Per-database Raft node IDs for multi-database Raft clusters (`ADR-0444`).
+                        type: object
                       podPhase:
                         description: Current Kubernetes Pod phase.
                         type: string
@@ -591,7 +613,7 @@ spec:
                         description: Whether authenticated RiffDB health reports `ready`.
                         type: boolean
                       role:
-                        description: Observed instance role.
+                        description: Observed aggregate instance role (`Primary` if primary for any database).
                         enum:
                           - initializing
                           - primary
@@ -599,6 +621,18 @@ spec:
                           - learner
                           - quarantined
                         type: string
+                      rolesByDatabase:
+                        additionalProperties:
+                          description: Observed role of one member instance inside a `RiffDBCluster`.
+                          enum:
+                            - initializing
+                            - primary
+                            - follower
+                            - learner
+                            - quarantined
+                          type: string
+                        description: Per-database observed Raft roles for multi-database Raft clusters (`ADR-0444`).
+                        type: object
                       runningImage:
                         description: Image reference currently running on this pod.
                         type: string

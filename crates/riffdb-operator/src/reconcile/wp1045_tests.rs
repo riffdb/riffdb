@@ -410,16 +410,17 @@ async fn refreshes_stale_join_file_and_restarts_joiner_pod() {
 }
 
 #[tokio::test]
-async fn refuses_multiple_databases_on_raft_cluster_until_adr0444() {
+async fn refuses_more_than_512_databases_on_raft_cluster() {
     let store = MemoryKubeStore::new();
     let admin = MockRiffDbAdminPort::default();
     let clock = FakeClock::new(1_767_000_000);
     let cluster = raft_cluster("multi-ha");
-    let db1 = raft_db("multi-ha", "orders");
-    let db2 = raft_db("multi-ha", "billing");
+    let dbs: Vec<RiffDBDatabase> = (0..513)
+        .map(|i| raft_db("multi-ha", &format!("db_{i:04}")))
+        .collect();
 
-    let err = reconcile_raft_cluster(&store, &admin, &clock, &cluster, &[db1, db2])
+    let err = reconcile_raft_cluster(&store, &admin, &clock, &cluster, &dbs)
         .await
-        .expect_err("must enforce 1-DB limit until ADR-0444 lands");
+        .expect_err("must enforce MAX_RAFT_DATABASES (512) ceiling");
     assert!(matches!(err, RaftReconcileError::Validation(_)));
 }

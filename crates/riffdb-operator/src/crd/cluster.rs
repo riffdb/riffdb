@@ -629,11 +629,17 @@ pub struct InstanceStatus {
     pub pod_phase: String,
     /// Whether authenticated RiffDB health reports `ready`.
     pub ready: bool,
-    /// Observed instance role.
+    /// Observed aggregate instance role (`Primary` if primary for any database).
     pub role: InstanceRole,
-    /// Raft node ID once assigned by `cluster init` or `member add`.
+    /// Raft node ID once assigned by `cluster init` or `member add` (first database convenience field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<u64>,
+    /// Per-database Raft node IDs for multi-database Raft clusters (`ADR-0444`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_ids_by_database: BTreeMap<String, u64>,
+    /// Per-database observed Raft roles for multi-database Raft clusters (`ADR-0444`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles_by_database: BTreeMap<String, InstanceRole>,
     /// Canonical TLS identity recorded for this member (`ADR-0393`).
     pub tls_identity: String,
     /// Image reference currently running on this pod.
@@ -650,18 +656,27 @@ pub struct RiffDBClusterStatus {
     /// Last reconciled `metadata.generation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
-    /// Raft cluster ID (32 lowercase hex characters once initialized).
+    /// Raft cluster ID (32 lowercase hex characters once initialized; first database convenience field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_id: Option<String>,
-    /// Current designated primary instance name (for single-DB Raft or standalone).
+    /// Per-database Raft cluster IDs (canonical alias -> 32 lowercase hex characters, `ADR-0444`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cluster_ids_by_database: BTreeMap<String, String>,
+    /// Current designated primary instance name (for single-DB Raft, first DB, or standalone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub designated_primary_instance: Option<String>,
+    /// Per-database designated primary instance names (canonical alias -> instance name, `ADR-0444`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub designated_primary_by_database: BTreeMap<String, String>,
     /// Strictly monotonic counter used to mint never-reused instance names and `tls_identity` values.
     #[serde(default)]
     pub next_instance_sequence: u64,
     /// Persisted UUIDv7 `request_id` for an in-flight `ChangeCluster` RPC to guarantee idempotent retry across controller restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_flight_cluster_request_id: Option<String>,
+    /// Per-database persisted UUIDv7 `request_id` for in-flight `ChangeCluster` RPCs (`ADR-0444`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub in_flight_cluster_request_ids_by_database: BTreeMap<String, String>,
     /// Inventory of active managed instances.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instances: Vec<InstanceStatus>,

@@ -49275,3 +49275,26 @@ work_packages:
     interface_safety: Enforces <= 512 databases per Raft cluster, keeps per-database join files isolated, and preserves all ADR-0443 safety guardrails.
     scale: Bounded <= 512 databases per Raft cluster with per-database EndpointSlice routing.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-29'
+    evidence: >-
+      Lifted riffdb-operator's Raft database limit from 1 to MAX_RAFT_DATABASES (512, matching
+      MAX_DATABASES_PER_PROCESS), added additive per-database status maps on RiffDBClusterStatus
+      and InstanceStatus, implemented render_raft_member_configs sharing one mTLS cluster listener
+      with per-database join_file paths and optional projected join Secrets (<instance>-join-<alias>),
+      reconciled independent per-database Raft groups sharing the same 3 or 5 voter Pods with
+      preferredPrimaryByDatabase balancing and independent <db>-primary / <db>-followers
+      EndpointSlices, updated runtime.rs backend routing and docs/operations/KUBERNETES-OPERATOR.md,
+      synced golden CRD fixtures and Helm chart CRDs, and added public-boundary test
+      operator_reconciles_multiple_databases_on_one_raft_cluster in
+      crates/riffdb-operator/tests/multi_db_raft.rs. Verified with cargo test -p riffdb-operator
+      (35/35 pass), check-operator-crds, check-operator-helm-render, check-operator-e2e --self-test,
+      handbook build, check-named-artifacts, check-adr-obligations, check-acceptance-commits,
+      adr-index --check, and clippy -D warnings.
+    decisions_taken:
+    - Kept legacy single-DB RiffDBClusterStatus fields (cluster_id, designated_primary_instance,
+      in_flight_cluster_request_id) and single-DB join Secret naming (<instance>-join-file)
+      populated for 1-DB Raft clusters alongside additive per-database maps and
+      <instance>-join-<alias> Secrets for multi-DB clusters so existing single-DB manifests and
+      tests remain 100% backward-compatible.

@@ -12,8 +12,8 @@ use riffdb_types::{ArchiveNameV1, BackupNameV1, DatabaseAlias};
 /// Maximum databases hosted by one standalone `riffdbd` process (`ADR-0063`).
 pub const MAX_STANDALONE_DATABASES: usize = 512;
 
-/// Maximum databases hosted by one Raft cluster until multi-DB Raft lands.
-pub const MAX_RAFT_DATABASES_SINGLE_DB: usize = 1;
+/// Maximum databases hosted by one Raft cluster (`ADR-0444`, matching `MAX_DATABASES_PER_PROCESS`).
+pub const MAX_RAFT_DATABASES: usize = MAX_STANDALONE_DATABASES;
 
 /// Minimum control-plane lease duration in milliseconds (`ADR-0387` Decision 7).
 pub const MIN_LEASE_DURATION_MS: u64 = 500;

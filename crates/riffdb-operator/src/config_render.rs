@@ -7,7 +7,7 @@ use std::fmt::{self, Write as _};
 use sha2::{Digest as _, Sha256};
 
 use crate::crd::{ClusterMode, RiffDBClusterSpec, RiffDBDatabaseSpec};
-use crate::validation::MAX_STANDALONE_DATABASES;
+use crate::validation::{MAX_RAFT_DATABASES, MAX_STANDALONE_DATABASES};
 
 /// Maximum serialized `riffdbd.toml` document size enforced by `riffdbd` (`MULTIPLE-DATABASES.md`).
 pub const MAX_CONFIG_DOCUMENT_BYTES: usize = 512 * 1024;
@@ -236,12 +236,72 @@ pub fn render_raft_member_config(
     is_joiner: bool,
     has_member_crl: bool,
 ) -> Result<RenderedServerConfig, ConfigRenderError> {
+    let mut join_files = BTreeMap::new();
+    if is_joiner {
+        join_files.insert(
+            database.alias.clone(),
+            "/run/riffdb-protected/cluster-join.json".to_owned(),
+        );
+    }
+    render_raft_member_configs(
+        namespace,
+        cluster_name,
+        spec,
+        &[database],
+        instance_name,
+        is_joiner,
+        has_member_crl,
+        &join_files,
+        None,
+    )
+}
+
+/// Renders a multi-database Raft member `riffdbd.toml` (`1..=512` databases
+/// sharing one validated mTLS cluster listener, `ADR-0444`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_raft_member_configs(
+    namespace: &str,
+    cluster_name: &str,
+    spec: &RiffDBClusterSpec,
+    databases: &[&RiffDBDatabaseSpec],
+    instance_name: &str,
+    is_joiner: bool,
+    has_member_crl: bool,
+    join_file_paths_by_alias: &BTreeMap<String, String>,
+    previous_fingerprints: Option<&BTreeMap<String, String>>,
+) -> Result<RenderedServerConfig, ConfigRenderError> {
     debug_assert_eq!(spec.topology.mode, ClusterMode::Raft);
-    let alias = &database.alias;
+    if databases.len() > MAX_RAFT_DATABASES {
+        return Err(ConfigRenderError::DatabaseLimitExceeded {
+            count: databases.len(),
+            limit: MAX_RAFT_DATABASES,
+        });
+    }
+
+    let mut ordered: BTreeMap<&str, &RiffDBDatabaseSpec> = BTreeMap::new();
+    for db in databases {
+        if ordered.insert(db.alias.as_str(), *db).is_some() {
+            return Err(ConfigRenderError::DuplicateDatabaseAlias(db.alias.clone()));
+        }
+    }
+
+    let mut fingerprints = BTreeMap::new();
+    for (alias, db) in &ordered {
+        let fp = immutable_database_fingerprint(db);
+        if let Some(prev) = previous_fingerprints.and_then(|map| map.get(*alias))
+            && prev != &fp
+        {
+            return Err(ConfigRenderError::ImmutableDatabaseFieldChanged {
+                alias: (*alias).to_owned(),
+            });
+        }
+        fingerprints.insert((*alias).to_owned(), fp);
+    }
+
     let member_dns = format!("{instance_name}.{cluster_name}-members.{namespace}.svc");
     let public_endpoint = format!("https://{member_dns}:{}", spec.listener.port);
 
-    let mut toml = String::with_capacity(2048);
+    let mut toml = String::with_capacity(2048 * ordered.len().max(1));
     let _ = writeln!(toml, "[server]");
     if is_joiner {
         let _ = writeln!(toml, "mode = \"follower\"");
@@ -262,70 +322,110 @@ pub fn render_raft_member_config(
             spec.telemetry.metrics.port
         );
     }
+    if spec.telemetry.flight_recorder.enabled {
+        let _ = writeln!(
+            toml,
+            "telemetry_flight_recorder = \"/var/lib/riffdb/data/telemetry-flight.ndjson\""
+        );
+        let _ = writeln!(
+            toml,
+            "telemetry_flight_interval_ms = {}",
+            spec.telemetry.flight_recorder.interval_milliseconds
+        );
+    }
 
     append_logging_and_listener(&mut toml, spec, &public_endpoint);
 
-    let _ = writeln!(toml);
-    let _ = writeln!(toml, "[databases.{alias}]");
-    let _ = writeln!(toml, "path = \"/var/lib/riffdb/data/{alias}.redb\"");
-    let _ = writeln!(toml, "backup_root = \"/var/lib/riffdb/backups/{alias}\"");
-    let _ = writeln!(
-        toml,
-        "projections_root = \"/var/lib/riffdb/data/projections/{alias}\""
-    );
-    let _ = writeln!(toml, "environment = {:?}", database.environment);
+    let multi_db = ordered.len() > 1;
+    for (alias, database) in &ordered {
+        let _ = writeln!(toml);
+        let _ = writeln!(toml, "[databases.{alias}]");
+        let _ = writeln!(toml, "path = \"/var/lib/riffdb/data/{alias}.redb\"");
+        let _ = writeln!(toml, "backup_root = \"/var/lib/riffdb/backups/{alias}\"");
+        let _ = writeln!(
+            toml,
+            "projections_root = \"/var/lib/riffdb/data/projections/{alias}\""
+        );
+        let _ = writeln!(toml, "environment = {:?}", database.environment);
 
-    let _ = writeln!(toml);
-    let _ = writeln!(toml, "[databases.{alias}.replication.control_plane]");
-    let _ = writeln!(toml, "listen = \"0.0.0.0:{}\"", spec.listener.cluster_port);
-    let _ = writeln!(
-        toml,
-        "endpoint = \"https://{member_dns}:{}\"",
-        spec.listener.cluster_port
-    );
-    let _ = writeln!(toml, "tls_identity = {member_dns:?}");
-    let _ = writeln!(toml, "member_ca = \"/run/riffdb-protected/member-ca.pem\"");
-    if has_member_crl {
+        if database.outbox.enabled {
+            let _ = writeln!(toml);
+            let _ = writeln!(toml, "[databases.{alias}.outbox]");
+            let _ = writeln!(toml, "kind = \"durable_local\"");
+            let _ = writeln!(toml, "directory = \"/var/lib/riffdb/data/outbox/{alias}\"");
+            let _ = writeln!(
+                toml,
+                "quota_encoded_bytes = {}",
+                database.outbox.quota_encoded_bytes
+            );
+        }
+
+        for archive in &database.archives {
+            let _ = writeln!(toml);
+            let _ = writeln!(toml, "[[databases.{alias}.maintenance.archives]]");
+            let _ = writeln!(toml, "name = {:?}", archive.name);
+            let _ = writeln!(
+                toml,
+                "directory = \"/var/lib/riffdb/backups/{alias}/archives/{}\"",
+                archive.name
+            );
+        }
+
+        let rep = database.replication.as_ref().unwrap_or(&spec.replication);
+        let _ = writeln!(toml);
+        let _ = writeln!(toml, "[databases.{alias}.replication.control_plane]");
+        let _ = writeln!(toml, "listen = \"0.0.0.0:{}\"", spec.listener.cluster_port);
         let _ = writeln!(
             toml,
-            "member_crl = \"/run/riffdb-protected/member-ca.crl.pem\""
+            "endpoint = \"https://{member_dns}:{}\"",
+            spec.listener.cluster_port
         );
-    }
-    let _ = writeln!(
-        toml,
-        "certificate_chain = \"/run/riffdb-protected/member-chain.pem\""
-    );
-    let _ = writeln!(
-        toml,
-        "private_key = \"/run/riffdb-protected/member-key.pem\""
-    );
-    let _ = writeln!(
-        toml,
-        "credential_file = \"/run/riffdb-protected/member-replication.credential\""
-    );
-    let _ = writeln!(
-        toml,
-        "lease_duration_ms = {}",
-        spec.replication.lease_duration_milliseconds
-    );
-    let _ = writeln!(
-        toml,
-        "max_clock_rate_error_ppm = {}",
-        spec.replication.max_clock_rate_error_ppm
-    );
-    if is_joiner {
+        let _ = writeln!(toml, "tls_identity = {member_dns:?}");
+        let _ = writeln!(toml, "member_ca = \"/run/riffdb-protected/member-ca.pem\"");
+        if has_member_crl {
+            let _ = writeln!(
+                toml,
+                "member_crl = \"/run/riffdb-protected/member-ca.crl.pem\""
+            );
+        }
         let _ = writeln!(
             toml,
-            "join_file = \"/run/riffdb-protected/cluster-join.json\""
+            "certificate_chain = \"/run/riffdb-protected/member-chain.pem\""
         );
+        let _ = writeln!(
+            toml,
+            "private_key = \"/run/riffdb-protected/member-key.pem\""
+        );
+        if multi_db {
+            let _ = writeln!(
+                toml,
+                "credential_file = \"/run/riffdb-protected/member-replication-{alias}.credential\""
+            );
+        } else {
+            let _ = writeln!(
+                toml,
+                "credential_file = \"/run/riffdb-protected/member-replication.credential\""
+            );
+        }
+        let _ = writeln!(
+            toml,
+            "lease_duration_ms = {}",
+            rep.lease_duration_milliseconds
+        );
+        let _ = writeln!(
+            toml,
+            "max_clock_rate_error_ppm = {}",
+            rep.max_clock_rate_error_ppm
+        );
+        if let Some(join_path) = join_file_paths_by_alias.get(*alias) {
+            let _ = writeln!(toml, "join_file = {join_path:?}");
+        }
     }
 
     if toml.len() > MAX_CONFIG_DOCUMENT_BYTES {
         return Err(ConfigRenderError::ConfigDocumentTooLarge { bytes: toml.len() });
     }
 
-    let mut fingerprints = BTreeMap::new();
-    fingerprints.insert(alias.clone(), immutable_database_fingerprint(database));
     let database_fingerprints_json =
         serde_json::to_string(&fingerprints).unwrap_or_else(|_| "{}".to_owned());
 

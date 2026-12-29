@@ -289,15 +289,32 @@ pub async fn reconcile_preferred_primary_switchover(
         return Ok(false);
     };
 
-    if status.designated_primary_instance.as_deref() == Some(preferred_instance.as_str()) {
+    let current_primary = status
+        .designated_primary_by_database
+        .get(database_alias)
+        .map(String::as_str)
+        .or(status.designated_primary_instance.as_deref());
+    if current_primary == Some(preferred_instance.as_str()) {
         return Ok(false);
     }
 
     let Some(target_node_id) = status
         .instances
         .iter()
-        .find(|i| i.name == *preferred_instance && i.role == InstanceRole::Follower && i.ready)
-        .and_then(|i| i.node_id)
+        .find(|i| {
+            let db_role = i
+                .roles_by_database
+                .get(database_alias)
+                .copied()
+                .unwrap_or(i.role);
+            i.name == *preferred_instance && db_role == InstanceRole::Follower && i.ready
+        })
+        .and_then(|i| {
+            i.node_ids_by_database
+                .get(database_alias)
+                .copied()
+                .or(i.node_id)
+        })
     else {
         return Ok(false);
     };
@@ -323,16 +340,28 @@ pub async fn reconcile_preferred_primary_switchover(
                     .iter()
                     .find(|m| m.tls_identity == inst.tls_identity)
                 {
-                    inst.role = if member.node_id == updated.designated_node_id {
+                    let db_role = if member.node_id == updated.designated_node_id {
                         InstanceRole::Primary
                     } else if member.voter {
                         InstanceRole::Follower
                     } else {
                         InstanceRole::Learner
                     };
+                    inst.roles_by_database
+                        .insert(database_alias.to_owned(), db_role);
+                    inst.node_ids_by_database
+                        .insert(database_alias.to_owned(), member.node_id);
+                    if status.designated_primary_by_database.len() <= 1 {
+                        inst.role = db_role;
+                    }
                 }
             }
-            status.designated_primary_instance = Some(preferred_instance.clone());
+            status
+                .designated_primary_by_database
+                .insert(database_alias.to_owned(), preferred_instance.clone());
+            if status.designated_primary_by_database.len() <= 1 {
+                status.designated_primary_instance = Some(preferred_instance.clone());
+            }
             store
                 .patch_cluster_status(namespace, cluster_name, status.clone())
                 .await?;

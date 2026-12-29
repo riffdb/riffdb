@@ -242,7 +242,7 @@ async fn reconcile_database_cr(
     };
 
     let (primary_backend, follower_backends) =
-        resolve_cluster_backends(&ctx.store, ns, &cluster).await?;
+        resolve_cluster_backends(&ctx.store, ns, &cluster, &database.spec.alias).await?;
 
     reconcile_database(
         &ctx.store,
@@ -463,6 +463,13 @@ fn primary_instance_for(cluster: &RiffDBCluster, db: &RiffDBDatabase) -> Option<
     {
         return Some(inst);
     }
+    if let Some(inst) = cluster.status.as_ref().and_then(|s| {
+        s.designated_primary_by_database
+            .get(&db.spec.alias)
+            .cloned()
+    }) {
+        return Some(inst);
+    }
     if let Some(inst) = cluster
         .status
         .as_ref()
@@ -484,6 +491,7 @@ async fn resolve_cluster_backends(
     store: &KubeApiStore,
     namespace: &str,
     cluster: &RiffDBCluster,
+    database_alias: &str,
 ) -> Result<(Option<EndpointBackend>, Vec<EndpointBackend>), ReconcileFailure> {
     let cluster_name = cluster.metadata.name.as_deref().unwrap_or_default();
     let pod_api: Api<Pod> = Api::namespaced(store.client().clone(), namespace);
@@ -506,10 +514,12 @@ async fn resolve_cluster_backends(
         ClusterMode::Raft => {
             let mut primary = None;
             let mut followers = Vec::new();
-            let designated = cluster
-                .status
-                .as_ref()
-                .and_then(|st| st.designated_primary_instance.as_deref());
+            let designated = cluster.status.as_ref().and_then(|st| {
+                st.designated_primary_by_database
+                    .get(database_alias)
+                    .map(String::as_str)
+                    .or(st.designated_primary_instance.as_deref())
+            });
             let instances = cluster
                 .status
                 .as_ref()
@@ -519,8 +529,13 @@ async fn resolve_cluster_backends(
                 if let Ok(Some(pod)) = pod_api.get_opt(&inst.name).await
                     && let Some(backend) = pod_to_backend(&inst.name, &pod)
                 {
-                    let is_primary = designated == Some(inst.name.as_str())
-                        || inst.role == InstanceRole::Primary;
+                    let db_role = inst
+                        .roles_by_database
+                        .get(database_alias)
+                        .copied()
+                        .unwrap_or(inst.role);
+                    let is_primary =
+                        designated == Some(inst.name.as_str()) || db_role == InstanceRole::Primary;
                     if is_primary {
                         primary = Some(backend);
                     } else {

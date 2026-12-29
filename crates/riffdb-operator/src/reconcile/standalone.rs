@@ -315,9 +315,12 @@ pub async fn reconcile_standalone_cluster(
         phase,
         observed_generation: observed_gen,
         cluster_id: None,
+        cluster_ids_by_database: BTreeMap::new(),
         designated_primary_instance: Some(instance_name.clone()),
+        designated_primary_by_database: BTreeMap::new(),
         next_instance_sequence: instance_seq,
         in_flight_cluster_request_id: None,
+        in_flight_cluster_request_ids_by_database: BTreeMap::new(),
         instances: vec![InstanceStatus {
             name: instance_name,
             sequence: instance_seq,
@@ -329,6 +332,8 @@ pub async fn reconcile_standalone_cluster(
                 InstanceRole::Initializing
             },
             node_id: None,
+            node_ids_by_database: BTreeMap::new(),
+            roles_by_database: BTreeMap::new(),
             tls_identity: member_dns,
             running_image: image_ref,
         }],

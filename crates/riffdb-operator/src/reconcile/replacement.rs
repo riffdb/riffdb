@@ -176,6 +176,8 @@ pub async fn reconcile_explicit_voter_replacement(
             ready: false,
             role: InstanceRole::Learner,
             node_id: None,
+            node_ids_by_database: BTreeMap::new(),
+            roles_by_database: BTreeMap::new(),
             tls_identity: new_dns.clone(),
             running_image: format_image_ref(&cluster.spec.image),
         });
