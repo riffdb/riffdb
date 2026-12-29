@@ -112,6 +112,24 @@ impl SeamNodeState {
             .cloned()
     }
 
+    /// Removes and returns the isolated [`DatabaseSeamState`] for `alias` during
+    /// audited online Raft database retirement (`ADR-0445` Decision 5).
+    pub(crate) fn remove_database(&self, alias: &DatabaseAlias) -> Option<Arc<DatabaseSeamState>> {
+        let mut map = self
+            .databases
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let removed = map.remove(alias);
+        let sole = (map.len() == 1)
+            .then(|| map.keys().next().cloned())
+            .flatten();
+        *self
+            .default_database
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = sole;
+        removed
+    }
+
     /// Returns all registered `(DatabaseAlias, Arc<DatabaseSeamState>)` pairs in canonical order.
     pub(crate) fn all_databases(&self) -> Vec<(DatabaseAlias, Arc<DatabaseSeamState>)> {
         self.databases

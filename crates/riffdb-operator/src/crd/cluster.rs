@@ -589,6 +589,19 @@ pub struct VoterReplacementIntent {
     pub reason: String,
 }
 
+/// Automatic vs manual primary distribution policy for multi-database Raft clusters
+/// (`ADR-0445` Decision 5).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PrimaryBalancingMode {
+    /// Operator only executes primary switchovers requested via `preferredPrimaryByDatabase`.
+    #[default]
+    Manual,
+    /// Operator spreads database primaries evenly across ready voters via lossless `SwitchoverTo`,
+    /// rate-limited to at most one switchover in flight per cluster.
+    Auto,
+}
+
 /// Explicit human-authored day-2 maintenance directives (never populated automatically by the controller).
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -599,6 +612,9 @@ pub struct MaintenanceSpec {
     /// Optional explicit voter replacement request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_voter: Option<VoterReplacementIntent>,
+    /// Automatic vs manual primary balancing mode across multi-database Raft voters (`ADR-0445` Decision 5).
+    #[serde(default)]
+    pub primary_balancing: PrimaryBalancingMode,
 }
 
 /// Bounded peer selector for `NetworkPolicy` ingress/egress allowlists (`ADR-0445` Decision 3).

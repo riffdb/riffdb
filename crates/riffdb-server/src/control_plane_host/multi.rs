@@ -273,6 +273,129 @@ pub(crate) fn configure_online_added(database: &DatabaseConfig) -> Result<bool, 
     Ok(true)
 }
 
+/// Companion audit marker path beside `<alias>.control.redb` written by an
+/// operator/administrator after removing all non-primary Raft members to
+/// authorize clean online retirement (`ADR-0445` Decision 5).
+pub(crate) fn control_retirement_marker_path(database_path: &std::path::Path) -> PathBuf {
+    let mut os = riffdb_storage_redb::control_store_path(database_path).into_os_string();
+    os.push(".retired");
+    PathBuf::from(os)
+}
+
+/// Returns true iff `alias` is cleanly eligible for online Raft retirement
+/// without restarting sibling databases (`ADR-0445` Decision 5).
+///
+/// Fails closed (`false`) if the database is still part of an active
+/// multi-member Raft group or if `<alias>.control.redb` exists without an
+/// audited retirement marker (preserving `ADR-0444` Decision 4 safety).
+pub(crate) fn is_retired_for_online_removal(
+    alias: &riffdb_types::DatabaseAlias,
+    database_path: &std::path::Path,
+) -> bool {
+    let marker_present = matches!(
+        std::fs::symlink_metadata(control_retirement_marker_path(database_path)),
+        Ok(meta) if meta.is_file()
+    );
+    let node = crate::seam_node_state::current();
+    if let Some(db_state) = node.get_database(alias) {
+        let running_plane = db_state
+            .control_plane
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(plane) = running_plane {
+            let Ok(membership) = plane.membership() else {
+                return false;
+            };
+            let members = membership.members();
+            let member_count = members.len();
+            let own_present = members.contains_key(&plane.node_id());
+            if own_present && member_count > 1 {
+                return false;
+            }
+            if !own_present {
+                return true;
+            }
+            return marker_present;
+        }
+    }
+    let store_exists = !matches!(
+        std::fs::symlink_metadata(riffdb_storage_redb::control_store_path(database_path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    if store_exists {
+        return marker_present;
+    }
+    marker_present
+}
+
+/// Cleanly stops a retired Raft database's control plane and releases its
+/// `<alias>.control.redb` handle and route state online without disturbing
+/// sibling Raft databases sharing the same cluster listener (`ADR-0445` Decision 5).
+pub(crate) async fn retire_online_removed(alias: &riffdb_types::DatabaseAlias) {
+    let node = crate::seam_node_state::current();
+    let Some(db_state) = node.remove_database(alias) else {
+        return;
+    };
+    let running_plane = db_state
+        .control_plane
+        .running
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .and_then(|weak| weak.upgrade());
+    if let Some(plane) = running_plane {
+        plane.flush_peer_high_water().await;
+        plane.halt_for_quarantine().await;
+    }
+    db_state
+        .control_plane
+        .store
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    db_state
+        .control_plane
+        .cells
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    db_state
+        .control_plane
+        .rollback_writer
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    db_state
+        .control_plane
+        .admission
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    db_state
+        .control_plane
+        .cutover
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    db_state
+        .control_plane
+        .primary_progress
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    {
+        let mut hold = db_state
+            .control_plane
+            .endpoint_hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        hold.routes = None;
+    }
+}
+
 fn build_database_settings(
     database: &DatabaseConfig,
     plane: &crate::config::ConfiguredControlPlane,
@@ -318,5 +441,32 @@ fn build_database_settings(
             database_id: join.database_id,
             history_incarnation: join.history_incarnation,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{control_retirement_marker_path, is_retired_for_online_removal};
+    use riffdb_types::DatabaseAlias;
+
+    #[test]
+    fn online_removal_requires_retirement_marker_for_control_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("tenant_a.redb");
+        let control_path = riffdb_storage_redb::control_store_path(&db_path);
+        std::fs::write(&control_path, b"control-state").expect("write control store");
+        let alias = DatabaseAlias::new("tenant_a").expect("alias");
+
+        assert!(
+            !is_retired_for_online_removal(&alias, &db_path),
+            "unretired Raft control store must fail closed on online removal"
+        );
+
+        let marker = control_retirement_marker_path(&db_path);
+        std::fs::write(&marker, b"retired").expect("write retirement marker");
+        assert!(
+            is_retired_for_online_removal(&alias, &db_path),
+            "control store with explicit retirement marker must be eligible for online removal"
+        );
     }
 }

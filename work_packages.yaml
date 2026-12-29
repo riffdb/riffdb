@@ -49480,6 +49480,13 @@ work_packages:
     interface_safety: Default DeprovisionPolicy remains Retain; Delete/ArchiveThenDelete refuse to delete files for any unretired active Raft group; auto-balancing uses lossless SwitchoverTo only and never invokes --accept-loss.
     scale: Auto-balancing rate-limits to at most one switchover in flight per cluster; online add/remove stays O(1) in sibling databases.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-29'
+    decisions_taken:
+    - Added control_retirement_marker_path (<alias>.control.redb.retired), is_retired_for_online_removal, and retire_online_removed in crates/riffdb-server/src/control_plane_host/multi.rs + wired into inventory_reload.rs so retired Raft databases release <alias>.control.redb and stop OpenRaft online without disturbing sibling databases while unretired active Raft groups remain fail-closed.
+    - Added DeprovisionPolicy::Delete and ArchiveThenDelete (retaining Retain as default), PrimaryBalancingMode::Auto | Manual (default Manual), crates/riffdb-operator/src/reconcile/deprovision.rs, zero-restart online Raft DB addition onto running member pods, and rate-limited single-in-flight lossless SwitchoverTo auto-rebalancing in crates/riffdb-operator/src/reconcile/raft.rs.
+    - Added public-boundary proof operator_adds_rebalances_and_reclaims_raft_databases_without_pod_restart in crates/riffdb-operator/tests/online_raft_lifecycle.rs and regenerated golden CRDs and Helm renders.
 
 - id: WP-1059
   name: Configurable compact redb cache profile per database

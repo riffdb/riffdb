@@ -69,7 +69,7 @@ mod join;
 pub(crate) mod coalescer;
 mod material;
 mod member_tls;
-mod multi;
+pub(crate) mod multi;
 pub(crate) mod registrations;
 mod state;
 

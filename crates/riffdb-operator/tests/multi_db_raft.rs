@@ -761,6 +761,7 @@ fn make_cluster(name: &str) -> RiffDBCluster {
             maintenance: MaintenanceSpec {
                 preferred_primary_by_database: preferred,
                 replace_voter: None,
+                primary_balancing: riffdb_operator::crd::cluster::PrimaryBalancingMode::Manual,
             },
             network: riffdb_operator::crd::cluster::ClusterNetworkSpec::default(),
             security: riffdb_operator::crd::cluster::ClusterSecuritySpec::default(),

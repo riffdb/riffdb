@@ -496,15 +496,21 @@ fn validate_reload_compatibility(
 
     for existing_db in current.databases() {
         if !candidate_aliases.contains(existing_db.alias()) {
-            // ADR-0444 Decision 4: refuse online removal of any database that
-            // still has an active Raft control plane or `<alias>.control.redb`.
-            if existing_db.replication().control_plane.is_some()
+            // ADR-0444 Decision 4 + ADR-0445 Decision 5: refuse online removal of
+            // any unretired Raft database or `<alias>.control.redb`, while allowing
+            // cleanly retired Raft groups to release their control store online.
+            let has_raft_state = existing_db.replication().control_plane.is_some()
                 || crate::control_plane_host::hosted_for(existing_db.alias())
                 || !matches!(
                     std::fs::symlink_metadata(riffdb_storage_redb::control_store_path(
                         existing_db.database_path()
                     )),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                );
+            if has_raft_state
+                && !crate::control_plane_host::multi::is_retired_for_online_removal(
+                    existing_db.alias(),
+                    existing_db.database_path(),
                 )
             {
                 return Err(InventoryReloadError::DeprovisionBusy);
@@ -842,6 +848,7 @@ async fn deprovision_database_alias(
     }
 
     crate::hibernation::prepare_for_offline_or_shutdown(generation);
+    crate::control_plane_host::multi::retire_online_removed(alias).await;
     generation.deprovisioned = true;
     generation.generation = u64::MAX;
     generation.lifecycle.stop();

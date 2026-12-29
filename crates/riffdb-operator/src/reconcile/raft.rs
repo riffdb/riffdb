@@ -463,6 +463,11 @@ pub async fn reconcile_raft_cluster(
         return Ok(status);
     }
 
+    // Track whether the cluster already has live initialized Raft groups so online
+    // database additions never restart running pods (`ADR-0445` Decision 5).
+    let cluster_already_running =
+        status.instances.len() > 1 || !status.cluster_ids_by_database.is_empty();
+
     // 6. Probe cluster status per database across running pods to locate each DB's primary (or uninitialized seed).
     struct DbProbe {
         primary_target: Option<(String, RiffDbDialTarget)>,
@@ -477,6 +482,7 @@ pub async fn reconcile_raft_cluster(
         let mut primary_target: Option<(String, RiffDbDialTarget)> = None;
         let mut latest_status: Option<ClusterStatusView> = None;
         let mut seed_needs_init: Option<(String, RiffDbDialTarget)> = None;
+        let mut seed_primary_load: usize = usize::MAX;
         let db_already_initialized = status.cluster_ids_by_database.contains_key(&db.spec.alias)
             || (!multi_db && status.cluster_id.is_some());
 
@@ -507,8 +513,20 @@ pub async fn reconcile_raft_cluster(
                     }
                 }
                 Ok(ClusterRpcOutcome::Refused(ClusterRefusalKind::NotConfigured)) => {
-                    if !db_already_initialized && inst.sequence == 1 {
-                        seed_needs_init = Some((inst.name.clone(), target));
+                    if !db_already_initialized {
+                        if cluster_already_running && inst.ready {
+                            let load = status
+                                .designated_primary_by_database
+                                .values()
+                                .filter(|owner| owner.as_str() == inst.name.as_str())
+                                .count();
+                            if load < seed_primary_load {
+                                seed_primary_load = load;
+                                seed_needs_init = Some((inst.name.clone(), target));
+                            }
+                        } else if inst.sequence == 1 {
+                            seed_needs_init = Some((inst.name.clone(), target));
+                        }
                     }
                 }
                 Ok(ClusterRpcOutcome::Refused(_)) | Err(_) => {}
@@ -605,6 +623,25 @@ pub async fn reconcile_raft_cluster(
         }
     }
     if let Some(seed_name) = initialized_seed_name {
+        if cluster_already_running {
+            // Zero-restart online add (`ADR-0445` Decision 5): sibling Raft groups
+            // already own the shared cluster listener, so never restart running Pods!
+            status.phase = ClusterPhase::Bootstrapping;
+            status.conditions = vec![make_condition(
+                clock,
+                "Ready",
+                false,
+                "OnlineDatabaseInitialized",
+                format!(
+                    "initialized new Raft database online on '{seed_name}' without Pod restart"
+                ),
+                observed_gen,
+            )];
+            store
+                .patch_cluster_status(namespace, cluster_name, status.clone())
+                .await?;
+            return Ok(status);
+        }
         status.phase = ClusterPhase::Bootstrapping;
         status.conditions = vec![make_condition(
             clock,
@@ -759,6 +796,7 @@ pub async fn reconcile_raft_cluster(
     // 11. Per-database membership, policy, and preferred-primary convergence (at most one mutation per pass).
     let target_voters = usize::from(cluster.spec.topology.voters);
     let target_total = target_voters + usize::from(cluster.spec.topology.learners);
+    let mut performed_cluster_mutation = false;
 
     for db in &dbs {
         let alias = &db.spec.alias;
@@ -797,32 +835,36 @@ pub async fn reconcile_raft_cluster(
                     join_bytes,
                 )
                 .await?;
-                let mut all_joins_ready = true;
-                for other_db in &dbs {
-                    let sname = join_file_secret_for(&inst.name, &other_db.spec.alias, multi_db);
-                    if store.get_secret(namespace, &sname).await?.is_none() {
-                        all_joins_ready = false;
-                        break;
+                let pod_already_exists = store.get_pod(namespace, &inst.name).await?.is_some();
+                if !pod_already_exists {
+                    let mut all_joins_ready = true;
+                    for other_db in &dbs {
+                        let sname =
+                            join_file_secret_for(&inst.name, &other_db.spec.alias, multi_db);
+                        if store.get_secret(namespace, &sname).await?.is_none() {
+                            all_joins_ready = false;
+                            break;
+                        }
                     }
+                    if !all_joins_ready {
+                        // Sibling database(s) still need `AddLearner` + join-file Secret for this Pod
+                        // before launching it; advance to the next database in this loop.
+                        continue;
+                    }
+                    ensure_member_resources_multi(
+                        store,
+                        clock,
+                        namespace,
+                        cluster_name,
+                        &cluster.spec,
+                        &dbs,
+                        &inst.name,
+                        &inst.tls_identity,
+                        &extra_sans,
+                        true,
+                    )
+                    .await?;
                 }
-                if !all_joins_ready {
-                    // Sibling database(s) still need `AddLearner` + join-file Secret for this Pod
-                    // before launching it; advance to the next database in this loop.
-                    continue;
-                }
-                ensure_member_resources_multi(
-                    store,
-                    clock,
-                    namespace,
-                    cluster_name,
-                    &cluster.spec,
-                    &dbs,
-                    &inst.name,
-                    &inst.tls_identity,
-                    &extra_sans,
-                    true,
-                )
-                .await?;
                 if inst.ready {
                     let req_id =
                         ensure_in_flight_request_id_for_db(&mut status, alias, multi_db, clock);
@@ -953,19 +995,29 @@ pub async fn reconcile_raft_cluster(
                         BTreeMap::from([(KEY_CLUSTER_JOIN_JSON.to_owned(), join_bytes)]),
                     );
                     store.upsert_secret(namespace, join_secret).await?;
-                    // Only launch the new joiner Pod once every bound database on the cluster has
-                    // written its per-database join-file Secret (`mode = "follower"` requires a
-                    // `join_file` on every configured Raft database on first start).
+                    // Only gate launching a brand-new joiner Pod on having every bound database's
+                    // join-file Secret (`mode = "follower"` requires a `join_file` on first start).
+                    // Already-running member Pods pick up the new DB's join file online without
+                    // waiting on sibling Secrets (which original seed Pods never had).
+                    let pod_already_exists = store.get_pod(namespace, &next_name).await?.is_some();
+                    let next_is_joiner = status
+                        .instances
+                        .iter()
+                        .find(|i| i.name == next_name)
+                        .map(|i| i.sequence != 1)
+                        .unwrap_or(true);
                     let mut all_joins_ready = true;
-                    for other_db in &dbs {
-                        let sname =
-                            join_file_secret_for(&next_name, &other_db.spec.alias, multi_db);
-                        if store.get_secret(namespace, &sname).await?.is_none() {
-                            all_joins_ready = false;
-                            break;
+                    if !pod_already_exists {
+                        for other_db in &dbs {
+                            let sname =
+                                join_file_secret_for(&next_name, &other_db.spec.alias, multi_db);
+                            if store.get_secret(namespace, &sname).await?.is_none() {
+                                all_joins_ready = false;
+                                break;
+                            }
                         }
                     }
-                    if all_joins_ready {
+                    if pod_already_exists || all_joins_ready {
                         ensure_member_resources_multi(
                             store,
                             clock,
@@ -976,7 +1028,7 @@ pub async fn reconcile_raft_cluster(
                             &next_name,
                             &next_dns,
                             &extra_sans,
-                            true,
+                            next_is_joiner,
                         )
                         .await?;
                     }
@@ -1104,15 +1156,142 @@ pub async fn reconcile_raft_cluster(
                             &pod_ips,
                         )
                         .await?;
+                        performed_cluster_mutation = true;
                         break;
                     }
                     ClusterRpcOutcome::Refused(ClusterRefusalKind::TargetBehind) => {
                         clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
+                        performed_cluster_mutation = true;
                         break;
                     }
                     ClusterRpcOutcome::Refused(other) => {
                         return Err(RaftReconcileError::Port(PortError::Transient(format!(
                             "preferred primary switchover refused for database '{alias}': {other:?}"
+                        ))));
+                    }
+                }
+            }
+        }
+    }
+
+    // 11e. Automatic primary balancing (`ADR-0445` Decision 5): when `primaryBalancing == Auto`
+    //      and no other membership/switchover mutation ran in this pass, shift at most ONE
+    //      unpinned database from the heaviest voter to the lightest ready voter whenever skew >= 2.
+    if !performed_cluster_mutation
+        && cluster.spec.maintenance.primary_balancing
+            == crate::crd::cluster::PrimaryBalancingMode::Auto
+        && dbs.len() > 1
+        && status.in_flight_cluster_request_id.is_none()
+        && status.in_flight_cluster_request_ids_by_database.is_empty()
+    {
+        let mut primary_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for inst in &status.instances {
+            if inst.ready
+                && inst
+                    .roles_by_database
+                    .values()
+                    .any(|r| matches!(r, InstanceRole::Primary | InstanceRole::Follower))
+            {
+                primary_counts.insert(inst.name.clone(), 0);
+            }
+        }
+        for owner in status.designated_primary_by_database.values() {
+            if let Some(count) = primary_counts.get_mut(owner) {
+                *count += 1;
+            }
+        }
+        if let (Some((heaviest, max_count)), Some((lightest, min_count))) = (
+            primary_counts
+                .iter()
+                .max_by(|(ka, va), (kb, vb)| va.cmp(vb).then_with(|| kb.cmp(ka))),
+            primary_counts
+                .iter()
+                .min_by(|(ka, va), (kb, vb)| va.cmp(vb).then_with(|| ka.cmp(kb))),
+        ) && *max_count >= min_count.saturating_add(2)
+        {
+            let heaviest = heaviest.clone();
+            let lightest = lightest.clone();
+            'balance: for db in &dbs {
+                let alias = &db.spec.alias;
+                if cluster
+                    .spec
+                    .maintenance
+                    .preferred_primary_by_database
+                    .contains_key(alias)
+                {
+                    continue;
+                }
+                if status
+                    .designated_primary_by_database
+                    .get(alias)
+                    .map(String::as_str)
+                    != Some(heaviest.as_str())
+                {
+                    continue;
+                }
+                let Some(probe) = probes.get(alias) else {
+                    continue;
+                };
+                let Some((_, primary_dial)) = probe.primary_target.as_ref() else {
+                    continue;
+                };
+                let Some(target_node_id) = status
+                    .instances
+                    .iter()
+                    .find(|i| {
+                        i.name == lightest
+                            && i.ready
+                            && i.roles_by_database.get(alias).copied()
+                                == Some(InstanceRole::Follower)
+                    })
+                    .and_then(|i| {
+                        i.node_ids_by_database
+                            .get(alias)
+                            .and_then(|raw| raw.parse::<u64>().ok())
+                    })
+                else {
+                    continue;
+                };
+                let req_id =
+                    ensure_in_flight_request_id_for_db(&mut status, alias, multi_db, clock);
+                store
+                    .patch_cluster_status(namespace, cluster_name, status.clone())
+                    .await?;
+                match admin
+                    .cluster_switchover(primary_dial, &req_id, target_node_id)
+                    .await?
+                {
+                    ClusterRpcOutcome::Status(updated) => {
+                        clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
+                        apply_database_membership_snapshot(
+                            &mut status,
+                            alias,
+                            first_alias,
+                            &updated,
+                        );
+                        refresh_aggregate_instance_roles(&mut status);
+                        let db_cr_name = db.metadata.name.as_deref().unwrap_or(alias);
+                        reconcile_endpoints_for_database(
+                            store,
+                            namespace,
+                            cluster_name,
+                            db_cr_name,
+                            alias,
+                            cluster.spec.listener.port,
+                            db.spec.suspended,
+                            &status,
+                            &pod_ips,
+                        )
+                        .await?;
+                        break 'balance;
+                    }
+                    ClusterRpcOutcome::Refused(ClusterRefusalKind::TargetBehind) => {
+                        clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
+                        break 'balance;
+                    }
+                    ClusterRpcOutcome::Refused(other) => {
+                        return Err(RaftReconcileError::Port(PortError::Transient(format!(
+                            "auto primary balance switchover refused for database '{alias}': {other:?}"
                         ))));
                     }
                 }

@@ -223,8 +223,12 @@ pub enum DeprovisionPolicy {
     /// Removes the alias from `riffdbd.toml` (online clean close) while retaining its durable files on PVC.
     #[default]
     Retain,
-    /// Takes a final S3 backup before removing the alias from active configuration.
+    /// Takes a final S3 backup before removing the alias from active configuration while retaining PVC files.
     ArchiveThenRetain,
+    /// Opt-in: cleanly retires any Raft group across members and reclaims all `<alias>` files from member PVCs (`ADR-0445` Decision 5).
+    Delete,
+    /// Opt-in: takes and verifies a final S3 backup before cleanly retiring the Raft group and reclaiming all `<alias>` files across member PVCs (`ADR-0445` Decision 5).
+    ArchiveThenDelete,
 }
 
 /// Specification of a `RiffDBDatabase` custom resource (`riffdb.dev/v1alpha1`).

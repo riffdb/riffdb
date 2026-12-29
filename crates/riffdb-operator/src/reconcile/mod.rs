@@ -2,6 +2,7 @@
 
 pub mod backup;
 pub mod database;
+pub mod deprovision;
 pub mod endpoints;
 pub mod network;
 pub mod raft;

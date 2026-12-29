@@ -136,6 +136,8 @@ spec:
                   enum:
                     - Retain
                     - ArchiveThenRetain
+                    - Delete
+                    - ArchiveThenDelete
                   type: string
                 environment:
                   description: Environment name recorded in `[databases.<alias>]` (for example `production`).

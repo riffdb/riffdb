@@ -242,7 +242,8 @@ spec:
                     - audience
                   type: object
                 maintenance:
-                  default: {}
+                  default:
+                    primaryBalancing: manual
                   description: Explicit day-2 maintenance actions (never auto-populated).
                   properties:
                     preferredPrimaryByDatabase:
@@ -250,6 +251,13 @@ spec:
                         type: string
                       description: Optional map of database alias -> preferred primary instance name for planned `cluster switchover`.
                       type: object
+                    primaryBalancing:
+                      default: manual
+                      description: Automatic vs manual primary balancing mode across multi-database Raft voters (`ADR-0445` Decision 5).
+                      enum:
+                        - manual
+                        - auto
+                      type: string
                     replaceVoter:
                       description: Optional explicit voter replacement request.
                       nullable: true
