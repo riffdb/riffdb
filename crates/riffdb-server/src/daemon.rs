@@ -1469,7 +1469,11 @@ impl MultiDatabaseGraph {
         idle_hibernate: Option<Duration>,
     ) -> Self {
         let cutover_route = hibernatable.is_none().then(|| {
-            crate::cutover_hold_gate::CutoverHoldRoute::new(graph.active_generation_routes())
+            let route =
+                crate::cutover_hold_gate::CutoverHoldRoute::new(graph.active_generation_routes());
+            let _scope = crate::seam_node_state::enter_database(alias.clone());
+            crate::control_plane_host::hold_cutover_route(&route);
+            route
         });
         Self {
             alias,
@@ -2326,7 +2330,11 @@ async fn run_multi_database_server(
             )
         });
         let cutover_route = hibernatable.is_none().then(|| {
-            crate::cutover_hold_gate::CutoverHoldRoute::new(graph.active_generation_routes())
+            let route =
+                crate::cutover_hold_gate::CutoverHoldRoute::new(graph.active_generation_routes());
+            let _scope = crate::seam_node_state::enter_database(pending.alias.clone());
+            crate::control_plane_host::hold_cutover_route(&route);
+            route
         });
         graphs.push(MultiDatabaseGraph {
             alias: pending.alias,

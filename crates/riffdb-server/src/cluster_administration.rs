@@ -714,17 +714,6 @@ async fn rebootstrap(
     Ok(ClusterResult::Refused(refusal))
 }
 
-/// Releases the cutover hold a switchover took, whatever its outcome.
-struct SwitchoverHold(Option<Arc<crate::cutover_hold_gate::CutoverHoldRoute>>);
-
-impl Drop for SwitchoverHold {
-    fn drop(&mut self) {
-        if let Some(route) = self.0.take() {
-            route.gate().release_hold();
-        }
-    }
-}
-
 /// Bounded pause between two checks of a switchover's waits, when no
 /// acknowledgement arrives sooner.
 const SWITCHOVER_TICK: Duration = Duration::from_millis(20);
@@ -988,12 +977,7 @@ async fn switchover(
         control_plane_host::fixture::observe("switchover-hold");
         control_plane_host::fixture::switchover_drops_target_stream(target.get());
     }
-    let route = control_plane_host::cutover_route();
-    if let Some(route) = &route {
-        route.gate().begin_hold();
-        route.gate().wait_for_in_flight_drain().await;
-    }
-    let _hold = SwitchoverHold(route);
+    let _hold = control_plane_host::SwitchoverCutoverHoldGuard::acquire().await;
     // Steps 3 and 4: the record is written only once the target holds the
     // store's tail, which the writer checks again inside the transaction.
     // A retry from the record checks this target against it too.

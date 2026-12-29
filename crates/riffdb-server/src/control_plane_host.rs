@@ -506,15 +506,52 @@ pub(crate) fn hold_cutover_route(route: &Arc<crate::cutover_hold_gate::CutoverHo
         .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(route));
 }
 
-/// The database's cutover hold route, while it exists.
-pub(crate) fn cutover_route() -> Option<Arc<crate::cutover_hold_gate::CutoverHoldRoute>> {
-    host()
-        .control_plane
-        .cutover
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .and_then(std::sync::Weak::upgrade)
+/// RAII guard for the `CutoverHoldGate` hold taken by `cluster switchover`
+/// (`ADR-0387` Amendment 2 item 4). While this hold is active, application
+/// writes and reads drain and park behind the cutover gate, while inbound Raft
+/// control-plane RPCs (`Vote`, `ReportFrontier`, `Append`) bypass the gate so
+/// leadership transfer and lossless hand-off cannot self-deadlock.
+pub(crate) struct SwitchoverCutoverHoldGuard {
+    state: Arc<crate::seam_node_state::DatabaseSeamState>,
+    route: Option<Arc<crate::cutover_hold_gate::CutoverHoldRoute>>,
+}
+
+impl SwitchoverCutoverHoldGuard {
+    /// Closes the database's `CutoverHoldRoute` for a switchover and drains
+    /// in-flight application requests while keeping inbound control-plane RPCs
+    /// unparked.
+    pub(crate) async fn acquire() -> Self {
+        let state = host();
+        let route = state
+            .control_plane
+            .cutover
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        state
+            .control_plane
+            .switchover_hold_active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let guard = Self { state, route };
+        if let Some(route) = &guard.route {
+            route.gate().begin_hold();
+            route.gate().wait_for_in_flight_drain().await;
+        }
+        guard
+    }
+}
+
+impl Drop for SwitchoverCutoverHoldGuard {
+    fn drop(&mut self) {
+        if let Some(route) = self.route.take() {
+            route.gate().release_hold();
+        }
+        self.state
+            .control_plane
+            .switchover_hold_active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Live primary progress handles published by each primary generation so a
@@ -3630,7 +3667,14 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
             // ADR-0380 Amendment 4 item 1: only a request whose leaf binds to
             // a recorded member takes a cutover gate permit or parks; a
             // non-member reaches `handle` directly for its refusal.
-            let _cutover = if self.binds_to_member(&request, &peer) {
+            // During a `cluster switchover` hold (`ADR-0387` Amendment 2 item
+            // 4), application writes and reads park behind the gate while
+            // inbound Raft control RPCs (`Vote`, `ReportFrontier`, `Append`)
+            // bypass the gate so leadership transfer and lossless hand-off
+            // cannot self-deadlock.
+            let _cutover = if self.binds_to_member(&request, &peer)
+                && !self.switchover_hold_active()
+            {
                 match self.lifecycle_route().and_then(|route| {
                     route.try_acquire_cutover_permit(riffdb_types::CutoverHoldClassV1::Write)
                 }) {
@@ -3664,6 +3708,17 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
 }
 
 impl ControlPlaneEndpoint {
+    fn switchover_hold_active(&self) -> bool {
+        let state = match &self.alias {
+            Some(alias) => crate::seam_node_state::get_database(alias).unwrap_or_else(host),
+            None => host(),
+        };
+        state
+            .control_plane
+            .switchover_hold_active
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn lifecycle_route(&self) -> Option<Arc<dyn riffdb_api_grpc::GrpcLifecycleRoute>> {
         #[cfg(test)]
         if let Some(route) = &self.route_override {

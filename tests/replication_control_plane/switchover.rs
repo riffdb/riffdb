@@ -1747,3 +1747,66 @@ async fn switchover_with_online_retention_then_replace_voter_and_readmit_learner
         "expected online retention lane healthy on switched-over primary:\n{primary_stderr}"
     );
 }
+
+/// Regression: a promoted primary holds its `CutoverHoldRoute` during
+/// `cluster switchover` (`ADR-0387` Amendment 2 item 4), which must park
+/// application writes/reads without parking inbound Raft control-plane RPCs
+/// (`Vote`, `ReportFrontier`, `Append`) from the switchover target.
+/// Round-trip switchover `1 -> 2 -> 1` must complete losslessly without timing out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promoted_primary_switches_over_back_to_the_former_primary() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xc7, true).await;
+    voters.form(&[], deadline).await;
+
+    let first = released_on(&voters, 1, 0xc7, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, first, deadline).await;
+
+    // First switchover: initial primary 1 -> voter 2.
+    let to_two = switchover(&voters, 1, 2, fresh_request_id())
+        .await
+        .expect("switchover 1 -> 2 rpc")
+        .expect("switchover 1 -> 2 succeeds");
+    assert_eq!(to_two.designated_node_id, 2);
+    let (primary_two, _) = primary_among(&voters, &[2], deadline).await;
+    assert_eq!(primary_two, 2);
+
+    // Commit on the promoted primary and wait for former primary 1 to catch up.
+    let second = released_on(&voters, 2, 0xc8, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::failover::applied_through(&voters, 1, second, deadline).await;
+
+    // Second switchover: promoted primary 2 -> voter 1.
+    let to_one = loop {
+        match switchover(&voters, 2, 1, fresh_request_id())
+            .await
+            .expect("switchover 2 -> 1 rpc")
+        {
+            Ok(status) => break status,
+            Err(v1::ClusterRefusal::InProgress | v1::ClusterRefusal::TargetBehind) => {
+                assert!(Instant::now() < deadline, "switchover 2 -> 1 timed out");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => panic!("switchover 2 -> 1 refused: {err:?}"),
+        }
+    };
+    assert_eq!(to_one.designated_node_id, 1);
+    let (primary_one, _) = primary_among(&voters, &[1], deadline).await;
+    assert_eq!(primary_one, 1);
+
+    // Confirm writes succeed on 1 after round-trip switchover and replicate to 2.
+    let third = released_on(&voters, 1, 0xc9, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::failover::applied_through(&voters, 2, third, deadline).await;
+
+    for id in [1, 2, 3] {
+        voters.stop(id);
+    }
+}
