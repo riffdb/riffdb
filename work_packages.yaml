@@ -48926,6 +48926,21 @@ work_packages:
     interface_safety: Never reuses a removed member tls_identity, never uses StatefulSet ordinals, and enforces 1 DB per Raft cluster until multi-DB Raft lands.
     scale: Bounded member count (3 or 5 voters + bounded learners), deterministic persisted request_id per in-flight ChangeCluster RPC, and bounded retry backoff.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-28'
+    requirements_satisfied: []
+    evidence: >-
+      All 25/25 riffdb-operator tests pass (including 3-voter Raft bootstrap from scratch,
+      canonical ClusterJoinFileV1 encoding/decoding, LearnerBehind retry, quorum policy
+      reconciliation, crash-restart in_flight_cluster_request_id idempotency with zero duplicate
+      learners, control_plane_join_file_stale refresh and restart, automatic failover
+      EndpointSlice repointing, peer-scoped NetworkPolicy on port 7444, quorum-aware PDB, and
+      single-DB Raft guard). clippy -D warnings, fmt, check-operator-crds, and
+      check-production-prints all pass.
+    decisions_taken:
+    - Reused riffdb_types::ClusterJoinFileV1 directly for join-file encoding so operator-written join files match riffdbd's parser byte-for-byte.
+    - Omitted accept-loss promote and follower rebootstrap from RiffDbAdminPort altogether so unsafe lossy operations are unexpressible at the operator client boundary.
 - id: WP-1046
   name: Operator Day-2 Raft operations (rolling switchover, voter replacement, quarantine, PDB)
   tier: surface

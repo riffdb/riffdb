@@ -16,7 +16,9 @@ use riffdb_types::{CapabilityId, DatabaseAlias};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
+use crate::crd::CommitAcknowledgementMode;
 use crate::ports::{
+    ClusterMemberView, ClusterPolicyView, ClusterRefusalKind, ClusterRpcOutcome, ClusterStatusView,
     DatabaseHealthSnapshot, PortError, PortFuture, RiffDbAdminPort, RiffDbDialTarget,
     RotatedOperatorCredential,
 };
@@ -235,6 +237,254 @@ impl RiffDbAdminPort for RiffDbGrpcAdminClient {
                 .map_err(map_client_error)?;
             Ok(())
         })
+    }
+
+    fn get_cluster_status<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        Box::pin(async move {
+            let (mut client, metadata) = self.connect(target).await?;
+            let request_id = generate_request_id()
+                .map_err(|_| PortError::Transient("failed to generate request ID".to_owned()))?
+                .into_bytes()
+                .to_vec();
+            let response = client
+                .get_cluster_status(v1::GetClusterStatusRequest { request_id }, &metadata)
+                .await
+                .map_err(map_client_error)?;
+            match response.result {
+                Some(v1::get_cluster_status_response::Result::Status(status)) => {
+                    Ok(ClusterRpcOutcome::Status(decode_cluster_status(status)?))
+                }
+                Some(v1::get_cluster_status_response::Result::Refused(code)) => {
+                    Ok(ClusterRpcOutcome::Refused(decode_cluster_refusal(code)))
+                }
+                None => Err(PortError::Permanent(
+                    "GetClusterStatus returned empty result".to_owned(),
+                )),
+            }
+        })
+    }
+
+    fn cluster_initialize<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        self.send_cluster_change(
+            target,
+            request_id,
+            v1::change_cluster_request::Change::Initialize(v1::ClusterInitialization {
+                policy: Some(v1::ClusterPolicy {
+                    mode: v1::ClusterAcknowledgementMode::Local as i32,
+                    acknowledgement_count: 0,
+                    auto_failover: false,
+                }),
+            }),
+        )
+    }
+
+    fn cluster_add_learner<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        member_endpoint: &'a str,
+        tls_identity: &'a str,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        self.send_cluster_change(
+            target,
+            request_id,
+            v1::change_cluster_request::Change::AddLearner(v1::ClusterLearner {
+                endpoint: member_endpoint.to_owned(),
+                tls_identity: tls_identity.to_owned(),
+            }),
+        )
+    }
+
+    fn cluster_promote_learner<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        self.send_cluster_change(
+            target,
+            request_id,
+            v1::change_cluster_request::Change::PromoteLearner(node_id),
+        )
+    }
+
+    fn cluster_replace_voter<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        voter_node_id: u64,
+        learner_node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        self.send_cluster_change(
+            target,
+            request_id,
+            v1::change_cluster_request::Change::ReplaceVoter(v1::ClusterVoterReplacement {
+                voter_node_id,
+                learner_node_id,
+            }),
+        )
+    }
+
+    fn cluster_remove_member<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        self.send_cluster_change(
+            target,
+            request_id,
+            v1::change_cluster_request::Change::RemoveMember(node_id),
+        )
+    }
+
+    fn cluster_set_policy<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        policy: ClusterPolicyView,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        self.send_cluster_change(
+            target,
+            request_id,
+            v1::change_cluster_request::Change::SetPolicy(v1::ClusterPolicy {
+                mode: match policy.mode {
+                    CommitAcknowledgementMode::Local => {
+                        v1::ClusterAcknowledgementMode::Local as i32
+                    }
+                    CommitAcknowledgementMode::Quorum => {
+                        v1::ClusterAcknowledgementMode::Quorum as i32
+                    }
+                },
+                acknowledgement_count: policy.acknowledgement_count,
+                auto_failover: policy.auto_failover,
+            }),
+        )
+    }
+
+    fn cluster_switchover<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        target_node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        self.send_cluster_change(
+            target,
+            request_id,
+            v1::change_cluster_request::Change::SwitchoverTo(target_node_id),
+        )
+    }
+}
+
+impl RiffDbGrpcAdminClient {
+    fn send_cluster_change<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        change: v1::change_cluster_request::Change,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        let req_bytes = request_id.to_vec();
+        Box::pin(async move {
+            let (mut client, metadata) = self.connect(target).await?;
+            let response = client
+                .change_cluster(
+                    v1::ChangeClusterRequest {
+                        request_id: req_bytes,
+                        change: Some(change),
+                    },
+                    &metadata,
+                )
+                .await
+                .map_err(map_client_error)?;
+            match response.result {
+                Some(v1::change_cluster_response::Result::Changed(status)) => {
+                    Ok(ClusterRpcOutcome::Status(decode_cluster_status(status)?))
+                }
+                Some(v1::change_cluster_response::Result::Refused(code)) => {
+                    Ok(ClusterRpcOutcome::Refused(decode_cluster_refusal(code)))
+                }
+                None => Err(PortError::Permanent(
+                    "ChangeCluster returned empty result".to_owned(),
+                )),
+            }
+        })
+    }
+}
+
+fn decode_cluster_status(raw: v1::ClusterStatus) -> Result<ClusterStatusView, PortError> {
+    let cluster_id: [u8; 16] = raw
+        .cluster_id
+        .try_into()
+        .map_err(|_| PortError::Permanent("ClusterStatus.cluster_id is not 16 bytes".to_owned()))?;
+    let database_id: [u8; 16] = if raw.database_id.is_empty() {
+        [0u8; 16]
+    } else {
+        raw.database_id.try_into().map_err(|_| {
+            PortError::Permanent("ClusterStatus.database_id is not 16 bytes".to_owned())
+        })?
+    };
+    let mut members = Vec::with_capacity(raw.members.len());
+    for member in raw.members {
+        let hold: [u8; 16] = if member.registration_hold.is_empty() {
+            [0u8; 16]
+        } else {
+            member.registration_hold.try_into().map_err(|_| {
+                PortError::Permanent("ClusterMember.registration_hold is not 16 bytes".to_owned())
+            })?
+        };
+        members.push(ClusterMemberView {
+            node_id: member.node_id,
+            endpoint: member.endpoint,
+            tls_identity: member.tls_identity,
+            registration_hold: hold,
+            voter: member.voter,
+        });
+    }
+    let policy = raw.policy.map_or(
+        ClusterPolicyView {
+            mode: CommitAcknowledgementMode::Local,
+            acknowledgement_count: 0,
+            auto_failover: false,
+        },
+        |p| ClusterPolicyView {
+            mode: if p.mode == v1::ClusterAcknowledgementMode::Quorum as i32 {
+                CommitAcknowledgementMode::Quorum
+            } else {
+                CommitAcknowledgementMode::Local
+            },
+            acknowledgement_count: p.acknowledgement_count,
+            auto_failover: p.auto_failover,
+        },
+    );
+    Ok(ClusterStatusView {
+        cluster_id,
+        answering_node_id: raw.node_id,
+        members,
+        membership_changing: raw.membership_changing,
+        designated_node_id: raw.designated_node_id,
+        policy,
+        database_id,
+        history_incarnation: raw.history_incarnation,
+    })
+}
+
+fn decode_cluster_refusal(code: i32) -> ClusterRefusalKind {
+    match v1::ClusterRefusal::try_from(code) {
+        Ok(v1::ClusterRefusal::NotConfigured) => ClusterRefusalKind::NotConfigured,
+        Ok(v1::ClusterRefusal::NotLeader) => ClusterRefusalKind::NotLeader,
+        Ok(v1::ClusterRefusal::InProgress) => ClusterRefusalKind::InProgress,
+        Ok(v1::ClusterRefusal::LearnerBehind) => ClusterRefusalKind::LearnerBehind,
+        Ok(v1::ClusterRefusal::TargetBehind) => ClusterRefusalKind::TargetBehind,
+        Ok(v1::ClusterRefusal::AlreadyInitialised) => ClusterRefusalKind::AlreadyInitialised,
+        Ok(v1::ClusterRefusal::BarrierNotCovered) => ClusterRefusalKind::BarrierNotCovered,
+        _ => ClusterRefusalKind::Other(code),
     }
 }
 

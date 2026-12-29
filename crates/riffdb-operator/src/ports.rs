@@ -13,10 +13,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolumeClaim, Pod, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
+use k8s_openapi::api::networking::v1::NetworkPolicy;
+use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::crd::{RiffDBClusterStatus, RiffDBDatabaseStatus};
+use crate::crd::{CommitAcknowledgementMode, RiffDBClusterStatus, RiffDBDatabaseStatus};
 
 /// Boxed `Send` future returned by async boundary port methods.
 pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, PortError>> + Send + 'a>>;
@@ -154,6 +156,83 @@ impl fmt::Debug for RiffDbDialTarget {
     }
 }
 
+/// One Raft member reported by `GetClusterStatus` / `ChangeCluster`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClusterMemberView {
+    /// Nonzero Raft node identifier.
+    pub node_id: u64,
+    /// Member cluster-listener `https://` endpoint.
+    pub endpoint: String,
+    /// Canonical TLS identity bound to this member's leaf (`ADR-0393`).
+    pub tls_identity: String,
+    /// 16-byte registration hold (if recorded).
+    pub registration_hold: [u8; 16],
+    /// `true` if voter, `false` if learner.
+    pub voter: bool,
+}
+
+/// Replicated control-plane acknowledgement and failover policy (`ADR-0387`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClusterPolicyView {
+    /// Acknowledgement mode (`local` or `quorum`).
+    pub mode: CommitAcknowledgementMode,
+    /// Required distinct voter acknowledgements under `quorum` mode (0 under `local`).
+    pub acknowledgement_count: u32,
+    /// Whether automatic failover is enabled.
+    pub auto_failover: bool,
+}
+
+/// Applied Raft membership and lineage snapshot returned by `AdminService`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClusterStatusView {
+    /// 16-byte cluster ID.
+    pub cluster_id: [u8; 16],
+    /// Answering member's node ID.
+    pub answering_node_id: u64,
+    /// Current members sorted by `node_id`.
+    pub members: Vec<ClusterMemberView>,
+    /// True while a joint-consensus membership transition is in flight.
+    pub membership_changing: bool,
+    /// Currently designated primary node ID (`0` before first designation).
+    pub designated_node_id: u64,
+    /// Applied replicated policy.
+    pub policy: ClusterPolicyView,
+    /// 16-byte database ID of the answering node's store.
+    pub database_id: [u8; 16],
+    /// Current `history_incarnation` of the answering node's store.
+    pub history_incarnation: u64,
+}
+
+/// Typed `AdminService` cluster refusal returned in-band by `riffdbd`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClusterRefusalKind {
+    /// Control plane is not configured or not yet started (restart required after `cluster init`).
+    NotConfigured,
+    /// Answering node is not the current control-plane leader.
+    NotLeader,
+    /// Another membership or policy change is currently in flight.
+    InProgress,
+    /// Learner has not yet caught up with the control log (`cluster_learner_behind`).
+    LearnerBehind,
+    /// Switchover target is detached or did not acknowledge the hand-off tail in time.
+    TargetBehind,
+    /// `cluster init` was called on an already-initialized control store.
+    AlreadyInitialised,
+    /// Voter-drop barrier not yet covered by proposed configuration.
+    BarrierNotCovered,
+    /// Any other closed refusal code (carried with its numeric proto discriminant).
+    Other(i32),
+}
+
+/// Outcome of a `GetClusterStatus` or `ChangeCluster` RPC.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClusterRpcOutcome {
+    /// RPC succeeded and returned the resulting applied `ClusterStatusView`.
+    Status(ClusterStatusView),
+    /// Server returned a typed in-band `ClusterRefusal`.
+    Refused(ClusterRefusalKind),
+}
+
 /// Abstract Kubernetes resource persistence and pod-exec boundary.
 pub trait KubeStore: Send + Sync {
     /// Reads a Secret if it exists.
@@ -208,6 +287,17 @@ pub trait KubeStore: Send + Sync {
         namespace: &'a str,
         slice: EndpointSlice,
     ) -> PortFuture<'a, ()>;
+
+    /// Creates or updates a `networking.k8s.io/v1` NetworkPolicy.
+    fn upsert_network_policy<'a>(
+        &'a self,
+        namespace: &'a str,
+        policy: NetworkPolicy,
+    ) -> PortFuture<'a, ()>;
+
+    /// Creates or updates a `policy/v1` PodDisruptionBudget.
+    fn upsert_pdb<'a>(&'a self, namespace: &'a str, pdb: PodDisruptionBudget)
+    -> PortFuture<'a, ()>;
 
     /// Creates or updates a `cert-manager.io/v1` `Certificate` object (unstructured JSON).
     fn upsert_cert_manager_certificate<'a>(
@@ -266,6 +356,69 @@ pub trait RiffDbAdminPort: Send + Sync {
         target: &'a RiffDbDialTarget,
         capability_id: &'a str,
     ) -> PortFuture<'a, ()>;
+
+    /// Reads the applied Raft cluster status from a member (`GetClusterStatus`).
+    fn get_cluster_status<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+    ) -> PortFuture<'a, ClusterRpcOutcome>;
+
+    /// Initializes a one-voter Raft cluster on the seed node (`ChangeCluster(Initialize)`).
+    fn cluster_initialize<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+    ) -> PortFuture<'a, ClusterRpcOutcome>;
+
+    /// Adds a new learner (`ChangeCluster(AddLearner)`); primary mints its node ID & hold.
+    fn cluster_add_learner<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        member_endpoint: &'a str,
+        tls_identity: &'a str,
+    ) -> PortFuture<'a, ClusterRpcOutcome>;
+
+    /// Promotes a caught-up learner to voter (`ChangeCluster(PromoteLearner)`).
+    fn cluster_promote_learner<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome>;
+
+    /// Replaces a voter with a caught-up learner (`ChangeCluster(ReplaceVoter)`).
+    fn cluster_replace_voter<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        voter_node_id: u64,
+        learner_node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome>;
+
+    /// Removes a non-primary member (`ChangeCluster(RemoveMember)`).
+    fn cluster_remove_member<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome>;
+
+    /// Updates replicated acknowledgement/failover policy (`ChangeCluster(SetPolicy)`).
+    fn cluster_set_policy<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        policy: ClusterPolicyView,
+    ) -> PortFuture<'a, ClusterRpcOutcome>;
+
+    /// Executes a lossless primary hand-over (`ChangeCluster(SwitchoverTo)`).
+    fn cluster_switchover<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        target_node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome>;
 }
 
 /// Builds a Secret with `string_data` or `data` bytes cleanly from UTF-8 entries.

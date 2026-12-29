@@ -7,13 +7,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolumeClaim, Pod, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
+use k8s_openapi::api::networking::v1::NetworkPolicy;
+use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::crd::{RiffDBClusterStatus, RiffDBDatabaseStatus};
+use crate::crd::{CommitAcknowledgementMode, RiffDBClusterStatus, RiffDBDatabaseStatus};
 use crate::ports::{
-    Clock, DatabaseHealthSnapshot, ExecOutput, KubeStore, PortError, PortFuture, RiffDbAdminPort,
-    RiffDbDialTarget, RotatedOperatorCredential,
+    Clock, ClusterMemberView, ClusterPolicyView, ClusterRefusalKind, ClusterRpcOutcome,
+    ClusterStatusView, DatabaseHealthSnapshot, ExecOutput, KubeStore, PortError, PortFuture,
+    RiffDbAdminPort, RiffDbDialTarget, RotatedOperatorCredential,
 };
 
 /// Deterministic manual clock for testing certificate & credential renewal windows.
@@ -54,6 +57,8 @@ pub(crate) struct MemoryKubeStore {
     pub(crate) pvcs: Mutex<BTreeMap<NamespacedKey, PersistentVolumeClaim>>,
     pub(crate) services: Mutex<BTreeMap<NamespacedKey, Service>>,
     pub(crate) endpoint_slices: Mutex<BTreeMap<NamespacedKey, EndpointSlice>>,
+    pub(crate) network_policies: Mutex<BTreeMap<NamespacedKey, NetworkPolicy>>,
+    pub(crate) pdbs: Mutex<BTreeMap<NamespacedKey, PodDisruptionBudget>>,
     pub(crate) cert_manager_certs: Mutex<BTreeMap<NamespacedKey, Value>>,
     pub(crate) cluster_statuses: Mutex<BTreeMap<NamespacedKey, RiffDBClusterStatus>>,
     pub(crate) database_statuses: Mutex<BTreeMap<NamespacedKey, RiffDBDatabaseStatus>>,
@@ -210,6 +215,36 @@ impl KubeStore for MemoryKubeStore {
         })
     }
 
+    fn upsert_network_policy<'a>(
+        &'a self,
+        namespace: &'a str,
+        policy: NetworkPolicy,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            let name = policy.metadata.name.clone().unwrap_or_default();
+            self.network_policies
+                .lock()
+                .expect("lock")
+                .insert((namespace.to_owned(), name), policy);
+            Ok(())
+        })
+    }
+
+    fn upsert_pdb<'a>(
+        &'a self,
+        namespace: &'a str,
+        pdb: PodDisruptionBudget,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            let name = pdb.metadata.name.clone().unwrap_or_default();
+            self.pdbs
+                .lock()
+                .expect("lock")
+                .insert((namespace.to_owned(), name), pdb);
+            Ok(())
+        })
+    }
+
     fn upsert_cert_manager_certificate<'a>(
         &'a self,
         namespace: &'a str,
@@ -277,13 +312,80 @@ impl KubeStore for MemoryKubeStore {
     }
 }
 
-/// Deterministic mock RiffDB admin port recording health checks, rotations, and revocations.
+/// Simulated Raft cluster state inside `MockRiffDbAdminPort` for deterministic tests.
+#[derive(Clone, Debug)]
+pub(crate) struct MockRaftState {
+    pub(crate) initialized: bool,
+    pub(crate) seed_restarted: bool,
+    pub(crate) cluster_id: [u8; 16],
+    pub(crate) database_id: [u8; 16],
+    pub(crate) history_incarnation: u64,
+    pub(crate) next_node_id: u64,
+    pub(crate) designated_node_id: u64,
+    pub(crate) members: Vec<ClusterMemberView>,
+    pub(crate) policy: ClusterPolicyView,
+    pub(crate) seen_add_requests: BTreeMap<[u8; 16], u64>,
+    pub(crate) learners_behind: BTreeMap<u64, bool>,
+    pub(crate) switchover_refuse_target_behind: bool,
+    pub(crate) switchover_history: Vec<u64>,
+    pub(crate) replaced_voters: Vec<(u64, u64)>,
+}
+
+impl Default for MockRaftState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            seed_restarted: false,
+            cluster_id: [0xaa; 16],
+            database_id: [0xbb; 16],
+            history_incarnation: 1,
+            next_node_id: 1,
+            designated_node_id: 0,
+            members: Vec::new(),
+            policy: ClusterPolicyView {
+                mode: CommitAcknowledgementMode::Local,
+                acknowledgement_count: 0,
+                auto_failover: false,
+            },
+            seen_add_requests: BTreeMap::new(),
+            learners_behind: BTreeMap::new(),
+            switchover_refuse_target_behind: false,
+            switchover_history: Vec::new(),
+            replaced_voters: Vec::new(),
+        }
+    }
+}
+
+impl MockRaftState {
+    fn status_for(&self, tls_identity: &str) -> Option<ClusterStatusView> {
+        if !self.initialized || !self.seed_restarted {
+            return None;
+        }
+        let answering = self
+            .members
+            .iter()
+            .find(|m| m.tls_identity == tls_identity)?;
+        Some(ClusterStatusView {
+            cluster_id: self.cluster_id,
+            answering_node_id: answering.node_id,
+            members: self.members.clone(),
+            membership_changing: false,
+            designated_node_id: self.designated_node_id,
+            policy: self.policy,
+            database_id: self.database_id,
+            history_incarnation: self.history_incarnation,
+        })
+    }
+}
+
+/// Deterministic mock RiffDB admin port recording health checks, rotations, revocations, and Raft calls.
 #[derive(Default)]
 pub(crate) struct MockRiffDbAdminPort {
     pub(crate) health_by_token: Mutex<BTreeMap<String, DatabaseHealthSnapshot>>,
     pub(crate) next_rotation: Mutex<Option<RotatedOperatorCredential>>,
     pub(crate) rotated_predecessors: Mutex<Vec<String>>,
     pub(crate) revoked_capabilities: Mutex<Vec<String>>,
+    pub(crate) raft: Mutex<MockRaftState>,
 }
 
 impl MockRiffDbAdminPort {
@@ -356,6 +458,224 @@ impl RiffDbAdminPort for MockRiffDbAdminPort {
                 .expect("lock")
                 .push(capability_id.to_owned());
             Ok(())
+        })
+    }
+
+    fn get_cluster_status<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        Box::pin(async move {
+            let state = self.raft.lock().expect("lock");
+            if let Some(view) = state.status_for(&target.tls_server_name) {
+                return Ok(ClusterRpcOutcome::Status(view));
+            }
+            Ok(ClusterRpcOutcome::Refused(
+                ClusterRefusalKind::NotConfigured,
+            ))
+        })
+    }
+
+    fn cluster_initialize<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        _request_id: &'a [u8; 16],
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        Box::pin(async move {
+            let mut state = self.raft.lock().expect("lock");
+            if state.initialized {
+                return Ok(ClusterRpcOutcome::Refused(
+                    ClusterRefusalKind::AlreadyInitialised,
+                ));
+            }
+            let node_id = state.next_node_id;
+            state.next_node_id += 1;
+            state.initialized = true;
+            state.designated_node_id = node_id;
+            let mut hold = [0u8; 16];
+            hold[0] = u8::try_from(node_id).unwrap_or(1);
+            state.members.push(ClusterMemberView {
+                node_id,
+                endpoint: format!("https://{}:7444", target.tls_server_name),
+                tls_identity: target.tls_server_name.clone(),
+                registration_hold: hold,
+                voter: true,
+            });
+            Ok(ClusterRpcOutcome::Status(ClusterStatusView {
+                cluster_id: state.cluster_id,
+                answering_node_id: node_id,
+                members: state.members.clone(),
+                membership_changing: false,
+                designated_node_id: 0,
+                policy: state.policy,
+                database_id: state.database_id,
+                history_incarnation: state.history_incarnation,
+            }))
+        })
+    }
+
+    fn cluster_add_learner<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        request_id: &'a [u8; 16],
+        member_endpoint: &'a str,
+        tls_identity: &'a str,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        Box::pin(async move {
+            let mut state = self.raft.lock().expect("lock");
+            let Some(answering) = state.status_for(&target.tls_server_name) else {
+                return Ok(ClusterRpcOutcome::Refused(
+                    ClusterRefusalKind::NotConfigured,
+                ));
+            };
+            if answering.answering_node_id != state.designated_node_id {
+                return Ok(ClusterRpcOutcome::Refused(ClusterRefusalKind::NotLeader));
+            }
+            if state.seen_add_requests.contains_key(request_id) {
+                return Ok(ClusterRpcOutcome::Status(
+                    state
+                        .status_for(&target.tls_server_name)
+                        .expect("answering member"),
+                ));
+            }
+            let node_id = state.next_node_id;
+            state.next_node_id += 1;
+            let mut hold = [0u8; 16];
+            hold[0] = u8::try_from(node_id).unwrap_or(1);
+            hold[15] = 0x01;
+            state.members.push(ClusterMemberView {
+                node_id,
+                endpoint: member_endpoint.to_owned(),
+                tls_identity: tls_identity.to_owned(),
+                registration_hold: hold,
+                voter: false,
+            });
+            state.seen_add_requests.insert(*request_id, node_id);
+            Ok(ClusterRpcOutcome::Status(
+                state
+                    .status_for(&target.tls_server_name)
+                    .expect("answering member"),
+            ))
+        })
+    }
+
+    fn cluster_promote_learner<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        _request_id: &'a [u8; 16],
+        node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        Box::pin(async move {
+            let mut state = self.raft.lock().expect("lock");
+            if state
+                .learners_behind
+                .get(&node_id)
+                .copied()
+                .unwrap_or(false)
+            {
+                return Ok(ClusterRpcOutcome::Refused(
+                    ClusterRefusalKind::LearnerBehind,
+                ));
+            }
+            if let Some(member) = state.members.iter_mut().find(|m| m.node_id == node_id) {
+                member.voter = true;
+            }
+            Ok(ClusterRpcOutcome::Status(
+                state
+                    .status_for(&target.tls_server_name)
+                    .expect("answering member"),
+            ))
+        })
+    }
+
+    fn cluster_replace_voter<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        _request_id: &'a [u8; 16],
+        voter_node_id: u64,
+        learner_node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        Box::pin(async move {
+            let mut state = self.raft.lock().expect("lock");
+            if state
+                .learners_behind
+                .get(&learner_node_id)
+                .copied()
+                .unwrap_or(false)
+            {
+                return Ok(ClusterRpcOutcome::Refused(
+                    ClusterRefusalKind::LearnerBehind,
+                ));
+            }
+            state.members.retain(|m| m.node_id != voter_node_id);
+            if let Some(learner) = state
+                .members
+                .iter_mut()
+                .find(|m| m.node_id == learner_node_id)
+            {
+                learner.voter = true;
+            }
+            state.replaced_voters.push((voter_node_id, learner_node_id));
+            Ok(ClusterRpcOutcome::Status(
+                state
+                    .status_for(&target.tls_server_name)
+                    .expect("answering member"),
+            ))
+        })
+    }
+
+    fn cluster_remove_member<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        _request_id: &'a [u8; 16],
+        node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        Box::pin(async move {
+            let mut state = self.raft.lock().expect("lock");
+            state.members.retain(|m| m.node_id != node_id);
+            Ok(ClusterRpcOutcome::Status(
+                state
+                    .status_for(&target.tls_server_name)
+                    .expect("answering member"),
+            ))
+        })
+    }
+
+    fn cluster_set_policy<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        _request_id: &'a [u8; 16],
+        policy: ClusterPolicyView,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        Box::pin(async move {
+            let mut state = self.raft.lock().expect("lock");
+            state.policy = policy;
+            Ok(ClusterRpcOutcome::Status(
+                state
+                    .status_for(&target.tls_server_name)
+                    .expect("answering member"),
+            ))
+        })
+    }
+
+    fn cluster_switchover<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        _request_id: &'a [u8; 16],
+        target_node_id: u64,
+    ) -> PortFuture<'a, ClusterRpcOutcome> {
+        Box::pin(async move {
+            let mut state = self.raft.lock().expect("lock");
+            if state.switchover_refuse_target_behind {
+                return Ok(ClusterRpcOutcome::Refused(ClusterRefusalKind::TargetBehind));
+            }
+            state.designated_node_id = target_node_id;
+            state.switchover_history.push(target_node_id);
+            Ok(ClusterRpcOutcome::Status(
+                state
+                    .status_for(&target.tls_server_name)
+                    .expect("answering member"),
+            ))
         })
     }
 }
