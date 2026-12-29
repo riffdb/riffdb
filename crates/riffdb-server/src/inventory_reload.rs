@@ -1,8 +1,9 @@
 //! Online dynamic multi-database inventory provisioning and deprovisioning (`ADR-0319`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use riffdb_api_grpc::{GrpcDatabaseRoutes, GrpcLifecycleRoute};
 use riffdb_service::RiffDbService;
@@ -12,8 +13,8 @@ use tokio::task::JoinHandle as TokioJoinHandle;
 use crate::config::{DatabaseConfig, ServerConfig, ServerConfigError, ServerMode};
 use crate::daemon::{
     DaemonError, GenerationInputs, InitialDatabaseAction, MultiDatabaseEvent, MultiDatabaseGraph,
-    TransportFileIdentity, build_info, incomplete_contract_migration, initial_database_action,
-    replication_roles, spawn_multi_runtime_monitor, transport_file_identity,
+    build_info, incomplete_contract_migration, initial_database_action, replication_roles,
+    spawn_multi_runtime_monitor,
 };
 use crate::hosted_mcp::HostedMcp;
 use crate::http_ingress::HostedHttp;
@@ -123,23 +124,75 @@ pub(crate) struct InventoryReconciliationSummary {
     pub(crate) removed: Vec<DatabaseAlias>,
 }
 
+/// Target regular-file identity of a reloadable TOML configuration file.
+///
+/// Follows symlinks via `std::fs::metadata` so Kubernetes `ConfigMap` volume mounts
+/// (`riffdbd.toml -> ..data/riffdbd.toml -> ..<timestamp>/riffdbd.toml`) resolve to
+/// their active target file and detect atomic `..data` swaps cleanly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ConfigFileIdentity {
+    bytes: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn config_file_identity(path: &Path) -> Result<ConfigFileIdentity, DaemonError> {
+    let metadata = std::fs::metadata(path).map_err(|_| DaemonError::TlsMaterial)?;
+    if !metadata.file_type().is_file() || metadata.len() == 0 {
+        return Err(DaemonError::TlsMaterial);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if metadata.permissions().mode() & 0o002 != 0 {
+            return Err(DaemonError::TlsMaterialPermissions);
+        }
+        Ok(ConfigFileIdentity {
+            bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(ConfigFileIdentity {
+            bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+fn supports_named_database_reload(config: &ServerConfig) -> bool {
+    if !config.uses_named_databases() {
+        return false;
+    }
+    match config.mode() {
+        ServerMode::Primary => true,
+        ServerMode::Follower => config.databases().iter().all(|db| db.follower().is_none()),
+    }
+}
+
 /// Monitors the server's TOML configuration file and reconciles `[databases.<alias>]` deltas.
 pub(crate) struct ReloadableDatabaseInventory {
     config_path: PathBuf,
-    current_file: TransportFileIdentity,
-    rejected_file: Option<TransportFileIdentity>,
+    current_file: ConfigFileIdentity,
+    rejected_file: Option<ConfigFileIdentity>,
     unavailable_reported: bool,
 }
 
 impl ReloadableDatabaseInventory {
     /// Initializes file-identity tracking when `config` was loaded from a named-database TOML file
-    /// in `ServerMode::Primary`.
+    /// in primary mode or multi-database Raft control-plane mode.
     pub(crate) fn load(config: &ServerConfig) -> Option<Self> {
-        if !config.uses_named_databases() || config.mode() != ServerMode::Primary {
+        if !supports_named_database_reload(config) {
             return None;
         }
         let config_path = config.config_file_path()?.to_path_buf();
-        let current_file = transport_file_identity(&config_path, false).ok()?;
+        let current_file = config_file_identity(&config_path).ok()?;
         Some(Self {
             config_path,
             current_file,
@@ -170,7 +223,7 @@ impl ReloadableDatabaseInventory {
             crate::key_reload::poll_digest_keys_for_paths(&cap_path, &idem_path);
         })
         .await;
-        let Ok(observed) = transport_file_identity(&self.config_path, false) else {
+        let Ok(observed) = config_file_identity(&self.config_path) else {
             if !self.unavailable_reported {
                 crate::operational_logging::emit(
                     crate::operational_logging::OperationalEvent::ReloadUnavailable,
@@ -444,10 +497,9 @@ fn validate_reload_compatibility(
     candidate: &ServerConfig,
     graphs: &[MultiDatabaseGraph],
 ) -> Result<(), InventoryReloadError> {
-    if !current.uses_named_databases()
-        || !candidate.uses_named_databases()
-        || current.mode() != ServerMode::Primary
-        || candidate.mode() != ServerMode::Primary
+    if !supports_named_database_reload(current)
+        || !supports_named_database_reload(candidate)
+        || current.mode() != candidate.mode()
     {
         return Err(InventoryReloadError::IncompatibleMode);
     }
@@ -543,9 +595,17 @@ fn apply_retained_soft_limit_updates(
         if let Some(entry) = graphs
             .iter()
             .find(|g| !g.deprovisioned && &g.alias == *alias)
-            && let Some(running) = entry.graph.as_ref()
         {
-            running.update_soft_limits(candidate_db.limits());
+            if let Some(running) = entry.graph.as_ref() {
+                running.update_soft_limits(candidate_db.limits());
+            } else if let Some(follower) = entry.follower.as_ref() {
+                follower.update_storage_quota(
+                    candidate_db
+                        .limits()
+                        .max_storage_bytes()
+                        .map(std::num::NonZeroU64::get),
+                );
+            }
         }
     }
 }

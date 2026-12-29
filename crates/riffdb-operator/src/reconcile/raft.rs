@@ -679,39 +679,40 @@ pub async fn reconcile_raft_cluster(
         return Ok(status);
     }
 
-    // If seed was deleted after init (or any already-joined instance pod is absent), recreate it cleanly.
-    // Never launch a joiner Pod (`sequence > 1`) until every database has written its join-file Secret,
-    // otherwise `riffdbd` started with `mode = "follower"` refuses databases lacking a `join_file`.
+    // Continuously reconcile member TLS certificates, ConfigMaps (picking up online soft-limit
+    // changes), and monotonic RWO PVC expansions for all active instances, and recreate any missing
+    // member Pod cleanly. Never launch a missing joiner Pod (`sequence > 1`) until every database
+    // has written its join-file Secret, otherwise `riffdbd` started with `mode = "follower"`
+    // refuses databases lacking a `join_file`.
     for inst in &status.instances {
-        if store.get_pod(namespace, &inst.name).await?.is_none() {
-            let is_joiner = inst.sequence > 1;
-            if is_joiner {
-                let mut all_joins_ready = true;
-                for db in &dbs {
-                    let secret_name = join_file_secret_for(&inst.name, &db.spec.alias, multi_db);
-                    if store.get_secret(namespace, &secret_name).await?.is_none() {
-                        all_joins_ready = false;
-                        break;
-                    }
-                }
-                if !all_joins_ready {
-                    continue;
+        let pod_missing = store.get_pod(namespace, &inst.name).await?.is_none();
+        let is_joiner = inst.sequence > 1;
+        if pod_missing && is_joiner {
+            let mut all_joins_ready = true;
+            for db in &dbs {
+                let secret_name = join_file_secret_for(&inst.name, &db.spec.alias, multi_db);
+                if store.get_secret(namespace, &secret_name).await?.is_none() {
+                    all_joins_ready = false;
+                    break;
                 }
             }
-            ensure_member_resources_multi(
-                store,
-                clock,
-                namespace,
-                cluster_name,
-                &cluster.spec,
-                &dbs,
-                &inst.name,
-                &inst.tls_identity,
-                &extra_sans,
-                is_joiner,
-            )
-            .await?;
+            if !all_joins_ready {
+                continue;
+            }
         }
+        ensure_member_resources_multi(
+            store,
+            clock,
+            namespace,
+            cluster_name,
+            &cluster.spec,
+            &dbs,
+            &inst.name,
+            &inst.tls_identity,
+            &extra_sans,
+            is_joiner,
+        )
+        .await?;
     }
 
     let any_live_status = probes.values().any(|p| p.latest_status.is_some());

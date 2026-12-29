@@ -1433,7 +1433,7 @@ async fn run_server(
 pub(crate) struct MultiDatabaseGraph {
     pub(crate) alias: DatabaseAlias,
     pub(crate) graph: Option<RunningProductionGraph>,
-    follower: Option<follower::RunningFollowerGeneration>,
+    pub(crate) follower: Option<follower::RunningFollowerGeneration>,
     pub(crate) lifecycle: Arc<ProductionLifecycleRoute>,
     pub(crate) routing: RuntimeRoutingState,
     pub(crate) maintenance_lifecycle: Arc<MaintenanceLifecycle>,

@@ -14,6 +14,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
 use kube::api::{Api, ListParams};
 use kube::runtime::controller::{Action, Config as ControllerConfig, Controller};
+use kube::runtime::reflector::ObjectRef;
 use kube::runtime::watcher;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -117,6 +118,10 @@ pub async fn run_controller_manager(
     let restore_api = scoped_api::<RiffDBRestore>(client.clone(), namespace.as_deref());
 
     let cluster_ctrl = Controller::new(cluster_api, wc.clone())
+        .watches(db_api.clone(), wc.clone(), |db| {
+            let ns = db.metadata.namespace.as_deref().unwrap_or("default");
+            Some(ObjectRef::new(&db.spec.cluster_ref.name).within(ns))
+        })
         .with_config(cfg.clone())
         .run(reconcile_cluster_cr, error_policy, Arc::clone(&ctx))
         .for_each(|res| async move { log_controller_event("RiffDBCluster", res) });

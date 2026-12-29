@@ -1227,4 +1227,28 @@ async fn multi_db_raft_clears_consumed_request_id_after_refusal_and_reused_id_va
         status.in_flight_cluster_request_ids_by_database.is_empty(),
         "no stale in-flight request IDs may remain after convergence"
     );
+
+    // Steady-state soft-limit update regression: changing `maxStorageBytes` on a bound
+    // `RiffDBDatabase` MUST re-render and upsert every running Raft member's ConfigMap
+    // without recreating or restarting any Pod.
+    let mut updated_dbs = dbs.clone();
+    updated_dbs[1].spec.limits.max_storage_bytes = Some(1_073_741_824);
+    cluster.status = Some(status);
+    clock.tick();
+    let after_limit_change = reconcile_raft_cluster(&store, &admin, &clock, &cluster, &updated_dbs)
+        .await
+        .expect("steady-state reconcile after soft-limit update");
+    assert_eq!(after_limit_change.phase, ClusterPhase::Ready);
+    for inst_name in ["reqid-ha-1", "reqid-ha-2", "reqid-ha-3"] {
+        let cm = store
+            .get_config_map(ns, &member_config_map_name(inst_name))
+            .await
+            .unwrap()
+            .expect("member ConfigMap");
+        let toml = &cm.data.as_ref().unwrap()["riffdbd.toml"];
+        assert!(
+            toml.contains("max_storage_bytes = 1073741824"),
+            "steady-state Raft reconcile must update {inst_name} ConfigMap with new soft limit:\n{toml}"
+        );
+    }
 }

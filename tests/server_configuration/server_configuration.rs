@@ -1677,6 +1677,106 @@ command CreateItem(id: Uuid, label: String) -> Item {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn online_reload_follows_kubernetes_configmap_symlink_rotation() -> TestResult<()> {
+    let root = TestRoot::new("k8s-configmap-symlink-reload")?;
+    let paths = ProcessPaths::new(root.path())?;
+    let alpha_db = root.path().join("alpha.redb");
+    let alpha_backups = root.path().join("alpha-backups");
+    let alpha_proj = root.path().join("alpha-proj");
+    fs::create_dir_all(&alpha_backups)?;
+    fs::create_dir_all(&alpha_proj)?;
+
+    let app_addr = reserve_loopback_address()?;
+    let metrics_addr = reserve_loopback_address()?;
+
+    let render_config = |quota: u64| -> TestResult<String> {
+        Ok(format!(
+            "[server]\n\
+             audience = \"k8s-symlink-audience\"\n\
+             capability_keys = {cap:?}\n\
+             idempotency_keys = {idem:?}\n\
+             metrics_listen = {metrics:?}\n\
+             \n\
+             [server.application_listener]\n\
+             mode = \"loopback_cleartext\"\n\
+             listen = {app:?}\n\
+             \n\
+             [databases.alpha]\n\
+             path = {alpha_db:?}\n\
+             environment = \"test\"\n\
+             backup_root = {alpha_backups:?}\n\
+             projections_root = {alpha_proj:?}\n\
+             \n\
+             [databases.alpha.limits]\n\
+             extent_profile = \"compact\"\n\
+             max_storage_bytes = {quota}\n",
+            cap = paths.capability_keys.to_str().ok_or("utf8")?,
+            idem = paths.idempotency_keys.to_str().ok_or("utf8")?,
+            metrics = metrics_addr.to_string(),
+            app = app_addr.to_string(),
+            alpha_db = alpha_db.to_str().ok_or("utf8")?,
+            alpha_backups = alpha_backups.to_str().ok_or("utf8")?,
+            alpha_proj = alpha_proj.to_str().ok_or("utf8")?,
+        ))
+    };
+
+    // Simulate Kubernetes ConfigMap volume atomic symlink projection:
+    //   etc/riffdbd.toml -> ..data/riffdbd.toml
+    //   etc/..data       -> ..2026_12_29_v1  (then atomically renamed to ..2026_12_29_v2)
+    let etc_dir = root.path().join("etc-riffdb");
+    let v1_dir = etc_dir.join("..2026_12_29_v1");
+    let v2_dir = etc_dir.join("..2026_12_29_v2");
+    fs::create_dir_all(&v1_dir)?;
+    fs::create_dir_all(&v2_dir)?;
+    let quota_16m: u64 = 16 * 1024 * 1024;
+    let quota_64m: u64 = 64 * 1024 * 1024;
+    fs::write(v1_dir.join("riffdbd.toml"), render_config(quota_16m)?)?;
+    fs::write(v2_dir.join("riffdbd.toml"), render_config(quota_64m)?)?;
+    std::os::unix::fs::symlink("..2026_12_29_v1", etc_dir.join("..data"))?;
+    let config_path = etc_dir.join("riffdbd.toml");
+    std::os::unix::fs::symlink("..data/riffdbd.toml", &config_path)?;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    clear_server_environment(&mut command);
+    command.arg("--config").arg(&config_path);
+
+    run_to_readiness_with(command, || {
+        let (_, before) = http_get(metrics_addr, "/metrics")?;
+        assert!(
+            before.contains(&format!(
+                "riffdb_database_storage_quota_bytes{{database=\"alpha\"}} {quota_16m}"
+            )),
+            "expected initial 16 MiB quota:\n{before}"
+        );
+
+        // Atomic kubelet ConfigMap symlink swap.
+        let tmp_link = etc_dir.join("..data_tmp");
+        std::os::unix::fs::symlink("..2026_12_29_v2", &tmp_link)?;
+        fs::rename(&tmp_link, etc_dir.join("..data"))?;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, after) = http_get(metrics_addr, "/metrics")?;
+            if after.contains(&format!(
+                "riffdb_database_storage_quota_bytes{{database=\"alpha\"}} {quota_64m}"
+            )) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "expected online soft-limit reload across Kubernetes ConfigMap symlink swap to 64 MiB:\n{after}"
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 #[test]
 fn compact_cache_profile_bounds_memory_and_preserves_durability_invariants() -> TestResult<()> {
     use riffdb_auth::bootstrap_secret::{SystemEntropy, generate_bootstrap_credential};

@@ -17,19 +17,20 @@ const OPEN_RETRY_MAXIMUM: Duration = Duration::from_secs(2);
 
 /// A follower generation belongs to the same per-database daemon owner as a source.
 /// Transport admission closes before this value drains the applier and readers.
-pub(super) struct RunningFollowerGeneration {
+pub(crate) struct RunningFollowerGeneration {
     alias: riffdb_types::DatabaseAlias,
     worker: RunningFollowerReceiver,
     service: crate::process_graph::RunningFollowerService,
-    #[expect(
-        dead_code,
-        reason = "RAII guard keeps follower database registered on the shared metrics listener"
-    )]
     metrics_registration: Option<crate::telemetry_exporter::DatabaseMetricsRegistrationGuard>,
 }
 impl RunningFollowerGeneration {
     pub(super) fn is_available(&self) -> bool {
         self.service.is_available()
+    }
+    pub(crate) fn update_storage_quota(&self, max_storage_bytes: Option<u64>) {
+        if let Some(guard) = &self.metrics_registration {
+            guard.update_storage_quota(max_storage_bytes);
+        }
     }
     pub(super) fn hosted_mcp_dependencies(
         &self,

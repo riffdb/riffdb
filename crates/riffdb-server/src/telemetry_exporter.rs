@@ -349,7 +349,7 @@ pub(crate) struct DatabaseMetricsRegistrationGuard {
 }
 
 impl DatabaseMetricsRegistrationGuard {
-    fn update_storage_quota(&self, max_storage_bytes: Option<u64>) {
+    pub(crate) fn update_storage_quota(&self, max_storage_bytes: Option<u64>) {
         if let Some(generation) = self.generation {
             self.listener
                 .registry
