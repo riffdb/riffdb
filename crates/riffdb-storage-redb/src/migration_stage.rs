@@ -73,6 +73,7 @@ pub use cutover_stage::{
 #[path = "migration_delta_stage.rs"]
 pub(crate) mod delta_stage;
 pub use delta_stage::{
+    FollowerMigrationSnapshotHandle,
     complete_interrupted_follower_online_migration_cutover_if_needed, decode_delta_transaction,
     discard_follower_online_migration_stage, extract_online_migration_sync_events,
     follower_online_migration_delta_spill_path, follower_online_migration_stage_path,

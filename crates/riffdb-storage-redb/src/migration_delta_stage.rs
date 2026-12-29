@@ -912,6 +912,155 @@ pub fn follower_online_migration_stage_path(
     ))
 }
 
+/// Pinned MVCC read snapshot of a live follower `.redb` store used to
+/// materialize a parallel online contract migration stage off the replication
+/// apply thread without blocking replication frame applies or acknowledgements.
+pub struct FollowerMigrationSnapshotHandle {
+    follower_db_path: PathBuf,
+    // Drop `read_tx` before `_shared` so the underlying database stays alive
+    // for the full lifetime of the MVCC read transaction.
+    read_tx: redb::ReadTransaction,
+    _shared: std::sync::Arc<crate::store::SharedRedb>,
+}
+
+impl FollowerMigrationSnapshotHandle {
+    pub(crate) fn new(
+        follower_db_path: PathBuf,
+        shared: std::sync::Arc<crate::store::SharedRedb>,
+        read_tx: redb::ReadTransaction,
+    ) -> Self {
+        Self {
+            follower_db_path,
+            read_tx,
+            _shared: shared,
+        }
+    }
+
+    /// Materializes the pinned MVCC snapshot into the follower's parallel
+    /// online contract migration stage path, polling `cancel` periodically so
+    /// aborts and daemon shutdown exit promptly without stalling replication.
+    pub fn materialize_stage(
+        self,
+        operation_id: ContractMigrationOperationId,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PathBuf, StorageError> {
+        use redb::TableHandle as _;
+
+        if cancel.load(Ordering::Acquire) {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let stage_path = follower_online_migration_stage_path(&self.follower_db_path, operation_id);
+        let staging_path = stage_path.with_extension("redb.snap-tmp");
+        discard_follower_online_migration_stage(&self.follower_db_path, operation_id)?;
+        let _ = std::fs::remove_file(&staging_path);
+
+        let build_result = (|| -> Result<(), StorageError> {
+            let _resolver = crate::history_stub::HistoryResolver::register_beside(
+                &self.follower_db_path,
+                &self.read_tx,
+            );
+            let dest_db = redb::Database::builder()
+                .create(&staging_path)
+                .map_err(crate::error::database_error)?;
+            let mut write_tx = dest_db
+                .begin_write()
+                .map_err(crate::error::transaction_error)?;
+            write_tx.set_two_phase_commit(false);
+            write_tx.set_quick_repair(true);
+            write_tx
+                .set_durability(redb::Durability::Immediate)
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+            crate::layout::create_all_tables(&write_tx).map_err(crate::error::table_error)?;
+
+            let mut entries_copied = 0usize;
+            for handle in self
+                .read_tx
+                .list_tables()
+                .map_err(crate::error::precommit_storage_error)?
+            {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(storage_error(StorageErrorKind::Unavailable));
+                }
+                let table_name = handle.name();
+                if table_name == META.name() {
+                    let src = self
+                        .read_tx
+                        .open_table(META)
+                        .map_err(crate::error::table_error)?;
+                    let mut dst = write_tx
+                        .open_table(META)
+                        .map_err(crate::error::table_error)?;
+                    for entry in src.iter().map_err(crate::error::precommit_storage_error)? {
+                        let (key, value) = entry.map_err(crate::error::precommit_storage_error)?;
+                        dst.insert(key.value(), value.value())
+                            .map_err(crate::error::precommit_storage_error)?;
+                    }
+                    continue;
+                }
+                let definition = redb::TableDefinition::<&[u8], &[u8]>::new(table_name);
+                let src = self
+                    .read_tx
+                    .open_table(definition)
+                    .map_err(crate::error::table_error)?;
+                let mut dst = write_tx
+                    .open_table(definition)
+                    .map_err(crate::error::table_error)?;
+                let is_commits = table_name == crate::layout::COMMITS.name();
+                let is_history = table_name == crate::changelog_v3_activation::HISTORY.name();
+                for entry in src.iter().map_err(crate::error::precommit_storage_error)? {
+                    entries_copied = entries_copied.wrapping_add(1);
+                    if entries_copied.is_multiple_of(512) && cancel.load(Ordering::Acquire) {
+                        return Err(storage_error(StorageErrorKind::Unavailable));
+                    }
+                    let (key, value) = entry.map_err(crate::error::precommit_storage_error)?;
+                    if is_commits {
+                        let resolved = crate::history_stub::resolve_commits_value(value.value())?;
+                        dst.insert(key.value(), resolved.as_ref())
+                            .map_err(crate::error::precommit_storage_error)?;
+                    } else if is_history {
+                        let resolved = crate::history_stub::resolve_history_value(value.value())?;
+                        dst.insert(key.value(), resolved.as_ref())
+                            .map_err(crate::error::precommit_storage_error)?;
+                    } else {
+                        dst.insert(key.value(), value.value())
+                            .map_err(crate::error::precommit_storage_error)?;
+                    }
+                }
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err(storage_error(StorageErrorKind::Unavailable));
+            }
+            write_tx.commit().map_err(crate::error::commit_error)?;
+            drop(dest_db);
+            let file = std::fs::File::open(&staging_path)
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+            file.sync_all()
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(storage_error(StorageErrorKind::Unavailable));
+            }
+            std::fs::rename(&staging_path, &stage_path)
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+            // CVT-013: the stage, opened as a store, carries this release's fence
+            // before its v2 marker.
+            crate::format_preflight::ensure_current_fence(&stage_path)
+                .map_err(crate::store::format_preflight_storage_error)?;
+            let src_marker = crate::durable_format_marker_path(&self.follower_db_path);
+            let dst_marker = crate::durable_format_marker_path(&stage_path);
+            std::fs::copy(&src_marker, &dst_marker)
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+            Ok(())
+        })();
+
+        if let Err(err) = build_result {
+            let _ = std::fs::remove_file(&staging_path);
+            let _ = discard_follower_online_migration_stage(&self.follower_db_path, operation_id);
+            return Err(err);
+        }
+        Ok(stage_path)
+    }
+}
+
 /// Snapshots a follower `.redb` and its `.riffdb-format` marker into a private
 /// sibling stage path for parallel online contract migration (`MIG-023`).
 pub fn snapshot_follower_for_online_migration(

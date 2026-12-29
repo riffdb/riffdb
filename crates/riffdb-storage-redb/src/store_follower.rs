@@ -527,6 +527,25 @@ impl RedbFollowerApplier {
         )
     }
 
+    /// Pins an MVCC read snapshot of the follower store at its current
+    /// materialized redb root so a parallel online contract migration stage
+    /// can be materialized asynchronously off the replication apply thread.
+    pub fn capture_online_migration_snapshot(
+        &self,
+    ) -> Result<crate::FollowerMigrationSnapshotHandle, StorageError> {
+        self.ensure_live()?;
+        let read_tx = self
+            .shared
+            .database
+            .begin_read()
+            .map_err(transaction_error)?;
+        Ok(crate::FollowerMigrationSnapshotHandle::new(
+            self.database_path().to_path_buf(),
+            Arc::clone(&self.shared),
+            read_tx,
+        ))
+    }
+
     /// Reads any persisted `OnlineMigrationPrepareV1` sync record for `operation_id`
     /// so a follower restarted between `Prepare` and `Cutover` can reconstruct its
     /// stage on cutover (`MIG-023`, `ADR-0353`).

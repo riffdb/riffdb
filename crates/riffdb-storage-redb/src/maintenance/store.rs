@@ -922,10 +922,12 @@ impl RedbMaintenanceStorage {
             self.database_file.clone(),
             self.backup_root.clone(),
             self.staged_directory.clone(),
+            self.retired_directory.clone(),
             &self.database_parent_guard,
             &self.backup_root_guard,
             &self.maintenance_directory_guard,
             &self.staged_directory_guard,
+            &self.retired_directory_guard,
             self.test_controller.clone(),
         )
     }

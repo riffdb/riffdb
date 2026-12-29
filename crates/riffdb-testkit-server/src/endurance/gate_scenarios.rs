@@ -406,7 +406,9 @@ async fn run_m6_policy_ack_migration(
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut last_phase = 0_i32;
     let mut last_online_phase = 0_i32;
+    let mut last_tick = Instant::now();
     loop {
+        let _ = cluster.tick_desk_if_due(&mut last_tick).await;
         let state = match client
             .get_contract_migration_operation(
                 v1::GetContractMigrationOperationRequest {
@@ -1002,10 +1004,25 @@ async fn run_b4_refuse_invalid_backups(
     let backups = cluster.node(slot)?.root.join("data/backups");
     let corrupt_dir = backups.join("shakedown-b4-corrupt");
     let incomplete_dir = backups.join("shakedown-b4-incomplete");
+    let mut b4_tick = Instant::now();
     if runtime.is_cloud() {
         let machine = cluster.node(slot)?.machine.clone();
         let remote_backups = cluster.slot_remote_data_dir(runtime, slot)?.join("backups");
-        runtime.prepare_b4_backups(&machine, &remote_backups, &src_name)?;
+        let rt = runtime.clone();
+        let src_clone = src_name.clone();
+        let prep_handle = tokio::task::spawn_blocking(move || {
+            rt.prepare_b4_backups(&machine, &remote_backups, &src_clone)
+        });
+        loop {
+            if prep_handle.is_finished() {
+                prep_handle
+                    .await
+                    .map_err(|_| other("prepare_b4_backups task panicked"))??;
+                break;
+            }
+            let _ = cluster.tick_desk_if_due(&mut b4_tick).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     } else {
         let source = backups.join(&src_name);
         let _ = fs::remove_dir_all(&corrupt_dir);
@@ -1030,7 +1047,6 @@ async fn run_b4_refuse_invalid_backups(
             return Err(other("no file in backup copy to corrupt for B4"));
         }
     }
-    let mut b4_tick = Instant::now();
     for name in ["shakedown-b4-corrupt", "shakedown-b4-incomplete"] {
         let _ = cluster.tick_desk_if_due(&mut b4_tick).await;
         let output = run_operator_cli_raw(

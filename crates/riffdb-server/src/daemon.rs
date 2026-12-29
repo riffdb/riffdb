@@ -99,7 +99,7 @@ use crate::maintenance_driver::{
     RecoveryMaintenanceDriverRequest, complete_prepared_online_restore,
     contract_migration_backup_build_metadata, mark_draining, mark_offline,
     prepare_online_restore_stage, run_offline_maintenance, run_online_create_backup,
-    run_online_storage_scrub, run_recovery_restore,
+    run_online_retire_backup, run_online_storage_scrub, run_recovery_restore,
 };
 use crate::maintenance_lifecycle::MaintenanceLifecycle;
 use crate::maintenance_recovery_controller::{
@@ -2985,6 +2985,7 @@ async fn run_multi_database_server(
                                 && matches!(
                                     &trigger,
                                     MaintenanceTrigger::CreateBackup { .. }
+                                        | MaintenanceTrigger::RetireBackup { .. }
                                         | MaintenanceTrigger::StorageScrub { .. }
                                 )
                         }) {
@@ -3027,6 +3028,23 @@ async fn run_multi_database_server(
                                             let res = tokio::task::spawn_blocking(move || {
                                                 let _custody = custody;
                                                 run_online_create_backup(
+                                                    &storage,
+                                                    &shared_ports,
+                                                    &maintenance_lifecycle,
+                                                    op_id,
+                                                )
+                                                .map_err(|_| DaemonError::MaintenanceDriver)
+                                            })
+                                            .await;
+                                            (!matches!(res, Ok(Ok(()))), false)
+                                        }
+                                        MaintenanceTrigger::RetireBackup {
+                                            request, custody, ..
+                                        } => {
+                                            let op_id = request.operation_id();
+                                            let res = tokio::task::spawn_blocking(move || {
+                                                let _custody = custody;
+                                                run_online_retire_backup(
                                                     &storage,
                                                     &shared_ports,
                                                     &maintenance_lifecycle,
@@ -3677,6 +3695,36 @@ async fn replace_multi_database_generation(
         tokio::task::spawn_blocking(move || {
             let _custody = custody;
             run_online_create_backup(
+                &storage,
+                &shared_ports,
+                &maintenance_lifecycle,
+                operation_id,
+            )
+            .map_err(|_| DaemonError::MaintenanceDriver)
+        })
+        .await
+        .map_err(|_| DaemonError::MaintenanceDriver)??;
+        return Ok(());
+    }
+    if generation.maintenance_lifecycle.online_execution_enabled()
+        && let MaintenanceTrigger::RetireBackup { request, .. } = &trigger
+    {
+        let operation_id = request.operation_id();
+        let custody = trigger.take_custody();
+        let shared_ports = generation
+            .graph
+            .as_ref()
+            .ok_or(DaemonError::MaintenanceDriver)?
+            .shared_read_ports();
+        let storage = generation
+            .maintenance
+            .as_ref()
+            .ok_or(DaemonError::MaintenanceDriver)?
+            .storage();
+        let maintenance_lifecycle = Arc::clone(&generation.maintenance_lifecycle);
+        tokio::task::spawn_blocking(move || {
+            let _custody = custody;
+            run_online_retire_backup(
                 &storage,
                 &shared_ports,
                 &maintenance_lifecycle,
@@ -5438,6 +5486,33 @@ async fn supervise_ready_process(
                         online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
                             let _custody = custody;
                             run_online_create_backup(
+                                &storage,
+                                &shared_ports,
+                                &lifecycle,
+                                operation_id,
+                            )
+                            .map_err(|_| DaemonError::MaintenanceDriver)?;
+                            Ok(OnlineMaintenanceBackgroundOutcome::Completed)
+                        }));
+                        None
+                    }
+                    Some(mut trigger @ MaintenanceTrigger::RetireBackup { .. })
+                        if maintenance_lifecycle.online_execution_enabled() =>
+                    {
+                        trigger
+                            .wait_for_start_ready()
+                            .await
+                            .map_err(|()| DaemonError::MaintenanceDriver)?;
+                        let operation_id = trigger
+                            .offline_operation_id()
+                            .ok_or(DaemonError::MaintenanceDriver)?;
+                        let custody = trigger.take_custody();
+                        let shared_ports = graph.shared_read_ports();
+                        let storage = maintenance.storage();
+                        let lifecycle = Arc::clone(maintenance_lifecycle);
+                        online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
+                            let _custody = custody;
+                            run_online_retire_backup(
                                 &storage,
                                 &shared_ports,
                                 &lifecycle,

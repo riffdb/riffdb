@@ -28,8 +28,7 @@ use riffdb_storage_redb::{
     discard_follower_prepared_marker, discard_stale_follower_prepared_marker,
     extract_online_migration_sync_events, follower_online_migration_delta_spill_path,
     online_follower_stage_standing, publish_follower_online_migration_stage,
-    read_active_follower_prepared_marker, snapshot_follower_for_online_migration,
-    try_resume_follower_online_migration_stage,
+    read_active_follower_prepared_marker, try_resume_follower_online_migration_stage,
 };
 use riffdb_types::{ContractMigrationOperationId, ProjectionId};
 
@@ -65,6 +64,9 @@ pub enum FollowerBackfillTestPoint {
     },
     /// A cutover frame is held behind the unfinished local backfill.
     CutoverPendingBackfill,
+    /// Before or inside materializing a fresh follower online migration stage
+    /// snapshot (`F-48` / non-blocking follower snapshot).
+    SnapshotMaterialize,
 }
 
 #[cfg(feature = "test-fixtures")]
@@ -101,6 +103,140 @@ pub(crate) enum FollowerMigrationApplyOutcome {
     },
 }
 
+struct PendingFollowerMigrationSnapshot {
+    prepare: OnlineMigrationPrepareV1,
+    plan: Option<ValidatedMigrationPlan>,
+    anchor_point: ChangelogHistoryPointV3,
+    database_path: PathBuf,
+    pending_delta_receipts: Vec<AuthoritativeTransactionV3>,
+    pending_delta_bytes: usize,
+    spill_path: PathBuf,
+    spilled_bytes: u64,
+    cancel: Arc<AtomicBool>,
+    receiver: std::sync::mpsc::Receiver<Result<PathBuf, StorageError>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PendingFollowerMigrationSnapshot {
+    fn buffer_delta_receipts(
+        &mut self,
+        receipts: &[AuthoritativeTransactionV3],
+    ) -> Result<(), StorageError> {
+        buffer_delta_receipts_into(
+            &mut self.pending_delta_receipts,
+            &mut self.pending_delta_bytes,
+            &self.spill_path,
+            &mut self.spilled_bytes,
+            receipts,
+        )
+    }
+
+    fn cancel_and_join(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let _ = std::fs::remove_file(&self.spill_path);
+        let _ = discard_follower_online_migration_stage(
+            &self.database_path,
+            self.prepare.operation_id(),
+        );
+    }
+}
+
+impl Drop for PendingFollowerMigrationSnapshot {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn flush_delta_receipts_to_spill(
+    pending_delta_receipts: &mut Vec<AuthoritativeTransactionV3>,
+    pending_delta_bytes: &mut usize,
+    spill_path: &PathBuf,
+    spilled_bytes: &mut u64,
+) -> Result<(), StorageError> {
+    if pending_delta_receipts.is_empty() {
+        return Ok(());
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(spill_path)
+        .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+    let mut writer = BufWriter::new(file);
+    let mut written_bytes = *spilled_bytes;
+    for receipt in pending_delta_receipts.iter() {
+        let encoded = receipt.encode().map_err(|_| corrupt())?;
+        let len = u32::try_from(encoded.len())
+            .map_err(|_| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+        let record_bytes = 4_u64.saturating_add(u64::from(len));
+        written_bytes = written_bytes
+            .checked_add(record_bytes)
+            .ok_or_else(|| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+        if written_bytes > MAX_FOLLOWER_SPILLED_DELTA_BYTES {
+            return Err(StorageError::new(StorageErrorKind::LimitExceeded, None));
+        }
+        writer
+            .write_all(&len.to_le_bytes())
+            .and_then(|()| writer.write_all(&encoded))
+            .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+    }
+    writer
+        .flush()
+        .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+    *spilled_bytes = written_bytes;
+    pending_delta_receipts.clear();
+    *pending_delta_bytes = 0;
+    Ok(())
+}
+
+fn buffer_delta_receipts_into(
+    pending_delta_receipts: &mut Vec<AuthoritativeTransactionV3>,
+    pending_delta_bytes: &mut usize,
+    spill_path: &PathBuf,
+    spilled_bytes: &mut u64,
+    receipts: &[AuthoritativeTransactionV3],
+) -> Result<(), StorageError> {
+    let mut added_bytes = 0usize;
+    for receipt in receipts {
+        let receipt_bytes = receipt_estimated_bytes(receipt);
+        added_bytes = added_bytes
+            .checked_add(receipt_bytes)
+            .ok_or_else(|| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+    }
+    let next_count = pending_delta_receipts.len().saturating_add(receipts.len());
+    let next_bytes = pending_delta_bytes.saturating_add(added_bytes);
+    if next_count > MAX_FOLLOWER_PENDING_DELTA_RECEIPTS
+        || next_bytes > MAX_FOLLOWER_PENDING_DELTA_BYTES
+    {
+        flush_delta_receipts_to_spill(
+            pending_delta_receipts,
+            pending_delta_bytes,
+            spill_path,
+            spilled_bytes,
+        )?;
+    }
+    if receipts.len() > MAX_FOLLOWER_PENDING_DELTA_RECEIPTS
+        || added_bytes > MAX_FOLLOWER_PENDING_DELTA_BYTES
+    {
+        pending_delta_receipts.extend(receipts.iter().cloned());
+        *pending_delta_bytes = added_bytes;
+        return flush_delta_receipts_to_spill(
+            pending_delta_receipts,
+            pending_delta_bytes,
+            spill_path,
+            spilled_bytes,
+        );
+    }
+    pending_delta_receipts.extend(receipts.iter().cloned());
+    *pending_delta_bytes = pending_delta_bytes.saturating_add(added_bytes);
+    Ok(())
+}
+
 struct ActiveFollowerMigrationStage {
     prepare: OnlineMigrationPrepareV1,
     plan: ValidatedMigrationPlan,
@@ -114,73 +250,17 @@ struct ActiveFollowerMigrationStage {
 }
 
 impl ActiveFollowerMigrationStage {
-    fn flush_pending_to_spill(&mut self) -> Result<(), StorageError> {
-        if self.pending_delta_receipts.is_empty() {
-            return Ok(());
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.spill_path)
-            .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
-        let mut writer = BufWriter::new(file);
-        let mut written_bytes = self.spilled_bytes;
-        for receipt in &self.pending_delta_receipts {
-            let encoded = receipt.encode().map_err(|_| corrupt())?;
-            let len = u32::try_from(encoded.len())
-                .map_err(|_| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
-            let record_bytes = 4_u64.saturating_add(u64::from(len));
-            written_bytes = written_bytes
-                .checked_add(record_bytes)
-                .ok_or_else(|| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
-            if written_bytes > MAX_FOLLOWER_SPILLED_DELTA_BYTES {
-                return Err(StorageError::new(StorageErrorKind::LimitExceeded, None));
-            }
-            writer
-                .write_all(&len.to_le_bytes())
-                .and_then(|()| writer.write_all(&encoded))
-                .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
-        }
-        writer
-            .flush()
-            .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
-        self.spilled_bytes = written_bytes;
-        self.pending_delta_receipts.clear();
-        self.pending_delta_bytes = 0;
-        Ok(())
-    }
-
     fn buffer_delta_receipts(
         &mut self,
         receipts: &[AuthoritativeTransactionV3],
     ) -> Result<(), StorageError> {
-        let mut added_bytes = 0usize;
-        for receipt in receipts {
-            let receipt_bytes = receipt_estimated_bytes(receipt);
-            added_bytes = added_bytes
-                .checked_add(receipt_bytes)
-                .ok_or_else(|| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
-        }
-        let next_count = self
-            .pending_delta_receipts
-            .len()
-            .saturating_add(receipts.len());
-        let next_bytes = self.pending_delta_bytes.saturating_add(added_bytes);
-        if next_count > MAX_FOLLOWER_PENDING_DELTA_RECEIPTS
-            || next_bytes > MAX_FOLLOWER_PENDING_DELTA_BYTES
-        {
-            self.flush_pending_to_spill()?;
-        }
-        if receipts.len() > MAX_FOLLOWER_PENDING_DELTA_RECEIPTS
-            || added_bytes > MAX_FOLLOWER_PENDING_DELTA_BYTES
-        {
-            self.pending_delta_receipts.extend(receipts.iter().cloned());
-            self.pending_delta_bytes = added_bytes;
-            return self.flush_pending_to_spill();
-        }
-        self.pending_delta_receipts.extend(receipts.iter().cloned());
-        self.pending_delta_bytes = self.pending_delta_bytes.saturating_add(added_bytes);
-        Ok(())
+        buffer_delta_receipts_into(
+            &mut self.pending_delta_receipts,
+            &mut self.pending_delta_bytes,
+            &self.spill_path,
+            &mut self.spilled_bytes,
+            receipts,
+        )
     }
 }
 
@@ -228,6 +308,9 @@ fn is_transient_or_resource_finding(code: &'static str) -> bool {
 #[derive(Default)]
 pub(crate) struct FollowerOnlineMigrationTracker {
     active: Option<ActiveFollowerMigrationStage>,
+    /// Background MVCC snapshot materialization currently building a fresh
+    /// follower migration stage off the replication apply thread.
+    pending_snapshot: Option<PendingFollowerMigrationSnapshot>,
     /// True once persisted migration-prepare records have been checked and
     /// none were active, avoiding a per-batch `CONTRACT_MIGRATION_JOURNAL`
     /// scan on steady-state frames when no migration event was observed.
@@ -241,7 +324,59 @@ pub(crate) struct FollowerOnlineMigrationTracker {
 
 impl FollowerOnlineMigrationTracker {
     pub(crate) fn has_active_stage(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() || self.pending_snapshot.is_some()
+    }
+
+    fn abort_pending_snapshot(&mut self) {
+        if let Some(mut pending) = self.pending_snapshot.take() {
+            pending.cancel_and_join();
+        }
+    }
+
+    fn poll_pending_snapshot(&mut self, cancellation: &AtomicBool) -> Result<bool, StorageError> {
+        let Some(pending) = self.pending_snapshot.as_mut() else {
+            return Ok(false);
+        };
+        if cancellation.load(Ordering::Acquire) {
+            self.abort_pending_snapshot();
+            return Err(StorageError::new(StorageErrorKind::Unavailable, None));
+        }
+        match pending.receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(false),
+            Ok(Ok(created_path)) => {
+                let mut pending = self.pending_snapshot.take().ok_or_else(corrupt)?;
+                if let Some(worker) = pending.worker.take() {
+                    let _ = worker.join();
+                }
+                let store = RedbFollowerStore::open_with_commit_profile(
+                    &created_path,
+                    riffdb_storage_redb::RedbCommitProfile::Hardened,
+                )?;
+                let mut stage = RedbContractMigrationStage::open_follower_online(
+                    store,
+                    &pending.prepare,
+                    pending.anchor_point,
+                )?;
+                stage.set_backfill_checkpoint_interval(64);
+                let plan = pending.plan.take().ok_or_else(corrupt)?;
+                self.active = Some(ActiveFollowerMigrationStage {
+                    prepare: pending.prepare.clone(),
+                    plan,
+                    stage,
+                    required_projections: Vec::new(),
+                    backfill_complete: false,
+                    pending_delta_receipts: std::mem::take(&mut pending.pending_delta_receipts),
+                    pending_delta_bytes: pending.pending_delta_bytes,
+                    spill_path: pending.spill_path.clone(),
+                    spilled_bytes: pending.spilled_bytes,
+                });
+                Ok(true)
+            }
+            Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.abort_pending_snapshot();
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -337,7 +472,8 @@ impl FollowerOnlineMigrationTracker {
         applier: &RedbFollowerApplier,
         position: ChangelogHistoryPointV3,
     ) -> Result<(), StorageError> {
-        if self.active.is_some() {
+        let _ = self.poll_pending_snapshot(&AtomicBool::new(false));
+        if self.active.is_some() || self.pending_snapshot.is_some() {
             return Ok(());
         }
         let Ok(active_prepares) = applier.read_active_online_migration_prepares_sync() else {
@@ -345,10 +481,16 @@ impl FollowerOnlineMigrationTracker {
         };
         if let Some(prepare) = active_prepares.into_iter().next()
             && self.refused_operation != Some(prepare.operation_id())
-            && let Ok((stage, _)) =
-                open_or_create_follower_stage(applier, prepare, position, position)
         {
-            self.active = Some(stage);
+            match open_or_start_follower_stage(applier, prepare, position, position) {
+                Ok(FollowerStageOpen::Active { stage, .. }) => {
+                    self.active = Some(*stage);
+                }
+                Ok(FollowerStageOpen::Snapshotting(pending)) => {
+                    self.pending_snapshot = Some(*pending);
+                }
+                Err(_) => {}
+            }
         }
         Ok(())
     }
@@ -605,9 +747,11 @@ impl FollowerOnlineMigrationTracker {
     /// remaining backfill batches to execute incrementally between frames (F-48).
     #[must_use]
     pub(crate) fn has_pending_backfill(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|stage| !stage.backfill_complete)
+        self.pending_snapshot.is_some()
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|stage| !stage.backfill_complete)
     }
 
     /// Advances one bounded slice of pending follower migration backfill without
@@ -618,6 +762,10 @@ impl FollowerOnlineMigrationTracker {
         cancellation: &Arc<AtomicBool>,
         max_step_budget: Duration,
     ) -> Result<bool, StorageError> {
+        let _ = self.poll_pending_snapshot(cancellation)?;
+        if self.pending_snapshot.is_some() {
+            return Ok(true);
+        }
         let Some(active) = self.active.as_mut() else {
             return Ok(false);
         };
@@ -721,8 +869,44 @@ impl FollowerOnlineMigrationTracker {
     ) -> Result<FollowerMigrationApplyOutcome, StorageError> {
         let slice_time_budget = FOLLOWER_BACKFILL_STEP_TIME_BUDGET;
         let mut resumed_already_covers_frame = false;
+        let _ = self.poll_pending_snapshot(cancellation)?;
         if abort_in_frame.is_some() && abort_in_frame == self.refused_operation {
             self.refused_operation = None;
+        }
+        if let Some(pending) = self.pending_snapshot.as_mut() {
+            if abort_in_frame == Some(pending.prepare.operation_id()) {
+                self.abort_pending_snapshot();
+                return Ok(FollowerMigrationApplyOutcome::Applied {
+                    applier,
+                    covered: applied,
+                    swapped_generation: false,
+                });
+            }
+            for frame in frames {
+                let Err(err) = pending.buffer_delta_receipts(frame.receipts()) else {
+                    continue;
+                };
+                if err.kind() == StorageErrorKind::LimitExceeded {
+                    let prepare = pending.prepare.clone();
+                    self.abort_pending_snapshot();
+                    if let Ok(FollowerStageOpen::Snapshotting(restarted)) =
+                        open_or_start_follower_stage(&applier, prepare, applied, applied)
+                    {
+                        self.pending_snapshot = Some(*restarted);
+                    }
+                    return Ok(FollowerMigrationApplyOutcome::Applied {
+                        applier,
+                        covered: applied,
+                        swapped_generation: false,
+                    });
+                }
+                return Err(err);
+            }
+            return Ok(FollowerMigrationApplyOutcome::Applied {
+                applier,
+                covered: applied,
+                swapped_generation: false,
+            });
         }
         if self.active.is_none()
             && !self.checked_persisted_prepares
@@ -731,13 +915,24 @@ impl FollowerOnlineMigrationTracker {
             if let Some(prepare) = active_prepares.into_iter().next() {
                 if abort_in_frame != Some(prepare.operation_id())
                     && self.refused_operation != Some(prepare.operation_id())
-                    && let Ok((stage, already_covers_applied)) =
-                        open_or_create_follower_stage(&applier, prepare, pre_frame_point, applied)
                 {
-                    // Proactively resume bounded incremental backfill after a
-                    // follower restart instead of deferring all work to cutover (F-48).
-                    resumed_already_covers_frame = already_covers_applied;
-                    self.active = Some(stage);
+                    match open_or_start_follower_stage(&applier, prepare, pre_frame_point, applied)
+                    {
+                        Ok(FollowerStageOpen::Active {
+                            stage,
+                            already_covers_applied,
+                        }) => {
+                            // Proactively resume bounded incremental backfill after a
+                            // follower restart instead of deferring all work to cutover (F-48).
+                            resumed_already_covers_frame = already_covers_applied;
+                            self.active = Some(*stage);
+                        }
+                        Ok(FollowerStageOpen::Snapshotting(pending)) => {
+                            self.pending_snapshot = Some(*pending);
+                            resumed_already_covers_frame = true;
+                        }
+                        Err(_) => {}
+                    }
                 }
             } else {
                 self.checked_persisted_prepares = true;
@@ -776,10 +971,14 @@ impl FollowerOnlineMigrationTracker {
                         let op_id = prepare.operation_id();
                         self.active = None;
                         discard_follower_online_migration_stage(applier.database_path(), op_id)?;
-                        if let Ok((reanchored, _)) =
-                            open_or_create_follower_stage(&applier, prepare, applied, applied)
-                        {
-                            self.active = Some(reanchored);
+                        match open_or_start_follower_stage(&applier, prepare, applied, applied) {
+                            Ok(FollowerStageOpen::Active { stage, .. }) => {
+                                self.active = Some(*stage);
+                            }
+                            Ok(FollowerStageOpen::Snapshotting(pending)) => {
+                                self.pending_snapshot = Some(*pending);
+                            }
+                            Err(_) => {}
                         }
                         return Ok(FollowerMigrationApplyOutcome::Applied {
                             applier,
@@ -902,48 +1101,59 @@ impl FollowerOnlineMigrationTracker {
                     abort_idx > prep_idx && op_id == prepare.operation_id()
                 });
                 if !aborted_after_prepare {
+                    self.abort_pending_snapshot();
                     applier.drain_journal()?;
-                    let (mut stage, _) =
-                        open_or_create_follower_stage(&applier, prepare, pre_frame_point, applied)?;
-                    match advance_follower_backfill(
-                        &mut stage,
-                        cancellation,
-                        Some((MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP, slice_time_budget)),
-                    )? {
-                        BackfillAdvanceOutcome::InProgress => {
-                            self.active = Some(stage);
+                    match open_or_start_follower_stage(&applier, prepare, pre_frame_point, applied)?
+                    {
+                        FollowerStageOpen::Snapshotting(pending) => {
+                            self.pending_snapshot = Some(*pending);
                         }
-                        BackfillAdvanceOutcome::ReadyForCatchUp => {
-                            if drain_pending_delta_receipts(&mut stage, applied, cancellation)? {
-                                self.active = Some(stage);
-                            } else {
-                                let op_id = stage.prepare.operation_id();
-                                drop(stage);
-                                discard_follower_online_migration_stage(
-                                    applier.database_path(),
-                                    op_id,
-                                )?;
-                                self.active = None;
+                        FollowerStageOpen::Active { mut stage, .. } => {
+                            match advance_follower_backfill(
+                                &mut stage,
+                                cancellation,
+                                Some((MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP, slice_time_budget)),
+                            )? {
+                                BackfillAdvanceOutcome::InProgress => {
+                                    self.active = Some(*stage);
+                                }
+                                BackfillAdvanceOutcome::ReadyForCatchUp => {
+                                    if drain_pending_delta_receipts(
+                                        &mut stage,
+                                        applied,
+                                        cancellation,
+                                    )? {
+                                        self.active = Some(*stage);
+                                    } else {
+                                        let op_id = stage.prepare.operation_id();
+                                        drop(stage);
+                                        discard_follower_online_migration_stage(
+                                            applier.database_path(),
+                                            op_id,
+                                        )?;
+                                        self.active = None;
+                                    }
+                                }
+                                BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
+                                    if is_transient_or_resource_finding(code) {
+                                        // Frame is already durably applied; retain stage
+                                        // so subsequent ticks retry bounded backfill (F-48).
+                                        self.active = Some(*stage);
+                                        return Ok(FollowerMigrationApplyOutcome::Applied {
+                                            applier,
+                                            covered: applied,
+                                            swapped_generation: false,
+                                        });
+                                    }
+                                    let op_id = stage.prepare.operation_id();
+                                    drop(stage);
+                                    discard_follower_online_migration_stage(
+                                        applier.database_path(),
+                                        op_id,
+                                    )?;
+                                    self.active = None;
+                                }
                             }
-                        }
-                        BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
-                            if is_transient_or_resource_finding(code) {
-                                // Frame is already durably applied; retain stage
-                                // so subsequent ticks retry bounded backfill (F-48).
-                                self.active = Some(stage);
-                                return Ok(FollowerMigrationApplyOutcome::Applied {
-                                    applier,
-                                    covered: applied,
-                                    swapped_generation: false,
-                                });
-                            }
-                            let op_id = stage.prepare.operation_id();
-                            drop(stage);
-                            discard_follower_online_migration_stage(
-                                applier.database_path(),
-                                op_id,
-                            )?;
-                            self.active = None;
                         }
                     }
                 }
@@ -988,6 +1198,35 @@ impl FollowerOnlineMigrationTracker {
                 cutover_frame.encode().map_err(|_| corrupt())
             };
 
+        let _ = self.poll_pending_snapshot(cancellation)?;
+        if let Some(pending) = self.pending_snapshot.as_mut() {
+            if pending.prepare.operation_id() != cutover.operation_id() {
+                return Err(corrupt());
+            }
+            let pre_cutover_point = applier.journal_tail_position()?;
+            let prefix_applied = if cutover_idx > 0 {
+                let prefix_receipts_slice = &frame.receipts()[..cutover_idx];
+                let prefix_frame =
+                    ChangelogFrameV3::new(frame.binding(), prefix_receipts_slice.to_vec())
+                        .map_err(|_| corrupt())?;
+                let prefix_bytes = prefix_frame.encode().map_err(|_| corrupt())?;
+                let applied = applier.apply_frame(&prefix_bytes)?;
+                let _ = applier.drain_journal()?;
+                pending.buffer_delta_receipts(prefix_receipts_slice)?;
+                applied_prefix_point = Some(applied);
+                applied
+            } else {
+                pre_cutover_point
+            };
+            #[cfg(feature = "test-fixtures")]
+            observe_follower_backfill(FollowerBackfillTestPoint::CutoverPendingBackfill);
+            return Ok(FollowerMigrationApplyOutcome::CutoverPendingBackfill {
+                applier,
+                prefix_applied: applied_prefix_point,
+                pending_cutover_bytes: pending_cutover_frame_bytes(prefix_applied)?,
+            });
+        }
+
         if self.active.is_none() {
             let pre_cutover_point = applier.drain_journal()?.tail();
             let prefix_receipts_slice = &frame.receipts()[..cutover_idx];
@@ -1016,12 +1255,27 @@ impl FollowerOnlineMigrationTracker {
             };
             // F-48: Resume any valid on-disk stage at either the pre-frame or
             // post-prefix durable point instead of discarding completed backfill.
-            let (mut active_stage, already_covers_prefix) = open_or_create_follower_stage(
+            let (mut active_stage, already_covers_prefix) = match open_or_start_follower_stage(
                 &applier,
                 prepare,
                 pre_cutover_point,
                 prefix_applied,
-            )?;
+            )? {
+                FollowerStageOpen::Snapshotting(pending) => {
+                    self.pending_snapshot = Some(*pending);
+                    #[cfg(feature = "test-fixtures")]
+                    observe_follower_backfill(FollowerBackfillTestPoint::CutoverPendingBackfill);
+                    return Ok(FollowerMigrationApplyOutcome::CutoverPendingBackfill {
+                        applier,
+                        prefix_applied: applied_prefix_point,
+                        pending_cutover_bytes: pending_cutover_frame_bytes(prefix_applied)?,
+                    });
+                }
+                FollowerStageOpen::Active {
+                    stage,
+                    already_covers_applied,
+                } => (*stage, already_covers_applied),
+            };
             if !already_covers_prefix && !prefix_receipts_slice.is_empty() {
                 if active_stage.backfill_complete {
                     if !replay_receipts_onto_follower_stage(
@@ -1263,12 +1517,20 @@ fn replay_frames_onto_follower_stage(
     Ok(true)
 }
 
-fn open_or_create_follower_stage(
+enum FollowerStageOpen {
+    Active {
+        stage: Box<ActiveFollowerMigrationStage>,
+        already_covers_applied: bool,
+    },
+    Snapshotting(Box<PendingFollowerMigrationSnapshot>),
+}
+
+fn open_or_start_follower_stage(
     applier: &RedbFollowerApplier,
     prepare: OnlineMigrationPrepareV1,
     pre_frame_point: ChangelogHistoryPointV3,
     applied_point: ChangelogHistoryPointV3,
-) -> Result<(ActiveFollowerMigrationStage, bool), StorageError> {
+) -> Result<FollowerStageOpen, StorageError> {
     let candidate =
         ValidatedContractBundle::decode(prepare.candidate_bundle()).map_err(|_| corrupt())?;
     let migration = MigrationBundleV1::decode(prepare.migration_bundle()).map_err(|_| corrupt())?;
@@ -1316,39 +1578,59 @@ fn open_or_create_follower_stage(
             )?;
         }
     }
-    let mut stage = match stage {
-        Some(resumed) => resumed,
-        None => {
-            already_covers_applied = true;
-            let created = snapshot_follower_for_online_migration(
-                applier.database_path(),
-                prepare.operation_id(),
-            )?;
-            let store = RedbFollowerStore::open_with_commit_profile(
-                &created,
-                riffdb_storage_redb::RedbCommitProfile::Hardened,
-            )?;
-            RedbContractMigrationStage::open_follower_online(store, &prepare, applied_point)?
-        }
-    };
-    stage.set_backfill_checkpoint_interval(64);
     let spill_path =
         follower_online_migration_delta_spill_path(applier.database_path(), prepare.operation_id());
     let _ = std::fs::remove_file(&spill_path);
-    Ok((
-        ActiveFollowerMigrationStage {
+    if let Some(mut resumed) = stage {
+        resumed.set_backfill_checkpoint_interval(64);
+        return Ok(FollowerStageOpen::Active {
+            stage: Box::new(ActiveFollowerMigrationStage {
+                prepare,
+                plan,
+                stage: resumed,
+                required_projections,
+                backfill_complete,
+                pending_delta_receipts: Vec::new(),
+                pending_delta_bytes: 0,
+                spill_path,
+                spilled_bytes: 0,
+            }),
+            already_covers_applied,
+        });
+    }
+
+    // Fresh snapshot: pin an MVCC read transaction synchronously (<1ms) and
+    // materialize the stage on a background thread so multi-GB follower stores
+    // never stall replication frame applies or quorum acknowledgements.
+    let snapshot = applier.capture_online_migration_snapshot()?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let op_id = prepare.operation_id();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new()
+        .name("follower-mig-snap".into())
+        .spawn(move || {
+            #[cfg(feature = "test-fixtures")]
+            let _ = observe_follower_backfill(FollowerBackfillTestPoint::SnapshotMaterialize);
+            let res = snapshot.materialize_stage(op_id, &worker_cancel);
+            let _ = tx.send(res);
+        })
+        .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+    Ok(FollowerStageOpen::Snapshotting(Box::new(
+        PendingFollowerMigrationSnapshot {
             prepare,
-            plan,
-            stage,
-            required_projections,
-            backfill_complete,
+            plan: Some(plan),
+            anchor_point: applied_point,
+            database_path: applier.database_path().to_path_buf(),
             pending_delta_receipts: Vec::new(),
             pending_delta_bytes: 0,
             spill_path,
             spilled_bytes: 0,
+            cancel,
+            receiver: rx,
+            worker: Some(worker),
         },
-        already_covers_applied,
-    ))
+    )))
 }
 
 fn advance_follower_backfill(

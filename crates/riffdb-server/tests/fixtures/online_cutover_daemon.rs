@@ -383,11 +383,13 @@ fn main() -> std::process::ExitCode {
         let busy_percent: Option<u32> = std::env::var("RIFFDB_FOLLOWER_BACKFILL_SLICE_BUSY")
             .ok()
             .map(|percent| percent.parse().expect("busy slice percentage"));
+        let hold_snapshot = std::env::var_os("RIFFDB_FOLLOWER_HOLD_SNAPSHOT").is_some();
         let held_once = AtomicBool::new(false);
         let pending_once = AtomicBool::new(false);
+        let snapshot_held_once = AtomicBool::new(false);
         assert!(install_follower_backfill_probe(move |point| match point {
             FollowerBackfillTestPoint::BackfillSlice { budget } => {
-                if dir.join("release.FollowerBackfill").exists() {
+                if hold_snapshot || dir.join("release.FollowerBackfill").exists() {
                     return false;
                 }
                 if !held_once.swap(true, Ordering::AcqRel) {
@@ -401,6 +403,17 @@ fn main() -> std::process::ExitCode {
             FollowerBackfillTestPoint::CutoverPendingBackfill => {
                 if !pending_once.swap(true, Ordering::AcqRel) {
                     write_marker(&dir, "reached.FollowerCutoverPending");
+                }
+                false
+            }
+            FollowerBackfillTestPoint::SnapshotMaterialize => {
+                if hold_snapshot && !snapshot_held_once.swap(true, Ordering::AcqRel) {
+                    write_marker(&dir, "reached.FollowerSnapshotMaterialize");
+                    wait_for_marker(
+                        &dir,
+                        "release.FollowerSnapshotMaterialize",
+                        Duration::from_secs(120),
+                    );
                 }
                 false
             }

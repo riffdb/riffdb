@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use riffdb_storage_api::{
     ArchiveEncryptionPostureV1, BackupBuildMetadataV1, OfflineBackupManifestIdentityV1,
     OfflineBackupManifestV1, OfflineMaintenanceReceiptPhaseV1, OfflineMaintenanceReceiptV1,
-    OfflineMaintenanceReceiptV3, StartupValidationInputs, StorageError, StorageErrorKind,
+    OfflineMaintenanceReceiptV2, OfflineMaintenanceReceiptV3, StartupValidationInputs,
+    StorageError, StorageErrorKind,
 };
 use riffdb_types::{BackupNameV1, OfflineMaintenanceOperationKind};
 
@@ -26,10 +27,12 @@ pub struct MaintenanceArtifactHandle {
     database_file: PathBuf,
     backup_root: PathBuf,
     staged_directory: PathBuf,
+    retired_directory: PathBuf,
     database_parent_guard: PinnedDirectory,
     backup_root_guard: PinnedDirectory,
     maintenance_directory_guard: PinnedDirectory,
     staged_directory_guard: PinnedDirectory,
+    retired_directory_guard: PinnedDirectory,
     test_controller: Option<RedbMaintenanceTestController>,
 }
 
@@ -45,20 +48,24 @@ impl MaintenanceArtifactHandle {
         database_file: PathBuf,
         backup_root: PathBuf,
         staged_directory: PathBuf,
+        retired_directory: PathBuf,
         database_parent_guard: &PinnedDirectory,
         backup_root_guard: &PinnedDirectory,
         maintenance_directory_guard: &PinnedDirectory,
         staged_directory_guard: &PinnedDirectory,
+        retired_directory_guard: &PinnedDirectory,
         test_controller: Option<RedbMaintenanceTestController>,
     ) -> Result<Self, StorageError> {
         Ok(Self {
             database_file,
             backup_root,
             staged_directory,
+            retired_directory,
             database_parent_guard: database_parent_guard.retained_clone()?,
             backup_root_guard: backup_root_guard.retained_clone()?,
             maintenance_directory_guard: maintenance_directory_guard.retained_clone()?,
             staged_directory_guard: staged_directory_guard.retained_clone()?,
+            retired_directory_guard: retired_directory_guard.retained_clone()?,
             test_controller,
         })
     }
@@ -75,7 +82,8 @@ impl MaintenanceArtifactHandle {
         self.database_parent_guard.verify()?;
         self.backup_root_guard.verify()?;
         self.maintenance_directory_guard.verify()?;
-        self.staged_directory_guard.verify()
+        self.staged_directory_guard.verify()?;
+        self.retired_directory_guard.verify()
     }
 
     fn named_backup_directory(&self, backup_name: &BackupNameV1) -> PathBuf {
@@ -228,5 +236,159 @@ impl MaintenanceArtifactHandle {
         )?;
         self.verify_path_ownership()?;
         Ok(stage)
+    }
+
+    /// Atomically moves one checked named backup into its operation-private
+    /// retire stage without holding the maintenance slot (`ADR-0389` decision 7).
+    pub fn publish_backup_retirement(
+        &self,
+        receipt: &OfflineMaintenanceReceiptV2,
+    ) -> Result<(), StorageError> {
+        self.verify_path_ownership()?;
+        if receipt.current_phase() != OfflineMaintenanceReceiptPhaseV1::Offline {
+            return Err(invariant());
+        }
+        let named = self.named_backup_directory(receipt.backup_name());
+        let stage = self
+            .retired_directory
+            .join(receipt.operation_id().to_string());
+        match (fs::symlink_metadata(&named), fs::symlink_metadata(&stage)) {
+            (Ok(named_metadata), Err(stage_error))
+                if named_metadata.file_type().is_dir()
+                    && !named_metadata.file_type().is_symlink()
+                    && stage_error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                let (_, identity) = validate_immutable_backup(&named)?;
+                if &identity != receipt.retirement().manifest_identity() {
+                    return Err(corrupt());
+                }
+                self.hit(RedbMaintenanceFailpoint::BeforeRetirementPublication, false)?;
+                fs::rename(&named, &stage).map_err(io_unavailable)?;
+                self.hit(RedbMaintenanceFailpoint::AfterRetirementPublication, true)?;
+                self.backup_root_guard.sync()?;
+                self.hit(
+                    RedbMaintenanceFailpoint::AfterRetirementNamedParentSync,
+                    true,
+                )?;
+                self.retired_directory_guard.sync()?;
+                self.hit(
+                    RedbMaintenanceFailpoint::AfterRetirementStageParentSync,
+                    true,
+                )?;
+            }
+            (Err(named_error), Ok(stage_metadata))
+                if named_error.kind() == std::io::ErrorKind::NotFound
+                    && stage_metadata.file_type().is_dir()
+                    && !stage_metadata.file_type().is_symlink() =>
+            {
+                let (_, identity) = validate_immutable_backup(&stage)?;
+                if &identity != receipt.retirement().manifest_identity() {
+                    return Err(corrupt());
+                }
+            }
+            _ => return Err(corrupt()),
+        }
+        self.verify_path_ownership()
+    }
+
+    /// Removes only the closed immutable inventory from a published retire
+    /// stage without holding the maintenance slot (`ADR-0389` decision 7).
+    pub fn delete_published_backup_retirement(
+        &self,
+        receipt: &OfflineMaintenanceReceiptV2,
+    ) -> Result<(), StorageError> {
+        self.verify_path_ownership()?;
+        if receipt.current_phase() != OfflineMaintenanceReceiptPhaseV1::Validating {
+            return Err(invariant());
+        }
+        let stage = self
+            .retired_directory
+            .join(receipt.operation_id().to_string());
+        match fs::symlink_metadata(&stage) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.verify_path_ownership()?;
+                return Ok(());
+            }
+            Err(error) => return Err(io_unavailable(error)),
+            Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
+            }
+            Ok(_) => return Err(corrupt()),
+        }
+        super::validate_retired_stage_inventory(&stage, true)?;
+        for (name, failpoint) in [
+            (
+                crate::backup::DATABASE_ARTIFACT_FILE_NAME,
+                RedbMaintenanceFailpoint::AfterRetirementDatabaseDelete,
+            ),
+            (
+                crate::backup::FORMAT_MARKER_ARTIFACT_FILE_NAME,
+                RedbMaintenanceFailpoint::AfterRetirementFormatDelete,
+            ),
+            (
+                crate::backup::JOURNAL_ARTIFACT_FILE_NAME,
+                RedbMaintenanceFailpoint::AfterRetirementJournalDelete,
+            ),
+            (
+                crate::backup::MANIFEST_FILE_NAME,
+                RedbMaintenanceFailpoint::AfterRetirementManifestDelete,
+            ),
+        ] {
+            let mut removed_any = false;
+            if name == crate::backup::FORMAT_MARKER_ARTIFACT_FILE_NAME {
+                let fence_path = stage.join(crate::backup::FENCE_MARKER_ARTIFACT_FILE_NAME);
+                match fs::symlink_metadata(&fence_path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_unavailable(error)),
+                    Ok(metadata)
+                        if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+                    {
+                        fs::remove_file(&fence_path).map_err(io_unavailable)?;
+                        removed_any = true;
+                    }
+                    Ok(_) => return Err(corrupt()),
+                }
+            }
+            if name == crate::backup::JOURNAL_ARTIFACT_FILE_NAME {
+                for sealed_name in crate::backup::sealed_artifact_names(&stage)? {
+                    let sealed_path = stage.join(sealed_name);
+                    match fs::symlink_metadata(&sealed_path) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(io_unavailable(error)),
+                        Ok(metadata)
+                            if metadata.file_type().is_file()
+                                && !metadata.file_type().is_symlink() =>
+                        {
+                            fs::remove_file(&sealed_path).map_err(io_unavailable)?;
+                            removed_any = true;
+                        }
+                        Ok(_) => return Err(corrupt()),
+                    }
+                }
+            }
+            let path = stage.join(name);
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_unavailable(error)),
+                Ok(metadata)
+                    if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+                {
+                    fs::remove_file(&path).map_err(io_unavailable)?;
+                    removed_any = true;
+                }
+                Ok(_) => return Err(corrupt()),
+            }
+            if removed_any {
+                self.hit(failpoint, true)?;
+            }
+        }
+        crate::backup::sync_directory(&stage)?;
+        fs::remove_dir(&stage).map_err(io_unavailable)?;
+        self.hit(RedbMaintenanceFailpoint::AfterRetirementStageDelete, true)?;
+        self.retired_directory_guard.sync()?;
+        self.hit(
+            RedbMaintenanceFailpoint::AfterRetirementDeleteParentSync,
+            true,
+        )?;
+        self.verify_path_ownership()
     }
 }

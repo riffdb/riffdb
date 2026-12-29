@@ -626,8 +626,9 @@ fn run_cloud_worker_inner(config: &CloudWorkerConfig) -> io::Result<WorkerState>
     let mut failure: Option<io::Error> = None;
 
     // Phase 1: PreMeasurement (bring up Profile A, run U1..U3, optional calibration probe,
-    // and a 35s continuous warm-up so measured_seconds >= 86400 finishes safely before
-    // ProfileA's 1440m deadline with time for the parallel final checkpoint).
+    // and a 240s continuous warm-up so measured_seconds >= 86400 finishes safely before
+    // ProfileA's 1440m deadline with ample headroom for the final 1.2M-commit checkpoint
+    // and multi-node stop_cluster).
     if documents.manifest.phase(Phase::PreMeasurement).is_some() {
         attempt.phase_started(Phase::PreMeasurement);
         if let Some(db_a) = databases.get(&ProfileId::A) {
@@ -690,7 +691,7 @@ fn run_cloud_worker_inner(config: &CloudWorkerConfig) -> io::Result<WorkerState>
                     if failure.is_none() {
                         measured_origin_a = Instant::now();
                         let warm_dur = if documents.manifest.kind == AttemptKind::Campaign {
-                            Duration::from_secs(35)
+                            Duration::from_secs(240)
                         } else {
                             Duration::from_secs(5)
                         };
@@ -825,7 +826,7 @@ fn run_cloud_worker_inner(config: &CloudWorkerConfig) -> io::Result<WorkerState>
         attempt.phase_ended(Phase::ReplicaRelease);
     }
 
-    // Phase 4: ProfileACloseOut (bring up Profile B + 35s continuous warm-up so
+    // Phase 4: ProfileACloseOut (bring up Profile B + 60s continuous warm-up so
     // Profile B reaches measured_seconds >= 10800 strictly inside its 180m deadline).
     let mut pre_built_b: Option<Box<Cluster>> = None;
     let mut measured_origin_b = Instant::now();
@@ -849,7 +850,7 @@ fn run_cloud_worker_inner(config: &CloudWorkerConfig) -> io::Result<WorkerState>
                 Ok(mut cluster) => {
                     measured_origin_b = Instant::now();
                     let warm_dur = if documents.manifest.kind == AttemptKind::Campaign {
-                        Duration::from_secs(35)
+                        Duration::from_secs(60)
                     } else {
                         Duration::from_secs(5)
                     };

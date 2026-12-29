@@ -1428,6 +1428,211 @@ pub(crate) fn run_online_create_backup(
     Ok(())
 }
 
+/// Retires one named immutable backup online without draining or reopening the
+/// live database generation (`ADR-0389` decision 7).
+pub(crate) fn run_online_retire_backup(
+    shared_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    shared_ports: &riffdb_storage_redb::RedbSharedPorts,
+    lifecycle: &MaintenanceLifecycle,
+    operation_id: OfflineMaintenanceOperationId,
+) -> Result<(), MaintenanceDriverFailure> {
+    let fail_online_retire = |receipt: OfflineMaintenanceReceiptV2,
+                              failure: OfflineMaintenanceReceiptFailureV1|
+     -> Result<(), MaintenanceDriverFailure> {
+        let mut persisted_terminal = false;
+        if let Ok(mut slot) = shared_storage.write()
+            && let Ok(mut storage) = slot.ordinary_mut()
+        {
+            if !receipt.current_phase().is_terminal() {
+                let mut candidate = receipt;
+                if candidate
+                    .advance(OfflineMaintenanceReceiptTransitionV1::failed(failure))
+                    .is_ok()
+                    && storage.replace_retire_receipt(&candidate).is_ok()
+                {
+                    persisted_terminal = true;
+                }
+            } else {
+                persisted_terminal = true;
+            }
+        }
+        if persisted_terminal && lifecycle.finish_online_failed_ready(operation_id).is_ok() {
+            return Ok(());
+        }
+        lifecycle.fail_closed(operation_id);
+        Err(MaintenanceDriverFailure::without_receipt(
+            operation_id,
+            failure,
+        ))
+    };
+
+    // Phase 1 (short slot hold): transition Draining -> Offline, validate the
+    // live database identity against the retirement manifest, and acquire a
+    // path-guarded MaintenanceArtifactHandle.
+    let (mut receipt, artifact_handle) = {
+        let mut slot = shared_storage.write().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        let mut storage = slot.ordinary_mut().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        mark_offline(&mut storage, lifecycle, operation_id)?;
+        let receipt = storage
+            .read_retire_receipt(operation_id)
+            .map_err(|_| {
+                lifecycle.fail_closed(operation_id);
+                MaintenanceDriverFailure::without_receipt(
+                    operation_id,
+                    OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+                )
+            })?
+            .ok_or_else(|| {
+                lifecycle.fail_closed(operation_id);
+                MaintenanceDriverFailure::without_receipt(
+                    operation_id,
+                    OfflineMaintenanceReceiptFailureV1::InternalFailure,
+                )
+            })?;
+        let live_database_id = match shared_ports.read_current_history_state_v3() {
+            Ok(history) => history.lineage().database_id(),
+            Err(_) => {
+                drop(storage);
+                drop(slot);
+                return fail_online_retire(
+                    receipt,
+                    OfflineMaintenanceReceiptFailureV1::ValidationFailed,
+                );
+            }
+        };
+        if live_database_id != receipt.retirement().manifest_identity().database_id() {
+            drop(storage);
+            drop(slot);
+            return fail_online_retire(
+                receipt,
+                OfflineMaintenanceReceiptFailureV1::ValidationFailed,
+            );
+        }
+        let handle = match storage.ordinary_ref().artifact_handle() {
+            Ok(handle) => handle,
+            Err(_) => {
+                drop(storage);
+                drop(slot);
+                return fail_online_retire(
+                    receipt,
+                    OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
+                );
+            }
+        };
+        (receipt, handle)
+    };
+
+    // Phase 2 (no slot guard held): verify the immutable backup checksums and
+    // atomically rename it into the retired stage directory.
+    if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Offline
+        && artifact_handle.publish_backup_retirement(&receipt).is_err()
+    {
+        return fail_online_retire(
+            receipt,
+            OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
+        );
+    }
+
+    // Phase 3 (short slot hold): advance Offline -> ArtifactPublished -> Validating.
+    {
+        let mut slot = shared_storage.write().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        let mut storage = slot.ordinary_mut().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Offline {
+            advance_retire_receipt(
+                &mut storage,
+                &mut receipt,
+                OfflineMaintenanceReceiptPhaseV1::ArtifactPublished,
+            )?;
+        }
+        if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::ArtifactPublished {
+            advance_retire_receipt(
+                &mut storage,
+                &mut receipt,
+                OfflineMaintenanceReceiptPhaseV1::Validating,
+            )?;
+        }
+        if mark_lifecycle_validating(lifecycle, operation_id).is_err() {
+            drop(storage);
+            drop(slot);
+            return fail_online_retire(
+                receipt,
+                OfflineMaintenanceReceiptFailureV1::InternalFailure,
+            );
+        }
+    }
+
+    // Phase 4 (no slot guard held): remove the retired backup artifacts and stage dir.
+    if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Validating
+        && artifact_handle
+            .delete_published_backup_retirement(&receipt)
+            .is_err()
+    {
+        return fail_online_retire(
+            receipt,
+            OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
+        );
+    }
+
+    // Phase 5 (short slot hold): persist terminal Succeeded receipt and release
+    // the slot before marking the lifecycle ready.
+    {
+        let mut slot = shared_storage.write().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        let mut storage = slot.ordinary_mut().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Validating {
+            advance_retire_receipt(
+                &mut storage,
+                &mut receipt,
+                OfflineMaintenanceReceiptPhaseV1::Succeeded,
+            )?;
+        }
+    }
+
+    if lifecycle.finish_ready(operation_id).is_err() {
+        lifecycle.fail_closed(operation_id);
+        return Err(MaintenanceDriverFailure::without_receipt(
+            operation_id,
+            OfflineMaintenanceReceiptFailureV1::InternalFailure,
+        ));
+    }
+    Ok(())
+}
+
 /// Verified, authorized, and sealed staged restore ready for atomic cutover.
 pub(crate) struct PreparedOnlineRestore {
     kind: PreparedOnlineRestoreKind,

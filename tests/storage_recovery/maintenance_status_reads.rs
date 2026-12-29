@@ -1698,3 +1698,290 @@ async fn demotion_waits_for_an_online_backup_artifact_and_never_interleaves() {
         backup_history.tail().sequence().get()
     );
 }
+
+// On a real primary+follower pair, materializing a follower's parallel online
+// contract migration stage snapshot must not stall replication frame applies
+// and acknowledgements while the snapshot copy is in flight, and the live
+// writes applied during the snapshot must be preserved across the v2 cutover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn online_follower_migration_snapshot_does_not_stall_replication_applies() {
+    let fixture = ClusterFixture::new("follower-mig-snapshot-nonblocking");
+    let hold_dir = fixture.root.path().join("follower-snapshot-hold");
+    fs::create_dir_all(&hold_dir).expect("create hold dir");
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (lineage, admin) = fixture.seed_primary_bootstrap();
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    deploy_contract_source(&mut client, &admin, GATE_A_V1).await;
+    let replication = fixture
+        .create_replication_capability(&mut client, &admin)
+        .await;
+    let (parent, candidate, artifacts) = gate_a_artifacts();
+    let app = create_union_capability(
+        &mut client,
+        &admin,
+        GATE_A_LINEAGE,
+        &parent,
+        &candidate,
+        0x82,
+    )
+    .await;
+    for id in 1..=10_u64 {
+        exec_save_row(&mut client, &app, Some(1), id, id as i64).await;
+    }
+
+    fixture.configure_follower(lineage, &replication);
+    let hold_str = hold_dir.to_str().expect("hold dir str").to_owned();
+    let follower_spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-online-cutover-fixture"))
+        .expect("cutover fixture bin")
+        .clear_environment()
+        .arg("--config")
+        .expect("arg")
+        .arg(fixture.config("follower"))
+        .expect("config arg")
+        .arg("--mode")
+        .expect("mode arg")
+        .arg("follower")
+        .expect("follower arg")
+        .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
+        .expect("failure evidence env")
+        .env("RIFFDB_FOLLOWER_BACKFILL_HOLD_DIR", &hold_str)
+        .expect("hold dir env")
+        .env("RIFFDB_FOLLOWER_HOLD_SNAPSHOT", "1")
+        .expect("hold snapshot env");
+    let mut follower = ChildProcessController::spawn(&follower_spec).expect("spawn follower");
+    let ready = follower
+        .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
+        .expect("follower ready");
+    assert!(ready.starts_with("riffdbd-ready-v1\t"));
+    let mut follower_client = fixture.client("follower").await;
+    wait_until_entity_present(&mut follower_client, &app, 1, 10, &[2]).await;
+
+    // Trigger online contract migration v1 -> v2 on primary.
+    let operation =
+        ContractMigrationOperationId::from_unix_milliseconds_and_random(9_001, [0x77; 10])
+            .expect("migration op id");
+    let applied = client
+        .apply_contract_migration(online_apply(&artifacts, operation), &app)
+        .await
+        .expect("apply online migration");
+    assert_eq!(
+        applied.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+
+    // Wait until the follower enters snapshot materialization and pauses at the barrier.
+    wait_for_barrier_file(&hold_dir, "reached.FollowerSnapshotMaterialize").await;
+
+    // While the follower's migration snapshot is STILL in flight (held at the
+    // barrier), issue a new live write on the primary and prove the follower
+    // applies it promptly without being stalled by the snapshot copy.
+    exec_save_row(&mut client, &app, Some(1), 999, 999).await;
+    let applied_while_snapshotting = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_until_entity_present(&mut follower_client, &app, 1, 999, &[2]),
+    )
+    .await;
+    release_barrier_file(&hold_dir, "release.FollowerSnapshotMaterialize");
+    applied_while_snapshotting.expect(
+        "follower must keep applying and acknowledging live replication frames while its online migration snapshot materializes",
+    );
+
+    // Wait for the online migration to reach Complete on primary and v2 on follower,
+    // verifying the live write applied during snapshotting survived cutover.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let state = migration_status(&mut client, &app, Some(operation))
+            .await
+            .expect("migration status")
+            .expect("migration receipt");
+        if state.online_phase == v1::OnlineContractMigrationPhase::Complete as i32 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "online migration did not complete: phase={}",
+            state.online_phase
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Wait for follower to reach v2 active contract and confirm row 999 survived cutover.
+    let follower_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(resp) = follower_client
+            .get_active_contract(
+                v1::GetActiveContractRequest {
+                    request_id: next_request_id(),
+                },
+                &admin,
+            )
+            .await
+            && matches!(
+                resp.result,
+                Some(v1::get_active_contract_response::Result::Present(ref desc))
+                    if desc.contract_version == 2
+            )
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < follower_deadline,
+            "follower did not cut over to contract version 2"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_until_entity_present(&mut follower_client, &app, 1, 999, &[2]).await;
+
+    drop(follower_client);
+    drop(client);
+    fixture.stop(&mut follower);
+    fixture.stop(&mut primary);
+}
+
+// On a real primary with production-default durability, retiring a named backup
+// must run online without closing ordinary application admission or returning
+// `StorageUnavailable` (`RDB-STORAGE-0101`) to concurrent reads and writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn online_backup_retire_serves_live_application_traffic_without_storage_unavailable() {
+    let fixture = ClusterFixture::new("online-backup-retire-live-traffic");
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (_lineage, admin) = fixture.seed_primary_bootstrap();
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    deploy_contract_source(&mut client, &admin, GATE_A_V1).await;
+    let (parent, candidate, _) = gate_a_artifacts();
+    let app = create_union_capability(
+        &mut client,
+        &admin,
+        GATE_A_LINEAGE,
+        &parent,
+        &candidate,
+        0x83,
+    )
+    .await;
+    for id in 1..=20_u64 {
+        exec_save_row(&mut client, &app, Some(1), id, id as i64).await;
+    }
+
+    // Create a named backup online and wait for it to succeed.
+    let create_op = next_request_id();
+    let backup_name = "retire-online-live-traffic";
+    let created = client
+        .create_offline_backup(create_backup(&create_op, backup_name), &admin)
+        .await
+        .expect("create backup");
+    assert_eq!(
+        created.disposition,
+        v1::OfflineMaintenanceStartDisposition::Accepted as i32
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let st = maintenance_status(&mut client, &admin, &create_op)
+            .await
+            .expect("create status")
+            .expect("create receipt");
+        if st.phase == v1::OfflineMaintenancePhase::Succeeded as i32 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "create timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let backup_dir = fixture.backups("primary").join(backup_name);
+    assert!(
+        backup_dir.is_dir(),
+        "backup directory must exist before retirement"
+    );
+
+    // Start backup retirement and immediately issue live application commands
+    // until retirement reaches Succeeded; none may fail with StorageUnavailable.
+    let retire_op = next_request_id();
+    let retired = client
+        .retire_offline_backup(
+            v1::RetireOfflineBackupRequest {
+                request_id: next_request_id(),
+                operation_id: retire_op.clone(),
+                backup_name: backup_name.to_owned(),
+            },
+            &admin,
+        )
+        .await
+        .expect("retire backup accepted");
+    assert!(
+        retired.disposition == v1::OfflineMaintenanceStartDisposition::Accepted as i32
+            || retired.disposition == v1::OfflineMaintenanceStartDisposition::Terminal as i32
+    );
+
+    let mut next_id = 100_u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        // Issue a live application write on every poll iteration; unpatched
+        // offline retirement immediately rejects this with StorageUnavailable.
+        let mut fields = vec![
+            v1::ValueField {
+                name: "id".to_owned(),
+                field_id: None,
+                value: Some(v1::Value {
+                    kind: Some(v1::value::Kind::U64Value(next_id)),
+                }),
+            },
+            v1::ValueField {
+                name: "idempotency_key".to_owned(),
+                field_id: None,
+                value: Some(v1::Value {
+                    kind: Some(v1::value::Kind::StringValue(format!(
+                        "retire-live-{next_id}"
+                    ))),
+                }),
+            },
+            v1::ValueField {
+                name: "value".to_owned(),
+                field_id: None,
+                value: Some(v1::Value {
+                    kind: Some(v1::value::Kind::I64Value(next_id as i64)),
+                }),
+            },
+        ];
+        fields.sort_by(|a, b| a.name.cmp(&b.name));
+        let write_res = client
+            .execute(
+                v1::ExecuteCommandRequest {
+                    request_id: next_request_id(),
+                    command_name: "SaveRow".to_owned(),
+                    expected_contract_version: Some(1),
+                    input: Some(v1::Value {
+                        kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord { fields })),
+                    }),
+                },
+                &app,
+            )
+            .await;
+        assert!(
+            write_res.is_ok(),
+            "live application write during online backup retirement must succeed without StorageUnavailable, got: {write_res:?}"
+        );
+        next_id += 1;
+
+        let st = maintenance_status(&mut client, &admin, &retire_op)
+            .await
+            .expect("retire status")
+            .expect("retire receipt");
+        if st.phase == v1::OfflineMaintenancePhase::Succeeded as i32 {
+            break;
+        }
+        assert!(
+            st.phase != v1::OfflineMaintenancePhase::FailedClosed as i32,
+            "retire backup failed closed: {st:?}"
+        );
+        assert!(tokio::time::Instant::now() < deadline, "retire timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !backup_dir.exists(),
+        "retired backup directory must be deleted once Succeeded"
+    );
+
+    drop(client);
+    fixture.stop(&mut primary);
+}

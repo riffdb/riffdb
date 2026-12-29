@@ -2909,6 +2909,10 @@ fn only_commit_durable_advances_a_root_an_operational_reader_can_select() {
         ("control_store.rs", "create"),
         ("control_store.rs", "create_with_backend"),
         ("control_store.rs", "write"),
+        // Background MVCC follower online migration stage materializer: writes
+        // to an unpublished private staging file (`<stage>.snap-tmp`), never
+        // to the live operational database; readers never select its roots.
+        ("migration_delta_stage.rs", "materialize_stage"),
     ];
 
     // The two control-store entries stay narrow: the file commits only its

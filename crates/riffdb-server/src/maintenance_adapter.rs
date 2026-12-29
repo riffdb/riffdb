@@ -3201,12 +3201,14 @@ fn admit_retire_start(
         }
         _ => {}
     }
-    let (custody_guard, mut storage_slot) = lock_start_storage(
-        controller,
-        operation_id,
-        riffdb_service::MaintenanceBusyV1::offline_maintenance(operation_id),
-        false,
-    )?;
+    let is_online = controller.lifecycle.online_execution_enabled();
+    let holder = if is_online {
+        riffdb_service::MaintenanceBusyV1::online_backup(operation_id)
+    } else {
+        riffdb_service::MaintenanceBusyV1::offline_maintenance(operation_id)
+    };
+    let (custody_guard, mut storage_slot) =
+        lock_start_storage(controller, operation_id, holder, is_online)?;
     let mut storage = storage_slot
         .ordinary_mut()
         .map_err(|_| OfflineMaintenanceStartPortError::Unavailable)?;
@@ -3330,9 +3332,11 @@ fn admit_retire_start(
         }
         Err(_) => return Err(OfflineMaintenanceStartPortError::Integrity),
     };
-    let _ = controller
-        .lifecycle
-        .close_online_admission_for_cutover(operation_id);
+    if !is_online {
+        let _ = controller
+            .lifecycle
+            .close_online_admission_for_cutover(operation_id);
+    }
     if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Accepted {
         let mut draining = receipt.clone();
         draining

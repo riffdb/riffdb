@@ -1074,7 +1074,7 @@ async fn run_r3_bootstrap_pruned_follower(
         let _ = wait_backup_operation(cluster, &primary, &retire_op).await;
     }
     cluster.stop(&target_slot, runtime, attempt)?;
-    cluster.start(&target_slot, runtime, attempt)?;
+    cluster.start_async(&target_slot, runtime, attempt).await?;
     cluster.write().await?;
     if cluster.caught_up(&target_slot).await?.is_none() {
         return Err(other(format!("r3 follower {target_slot} did not catch up")));
@@ -1461,7 +1461,7 @@ async fn readmit_replaced_slot(
     }
     cluster.rewrite_config(voter_slot, false)?;
     if start_now {
-        cluster.start(voter_slot, runtime, attempt)?;
+        cluster.start_async(voter_slot, runtime, attempt).await?;
         let _ = cluster.caught_up(voter_slot).await?;
     }
     Ok(())
@@ -2035,7 +2035,7 @@ async fn run_b3_bootstrap_from_restored(
         slot.to_owned()
     };
     cluster.stop(&target_slot, runtime, attempt)?;
-    cluster.start(&target_slot, runtime, attempt)?;
+    cluster.start_async(&target_slot, runtime, attempt).await?;
     cluster.write().await?;
     if cluster.caught_up(&target_slot).await?.is_none() {
         return Err(other(format!("b3 follower {target_slot} did not catch up")));

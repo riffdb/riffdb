@@ -908,6 +908,72 @@ hold_id = "{hold}"
         Ok(())
     }
 
+    /// Async counterpart to [`Self::start`] that runs [`Container::start`] on
+    /// a blocking worker thread while keeping live `desk` traffic flowing when
+    /// starting a non-primary slot (preventing artificial `WorkloadSparse` gaps
+    /// while a wiped replacement learner completes a multi-GB bootstrap before
+    /// emitting its readiness line).
+    pub(super) async fn start_async(
+        &mut self,
+        slot: &str,
+        runtime: &Runtime,
+        attempt: &mut Attempt,
+    ) -> io::Result<()> {
+        let (node_machine, spec) = {
+            let node = self
+                .nodes
+                .get(slot)
+                .ok_or_else(|| other("an unknown slot"))?;
+            (node.machine.clone(), self.slot_spec(node))
+        };
+        attempt.machine_created(&node_machine)?;
+        let container_name = spec.name.clone();
+        let rt = runtime.clone();
+        let handle = tokio::task::spawn_blocking(move || Container::start(&rt, spec));
+        let mut last_tick = Instant::now();
+        let container = loop {
+            if handle.is_finished() {
+                break handle
+                    .await
+                    .map_err(|_| other("container start task panicked"))??;
+            }
+            if slot != self.policy.primary {
+                let _ = self.tick_desk_if_due(&mut last_tick).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if let (Some(mesh), Some(&mesh_id)) =
+            (self.cluster_mesh.as_ref(), self.slot_mesh_ids.get(slot))
+        {
+            if runtime.is_cloud() {
+                mesh.register_ip(mesh_id, runtime.machine_ip(&node_machine));
+            } else if let Ok(pid) = runtime.pid(&container_name) {
+                mesh.register_pid(mesh_id, pid);
+            }
+        }
+        let node = self
+            .nodes
+            .get_mut(slot)
+            .ok_or_else(|| other("an unknown slot"))?;
+        if node.container.is_some() {
+            return Err(other("the slot is already running"));
+        }
+        node.container = Some(container);
+        let role = if !node.follower {
+            Role::Primary
+        } else if self.policy.control_plane {
+            if self.policy.voters.iter().any(|v| v == slot) {
+                Role::Voter
+            } else {
+                Role::Learner
+            }
+        } else {
+            Role::Follower
+        };
+        attempt.role(slot, role);
+        Ok(())
+    }
+
     pub(super) fn stop(
         &mut self,
         slot: &str,
@@ -1669,12 +1735,16 @@ hold_id = "{hold}"
         // avoiding transient StorageUnavailable noise outside fault windows.
         let _ = self.wait_applied_health(follower, self.head).await;
         let deadline = Instant::now() + Duration::from_secs(300);
+        let mut last_tick = Instant::now();
         for _ in 0..CATCH_UP_ATTEMPTS {
             if self.read(follower, ReadPolicy::Causal, 0).await? {
                 return Ok(Some(witness::FOLLOWER_CAUGHT_UP.to_owned()));
             }
             if Instant::now() >= deadline {
                 break;
+            }
+            if follower != self.policy.primary {
+                let _ = self.tick_desk_if_due(&mut last_tick).await;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -2046,7 +2116,7 @@ hold_id = "{hold}"
                     .ok_or_else(|| other("an unknown slot"))?;
                 node.restarts += 1;
                 let follower = node.follower;
-                self.start(&slot, runtime, attempt)?;
+                self.start_async(&slot, runtime, attempt).await?;
                 witness = if follower {
                     self.caught_up(&slot).await?
                 } else {
