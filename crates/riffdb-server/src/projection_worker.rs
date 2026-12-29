@@ -10,7 +10,8 @@ use std::fmt;
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+#[cfg(test)]
+use std::thread;
 use std::time::Duration;
 
 use riffdb_catalog::{
@@ -157,11 +158,12 @@ struct StopState {
     interrupted: AtomicBool,
 }
 
-/// Owning guard for the one projection recovery/catch-up thread.
+/// Owning guard for the one projection recovery/catch-up task on the shared
+/// background pool (`ADR-0446` Decision 2).
 #[must_use = "the projection worker must be explicitly stopped and joined"]
 pub(crate) struct RunningProjectionWorker {
     stop: Arc<StopState>,
-    task: Option<JoinHandle<()>>,
+    task: Option<crate::shared_pools::BackgroundTaskHandle>,
     status: ProjectionWorkerStatus,
 }
 
@@ -180,36 +182,30 @@ impl RunningProjectionWorker {
         let status = ProjectionWorkerStatus::new();
         let worker_stop = Arc::clone(&stop);
         let worker_status = status.clone();
-        let task = thread::Builder::new()
-            .name("riffdb-projection".to_owned())
-            .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
-            .spawn(move || {
-                struct PublishStoppedGuard(ProjectionWorkerStatus);
-                impl Drop for PublishStoppedGuard {
-                    fn drop(&mut self) {
-                        self.0.publish(ProjectionWorkerReadiness::Stopped);
-                    }
-                }
-                let _stopped_guard = PublishStoppedGuard(worker_status.clone());
-                let mut state = ProjectionWorkerState::default();
-                loop {
-                    if stop_requested(&worker_stop) {
-                        break;
-                    }
-                    let result = run_projection_pass(&storage, &notifier, &mut state);
-                    if !finish_projection_pass(
-                        result.as_ref().map(|_| ()),
-                        &worker_stop,
-                        &worker_status,
-                    ) {
-                        break;
-                    }
-                    if wait_for_stop(&worker_stop, WORKER_POLL_INTERVAL) {
-                        break;
-                    }
-                }
-            })
-            .map_err(|_| ProjectionWorkerStartError)?;
+        struct PublishStoppedGuard(ProjectionWorkerStatus);
+        impl Drop for PublishStoppedGuard {
+            fn drop(&mut self) {
+                self.0.publish(ProjectionWorkerReadiness::Stopped);
+            }
+        }
+        let stopped_guard = PublishStoppedGuard(worker_status.clone());
+        let mut state = ProjectionWorkerState::default();
+        let task = crate::shared_pools::schedule_periodic(Duration::ZERO, move || {
+            let _keep_stopped_guard = &stopped_guard;
+            if stop_requested(&worker_stop) {
+                return crate::shared_pools::BackgroundStep::Done;
+            }
+            let result = run_projection_pass(&storage, &notifier, &mut state);
+            if !finish_projection_pass(result.as_ref().map(|_| ()), &worker_stop, &worker_status) {
+                return crate::shared_pools::BackgroundStep::Done;
+            }
+            if stop_requested(&worker_stop) {
+                crate::shared_pools::BackgroundStep::Done
+            } else {
+                crate::shared_pools::BackgroundStep::Sleep(WORKER_POLL_INTERVAL)
+            }
+        })
+        .map_err(|()| ProjectionWorkerStartError)?;
         Ok(Self {
             stop,
             task: Some(task),
@@ -229,7 +225,8 @@ impl RunningProjectionWorker {
             .task
             .take()
             .expect("a running projection worker retains one task");
-        task.join().map_err(|_| ProjectionWorkerShutdownError)?;
+        task.cancel_and_join()
+            .map_err(|()| ProjectionWorkerShutdownError)?;
         if self.status.readiness() == ProjectionWorkerReadiness::Stopped {
             Ok(())
         } else {
@@ -1450,19 +1447,6 @@ const fn is_exact_successor(frontier: FrontierPosition, sequence: CommitSequence
 
 fn stop_requested(stop: &StopState) -> bool {
     stop.requested.lock().map_or(true, |requested| *requested)
-}
-
-fn wait_for_stop(stop: &StopState, duration: Duration) -> bool {
-    let Ok(requested) = stop.requested.lock() else {
-        return true;
-    };
-    if *requested {
-        return true;
-    }
-    match stop.changed.wait_timeout(requested, duration) {
-        Ok((requested, _)) => *requested,
-        Err(_) => true,
-    }
 }
 
 fn request_stop(stop: &StopState) -> Result<(), ProjectionWorkerShutdownError> {

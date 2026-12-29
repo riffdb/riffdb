@@ -676,14 +676,23 @@ fn run_to_readiness_and_capture_shutdown(command: Command) -> TestResult<String>
 }
 
 fn run_to_readiness_with(
-    mut command: Command,
+    command: Command,
     after_readiness: impl FnOnce() -> TestResult<()>,
+) -> TestResult<String> {
+    run_to_readiness_with_pid(command, START_TIMEOUT, |_pid| after_readiness())
+}
+
+fn run_to_readiness_with_pid(
+    mut command: Command,
+    timeout: Duration,
+    after_readiness: impl FnOnce(u32) -> TestResult<()>,
 ) -> TestResult<String> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
+    let pid = child.id();
     let stdout = child.stdout.take().ok_or("missing child stdout")?;
     let stderr = child.stderr.take().ok_or("missing child stderr")?;
     let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
@@ -713,7 +722,7 @@ fn run_to_readiness_with(
     });
 
     let line = ready_receiver
-        .recv_timeout(START_TIMEOUT)
+        .recv_timeout(timeout)
         .map_err(|_| "riffdbd readiness timed out")??;
     if !line.starts_with(READY_PREFIX) || line.len() > 256 {
         let _ = child.kill();
@@ -726,7 +735,7 @@ fn run_to_readiness_with(
         )
         .into());
     }
-    let assertion = after_readiness();
+    let assertion = after_readiness(pid);
     let mut stdin = child.stdin.take().ok_or("missing child stdin")?;
     stdin.write_all(b"shutdown\n")?;
     stdin.flush()?;
@@ -1969,6 +1978,283 @@ contract CompactCacheProof version 1 {
                     report.active_contract_version,
                     Some(1),
                     "database '{alias}' must retain active contract version 1 after restart"
+                );
+            }
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        })
+    })?;
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_thread_count(pid: u32) -> TestResult<usize> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Threads:") {
+            return Ok(rest.trim().parse::<usize>()?);
+        }
+    }
+    Err(format!("Threads: line missing from /proc/{pid}/status").into())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_thread_histogram(pid: u32) -> String {
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) {
+        for entry in entries.flatten() {
+            let comm = fs::read_to_string(entry.path().join("comm"))
+                .unwrap_or_else(|_| "unknown".to_owned());
+            *counts.entry(comm.trim().to_owned()).or_insert(0) += 1;
+        }
+    }
+    format!("{counts:?}")
+}
+
+#[test]
+fn multi_db_shared_worker_pools_bound_os_threads_across_many_databases() -> TestResult<()> {
+    use riffdb_auth::bootstrap_secret::{SystemEntropy, generate_bootstrap_credential};
+    use riffdb_client_rust::{
+        BearerCredential, BootstrapCallMetadata,
+        BootstrapCredential as TransportBootstrapCredential, CallMetadata, RiffDbClient,
+        generate_request_id,
+    };
+    use riffdb_proto::v1;
+    use riffdb_types::DatabaseAlias;
+
+    const DB_COUNT: usize = 104;
+    // Bounded O(cores) OS-thread ceiling for 104 simultaneously open databases.
+    // Before WP-1060, 104 open databases spawn ~1,800-2,600 OS threads (~18-25/DB).
+    const MAX_BOUNDED_OS_THREADS: usize = 256;
+
+    const CONTRACT: &str = r#"
+contract SharedPoolProof version 1 {
+  entity Note {
+    key (org_id: uuid, note_id: u64)
+    field owner_id: uuid
+    field label: string<64>
+    index by_org (org_id, note_id)
+  }
+
+  event NoteCreated {
+    partition_by (org_id)
+    policy_anchor current Note(org_id: org_id, note_id: note_id)
+    org_id: uuid
+    note_id: u64
+    label: string<64>
+  }
+
+  aggregate Notes {
+    root Note
+    partition_by org_id
+    conflict_key (org_id, note_id)
+  }
+
+  row policy NoteAccess on Note {
+    allow read when owner_id == principal.id
+    allow create when true
+    allow update when owner_id == principal.id
+  }
+
+  command CreateNote {
+    input request_key: string<128>
+    input org_id: uuid
+    input note_id: u64
+    input owner_id: uuid
+    input label: string<64>
+    idempotency_key request_key
+    create Note(org_id, note_id) as note else Exists {}
+    set note.owner_id = owner_id
+    set note.label = label
+    emit NoteCreated { org_id: org_id, note_id: note_id, label: label }
+    return Created {}
+  }
+}
+"#;
+
+    let root = TestRoot::new("wp1060-shared-pools")?;
+    let paths = ProcessPaths::new(root.path())?;
+    let app_addr = reserve_loopback_address()?;
+    let metrics_addr = reserve_loopback_address()?;
+
+    let mut config = format!(
+        "[server]\n\
+         audience = \"wp1060-audience\"\n\
+         capability_keys = {cap:?}\n\
+         idempotency_keys = {idem:?}\n\
+         metrics_listen = {metrics:?}\n\
+         \n\
+         [server.application_listener]\n\
+         mode = \"loopback_cleartext\"\n\
+         listen = {app:?}\n",
+        cap = paths.capability_keys.to_str().unwrap(),
+        idem = paths.idempotency_keys.to_str().unwrap(),
+        metrics = metrics_addr.to_string(),
+        app = app_addr.to_string(),
+    );
+
+    for idx in 0..DB_COUNT {
+        let alias = format!("db_{idx:03}");
+        let db_path = root.path().join(format!("{alias}.redb"));
+        let backups = root.path().join(format!("{alias}-backups"));
+        let proj = root.path().join(format!("{alias}-projections"));
+        fs::create_dir_all(&backups)?;
+        fs::create_dir_all(&proj)?;
+        config.push_str(&format!(
+            "\n\
+             [databases.{alias}]\n\
+             path = {db_path:?}\n\
+             environment = \"test\"\n\
+             backup_root = {backups:?}\n\
+             projections_root = {proj:?}\n\
+             \n\
+             [databases.{alias}.limits]\n\
+             cache_profile = \"compact\"\n\
+             extent_profile = \"compact\"\n\
+             max_blocking_operations = 8\n\
+             blocking_worker_threads = 2\n",
+            db_path = db_path.to_str().unwrap(),
+            backups = backups.to_str().unwrap(),
+            proj = proj.to_str().unwrap(),
+        ));
+    }
+
+    let config_path = root.path().join("riffdb.toml");
+    fs::write(&config_path, config)?;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    clear_server_environment(&mut command);
+    command.arg("--config").arg(&config_path);
+
+    let endpoint = format!("http://{app_addr}");
+    run_to_readiness_with_pid(command, Duration::from_secs(90), |pid| {
+        #[cfg(target_os = "linux")]
+        {
+            let idle_threads = read_linux_thread_count(pid)?;
+            assert!(
+                idle_threads <= MAX_BOUNDED_OS_THREADS,
+                "104 simultaneously open databases spawned {idle_threads} OS threads (exceeds bounded O(cores) ceiling {MAX_BOUNDED_OS_THREADS}); breakdown={}",
+                linux_thread_histogram(pid),
+            );
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())?
+                .connect()
+                .await?;
+            let mut client = RiffDbClient::from_channel(channel);
+
+            // Exercise isolated bootstrap, contract deployment, and health across distant aliases.
+            for (seed, alias) in [(1u8, "db_000"), (2u8, "db_052"), (3u8, "db_103")] {
+                let credential = generate_bootstrap_credential(
+                    1_700_000_002_000 + u64::from(seed),
+                    &SystemEntropy,
+                )
+                .expect("bootstrap credential");
+                let token = std::str::from_utf8(credential.token().expose_secret())
+                    .expect("utf8 token")
+                    .to_owned();
+                let cap_id = credential.capability_id().into_bytes().to_vec();
+                let meta = BootstrapCallMetadata::new(
+                    TransportBootstrapCredential::new(&token).expect("transport bootstrap"),
+                )
+                .with_database(DatabaseAlias::new(alias).unwrap());
+                client
+                    .create_bootstrap_capability(
+                        v1::CreateCapabilityRequest {
+                            request_id: generate_request_id()?.into_bytes().to_vec(),
+                            mode: v1::CapabilityCreateMode::Bootstrap as i32,
+                            capability_id: cap_id,
+                            principal_id: format!("admin-{alias}"),
+                            actor_kind: v1::ActorKind::Human as i32,
+                            requested_lifetime_seconds: 3_600,
+                            audiences: vec!["wp1060-audience".to_owned()],
+                            grant: Some(v1::CapabilityGrant {
+                                tenant_scope: Some(v1::TenantScope {
+                                    scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                                }),
+                                partition_scope: Some(v1::PartitionScope {
+                                    scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                                }),
+                                permissions: vec![
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::DeployContract(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::ReadHealth(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::AdministerCapabilities(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                ],
+                                max_scan_rows: 100,
+                                ..v1::CapabilityGrant::default()
+                            }),
+                            rotates_capability_id: None,
+                        },
+                        &meta,
+                    )
+                    .await?;
+
+                let auth_meta = CallMetadata::authenticated(BearerCredential::new(&token)?)
+                    .with_database(DatabaseAlias::new(alias).unwrap());
+                let deploy = client
+                    .deploy_contract(
+                        v1::DeployContractRequest {
+                            request_id: generate_request_id()?.into_bytes().to_vec(),
+                            source: CONTRACT.to_owned(),
+                            expected_active_version: None,
+                            expected_active_bundle_hash: Vec::new(),
+                            expected_candidate_bundle_hash: Vec::new(),
+                            retire_serving_versions_before: None,
+                        },
+                        &auth_meta,
+                    )
+                    .await?;
+                assert!(
+                    matches!(
+                        deploy.result,
+                        Some(v1::deploy_contract_response::Result::Activated(_))
+                    ),
+                    "deploy_contract for '{alias}' must activate: {deploy:?}"
+                );
+                let health = client
+                    .health(
+                        v1::HealthRequest {
+                            request_id: Some(generate_request_id()?.into_bytes().to_vec()),
+                        },
+                        &auth_meta,
+                    )
+                    .await?;
+                let Some(v1::health_response::Result::Authenticated(report)) = health.result else {
+                    return Err(format!("expected authenticated health for {alias}").into());
+                };
+                assert_eq!(report.status, v1::HealthStatus::Ready as i32);
+                assert_eq!(report.active_contract_version, Some(1));
+            }
+
+            // Re-verify bounded OS thread count after active contract deployments and writes.
+            #[cfg(target_os = "linux")]
+            {
+                let active_threads = read_linux_thread_count(pid)?;
+                assert!(
+                    active_threads <= MAX_BOUNDED_OS_THREADS,
+                    "104 open databases after active writes spawned {active_threads} OS threads (exceeds bounded O(cores) ceiling {MAX_BOUNDED_OS_THREADS})"
                 );
             }
             Ok::<(), Box<dyn Error + Send + Sync>>(())

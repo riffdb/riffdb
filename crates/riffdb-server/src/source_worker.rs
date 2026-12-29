@@ -10,7 +10,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use riffdb_catalog::ActiveCatalogSnapshot;
@@ -175,11 +174,12 @@ impl SourceWorkerControl {
     }
 }
 
-/// Running designated-primary authoritative source publication worker.
+/// Running designated-primary authoritative source publication worker on the
+/// shared background pool (`ADR-0446` Decision 2).
 pub(crate) struct RunningSourceWorker {
     control: Arc<SourceWorkerControl>,
     staging_parent: PathBuf,
-    task: Option<JoinHandle<()>>,
+    task: Option<crate::shared_pools::BackgroundTaskHandle>,
 }
 
 impl RunningSourceWorker {
@@ -195,13 +195,42 @@ impl RunningSourceWorker {
         let worker_control = Arc::clone(&control);
         let worker_status = status;
         let worker_staging = staging_parent.clone();
-        let task = thread::Builder::new()
-            .name("riffdb-source".to_owned())
-            .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
-            .spawn(move || {
-                run_source_worker_loop(storage, worker_staging, worker_control, worker_status);
-            })
-            .map_err(|_| SourceWorkerStartError)?;
+        let mut state = SourceWorkerLoopState::default();
+        let task = crate::shared_pools::schedule_periodic(Duration::ZERO, move || {
+            if worker_control.stop_requested() {
+                worker_control.joined.store(true, Ordering::Release);
+                return crate::shared_pools::BackgroundStep::Done;
+            }
+            let Some(_turn) = worker_control.hold.begin_turn_blocking() else {
+                worker_control.joined.store(true, Ordering::Release);
+                return crate::shared_pools::BackgroundStep::Done;
+            };
+            if worker_control.stop_requested() {
+                worker_control.joined.store(true, Ordering::Release);
+                return crate::shared_pools::BackgroundStep::Done;
+            }
+            let outcome = run_source_worker_pass(
+                &storage,
+                &worker_staging,
+                &worker_control,
+                &worker_status,
+                &mut state,
+            );
+            drop(_turn);
+            if worker_control.stop_requested() {
+                worker_control.joined.store(true, Ordering::Release);
+                return crate::shared_pools::BackgroundStep::Done;
+            }
+            let sleep = if !outcome.rest.is_zero() {
+                outcome.rest
+            } else if !outcome.did_work {
+                IDLE_POLL_INTERVAL
+            } else {
+                Duration::ZERO
+            };
+            crate::shared_pools::BackgroundStep::Sleep(sleep)
+        })
+        .map_err(|()| SourceWorkerStartError)?;
         Ok(Self {
             control,
             staging_parent,
@@ -221,7 +250,7 @@ impl RunningSourceWorker {
     pub(crate) fn shutdown(&mut self) {
         self.control.stop();
         if let Some(task) = self.task.take() {
-            let _ = task.join();
+            let _ = task.cancel_and_join();
         }
         self.control.joined.store(true, Ordering::Release);
         cleanup_staging_dir(&self.staging_parent);
@@ -321,50 +350,6 @@ struct SourceWorkerLoopState {
 struct SourcePassOutcome {
     did_work: bool,
     rest: Duration,
-}
-
-fn run_source_worker_loop(
-    storage: RedbSharedPorts,
-    staging_parent: PathBuf,
-    control: Arc<SourceWorkerControl>,
-    status: SourceWorkerStatus,
-) {
-    let mut state = SourceWorkerLoopState::default();
-    while !control.stop_requested() {
-        let Some(_turn) = control.hold.begin_turn_blocking() else {
-            break;
-        };
-        if control.stop_requested() {
-            break;
-        }
-        let outcome =
-            run_source_worker_pass(&storage, &staging_parent, &control, &status, &mut state);
-        drop(_turn);
-        if control.stop_requested() {
-            break;
-        }
-        if !outcome.rest.is_zero() {
-            pause_source_worker(&control, outcome.rest);
-        } else if !outcome.did_work {
-            let (stopped, _) = control.worker.pause_observation_slice(IDLE_POLL_INTERVAL);
-            if stopped {
-                break;
-            }
-        }
-    }
-    control.joined.store(true, Ordering::Release);
-}
-
-fn pause_source_worker(control: &SourceWorkerControl, duration: Duration) {
-    let mut remaining = duration;
-    while !remaining.is_zero() && !control.stop_requested() {
-        let slice = remaining.min(Duration::from_millis(100));
-        let (stopped, _) = control.worker.pause_observation_slice(slice);
-        if stopped {
-            break;
-        }
-        remaining = remaining.saturating_sub(slice);
-    }
 }
 
 fn run_source_worker_pass(

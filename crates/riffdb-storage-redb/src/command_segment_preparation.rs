@@ -1,7 +1,11 @@
 //! Authority-free canonical command-member preparation.
+//!
+//! Uses a single process-wide bounded worker pool (`ADR-0446` Decision 2) so
+//! opening many databases never scales OS thread count linearly with database
+//! count. Workers own no storage, sequence, or durability port.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 
 use riffdb_storage_api::{
@@ -10,6 +14,7 @@ use riffdb_storage_api::{
 };
 
 const MAX_COMMAND_SEGMENT_PREPARATION_WORKERS: usize = 8;
+const MAX_SHARED_PREPARATION_QUEUE: usize = 256;
 
 type PreparedChunk = (
     usize,
@@ -26,40 +31,19 @@ enum PreparationTask {
     },
 }
 
-/// Fixed bounded workers that own no storage, sequence, or durability port.
-pub(crate) struct CommandSegmentPreparationPool {
+struct SharedSegmentPrepPool {
+    sender: mpsc::SyncSender<PreparationTask>,
     worker_count: usize,
-    sender: Option<mpsc::SyncSender<PreparationTask>>,
-    workers: Vec<thread::JoinHandle<()>>,
 }
 
-impl CommandSegmentPreparationPool {
-    pub(crate) fn production_worker_count() -> usize {
-        let available = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        if available <= 8 {
-            available.saturating_sub(1).min(3)
-        } else {
-            available
-                .saturating_sub(1)
-                .min(MAX_COMMAND_SEGMENT_PREPARATION_WORKERS)
-        }
-    }
-
-    pub(crate) fn new(worker_count: usize) -> Result<Self, ()> {
-        let worker_count = worker_count.min(MAX_COMMAND_SEGMENT_PREPARATION_WORKERS);
-        if worker_count == 0 {
-            return Ok(Self {
-                worker_count,
-                sender: None,
-                workers: Vec::new(),
-            });
-        }
-        let (sender, receiver) = mpsc::sync_channel(worker_count);
+impl SharedSegmentPrepPool {
+    fn try_start(worker_count: usize) -> Result<Self, ()> {
+        let worker_count = worker_count.clamp(1, MAX_COMMAND_SEGMENT_PREPARATION_WORKERS);
+        let (sender, receiver) = mpsc::sync_channel(MAX_SHARED_PREPARATION_QUEUE);
         let receiver = Arc::new(Mutex::new(receiver));
-        let mut workers = Vec::with_capacity(worker_count);
         for index in 0..worker_count {
             let receiver = Arc::clone(&receiver);
-            let worker = thread::Builder::new()
+            thread::Builder::new()
                 .name(format!("riffdb-segment-prepare-{index}"))
                 .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
                 .spawn(move || {
@@ -93,22 +77,52 @@ impl CommandSegmentPreparationPool {
                         }
                     }
                 })
-                .map_err(|_| ());
-            match worker {
-                Ok(worker) => workers.push(worker),
-                Err(()) => {
-                    drop(sender);
-                    for worker in workers {
-                        let _ = worker.join();
-                    }
-                    return Err(());
-                }
-            }
+                .map_err(|_| ())?;
         }
         Ok(Self {
+            sender,
             worker_count,
-            sender: Some(sender),
-            workers,
+        })
+    }
+}
+
+fn shared_pool() -> Result<&'static SharedSegmentPrepPool, ()> {
+    static SHARED: OnceLock<Result<SharedSegmentPrepPool, ()>> = OnceLock::new();
+    match SHARED.get_or_init(|| {
+        let count = CommandSegmentPreparationPool::production_worker_count().max(1);
+        SharedSegmentPrepPool::try_start(count)
+    }) {
+        Ok(pool) => Ok(pool),
+        Err(()) => Err(()),
+    }
+}
+
+/// Per-store bounded facade over the process-wide shared segment preparation
+/// pool (`ADR-0446` Decision 2). Owns no per-database OS threads.
+pub(crate) struct CommandSegmentPreparationPool {
+    worker_count: usize,
+}
+
+impl CommandSegmentPreparationPool {
+    pub(crate) fn production_worker_count() -> usize {
+        let available = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        if available <= 8 {
+            available.saturating_sub(1).min(3)
+        } else {
+            available
+                .saturating_sub(1)
+                .min(MAX_COMMAND_SEGMENT_PREPARATION_WORKERS)
+        }
+    }
+
+    pub(crate) fn new(worker_count: usize) -> Result<Self, ()> {
+        let worker_count = worker_count.min(MAX_COMMAND_SEGMENT_PREPARATION_WORKERS);
+        if worker_count == 0 {
+            return Ok(Self { worker_count: 0 });
+        }
+        let shared = shared_pool()?;
+        Ok(Self {
+            worker_count: worker_count.min(shared.worker_count),
         })
     }
 
@@ -126,6 +140,7 @@ impl CommandSegmentPreparationPool {
         if capsules.len() <= 1 || self.worker_count == 0 {
             return Ok((capsules, None));
         }
+        let shared = shared_pool()?;
         let task_count = capsules.len().min(self.worker_count.saturating_add(1));
         let chunk_size = capsules.len().div_ceil(task_count);
         let (completion, completed) = mpsc::channel();
@@ -137,9 +152,8 @@ impl CommandSegmentPreparationPool {
             if chunk.is_empty() {
                 break;
             }
-            self.sender
-                .as_ref()
-                .ok_or(())?
+            shared
+                .sender
                 .send(PreparationTask::Prepare {
                     ordinal,
                     capsules: chunk,
@@ -178,15 +192,6 @@ impl CommandSegmentPreparationPool {
     }
 }
 
-impl Drop for CommandSegmentPreparationPool {
-    fn drop(&mut self) {
-        drop(self.sender.take());
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +208,5 @@ mod tests {
     fn zero_worker_pool_selects_the_inline_path() {
         let pool = CommandSegmentPreparationPool::new(0).expect("zero-worker inline pool");
         assert_eq!(pool.worker_count, 0);
-        assert!(pool.workers.is_empty());
     }
 }

@@ -26,6 +26,7 @@ use riffdb_storage_api::{
     ServiceAuditAppendRepository, ServiceAuditAppendResult, SnapshotReader, StorageError,
     StorageValueError,
 };
+#[cfg(test)]
 use tokio::runtime;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -1989,7 +1990,7 @@ enum DirectIdempotencyInspectionCommand {
 
 struct DirectIdempotencyInspectionWorkerGuard {
     shutdown_permit: Option<mpsc::OwnedPermit<DirectIdempotencyInspectionCommand>>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: Option<crate::shared_pool::SharedTaskHandle>,
 }
 
 impl DirectIdempotencyInspectionWorkerGuard {
@@ -2001,9 +2002,7 @@ impl DirectIdempotencyInspectionWorkerGuard {
 
     fn shutdown(mut self) {
         self.initiate_shutdown();
-        if let Some(worker) = self.worker.take()
-            && worker.thread().id() != thread::current().id()
-        {
+        if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
@@ -2012,9 +2011,7 @@ impl DirectIdempotencyInspectionWorkerGuard {
 impl Drop for DirectIdempotencyInspectionWorkerGuard {
     fn drop(&mut self) {
         self.initiate_shutdown();
-        if let Some(worker) = self.worker.take()
-            && worker.thread().id() != thread::current().id()
-        {
+        if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
@@ -2034,49 +2031,47 @@ impl DirectIdempotencyInspectionBatcher {
             riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS * 2 + 1,
         );
         let shutdown_permit = sender.clone().try_reserve_owned().ok()?;
-        let worker = thread::Builder::new()
-            .name("riffdb-idempotency-reader".to_owned())
-            .spawn(move || {
-                while let Some(first) = receiver.blocking_recv() {
-                    let mut group = Vec::new();
-                    match first {
-                        DirectIdempotencyInspectionCommand::Inspect(message) => {
+        let worker = crate::shared_pool::spawn_aux_task(async move {
+            while let Some(first) = receiver.recv().await {
+                let mut group = Vec::new();
+                match first {
+                    DirectIdempotencyInspectionCommand::Inspect(message) => group.push(message),
+                    DirectIdempotencyInspectionCommand::Shutdown => receiver.close(),
+                }
+                while group.len() < riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS {
+                    match receiver.try_recv() {
+                        Ok(DirectIdempotencyInspectionCommand::Inspect(message)) => {
                             group.push(message);
                         }
-                        DirectIdempotencyInspectionCommand::Shutdown => {
-                            receiver.close();
-                        }
+                        Ok(DirectIdempotencyInspectionCommand::Shutdown) => receiver.close(),
+                        Err(_) => break,
                     }
-                    while group.len() < riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS {
-                        match receiver.try_recv() {
-                            Ok(DirectIdempotencyInspectionCommand::Inspect(message)) => {
-                                group.push(message);
-                            }
-                            Ok(DirectIdempotencyInspectionCommand::Shutdown) => {
-                                receiver.close();
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    if group.is_empty() {
-                        continue;
-                    }
-
-                    let (preparations, completions): (Vec<_>, Vec<_>) = group
-                        .into_iter()
-                        .map(|message| (message.preparation, message.completion))
-                        .unzip();
-                    let results = inspect_command_idempotency_group(
-                        repository.as_ref(),
-                        &lifecycle,
-                        preparations,
-                    );
+                }
+                if group.is_empty() {
+                    continue;
+                }
+                let (preparations, completions): (Vec<_>, Vec<_>) = group
+                    .into_iter()
+                    .map(|message| (message.preparation, message.completion))
+                    .unzip();
+                let repo = Arc::clone(&repository);
+                let lc = lifecycle.clone();
+                let (done_tx, done_rx) = oneshot::channel();
+                if crate::shared_pool::submit_idempotency(move || {
+                    let results =
+                        inspect_command_idempotency_group(repo.as_ref(), &lc, preparations);
+                    let _ = done_tx.send(results);
+                })
+                .is_ok()
+                    && let Ok(results) = done_rx.await
+                {
                     for (completion, result) in completions.into_iter().zip(results) {
                         let _receiver_may_be_dropped = completion.send(result);
                     }
                 }
-            })
-            .ok()?;
+            }
+        })
+        .ok()?;
         Some((
             Self { sender },
             DirectIdempotencyInspectionWorkerGuard {
@@ -2362,10 +2357,10 @@ pub struct RunningCommandCoordinator {
     control_plane_executor: ControlPlaneExecutor,
     direct_batcher_tx: mpsc::Sender<DirectIdempotencyInspectionWorkerGuard>,
     direct_batcher_rx: mpsc::Receiver<DirectIdempotencyInspectionWorkerGuard>,
-    direct_batcher_workers: Vec<thread::JoinHandle<()>>,
+    direct_batcher_workers: Vec<crate::shared_pool::SharedTaskHandle>,
     shutdown_permit: Option<mpsc::OwnedPermit<CoordinatorMessage>>,
-    actor_thread: Option<thread::JoinHandle<()>>,
-    actor_thread_id: thread::ThreadId,
+    actor_thread: Option<crate::shared_pool::SharedTaskHandle>,
+    actor_scope_id: u64,
     writer_panicked: Arc<AtomicU8>,
     /// The control plane's admission, once bound: every mutation is admitted
     /// by it at the writer (ADR-0387 decision 5).
@@ -2713,10 +2708,8 @@ impl RunningCommandCoordinator {
             .clone()
             .try_reserve_owned()
             .map_err(|_| CoordinatorStartError::ShutdownCapacityUnavailable)?;
-        let runtime = runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .map_err(|_| CoordinatorStartError::RuntimeUnavailable)?;
+        let _ = crate::shared_pool::coordinator_runtime()
+            .map_err(|()| CoordinatorStartError::RuntimeUnavailable)?;
         let lifecycle = Arc::new(AtomicU8::new(LIFECYCLE_ACCEPTING));
         let submission_gate = Arc::new(SubmissionGate::new(primary));
         let retained_byte_capacity = Arc::new(Semaphore::new(
@@ -2738,70 +2731,56 @@ impl RunningCommandCoordinator {
         let writer_queue_delay = Arc::clone(&queue_delay_estimate_micros);
         let control = Arc::new(OnceLock::new());
         let writer_control = Arc::clone(&control);
-        // Work channel is a std mpsc so the writer can block_recv without a
-        // Tokio runtime context; capacity is enforced by the intake actor only
-        // sending when the writer is idle (at most one in-flight unit).
-        let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<WorkUnit>(1);
+        let (raw_work_tx, work_rx) = std::sync::mpsc::sync_channel::<WorkUnit>(1);
         let (feedback_tx, feedback_rx) = mpsc::channel::<UnitCompleted>(2);
         let writer_panicked = Arc::new(AtomicU8::new(0));
         let writer_panic_flag = Arc::clone(&writer_panicked);
         #[cfg(test)]
         let (post_dispatch_hook_tx, post_dispatch_hook_rx) =
             std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(4);
-        let writer_thread = thread::Builder::new()
-            .name("riffdb-command-writer".to_owned())
-            .spawn(move || {
-                let writer_runtime = runtime::Builder::new_current_thread()
-                    .build()
-                    .expect("writer runtime");
-                let writer = CommandWriter {
-                    operations: writer_operations,
-                    control: writer_control,
-                    notifications: writer_notifications,
-                    telemetry: writer_telemetry,
-                    lifecycle: writer_lifecycle,
-                    queue_delay_estimate_micros: writer_queue_delay,
-                    service_ewma_micros: 0,
-                    enqueue_ewma_micros: 0,
-                    ewma_initialized: false,
-                };
-                writer.run(work_rx, feedback_tx, &writer_runtime);
-            })
-            .map_err(|_| CoordinatorStartError::ThreadUnavailable)?;
+        let writer = CommandWriter {
+            operations: writer_operations,
+            control: writer_control,
+            notifications: writer_notifications,
+            telemetry: writer_telemetry,
+            lifecycle: writer_lifecycle,
+            queue_delay_estimate_micros: writer_queue_delay,
+            service_ewma_micros: 0,
+            enqueue_ewma_micros: 0,
+            ewma_initialized: false,
+            feedback_tx,
+        };
+        let writer_slot =
+            crate::shared_pool::LazyWriterSlot::new(writer, work_rx, CommandWriter::run_until_idle)
+                .map_err(|()| CoordinatorStartError::ThreadUnavailable)?;
+        let work_tx =
+            crate::shared_pool::LazyWorkSender::new(raw_work_tx, Arc::clone(&writer_slot));
         let actor = CommandCoordinatorActor {
             receiver,
             telemetry,
             lifecycle: lifecycle_publisher,
             feedback: feedback_rx,
             monotonic_clock,
-            // ADR-0104 makes the Standard journal lane self-coalescing: work
-            // accumulated while the prior fence is in flight should dispatch
-            // immediately. The accepted two-millisecond completion-edge
-            // window remains useful only for the direct-redb Sync oracle.
             completion_edge_coalescing_enabled,
             #[cfg(test)]
             post_dispatch_hooks: Some(post_dispatch_hook_rx),
         };
-        let actor_thread = thread::Builder::new()
-            .name("riffdb-command-coordinator".to_owned())
-            .spawn(move || {
-                // Drop order is reverse of declaration: WriterHandle joins the
-                // writer first; only then does StoppedLifecycle publish stop so
-                // a panicking actor never advertises Stopped while a write txn
-                // may still be open on the writer thread.
-                let _stopped = StoppedLifecycle {
-                    lifecycle: actor_lifecycle,
-                    submission_gate: actor_submission_gate,
-                };
-                let _writer = WriterHandle {
-                    work_tx: Some(work_tx.clone()),
-                    join: Some(writer_thread),
-                    panicked: writer_panic_flag,
-                };
-                runtime.block_on(actor.run(work_tx, usize::from(workload_capacity.get())));
-            })
-            .map_err(|_| CoordinatorStartError::ThreadUnavailable)?;
-        let actor_thread_id = actor_thread.thread().id();
+        let actor_scope_id = crate::shared_pool::next_actor_scope_id();
+        let actor_thread = crate::shared_pool::spawn_actor_task(actor_scope_id, async move {
+            let _stopped = StoppedLifecycle {
+                lifecycle: actor_lifecycle,
+                submission_gate: actor_submission_gate,
+            };
+            let _writer = WriterHandle {
+                work_tx: Some(work_tx.clone()),
+                slot: writer_slot,
+                panicked: writer_panic_flag,
+            };
+            actor
+                .run(work_tx, usize::from(workload_capacity.get()))
+                .await;
+        })
+        .map_err(|()| CoordinatorStartError::ThreadUnavailable)?;
         let accepted_submissions = Arc::new(AtomicU64::new(0));
         let (direct_batcher_tx, direct_batcher_rx) = mpsc::channel(8);
         Ok(Self {
@@ -2829,7 +2808,7 @@ impl RunningCommandCoordinator {
             direct_batcher_workers: Vec::new(),
             shutdown_permit: Some(shutdown_permit),
             actor_thread: Some(actor_thread),
-            actor_thread_id,
+            actor_scope_id,
             writer_panicked,
             control,
             #[cfg(test)]
@@ -2988,7 +2967,7 @@ impl RunningCommandCoordinator {
     /// before this call can finish draining the closed Tokio channel.
     pub fn shutdown(mut self) -> Result<(), CoordinatorShutdownError> {
         self.initiate_shutdown();
-        if thread::current().id() == self.actor_thread_id {
+        if crate::shared_pool::is_current_actor_scope(self.actor_scope_id) {
             self.actor_thread.take();
             return Err(CoordinatorShutdownError::SelfJoin);
         }
@@ -3037,9 +3016,7 @@ impl RunningCommandCoordinator {
             }
         }
         for worker in self.direct_batcher_workers.drain(..) {
-            if worker.thread().id() != thread::current().id() {
-                let _ = worker.join();
-            }
+            let _ = worker.join();
         }
     }
 }
@@ -3059,10 +3036,7 @@ impl Drop for RunningCommandCoordinator {
         // On the actor thread, joining would deadlock (same SelfJoin case
         // shutdown() already refuses); detach instead.
         if let Some(actor_thread) = self.actor_thread.take() {
-            if thread::current().id() == self.actor_thread_id {
-                // Detach: drop JoinHandle without join (SelfJoin path).
-                // No unconditional library eprintln — detach is silent by design;
-                // tests assert via post-dispatch hooks that this branch runs.
+            if crate::shared_pool::is_current_actor_scope(self.actor_scope_id) {
                 let _ = actor_thread;
                 return;
             }
@@ -4042,17 +4016,15 @@ enum WorkUnit {
 struct UnitCompleted;
 
 struct WriterHandle {
-    work_tx: Option<std::sync::mpsc::SyncSender<WorkUnit>>,
-    join: Option<thread::JoinHandle<()>>,
+    work_tx: Option<crate::shared_pool::LazyWorkSender<CommandWriter, WorkUnit>>,
+    slot: Arc<crate::shared_pool::LazyWriterSlot<CommandWriter, WorkUnit>>,
     panicked: Arc<AtomicU8>,
 }
 
 impl Drop for WriterHandle {
     fn drop(&mut self) {
         drop(self.work_tx.take());
-        if let Some(join) = self.join.take()
-            && join.join().is_err()
-        {
+        if self.slot.shutdown_and_join() {
             self.panicked.store(1, Ordering::Release);
         }
         #[cfg(test)]
@@ -4204,7 +4176,7 @@ async fn headroom_wait_started(headroom: Option<&HeadroomWait>) {
 impl CommandCoordinatorActor {
     async fn run(
         mut self,
-        work_tx: std::sync::mpsc::SyncSender<WorkUnit>,
+        work_tx: crate::shared_pool::LazyWorkSender<CommandWriter, WorkUnit>,
         workload_capacity: usize,
     ) {
         let mut pending = VecDeque::new();
@@ -4500,6 +4472,7 @@ struct CommandWriter {
     service_ewma_micros: u64,
     enqueue_ewma_micros: u64,
     ewma_initialized: bool,
+    feedback_tx: mpsc::Sender<UnitCompleted>,
 }
 
 struct InFlightWriterUnit {
@@ -4735,16 +4708,17 @@ impl CommandWriter {
         !mutation || control.admit().is_ok()
     }
 
-    fn run(
+    fn run_until_idle(
         mut self,
         work_rx: std::sync::mpsc::Receiver<WorkUnit>,
-        feedback_tx: mpsc::Sender<UnitCompleted>,
-        runtime: &runtime::Runtime,
-    ) {
+        queued: &std::sync::atomic::AtomicUsize,
+    ) -> crate::shared_pool::WriterTurnOutcome<Self, WorkUnit> {
         const COMPLETION_LANE_CAPACITY: usize = riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS;
-        // ADR-0420 decision 8: every wait a write on this dedicated writer
-        // thread makes for an in-flight checkpoint, including one no request
-        // wait bounds, reports to the intake.
+        let Ok(runtime) = crate::shared_pool::coordinator_runtime() else {
+            self.lifecycle.stop();
+            return crate::shared_pool::WriterTurnOutcome::Exited;
+        };
+        let feedback_tx = self.feedback_tx.clone();
         let _write_admission_observer = self
             .lifecycle
             .write_admission_observer()
@@ -4759,30 +4733,21 @@ impl CommandWriter {
             lifecycle: self.lifecycle.clone(),
         };
         let completion_lifecycle = self.lifecycle.clone();
-        // Owned by this writer thread, the only judge of the cutover seal.
         let mut sealed_fence_admissions = SealedFenceAdmissions::default();
-        let completion_thread = match thread::Builder::new()
-            .name("riffdb-command-completion".to_owned())
-            .spawn(move || completion_owner.run(completion_rx, published_tx))
-        {
+        let completion_thread = match crate::shared_pool::spawn_completion(move || {
+            completion_owner.run(completion_rx, published_tx)
+        }) {
             Ok(join) => join,
-            Err(_) => {
+            Err(()) => {
                 completion_lifecycle.stop();
                 panic!("command completion thread unavailable");
             }
         };
         let mut last_edge = Instant::now();
         let mut in_flight = VecDeque::<InFlightWriterUnit>::new();
-        // Complete journal suffix since the last point at which the writer
-        // drained every fence and the next storage begin can checkpoint it.
-        // Published frames remain in that suffix until checkpoint, so counting
-        // only `submitted` would permit a continuously fed lane to exceed the
-        // bounded recovery suffix even as old receipts are published.
         let mut journal_suffix_transitions = 0_usize;
+        let mut parked = false;
         loop {
-            // One census iteration spans the complete loop body, so the two
-            // stretches the `busy`/`idle` counters miss -- the pre-execution
-            // blocking drain and every post-submission step -- are named.
             crate::writer_census::begin_iteration();
             let iteration_started = crate::writer_census::stage_start();
             let drain_ready_started = crate::writer_census::stage_start();
@@ -4797,9 +4762,26 @@ impl CommandWriter {
                 drain_ready_started,
             );
             let recv_started = crate::writer_census::stage_start();
-            let unit = match work_rx.recv() {
-                Ok(unit) => unit,
-                Err(_) => break,
+            let unit = if in_flight.is_empty() {
+                match work_rx.recv_timeout(crate::shared_pool::WRITER_IDLE_PARK_TIMEOUT) {
+                    Ok(unit) => {
+                        queued.fetch_sub(1, Ordering::SeqCst);
+                        unit
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        parked = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match work_rx.recv() {
+                    Ok(unit) => {
+                        queued.fetch_sub(1, Ordering::SeqCst);
+                        unit
+                    }
+                    Err(_) => break,
+                }
             };
             crate::writer_census::charge(crate::writer_census::LOOP_WORK_RECV, recv_started);
             #[cfg(feature = "test-fixtures")]
@@ -5036,13 +5018,18 @@ impl CommandWriter {
             self.lifecycle.stop();
             panic::resume_unwind(payload);
         }
-        self.telemetry
-            .record(CommitTelemetryEvent::CompletionLaneObserved {
-                phase: CompletionLanePhase::Shutdown,
-                depth: 0,
-                reorder_occupancy: 0,
-                elapsed: shutdown_started.elapsed(),
-            });
+        if !parked {
+            self.telemetry
+                .record(CommitTelemetryEvent::CompletionLaneObserved {
+                    phase: CompletionLanePhase::Shutdown,
+                    depth: 0,
+                    reorder_occupancy: 0,
+                    elapsed: shutdown_started.elapsed(),
+                });
+            crate::shared_pool::WriterTurnOutcome::Exited
+        } else {
+            crate::shared_pool::WriterTurnOutcome::Parked(self, work_rx)
+        }
     }
 
     fn observe_ewma(&mut self, enqueue_hint: Option<Instant>, service: Duration) -> u64 {

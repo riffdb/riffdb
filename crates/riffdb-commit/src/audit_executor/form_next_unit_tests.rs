@@ -1771,7 +1771,10 @@ fn idle_singleton_seals_without_group_formation_wait() {
             completion_edge_coalescing_enabled: false,
             post_dispatch_hooks: None,
         };
-        let handle = tokio::spawn(actor.run(work_tx, 8));
+        let handle = tokio::spawn(actor.run(
+            crate::shared_pool::LazyWorkSender::from_raw_for_test(work_tx),
+            8,
+        ));
 
         // Let the actor park on idle `receiver.recv().await`, then send one singleton.
         tokio::task::yield_now().await;

@@ -8,10 +8,10 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+#[cfg(test)]
+use std::thread;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -95,7 +95,11 @@ struct BlockingPortDriverInner {
     waiters: AtomicUsize,
     queue: JobQueue,
     max_in_flight: usize,
-    installed_workers: AtomicUsize,
+    max_concurrency: usize,
+    active_workers: AtomicUsize,
+    worker_panicked: AtomicBool,
+    drain_lock: Mutex<()>,
+    drain_cv: Condvar,
 }
 
 struct JobQueue {
@@ -133,17 +137,13 @@ impl JobQueue {
         Ok(())
     }
 
-    fn pop(&self) -> Result<Option<BlockingJob>, ()> {
+    fn try_pop(&self) -> Result<Option<BlockingJob>, ()> {
         let mut state = self.state.lock().map_err(|_| ())?;
-        loop {
-            if let Some(job) = state.jobs.pop_front() {
-                return Ok(Some(job));
-            }
-            if state.closed {
-                return Ok(None);
-            }
-            state = self.available.wait(state).map_err(|_| ())?;
-        }
+        Ok(state.jobs.pop_front())
+    }
+
+    fn has_pending(&self) -> bool {
+        self.state.lock().is_ok_and(|state| !state.jobs.is_empty())
     }
 
     fn close(&self) -> Result<(), ()> {
@@ -360,6 +360,47 @@ impl BlockingPortDriverInner {
         self.fail_integrity();
     }
 
+    fn schedule_shared_worker(self: &Arc<Self>) -> Result<(), ()> {
+        loop {
+            let active = self.active_workers.load(Ordering::Acquire);
+            if active >= self.max_concurrency {
+                return Ok(());
+            }
+            if self
+                .active_workers
+                .compare_exchange(active, active + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let worker_inner = Arc::clone(self);
+                if crate::shared_pools::submit_blocking_turn(move || {
+                    run_shared_worker_turn(worker_inner);
+                })
+                .is_err()
+                {
+                    if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        let _guard = self.drain_lock.lock();
+                        self.drain_cv.notify_all();
+                    }
+                    return Err(());
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    fn wait_for_workers_drained(&self) {
+        let mut guard = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while self.active_workers.load(Ordering::Acquire) > 0 {
+            guard = self
+                .drain_cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
     fn outstanding_permits_after_shutdown(&self) -> Result<usize, ()> {
         // available_permits is the free count; outstanding = max - free.
         Ok(self
@@ -368,14 +409,14 @@ impl BlockingPortDriverInner {
     }
 }
 
-/// Retained owner of the fixed blocking-port worker set.
+/// Retained owner of a per-database blocking-port facade backed by the
+/// process-wide shared blocking worker pool (`ADR-0446` Decision 2).
 ///
-/// Call [`Self::shutdown_and_drain`] after transport and service admission are
-/// closed. Dropping the owner closes its queue but intentionally does not hide
-/// worker-join failures behind `Drop`.
+/// Each database keeps its own bounded admission permits (`max_in_flight`),
+/// concurrency ceiling (`worker_count`), queue, and fault-isolation boundary
+/// without spawning per-database OS threads.
 pub(crate) struct BlockingPortDriver {
     inner: Arc<BlockingPortDriverInner>,
-    workers: Vec<JoinHandle<()>>,
 }
 
 impl BlockingPortDriver {
@@ -399,6 +440,11 @@ impl BlockingPortDriver {
             ));
             return Err(BlockingPortDriverStartError::InvalidLimits);
         }
+        crate::shared_pools::ensure_blocking_pool().map_err(|()| {
+            BlockingPortDriverStartError::ThreadSpawn(std::io::Error::other(
+                "shared blocking pool unavailable",
+            ))
+        })?;
 
         let inner = Arc::new(BlockingPortDriverInner {
             routing,
@@ -407,55 +453,14 @@ impl BlockingPortDriver {
             waiters: AtomicUsize::new(0),
             queue: JobQueue::new(max_in_flight),
             max_in_flight,
-            installed_workers: AtomicUsize::new(0),
+            max_concurrency: worker_count,
+            active_workers: AtomicUsize::new(0),
+            worker_panicked: AtomicBool::new(false),
+            drain_lock: Mutex::new(()),
+            drain_cv: Condvar::new(),
         });
-        let mut workers = Vec::with_capacity(worker_count);
-        let mut starts = Vec::with_capacity(worker_count);
 
-        for worker_index in 0..worker_count {
-            let (start, started) = mpsc::channel();
-            let worker_inner = Arc::clone(&inner);
-            let handle = thread::Builder::new()
-                .name(format!("riffdb-port-{worker_index}"))
-                .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
-                .spawn(move || {
-                    if started.recv().is_ok() {
-                        run_worker(&worker_inner);
-                    }
-                });
-            match handle {
-                Ok(handle) => {
-                    workers.push(handle);
-                    inner.installed_workers.fetch_add(1, Ordering::Release);
-                    starts.push(start);
-                }
-                Err(source) => {
-                    inner.stop_after_worker_failure();
-                    drop(starts);
-                    for worker in workers {
-                        let _ = worker.join();
-                    }
-                    return Err(BlockingPortDriverStartError::ThreadSpawn(source));
-                }
-            }
-        }
-
-        // Every handle is retained before any worker may receive a job.
-        let mut start_failed = false;
-        for start in starts.drain(..) {
-            if start.send(()).is_err() {
-                start_failed = true;
-            }
-        }
-        if start_failed {
-            inner.stop_after_worker_failure();
-            for worker in workers {
-                let _ = worker.join();
-            }
-            return Err(BlockingPortDriverStartError::WorkerDisappeared);
-        }
-
-        Ok(Self { inner, workers })
+        Ok(Self { inner })
     }
 
     /// Creates a typed cloneable executor sharing this driver's global bound.
@@ -496,15 +501,17 @@ impl BlockingPortDriver {
         }
     }
 
-    /// Closes admission, drains every accepted queued job, and joins all workers.
-    pub(crate) fn shutdown_and_drain(mut self) -> Result<(), BlockingPortDriverShutdownError> {
+    /// Closes admission, drains every accepted queued job, and waits for all
+    /// in-flight shared-pool turns belonging to this database to finish.
+    pub(crate) fn shutdown_and_drain(self) -> Result<(), BlockingPortDriverShutdownError> {
         let state_was_poisoned = self.inner.close();
-        let mut worker_panicked = false;
-        for worker in self.workers.drain(..) {
-            if worker.join().is_err() {
-                worker_panicked = true;
-                self.inner.fail_integrity();
-            }
+        if self.inner.queue.has_pending() {
+            let _ = self.inner.schedule_shared_worker();
+        }
+        self.inner.wait_for_workers_drained();
+        let worker_panicked = self.inner.worker_panicked.load(Ordering::Acquire);
+        if worker_panicked {
+            self.inner.fail_integrity();
         }
 
         if state_was_poisoned || self.inner.outstanding_permits_after_shutdown().is_err() {
@@ -537,21 +544,36 @@ impl fmt::Debug for BlockingPortDriver {
     }
 }
 
-fn run_worker(inner: &Arc<BlockingPortDriverInner>) {
+fn run_shared_worker_turn(inner: Arc<BlockingPortDriverInner>) {
     loop {
-        let job = match inner.queue.pop() {
-            Ok(Some(job)) => job,
-            Ok(None) => return,
-            Err(()) => {
-                inner.stop_after_worker_failure();
+        match inner.queue.try_pop() {
+            Ok(Some(job)) => {
+                if catch_unwind(AssertUnwindSafe(job)).is_err() {
+                    // The unwinding job drops its completion sender. The service-owned
+                    // receipt therefore observes PortDriverStopped rather than a guessed
+                    // operation failure, while the shared worker stays alive cleanly.
+                    inner.stop_after_worker_failure();
+                }
+            }
+            Ok(None) => {
+                if inner.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    if inner.queue.has_pending() {
+                        let _ = inner.schedule_shared_worker();
+                    } else {
+                        let _guard = inner.drain_lock.lock();
+                        inner.drain_cv.notify_all();
+                    }
+                }
                 return;
             }
-        };
-        if catch_unwind(AssertUnwindSafe(job)).is_err() {
-            // The unwinding job drops its completion sender. The service-owned
-            // receipt therefore observes PortDriverStopped rather than a guessed
-            // operation failure.
-            inner.stop_after_worker_failure();
+            Err(()) => {
+                inner.stop_after_worker_failure();
+                if inner.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _guard = inner.drain_lock.lock();
+                    inner.drain_cv.notify_all();
+                }
+                return;
+            }
         }
     }
 }
@@ -716,6 +738,10 @@ where
         });
 
         if inner.queue.push(job).is_ok() {
+            if inner.schedule_shared_worker().is_err() {
+                inner.stop_after_worker_failure();
+                return Err(PortAdmissionError::Stopped);
+            }
             Ok(receipt)
         } else {
             inner.stop_after_worker_failure();
@@ -729,7 +755,6 @@ where
 pub(crate) enum BlockingPortDriverStartError {
     InvalidLimits,
     ThreadSpawn(std::io::Error),
-    WorkerDisappeared,
 }
 
 impl fmt::Display for BlockingPortDriverStartError {
@@ -739,9 +764,6 @@ impl fmt::Display for BlockingPortDriverStartError {
             Self::ThreadSpawn(_) => {
                 formatter.write_str("a blocking port worker could not be started")
             }
-            Self::WorkerDisappeared => {
-                formatter.write_str("a blocking port worker disappeared during startup")
-            }
         }
     }
 }
@@ -750,7 +772,7 @@ impl std::error::Error for BlockingPortDriverStartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::ThreadSpawn(source) => Some(source),
-            Self::InvalidLimits | Self::WorkerDisappeared => None,
+            Self::InvalidLimits => None,
         }
     }
 }
@@ -1051,7 +1073,9 @@ mod tests {
         let (_routing, driver) = test_driver(2, 4);
         let inner = Arc::clone(&driver.inner);
         let executor = driver.executor(move |(): ()| {
-            assert_eq!(inner.installed_workers.load(Ordering::Acquire), 2);
+            assert_eq!(inner.max_concurrency, 2);
+            let active = inner.active_workers.load(Ordering::Acquire);
+            assert!((1..=2).contains(&active));
             Ok::<_, ()>(())
         });
 

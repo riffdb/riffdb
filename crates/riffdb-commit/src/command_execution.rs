@@ -5,7 +5,9 @@
 
 //! Actor-owned completion of admitted command attempts.
 
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::{
     error::Error,
@@ -329,7 +331,6 @@ fn checked_group_result_without_lookup(
 }
 
 const MAX_PARALLEL_EVALUATION_WORKERS: usize = 8;
-const MAX_QUEUED_EVALUATIONS: usize = riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS;
 
 trait CommandEvaluationReadPort: AdmissionRepository + SnapshotReader + Send + Sync + 'static {}
 
@@ -367,19 +368,17 @@ enum CommandEvaluationTask {
     },
 }
 
-/// Fixed-size read/evaluation workers with an admission-ordinal reorder buffer.
+/// Per-coordinator facade over the process-wide shared evaluation pool
+/// (`ADR-0446` Decision 2), preserving per-database admission-ordinal ordering
+/// without spawning per-database OS threads.
 pub(super) struct CommandEvaluationPool {
     repository: Arc<dyn CommandEvaluationReadPort>,
     worker_count: usize,
-    sender: Option<mpsc::SyncSender<CommandEvaluationTask>>,
-    workers: Vec<thread::JoinHandle<()>>,
 }
 
 impl CommandEvaluationPool {
     /// The evaluation worker count production coordinators pass to
-    /// [`Self::new`]: host parallelism clamped to the reviewed bounds. This is
-    /// the only ambient read; the pool itself takes the count as an explicit
-    /// input so deterministic harnesses can fix it (ADR-0113 hygiene).
+    /// [`Self::new`]: host parallelism clamped to the reviewed bounds.
     pub(super) fn production_worker_count() -> usize {
         thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
@@ -392,181 +391,137 @@ impl CommandEvaluationPool {
         Repository: AdmissionRepository + SnapshotReader + Send + Sync + 'static,
     {
         let worker_count = worker_count.clamp(1, MAX_PARALLEL_EVALUATION_WORKERS);
+        crate::shared_pool::ensure_eval_pool()?;
         let repository: Arc<dyn CommandEvaluationReadPort> = Arc::new(repository);
-        let (sender, receiver) =
-            mpsc::sync_channel::<CommandEvaluationTask>(MAX_QUEUED_EVALUATIONS);
-        let receiver = Arc::new(Mutex::new(receiver));
-        let mut workers = Vec::with_capacity(worker_count);
-        for index in 0..worker_count {
-            let repository = Arc::clone(&repository);
-            let receiver = Arc::clone(&receiver);
-            let worker = thread::Builder::new()
-                .name(format!("riffdb-command-prepare-{index}"))
-                .spawn(move || {
-                    loop {
-                        let task = {
-                            let Ok(receiver) = receiver.lock() else {
-                                return;
-                            };
-                            let Ok(task) = receiver.recv() else {
-                                return;
-                            };
-                            task
-                        };
-                        match task {
-                            CommandEvaluationTask::PrepareDetached {
-                                ordinal,
-                                preparations,
-                                durability,
-                                completion,
-                            } => {
-                                let results = preparations
-                                    .into_iter()
-                                    .map(|preparation| {
-                                        prepare_detached_record_graph(preparation, durability)
-                                            .map_err(|_| ())
-                                    })
-                                    .collect();
-                                let _coordinator_may_have_stopped =
-                                    completion.send((ordinal, results));
-                            }
-                            CommandEvaluationTask::Evaluate {
-                                ordinal,
-                                input,
-                                completion,
-                            } => {
-                                let results = match input {
-                                    CommandEvaluationTaskInput::Published(mut attempts) => {
-                                        let group = {
-                                            let mut members = attempts
-                                                .iter_mut()
-                                                .map(|(attempt, _)| attempt)
-                                                .collect::<Vec<_>>();
-                                            AcquiredCommandAttempt::read_published_group(
-                                                &mut members,
-                                                repository.as_ref(),
-                                            )
-                                        };
-                                        match group {
-                                            Ok(snapshots) if snapshots.len() == attempts.len() => {
-                                                attempts
-                                                    .into_iter()
-                                                    .zip(snapshots)
-                                                    .map(|((attempt, durable), snapshot)| {
-                                                        evaluate_acquired_command_attempt_after_lookup_and_snapshot(
-                                                            attempt,
-                                                            durable,
-                                                            snapshot,
-                                                            repository.as_ref(),
-                                                        )
-                                                        .and_then(prepare_evaluated_resolution)
-                                                    })
-                                                    .collect()
-                                            }
-                                            Ok(_) => attempts
-                                                .into_iter()
-                                                .map(|(attempt, _)| {
-                                                    drop(attempt);
-                                                    Err(CommandAttemptError::Integrity)
-                                                })
-                                                .collect(),
-                                            Err(error)
-                                                if (error.kind()
-                                                    == riffdb_storage_api::StorageErrorKind::LimitExceeded
-                                                    || attempts
-                                                        .iter()
-                                                        .any(|(attempt, _)| attempt.has_policy_defect()))
-                                                    && attempts.len() > 1 =>
-                                            {
-                                                // Isolate per-command read limits and policy defects so one
-                                                // failing command does not fail healthy peers in the same group.
-                                                attempts
-                                                    .into_iter()
-                                                    .map(|(mut attempt, durable)| {
-                                                        let single =
-                                                            AcquiredCommandAttempt::read_published_group(
-                                                                &mut [&mut attempt],
-                                                                repository.as_ref(),
-                                                            )
-                                                            .and_then(|mut snapshots| {
-                                                                snapshots.pop().ok_or_else(|| {
-                                                                    StorageError::new(
-                                                                        riffdb_storage_api::StorageErrorKind::InvariantViolation,
-                                                                        None,
-                                                                    )
-                                                                })
-                                                            });
-                                                        match single {
-                                                            Ok(snapshot) => {
-                                                                evaluate_acquired_command_attempt_after_lookup_and_snapshot(
-                                                                    attempt,
-                                                                    durable,
-                                                                    snapshot,
-                                                                    repository.as_ref(),
-                                                                )
-                                                                .and_then(prepare_evaluated_resolution)
-                                                            }
-                                                            Err(single_error) => {
-                                                                let policy_defect = attempt.has_policy_defect();
-                                                                drop(attempt);
-                                                                if single_error.kind() != StorageErrorKind::CorruptData
-                                                                    && policy_defect
-                                                                {
-                                                                    Err(CommandAttemptError::PolicyDefect)
-                                                                } else {
-                                                                    Err(CommandAttemptError::SnapshotRead(
-                                                                        single_error,
-                                                                    ))
-                                                                }
-                                                            }
-                                                        }
-                                                    })
-                                                    .collect()
-                                            }
-                                            Err(error) => attempts
-                                                .into_iter()
-                                                .map(|(attempt, _)| {
-                                                    let policy_defect = attempt.has_policy_defect();
-                                                    drop(attempt);
-                                                    if error.kind() != StorageErrorKind::CorruptData
-                                                        && policy_defect
-                                                    {
-                                                        Err(CommandAttemptError::PolicyDefect)
-                                                    } else {
-                                                        Err(CommandAttemptError::SnapshotRead(
-                                                            error.clone(),
-                                                        ))
-                                                    }
-                                                })
-                                                .collect(),
-                                        }
-                                    }
-                                    CommandEvaluationTaskInput::WriterPrivate(attempts) => attempts
-                                        .into_iter()
-                                        .map(|(attempt, capture)| {
-                                            let WriterPrivateCapture { snapshot } = capture;
-                                            evaluate_transaction_local_acquired_command_attempt(
-                                                attempt, snapshot,
-                                            )
-                                            .and_then(prepare_evaluated_resolution)
-                                        })
-                                        .collect(),
-                                };
-                                let _coordinator_may_have_stopped =
-                                    completion.send((ordinal, results));
-                            }
-                        }
-                    }
-                })
-                .map_err(|_| ())?;
-            workers.push(worker);
-        }
         Ok(Self {
             repository,
             worker_count,
-            sender: Some(sender),
-            workers,
         })
+    }
+
+    fn execute_task(repository: &dyn CommandEvaluationReadPort, task: CommandEvaluationTask) {
+        match task {
+            CommandEvaluationTask::PrepareDetached {
+                ordinal,
+                preparations,
+                durability,
+                completion,
+            } => {
+                let results = preparations
+                    .into_iter()
+                    .map(|preparation| {
+                        prepare_detached_record_graph(preparation, durability).map_err(|_| ())
+                    })
+                    .collect();
+                let _coordinator_may_have_stopped = completion.send((ordinal, results));
+            }
+            CommandEvaluationTask::Evaluate {
+                ordinal,
+                input,
+                completion,
+            } => {
+                let results = match input {
+                    CommandEvaluationTaskInput::Published(mut attempts) => {
+                        let group = {
+                            let mut members = attempts
+                                .iter_mut()
+                                .map(|(attempt, _)| attempt)
+                                .collect::<Vec<_>>();
+                            AcquiredCommandAttempt::read_published_group(&mut members, repository)
+                        };
+                        match group {
+                            Ok(snapshots) if snapshots.len() == attempts.len() => attempts
+                                .into_iter()
+                                .zip(snapshots)
+                                .map(|((attempt, durable), snapshot)| {
+                                    evaluate_acquired_command_attempt_after_lookup_and_snapshot(
+                                        attempt, durable, snapshot, repository,
+                                    )
+                                    .and_then(prepare_evaluated_resolution)
+                                })
+                                .collect(),
+                            Ok(_) => attempts
+                                .into_iter()
+                                .map(|(attempt, _)| {
+                                    drop(attempt);
+                                    Err(CommandAttemptError::Integrity)
+                                })
+                                .collect(),
+                            Err(error)
+                                if (error.kind()
+                                    == riffdb_storage_api::StorageErrorKind::LimitExceeded
+                                    || attempts
+                                        .iter()
+                                        .any(|(attempt, _)| attempt.has_policy_defect()))
+                                    && attempts.len() > 1 =>
+                            {
+                                attempts
+                                    .into_iter()
+                                    .map(|(mut attempt, durable)| {
+                                        let single = AcquiredCommandAttempt::read_published_group(
+                                            &mut [&mut attempt],
+                                            repository,
+                                        )
+                                        .and_then(|mut snapshots| {
+                                            snapshots.pop().ok_or_else(|| {
+                                                StorageError::new(
+                                                    riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                                                    None,
+                                                )
+                                            })
+                                        });
+                                        match single {
+                                            Ok(snapshot) => {
+                                                evaluate_acquired_command_attempt_after_lookup_and_snapshot(
+                                                    attempt, durable, snapshot, repository,
+                                                )
+                                                .and_then(prepare_evaluated_resolution)
+                                            }
+                                            Err(single_error) => {
+                                                let policy_defect = attempt.has_policy_defect();
+                                                drop(attempt);
+                                                if single_error.kind() != StorageErrorKind::CorruptData
+                                                    && policy_defect
+                                                {
+                                                    Err(CommandAttemptError::PolicyDefect)
+                                                } else {
+                                                    Err(CommandAttemptError::SnapshotRead(
+                                                        single_error,
+                                                    ))
+                                                }
+                                            }
+                                        }
+                                    })
+                                    .collect()
+                            }
+                            Err(error) => attempts
+                                .into_iter()
+                                .map(|(attempt, _)| {
+                                    let policy_defect = attempt.has_policy_defect();
+                                    drop(attempt);
+                                    if error.kind() != StorageErrorKind::CorruptData
+                                        && policy_defect
+                                    {
+                                        Err(CommandAttemptError::PolicyDefect)
+                                    } else {
+                                        Err(CommandAttemptError::SnapshotRead(error.clone()))
+                                    }
+                                })
+                                .collect(),
+                        }
+                    }
+                    CommandEvaluationTaskInput::WriterPrivate(attempts) => attempts
+                        .into_iter()
+                        .map(|(attempt, capture)| {
+                            let WriterPrivateCapture { snapshot } = capture;
+                            evaluate_transaction_local_acquired_command_attempt(attempt, snapshot)
+                                .and_then(prepare_evaluated_resolution)
+                        })
+                        .collect(),
+                };
+                let _coordinator_may_have_stopped = completion.send((ordinal, results));
+            }
+        }
     }
 
     fn evaluate(
@@ -601,11 +556,6 @@ impl CommandEvaluationPool {
             }
         };
         let (completion, receiver) = mpsc::channel();
-        let Some(sender) = self.sender.as_ref() else {
-            return (0..count)
-                .map(|_| Err(CommandAttemptError::Integrity))
-                .collect();
-        };
         let chunk_size = count.div_ceil(self.worker_count).max(1);
         let task_count = count.div_ceil(chunk_size);
         telemetry.record(CommitTelemetryEvent::PreparationPoolDepthObserved {
@@ -615,13 +565,16 @@ impl CommandEvaluationPool {
         let mut ordinal = 0usize;
         while !attempts.is_empty() {
             let tail = attempts.split_off(attempts.len().min(chunk_size));
-            if sender
-                .send(CommandEvaluationTask::Evaluate {
-                    ordinal,
-                    input: CommandEvaluationTaskInput::Published(attempts),
-                    completion: completion.clone(),
-                })
-                .is_err()
+            let repo = Arc::clone(&self.repository);
+            let task = CommandEvaluationTask::Evaluate {
+                ordinal,
+                input: CommandEvaluationTaskInput::Published(attempts),
+                completion: completion.clone(),
+            };
+            if crate::shared_pool::submit_evaluation(move || {
+                Self::execute_task(repo.as_ref(), task)
+            })
+            .is_err()
             {
                 return (0..count)
                     .map(|_| Err(CommandAttemptError::Integrity))
@@ -681,9 +634,6 @@ impl CommandEvaluationPool {
     ) -> Vec<Result<PreparedDetachedRecordGraph, ()>> {
         let count = preparations.len();
         let (completion, receiver) = mpsc::channel();
-        let Some(sender) = self.sender.as_ref() else {
-            return (0..count).map(|_| Err(())).collect();
-        };
         let chunk_size = count.div_ceil(self.worker_count).max(1);
         let task_count = count.div_ceil(chunk_size);
         telemetry.record(CommitTelemetryEvent::PreparationPoolDepthObserved {
@@ -692,14 +642,17 @@ impl CommandEvaluationPool {
         let mut ordinal = 0usize;
         while !preparations.is_empty() {
             let tail = preparations.split_off(preparations.len().min(chunk_size));
-            if sender
-                .send(CommandEvaluationTask::PrepareDetached {
-                    ordinal,
-                    preparations,
-                    durability,
-                    completion: completion.clone(),
-                })
-                .is_err()
+            let repo = Arc::clone(&self.repository);
+            let task = CommandEvaluationTask::PrepareDetached {
+                ordinal,
+                preparations,
+                durability,
+                completion: completion.clone(),
+            };
+            if crate::shared_pool::submit_evaluation(move || {
+                Self::execute_task(repo.as_ref(), task)
+            })
+            .is_err()
             {
                 return (0..count).map(|_| Err(())).collect();
             }
@@ -746,11 +699,6 @@ impl CommandEvaluationPool {
         F: Fn(Vec<T>) -> CommandEvaluationTaskInput,
     {
         let (completion, receiver) = mpsc::channel();
-        let Some(sender) = self.sender.as_ref() else {
-            return (0..count)
-                .map(|_| Err(CommandAttemptError::Integrity))
-                .collect();
-        };
         let chunk_size = count.div_ceil(self.worker_count).max(1);
         let task_count = count.div_ceil(chunk_size);
         telemetry.record(CommitTelemetryEvent::PreparationPoolDepthObserved {
@@ -759,13 +707,16 @@ impl CommandEvaluationPool {
         let mut ordinal = 0usize;
         while !attempts.is_empty() {
             let tail = attempts.split_off(attempts.len().min(chunk_size));
-            if sender
-                .send(CommandEvaluationTask::Evaluate {
-                    ordinal,
-                    input: wrap(attempts),
-                    completion: completion.clone(),
-                })
-                .is_err()
+            let repo = Arc::clone(&self.repository);
+            let task = CommandEvaluationTask::Evaluate {
+                ordinal,
+                input: wrap(attempts),
+                completion: completion.clone(),
+            };
+            if crate::shared_pool::submit_evaluation(move || {
+                Self::execute_task(repo.as_ref(), task)
+            })
+            .is_err()
             {
                 return (0..count)
                     .map(|_| Err(CommandAttemptError::Integrity))
@@ -825,15 +776,6 @@ fn collect_ordered_evaluations(
         .into_iter()
         .map(|result| result.unwrap_or(Err(CommandAttemptError::Integrity)))
         .collect()
-}
-
-impl Drop for CommandEvaluationPool {
-    fn drop(&mut self) {
-        self.sender.take();
-        for worker in self.workers.drain(..) {
-            let _worker_may_have_panicked = worker.join();
-        }
-    }
 }
 
 pub(super) trait RepeatableCommandBatchPort:
@@ -7739,7 +7681,6 @@ mod tests {
         let single = CommandEvaluationPool::new(UnreachableEvaluationPort, 1)
             .expect("single-worker pool starts");
         assert_eq!(single.worker_count, 1, "explicit count is honored");
-        assert_eq!(single.workers.len(), 1);
 
         let clamped = CommandEvaluationPool::new(UnreachableEvaluationPort, usize::MAX)
             .expect("oversized request clamps");

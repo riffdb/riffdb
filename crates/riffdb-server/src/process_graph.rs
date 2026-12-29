@@ -25,10 +25,7 @@ use riffdb_commit::{
     CommitTelemetry, CoordinatorDurability, CoordinatorShutdownError, CoordinatorStartError,
     CoordinatorWorkloadCapacity, RunningCommandCoordinator,
 };
-use riffdb_conflict::{
-    ConflictManager, ConflictManagerBuildError, ConflictManagerConfig, ConflictObserver,
-    ShardedConflictManager,
-};
+use riffdb_conflict::{ConflictManager, ConflictManagerConfig, ConflictObserver};
 use riffdb_errors::IncidentIdSource;
 use riffdb_idempotency::IdempotencyDigestProvider;
 use riffdb_observability::{
@@ -727,19 +724,11 @@ impl ProductionGraphBuilder {
             &blocking,
         ));
 
-        let conflicts: Arc<dyn ConflictManager> = match ShardedConflictManager::with_observer(
-            ConflictManagerConfig::default(),
-            conflict_observer,
-        ) {
-            Ok(conflicts) => Arc::new(conflicts),
-            Err(source) => {
-                return Err(cleanup_after_conflict_start_failure(
-                    source,
-                    blocking,
-                    &notifications,
-                ));
-            }
-        };
+        let conflicts: Arc<dyn ConflictManager> =
+            Arc::new(crate::shared_pools::LazyConflictManager::new(
+                ConflictManagerConfig::default(),
+                conflict_observer,
+            ));
         let configured_coordinator_capacity = limits
             .max_coordinator_capacity()
             .map_or_else(p1_coordinator_workload_capacity, NonZeroU16::get);
@@ -2761,19 +2750,6 @@ impl fmt::Debug for RunningProductionGraph {
     }
 }
 
-fn cleanup_after_conflict_start_failure(
-    source: ConflictManagerBuildError,
-    blocking: BlockingPortDriver,
-    notifications: &FirstCommitNotificationHub,
-) -> ProductionGraphBuildError {
-    let notification_failed = notifications.shutdown().is_err();
-    let blocking = blocking.shutdown_and_drain().err();
-    ProductionGraphBuildError::ConflictManager {
-        source,
-        cleanup: shutdown_result(None, None, None, notification_failed, None, blocking).err(),
-    }
-}
-
 fn cleanup_after_coordinator_start_failure(
     source: CoordinatorStartError,
     blocking: BlockingPortDriver,
@@ -3018,10 +2994,6 @@ pub(crate) enum ProductionGraphBuildError {
     Runtime(RuntimeSupportError),
     Observability(ObservabilityBuildError),
     BlockingDriver(BlockingPortDriverStartError),
-    ConflictManager {
-        source: ConflictManagerBuildError,
-        cleanup: Option<ProductionGraphShutdownError>,
-    },
     Coordinator {
         source: CoordinatorStartError,
         cleanup: Option<ProductionGraphShutdownError>,
@@ -3076,7 +3048,6 @@ impl ProductionGraphBuildError {
             Self::Runtime(_) => "runtime",
             Self::Observability(_) => "observability",
             Self::BlockingDriver(_) => "blocking_driver",
-            Self::ConflictManager { .. } => "conflict_manager",
             Self::Coordinator { .. } => "coordinator",
             Self::ProjectionWorker { .. } => "projection_worker",
             Self::ColumnarRegistration { .. } => "columnar_registration",
@@ -3099,8 +3070,7 @@ impl fmt::Debug for ProductionGraphBuildError {
 impl fmt::Display for ProductionGraphBuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let cleanup_failed = match self {
-            Self::ConflictManager { cleanup, .. }
-            | Self::Coordinator { cleanup, .. }
+            Self::Coordinator { cleanup, .. }
             | Self::ProjectionWorker { cleanup, .. }
             | Self::ColumnarRegistration { cleanup, .. }
             | Self::ColumnarWorker { cleanup, .. }
@@ -3136,7 +3106,6 @@ impl Error for ProductionGraphBuildError {
             Self::Runtime(source) => Some(source),
             Self::Observability(source) => Some(source),
             Self::BlockingDriver(source) => Some(source),
-            Self::ConflictManager { source, .. } => Some(source),
             Self::Coordinator { source, .. } => Some(source),
             Self::ProjectionWorker { source, .. } => Some(source),
             Self::ColumnarRegistration { source, .. } => Some(source),
@@ -3327,7 +3296,7 @@ mod tests {
             "BlockingPortDriver::with_limits(",
             "FirstCommitNotificationHub::from_retained_application_sequence(",
             "Observability::new_production(",
-            "ShardedConflictManager::with_observer(",
+            "LazyConflictManager::new(",
             "RunningCommandCoordinator::start_with_telemetry(",
             "RunningProjectionWorker::start(",
             "RunningColumnarWorker::start(",

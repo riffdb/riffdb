@@ -11,8 +11,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use riffdb_policy::{MAX_PROJECTED_POLICY_CANDIDATES_V1, PolicyScopedView};
@@ -2593,68 +2592,35 @@ impl fmt::Debug for ExactTextRuntime {
     }
 }
 
-struct StopState {
-    requested: Mutex<bool>,
-    changed: Condvar,
-}
-
-/// Owning guard for the bounded exact-provider rebuild/catch-up worker.
+/// Owning guard for the bounded exact-provider rebuild/catch-up task on the
+/// shared background pool (`ADR-0446` Decision 2).
 #[must_use = "the exact text worker must be explicitly stopped and joined"]
 pub(crate) struct RunningExactTextWorker {
-    stop: Arc<StopState>,
-    task: Option<JoinHandle<()>>,
+    task: Option<crate::shared_pools::BackgroundTaskHandle>,
 }
 
 impl RunningExactTextWorker {
     pub(crate) fn start(runtime: Arc<ExactTextRuntime>) -> Result<Self, ExactTextWorkerStartError> {
-        let stop = Arc::new(StopState {
-            requested: Mutex::new(false),
-            changed: Condvar::new(),
-        });
-        let worker_stop = stop.clone();
-        let task = thread::Builder::new()
-            .name("riffdb-exact-text".to_owned())
-            .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
-            .spawn(move || {
-                while !stop_requested(&worker_stop) {
-                    crate::exact_provider_diagnostics::poll_process(
-                        &runtime.ownership_graph.budget,
-                    );
-                    // Release obsolete artifacts/source holds even when new
-                    // admission has not filled a registry. Keep each pass finite.
-                    for _ in 0..4 {
-                        if !matches!(runtime.cleanup_retired_one(), Ok(true)) {
-                            break;
-                        }
-                    }
-                    let _ = refresh_registered_slots(&runtime);
-                    if wait_for_stop(&worker_stop, POLL_INTERVAL) {
-                        break;
-                    }
+        let task = crate::shared_pools::schedule_periodic(Duration::ZERO, move || {
+            crate::exact_provider_diagnostics::poll_process(&runtime.ownership_graph.budget);
+            for _ in 0..4 {
+                if !matches!(runtime.cleanup_retired_one(), Ok(true)) {
+                    break;
                 }
-            })
-            .map_err(|_| ExactTextWorkerStartError)?;
-        Ok(Self {
-            stop,
-            task: Some(task),
+            }
+            let _ = refresh_registered_slots(&runtime);
+            crate::shared_pools::BackgroundStep::Sleep(POLL_INTERVAL)
         })
+        .map_err(|()| ExactTextWorkerStartError)?;
+        Ok(Self { task: Some(task) })
     }
 
     pub(crate) fn shutdown(mut self) -> Result<(), ExactTextWorkerShutdownError> {
-        {
-            let mut requested = self
-                .stop
-                .requested
-                .lock()
-                .map_err(|_| ExactTextWorkerShutdownError)?;
-            *requested = true;
-            self.stop.changed.notify_all();
-        }
         self.task
             .take()
             .expect("running exact worker retains its task")
-            .join()
-            .map_err(|_| ExactTextWorkerShutdownError)
+            .cancel_and_join()
+            .map_err(|()| ExactTextWorkerShutdownError)
     }
 }
 
@@ -5759,22 +5725,6 @@ fn hex(bytes: &[u8]) -> String {
         output.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
     }
     output
-}
-
-fn stop_requested(stop: &StopState) -> bool {
-    stop.requested.lock().map_or(true, |requested| *requested)
-}
-
-fn wait_for_stop(stop: &StopState, timeout: Duration) -> bool {
-    let Ok(requested) = stop.requested.lock() else {
-        return true;
-    };
-    if *requested {
-        return true;
-    }
-    stop.changed
-        .wait_timeout(requested, timeout)
-        .map_or(true, |(requested, _)| *requested)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

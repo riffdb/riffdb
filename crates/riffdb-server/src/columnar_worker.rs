@@ -8,6 +8,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(test)]
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -159,11 +160,28 @@ struct StopState {
     changed: Condvar,
 }
 
-/// Owning guard for the one columnar apply/checkpoint thread.
+enum ColumnarTaskHandle {
+    Shared(crate::shared_pools::BackgroundTaskHandle),
+    #[cfg(test)]
+    Dedicated(JoinHandle<()>),
+}
+
+impl ColumnarTaskHandle {
+    fn join(self) -> Result<(), ()> {
+        match self {
+            Self::Shared(handle) => handle.cancel_and_join(),
+            #[cfg(test)]
+            Self::Dedicated(handle) => handle.join().map_err(|_| ()),
+        }
+    }
+}
+
+/// Owning guard for the one columnar apply/checkpoint task on the shared
+/// background pool (`ADR-0446` Decision 2).
 #[must_use = "the columnar worker must be explicitly stopped and joined"]
 pub(crate) struct RunningColumnarWorker {
     stop: Arc<StopState>,
-    task: Option<JoinHandle<()>>,
+    task: Option<ColumnarTaskHandle>,
     status: ColumnarWorkerStatus,
     shutdown_status: ColumnarWorkerShutdownStatus,
     runtime: Option<Arc<ColumnarRuntime>>,
@@ -172,7 +190,10 @@ pub(crate) struct RunningColumnarWorker {
 }
 
 impl RunningColumnarWorker {
-    /// Starts one bounded worker over already registered columnar engines.
+    /// Starts one bounded worker over already registered columnar engines on
+    /// the process-wide shared background pool. When no columnar projections
+    /// are active (`Cold`), the task idles lazily and activates on demand once
+    /// a contract registers columnar projections.
     pub(crate) fn start(
         runtime: Arc<ColumnarRuntime>,
         metrics: Option<MetricRegistry>,
@@ -187,65 +208,69 @@ impl RunningColumnarWorker {
         let worker_status = status.clone();
         let worker_shutdown_status = shutdown_status.clone();
         let activation_wake = runtime.activation_wake();
-        let worker_activation_wake = Arc::clone(&activation_wake);
         let retained_runtime = Arc::clone(&runtime);
         let hold = crate::writer_hold::WriterHold::new();
         let worker_hold = Arc::clone(&hold);
-        let task = thread::Builder::new()
-            .name("riffdb-columnar".to_owned())
-            .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
-            .spawn(move || {
-                let mut state = ColumnarWorkerState::new(runtime.as_ref());
-                let mut activation_epoch = worker_activation_wake.current();
-                loop {
-                    if stop_requested(&worker_stop) {
-                        break;
-                    }
-                    // A held worker runs no pass; the turn is the pass.
-                    let Some(turn) = worker_hold.begin_turn_blocking() else {
-                        break;
-                    };
-                    let pass = run_columnar_pass(
-                        &runtime,
-                        metrics.as_ref(),
-                        &mut state,
-                        || stop_requested(&worker_stop),
-                        || stop_requested(&worker_stop),
-                    );
-                    drop(turn);
-                    match pass {
-                        Ok(ColumnarPassOutcome::Completed) => {
-                            worker_status.publish(match runtime.aggregate_lifecycle() {
-                                ColumnarSlotLifecycle::Active | ColumnarSlotLifecycle::Cold => {
-                                    ColumnarWorkerReadiness::Ready
-                                }
-                                ColumnarSlotLifecycle::Activating => {
-                                    ColumnarWorkerReadiness::Starting
-                                }
-                                ColumnarSlotLifecycle::Failed => ColumnarWorkerReadiness::Degraded,
-                                ColumnarSlotLifecycle::Stopped => ColumnarWorkerReadiness::Stopped,
-                            });
+        struct PublishStopped(ColumnarWorkerStatus);
+        impl Drop for PublishStopped {
+            fn drop(&mut self) {
+                self.0.publish(ColumnarWorkerReadiness::Stopped);
+            }
+        }
+        let stopped_guard = PublishStopped(worker_status.clone());
+        let mut state = ColumnarWorkerState::new(runtime.as_ref());
+        let task = crate::shared_pools::schedule_periodic(Duration::ZERO, move || {
+            let _keep_stopped = &stopped_guard;
+            if stop_requested(&worker_stop) {
+                return crate::shared_pools::BackgroundStep::Done;
+            }
+            let Some(turn) = worker_hold.begin_turn_blocking() else {
+                return crate::shared_pools::BackgroundStep::Done;
+            };
+            let pass = run_columnar_pass(
+                &runtime,
+                metrics.as_ref(),
+                &mut state,
+                || stop_requested(&worker_stop),
+                || stop_requested(&worker_stop),
+            );
+            drop(turn);
+            let mut cold_idle = false;
+            match pass {
+                Ok(ColumnarPassOutcome::Completed) => {
+                    let lifecycle = runtime.aggregate_lifecycle();
+                    cold_idle = matches!(lifecycle, ColumnarSlotLifecycle::Cold);
+                    worker_status.publish(match lifecycle {
+                        ColumnarSlotLifecycle::Active | ColumnarSlotLifecycle::Cold => {
+                            ColumnarWorkerReadiness::Ready
                         }
-                        Ok(ColumnarPassOutcome::StoppedBetweenEngines) => break,
-                        Ok(ColumnarPassOutcome::AbandonedUnpublished) => {
-                            worker_shutdown_status
-                                .publish(ColumnarWorkerShutdownObservation::AbandonedUnpublished);
-                            break;
-                        }
-                        Err(_) => worker_status.publish(ColumnarWorkerReadiness::Degraded),
-                    }
-                    activation_epoch =
-                        worker_activation_wake.wait(activation_epoch, WORKER_POLL_INTERVAL);
-                    if stop_requested(&worker_stop) {
-                        break;
-                    }
+                        ColumnarSlotLifecycle::Activating => ColumnarWorkerReadiness::Starting,
+                        ColumnarSlotLifecycle::Failed => ColumnarWorkerReadiness::Degraded,
+                        ColumnarSlotLifecycle::Stopped => ColumnarWorkerReadiness::Stopped,
+                    });
                 }
-                worker_status.publish(ColumnarWorkerReadiness::Stopped);
-            })
-            .map_err(|_| ColumnarWorkerStartError)?;
+                Ok(ColumnarPassOutcome::StoppedBetweenEngines) => {
+                    return crate::shared_pools::BackgroundStep::Done;
+                }
+                Ok(ColumnarPassOutcome::AbandonedUnpublished) => {
+                    worker_shutdown_status
+                        .publish(ColumnarWorkerShutdownObservation::AbandonedUnpublished);
+                    return crate::shared_pools::BackgroundStep::Done;
+                }
+                Err(_) => worker_status.publish(ColumnarWorkerReadiness::Degraded),
+            }
+            if stop_requested(&worker_stop) {
+                crate::shared_pools::BackgroundStep::Done
+            } else if cold_idle {
+                crate::shared_pools::BackgroundStep::Sleep(WORKER_POLL_INTERVAL.saturating_mul(4))
+            } else {
+                crate::shared_pools::BackgroundStep::Sleep(WORKER_POLL_INTERVAL)
+            }
+        })
+        .map_err(|()| ColumnarWorkerStartError)?;
         Ok(Self {
             stop,
-            task: Some(task),
+            task: Some(ColumnarTaskHandle::Shared(task)),
             status,
             shutdown_status,
             runtime: Some(retained_runtime),
@@ -294,7 +319,7 @@ impl RunningColumnarWorker {
             .expect("start deterministic boundary worker");
         Self {
             stop,
-            task: Some(task),
+            task: Some(ColumnarTaskHandle::Dedicated(task)),
             status,
             shutdown_status,
             runtime: None,

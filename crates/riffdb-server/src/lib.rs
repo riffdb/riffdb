@@ -114,6 +114,7 @@ mod seam_ports_prod;
 #[doc(hidden)]
 pub mod seam_sim_bridge;
 mod server_generation;
+mod shared_pools;
 mod shutdown_census;
 #[cfg(test)]
 mod source_task_scaffold;

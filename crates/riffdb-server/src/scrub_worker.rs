@@ -17,7 +17,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 use riffdb_errors::{DefectScope, IncidentIdSource, InternalError};
 use riffdb_observability::{ServiceDiagnostics, ServiceHealthHooks};
@@ -286,11 +286,11 @@ impl ScrubStopState {
     }
 }
 
-/// A running background scrub owner. Shutdown and drop cancel and join it.
+/// A running background scrub owner on the shared background pool.
 pub(crate) struct RunningScrubWorker {
     status: BackgroundScrubStatus,
     stop: Arc<ScrubStopState>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<crate::shared_pools::BackgroundTaskHandle>,
 }
 
 /// Why the scrub worker stopped.
@@ -351,19 +351,17 @@ impl RunningScrubWorker {
         let worker_stop = Arc::clone(&stop);
         let worker_status = status.clone();
         let worker_cancellation = Arc::clone(&stop.cancellation);
-        let thread = thread::Builder::new()
-            .name("riffdb-scrub".to_owned())
-            .spawn(move || {
-                run_scrub(
-                    storage,
-                    inputs,
-                    &worker_stop,
-                    &worker_status,
-                    worker_cancellation,
-                    &failure,
-                );
-            })
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        let thread = crate::shared_pools::spawn_background_oneshot(move || {
+            run_scrub(
+                storage,
+                inputs,
+                &worker_stop,
+                &worker_status,
+                worker_cancellation,
+                &failure,
+            );
+        })
+        .map_err(|()| storage_error(StorageErrorKind::Unavailable))?;
         Ok(Self {
             status,
             stop,
@@ -398,7 +396,13 @@ impl RunningScrubWorker {
         self.stop.request();
         let thread = self.thread.take();
         if let Some(thread) = thread {
-            let _ = thread.join();
+            let _ = thread.cancel_and_join();
+        }
+        if matches!(
+            self.status.state(),
+            BackgroundScrubState::Pending | BackgroundScrubState::Running
+        ) {
+            let _ = self.status.transition(STATE_CANCELLED);
         }
         match self.status.state() {
             BackgroundScrubState::Complete => ScrubStopObservation::Complete,
@@ -414,7 +418,13 @@ impl Drop for RunningScrubWorker {
         if self.thread.is_some() {
             self.stop.request();
             if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
+                let _ = thread.cancel_and_join();
+            }
+            if matches!(
+                self.status.state(),
+                BackgroundScrubState::Pending | BackgroundScrubState::Running
+            ) {
+                let _ = self.status.transition(STATE_CANCELLED);
             }
         }
     }
@@ -815,7 +825,7 @@ mod tests {
             let worker_stop = Arc::clone(&stop);
             let worker_status = status.clone();
             let (ready, entered) = std::sync::mpsc::sync_channel(1);
-            let task = thread::spawn(move || {
+            let task = crate::shared_pools::spawn_background_oneshot(move || {
                 let mut session = storage
                     .begin_background_scrub(test_inputs())
                     .expect("open native scrub session");
@@ -838,7 +848,8 @@ mod tests {
                 );
                 worker_status.note_finished();
                 assert!(worker_status.transition(STATE_CANCELLED));
-            });
+            })
+            .expect("schedule scrub test");
             let mut worker = RunningScrubWorker {
                 status: status.clone(),
                 stop: Arc::clone(&stop),

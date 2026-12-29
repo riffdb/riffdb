@@ -9,7 +9,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread::JoinHandle,
     time::Duration,
 };
 use tokio::sync::Notify;
@@ -55,10 +54,11 @@ impl Cancellation {
     }
 }
 
-/// One graph-owned observer thread; stopped and joined before coordinator drain.
+/// One graph-owned observer task on Tokio; stopped and joined before
+/// coordinator drain (`ADR-0446` Decision 2).
 pub(crate) struct RunningRegistrationMaintenance {
     cancellation: Arc<Cancellation>,
-    thread: Option<JoinHandle<()>>,
+    task: Option<crate::shared_pools::TokioTaskJoinHandle>,
     hold: Arc<crate::writer_hold::WriterHold>,
 }
 impl RunningRegistrationMaintenance {
@@ -73,64 +73,59 @@ impl RunningRegistrationMaintenance {
     ) -> Self {
         let cancellation = Arc::new(Cancellation::new());
         let hold = crate::writer_hold::WriterHold::new();
-        let thread = publications.and_then(|mut publications| {
+        let task = publications.and_then(|mut publications| {
             let stop = Arc::clone(&cancellation);
             let worker_hold = Arc::clone(&hold);
-            let runtime = tokio::runtime::Handle::current();
-            let result = crate::seam_ports_prod::spawn_worker_thread(
-                "riffdb-registration",
-                crate::PRODUCTION_THREAD_STACK_BYTES,
-                Box::new(move || {
-                    let result = runtime.block_on(pump(
-                        || observe(&mut publications, counting.as_ref()),
-                        || async {
-                            // A held worker submits nothing; the turn spans
-                            // the submission and its completion.
-                            let Some(_turn) = worker_hold.begin_turn().await else {
-                                return Ok(Step::Complete);
+            match crate::shared_pools::TokioTaskJoinHandle::spawn_shared(async move {
+                let result = pump(
+                    || observe(&mut publications, counting.as_ref()),
+                    || async {
+                        // A held worker submits nothing; the turn spans
+                        // the submission and its completion.
+                        let Some(_turn) = worker_hold.begin_turn().await else {
+                            return Ok(Step::Complete);
+                        };
+                        let Some(capacity) =
+                            unless_cancelled(executor.reserve_capacity(), &stop).await
+                        else {
+                            return Ok(Step::Complete);
+                        };
+                        let receipt =
+                            match capacity.map_err(|_| ())?.submit_replication_maintenance() {
+                                Ok(receipt) => receipt,
+                                Err(error) => return maintenance_admission(error),
                             };
-                            let Some(capacity) =
-                                unless_cancelled(executor.reserve_capacity(), &stop).await
-                            else {
-                                return Ok(Step::Complete);
-                            };
-                            let receipt =
-                                match capacity.map_err(|_| ())?.submit_replication_maintenance() {
-                                    Ok(receipt) => receipt,
-                                    Err(error) => return maintenance_admission(error),
-                                };
-                            // Accepted work drains even during shutdown. This observer
-                            // cannot select a registration, policy, time or sequence.
-                            match receipt.completion().await {
-                                Ok(_) => Ok(Step::Complete),
-                                Err(error)
-                                    if matches!(
-                                        error.kind(),
-                                        ControlPlaneExecutionErrorKind::StorageUnavailable
-                                            | ControlPlaneExecutionErrorKind::StorageCapacity(_)
-                                    ) =>
-                                {
-                                    Ok(Step::RetryLater)
-                                }
-                                Err(_) => Err(()),
+                        // Accepted work drains even during shutdown. This observer
+                        // cannot select a registration, policy, time or sequence.
+                        match receipt.completion().await {
+                            Ok(_) => Ok(Step::Complete),
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    ControlPlaneExecutionErrorKind::StorageUnavailable
+                                        | ControlPlaneExecutionErrorKind::StorageCapacity(_)
+                                ) =>
+                            {
+                                Ok(Step::RetryLater)
                             }
-                        },
-                        &stop,
-                    ));
-                    if result.is_err() && !stop.is_stopped() {
-                        // No identities or storage sources enter telemetry. Do not
-                        // infer an uncertain outcome; restart validates persisted policy.
-                        crate::operational_logging::emit(
-                            crate::operational_logging::OperationalEvent::WorkerUnavailable(
-                                crate::operational_logging::Component::Replication,
-                            ),
-                        );
-                    }
-                }),
-            );
-            match result {
-                Ok(thread) => Some(thread),
-                Err(_) => {
+                            Err(_) => Err(()),
+                        }
+                    },
+                    &stop,
+                )
+                .await;
+                if result.is_err() && !stop.is_stopped() {
+                    // No identities or storage sources enter telemetry. Do not
+                    // infer an uncertain outcome; restart validates persisted policy.
+                    crate::operational_logging::emit(
+                        crate::operational_logging::OperationalEvent::WorkerUnavailable(
+                            crate::operational_logging::Component::Replication,
+                        ),
+                    );
+                }
+            }) {
+                Ok(handle) => Some(handle),
+                Err(()) => {
                     crate::operational_logging::emit(
                         crate::operational_logging::OperationalEvent::WorkerUnavailable(
                             crate::operational_logging::Component::Replication,
@@ -142,7 +137,7 @@ impl RunningRegistrationMaintenance {
         });
         Self {
             cancellation,
-            thread,
+            task,
             hold,
         }
     }
@@ -154,14 +149,8 @@ impl RunningRegistrationMaintenance {
     pub(crate) fn shutdown(&mut self) {
         self.cancellation.stop();
         self.hold.close();
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            crate::operational_logging::emit(
-                crate::operational_logging::OperationalEvent::WorkerUnavailable(
-                    crate::operational_logging::Component::Replication,
-                ),
-            );
+        if let Some(task) = self.task.take() {
+            task.join();
         }
     }
 }

@@ -49558,6 +49558,15 @@ work_packages:
     interface_safety: Shared pools preserve per-database DatabaseAlias scoping, fault isolation, and clean shutdown drains without allowing one database to starve or poison sibling databases.
     scale: OS thread count scales O(cores) instead of O(databases) across up to 512 resident databases.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-29'
+    decisions_taken:
+    - Replaced per-store CommandSegmentPreparationPool threads with a single process-wide OnceLock pool in crates/riffdb-storage-redb/src/command_segment_preparation.rs.
+    - Added crates/riffdb-commit/src/shared_pool.rs backing CommandEvaluationPool, DirectIdempotencyInspectionBatcher, CommandCoordinatorActor (shared coordinator runtime with ScopedActorFuture SelfJoin preservation), lazy idle-parked CommandWriter (LazyWriterSlot), and CompletionOwner while shrinking audit_executor.rs (-13 lines) and command_execution.rs (-59 lines).
+    - Added crates/riffdb-server/src/shared_pools.rs (SharedBlockingPool with per-DB max_concurrency fairness, SharedBackgroundPool timer-wheel, dedicated shared_async_runtime for TokioTaskJoinHandle, and LazyConflictManager) and migrated BlockingPortDriver, projection, columnar (lazy cold backoff), exact-text (-50 lines), scrub, source, saga, and registration workers off per-DB OS threads.
+    - Verified multi_db_shared_worker_pools_bound_os_threads_across_many_databases (reducing 104 open databases from 3,135 OS threads to ~95 OS threads), all worker/commit unit suites, file-size guard, dead-code-allowance check, and clippy -D warnings.
+    - Follow-up note: sharing riffdb-conflict's internal deadline/telemetry threads across ShardedConflictManager instances (outside WP-1060 allowed_paths) can further cap active-writer threads when all 512 DBs write simultaneously.
 
 - id: WP-1061
   name: Storage-only hibernation for idle Raft databases

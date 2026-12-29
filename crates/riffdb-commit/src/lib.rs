@@ -47,6 +47,7 @@ pub mod seam_ports;
 #[cfg(feature = "test-fixtures")]
 mod selection_test_probe;
 mod service_values;
+mod shared_pool;
 mod telemetry;
 #[cfg(test)]
 mod test_support;

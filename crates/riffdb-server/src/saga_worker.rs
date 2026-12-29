@@ -3,7 +3,6 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use riffdb_idempotency::{
@@ -300,10 +299,11 @@ fn map_storage_error(error: StorageError) -> SagaPortError {
     }
 }
 
-/// Graph-owned background saga worker driving leased recovery and compensation (`ADR-0334`).
+/// Graph-owned background saga worker driving leased recovery and compensation
+/// (`ADR-0334`) as a Tokio task with zero dedicated OS threads (`ADR-0446` Decision 2).
 pub(crate) struct RunningSagaWorker {
     notify: Arc<SagaWorkNotification>,
-    thread: Option<JoinHandle<()>>,
+    task: Option<crate::shared_pools::TokioTaskJoinHandle>,
     hold: Arc<crate::writer_hold::WriterHold>,
 }
 
@@ -319,33 +319,28 @@ impl RunningSagaWorker {
         let worker_notify = Arc::clone(&notify);
         let hold = crate::writer_hold::WriterHold::new();
         let worker_hold = Arc::clone(&hold);
-        let runtime = tokio::runtime::Handle::current();
         #[cfg(feature = "test-fixtures")]
         if std::env::var_os("RIFFDB_TEST_REFUSE_SAGA_WORKER_START")
             .is_some_and(|value| value == "1")
         {
             return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
         }
-        let thread = std::thread::Builder::new()
-            .name("riffdb-saga".to_owned())
-            .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
-            .spawn(move || {
-                runtime.block_on(async move {
-                    run_saga_worker_loop(
-                        &storage,
-                        &service,
-                        &clock,
-                        worker_id,
-                        &worker_notify,
-                        control.as_deref(),
-                        &worker_hold,
-                    )
-                    .await;
-                });
-            })?;
+        let task = crate::shared_pools::TokioTaskJoinHandle::spawn_shared(async move {
+            run_saga_worker_loop(
+                &storage,
+                &service,
+                &clock,
+                worker_id,
+                &worker_notify,
+                control.as_deref(),
+                &worker_hold,
+            )
+            .await;
+        })
+        .map_err(|()| std::io::Error::other("shared async runtime unavailable"))?;
         Ok(Self {
             notify,
-            thread: Some(thread),
+            task: Some(task),
             hold,
         })
     }
@@ -360,10 +355,8 @@ impl RunningSagaWorker {
     pub(crate) fn shutdown(&mut self) {
         self.notify.stop();
         self.hold.close();
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            tracing::warn!(stage = "join", "saga worker failed");
+        if let Some(task) = self.task.take() {
+            task.join();
         }
     }
 }
