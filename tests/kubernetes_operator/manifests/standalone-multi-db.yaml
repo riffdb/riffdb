@@ -17,6 +17,13 @@ spec:
     clusterPort: 7444
     audience: pool-e2e
     terminationGracePeriodSeconds: 25
+  network:
+    enforceStrictEgress: true
+    allowedEgressRules:
+      - peer:
+          podSelector:
+            app: rustfs
+        ports: [9000]
   tls:
     mode: internal
   digestKeys:

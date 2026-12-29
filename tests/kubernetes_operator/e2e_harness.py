@@ -721,7 +721,10 @@ def run_live_kind_e2e(cluster_name: str) -> None:
         if idx_json.get("manifest_sha256") != standalone_sha:
             raise RuntimeError(f"RustFS manifest_sha256 mismatch: {idx_json} vs {standalone_sha}")
 
-        # 3. Apply 3-voter multi-DB Raft HA cluster (ledger + sessions) + RustFS backup!
+        # 3. Apply 3-voter multi-DB Raft HA cluster (ledger + sessions + catalog)
+        #    with compact extents/caches, per-DB quotas, strict NetworkPolicy,
+        #    multi-DB Prometheus /metrics, auto primary balancing, and Raft
+        #    storage-only hibernation on `sessions` + RustFS backup!
         run_checked(
             ["kubectl", "--context", ctx, "apply", "-f", str(MANIFEST_DIR / "raft-ha-cluster.yaml")],
             env=env,
@@ -731,6 +734,7 @@ def run_live_kind_e2e(cluster_name: str) -> None:
         for db_name, secret_name in (
             ("ledger", "ledger-operator-cred"),
             ("sessions", "sessions-operator-cred"),
+            ("catalog", "catalog-operator-cred"),
         ):
             wait_until(
                 f"Raft database {db_name} operator secret bootstrapped",
@@ -760,12 +764,13 @@ def run_live_kind_e2e(cluster_name: str) -> None:
             wait_until(f"Raft contract deploy on {db_name}", 180.0, try_deploy)
 
         wait_until(
-            "3-voter multi-DB Raft ha-e2e Ready with split primaries",
-            300.0,
+            "3-voter multi-DB Raft ha-e2e Ready with split + auto-balanced primaries",
+            360.0,
             lambda: (
                 (st := kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "riffdbcluster", "ha-e2e"], env).get("status", {})).get("phase") == "Ready"
                 and st.get("designatedPrimaryByDatabase", {}).get("ledger") == "ha-e2e-1"
-                and st.get("designatedPrimaryByDatabase", {}).get("sessions") == "ha-e2e-2",
+                and st.get("designatedPrimaryByDatabase", {}).get("sessions") == "ha-e2e-2"
+                and st.get("designatedPrimaryByDatabase", {}).get("catalog") == "ha-e2e-3",
                 json.dumps(st),
             ),
         )
@@ -773,17 +778,243 @@ def run_live_kind_e2e(cluster_name: str) -> None:
         if len(ha_status.get("instances", [])) != 3:
             raise RuntimeError(f"expected exactly 3 voter pods for ha-e2e, got {ha_status}")
         cids = ha_status.get("clusterIdsByDatabase", {})
-        if cids.get("ledger") == cids.get("sessions"):
-            raise RuntimeError(f"ledger and sessions must have distinct Raft cluster IDs: {cids}")
+        if len({cids.get("ledger"), cids.get("sessions"), cids.get("catalog")}) != 3:
+            raise RuntimeError(f"ledger, sessions, and catalog must have distinct Raft cluster IDs: {cids}")
 
         ledger_ep = kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "endpointslice", "ledger-primary-ep"], env)
         sessions_ep = kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "endpointslice", "sessions-primary-ep"], env)
+        catalog_ep = kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "endpointslice", "catalog-primary-ep"], env)
         ledger_ip = ledger_ep["endpoints"][0]["addresses"][0]
         sessions_ip = sessions_ep["endpoints"][0]["addresses"][0]
-        if ledger_ip == sessions_ip:
+        catalog_ip = catalog_ep["endpoints"][0]["addresses"][0]
+        if len({ledger_ip, sessions_ip, catalog_ip}) != 3:
             raise RuntimeError(
-                f"expected split primary EndpointSlices for ledger ({ledger_ip}) vs sessions ({sessions_ip})"
+                f"expected 3 distinct primary EndpointSlices across voters: ledger={ledger_ip}, sessions={sessions_ip}, catalog={catalog_ip}"
             )
+
+        # 3a. Verify strict Ingress + default-deny Egress NetworkPolicy (blocking link-local metadata by default).
+        netpol = kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "networkpolicy", "ha-e2e-cluster"], env)
+        policy_types = set(netpol.get("spec", {}).get("policyTypes", []))
+        if not {"Ingress", "Egress"}.issubset(policy_types):
+            raise RuntimeError(f"expected Ingress+Egress NetworkPolicy on ha-e2e-cluster, got {policy_types}")
+        egress_rules = netpol.get("spec", {}).get("egress", [])
+        egress_str = json.dumps(egress_rules)
+        if '"app": "rustfs"' not in egress_str or '"kubernetes.io/metadata.name": "kube-system"' not in egress_str:
+            raise RuntimeError(f"NetworkPolicy missing expected bounded egress rules: {egress_str}")
+        if '"0.0.0.0/0"' in egress_str and "169.254.0.0/16" not in egress_str:
+            raise RuntimeError(f"broad egress CIDR must exclude 169.254.0.0/16: {egress_str}")
+
+        # 3b. Verify bounded OS thread count on ha-e2e-1 (WP-1060 shared worker pools).
+        proc_status = run_checked(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "-n",
+                "riffdb-e2e",
+                "exec",
+                "ha-e2e-1",
+                "-c",
+                "riffdbd",
+                "--",
+                "/bin/sh",
+                "-c",
+                "grep '^Threads:' /proc/1/status",
+            ],
+            env=env,
+        ).stdout.strip()
+        thread_count = int(proc_status.split(":", 1)[1].strip())
+        if thread_count > 256:
+            raise RuntimeError(
+                f"expected bounded shared-pool OS threads <= 256 (ADR-0446) on ha-e2e-1, got {thread_count}"
+            )
+
+        # 3c. Verify multi-DB Prometheus /metrics on ha-e2e-1 (port 9464) and zero-restart online soft-limit reload.
+        pod_uids_before = {
+            name: kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "pod", name], env)["metadata"]["uid"]
+            for name in ("ha-e2e-1", "ha-e2e-2", "ha-e2e-3")
+        }
+        metrics_port = reserve_loopback_port()
+        metrics_pf = subprocess.Popen(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "-n",
+                "riffdb-e2e",
+                "port-forward",
+                "pod/ha-e2e-1",
+                f"{metrics_port}:9464",
+            ],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            def scrape_metrics() -> str:
+                conn = http.client.HTTPConnection("127.0.0.1", metrics_port, timeout=5)
+                try:
+                    conn.request("GET", "/metrics")
+                    resp = conn.getresponse()
+                    body = resp.read().decode("utf-8", errors="replace")
+                    if resp.status != 200:
+                        raise RuntimeError(f"GET /metrics HTTP {resp.status}")
+                    return body
+                finally:
+                    conn.close()
+
+            def check_initial_metrics() -> tuple[bool, str]:
+                try:
+                    body = scrape_metrics()
+                    ok = (
+                        'riffdb_database_total_storage_bytes{database="ledger"}' in body
+                        and 'riffdb_database_total_storage_bytes{database="sessions"}' in body
+                        and 'riffdb_database_total_storage_bytes{database="catalog"}' in body
+                        and 'riffdb_database_storage_quota_bytes{database="sessions"} 536870912' in body
+                        and 'riffdb_digest_active_key_id{namespace="capability"}' in body
+                    )
+                    return ok, body[:400]
+                except Exception as err:
+                    return False, str(err)
+
+            wait_until("multi-DB Prometheus /metrics on ha-e2e-1", 60.0, check_initial_metrics)
+
+            # Patch sessions maxStorageBytes from 512 MiB to 1 GiB and verify live reload without Pod restart!
+            run_checked(
+                [
+                    "kubectl",
+                    "--context",
+                    ctx,
+                    "-n",
+                    "riffdb-e2e",
+                    "patch",
+                    "riffdbdatabase",
+                    "sessions",
+                    "--type=merge",
+                    "-p",
+                    '{"spec":{"limits":{"maxStorageBytes":1073741824}}}',
+                ],
+                env=env,
+            )
+
+            def check_reloaded_quota() -> tuple[bool, str]:
+                try:
+                    body = scrape_metrics()
+                    return (
+                        'riffdb_database_storage_quota_bytes{database="sessions"} 1073741824' in body,
+                        "waiting for online quota reload to 1073741824",
+                    )
+                except Exception as err:
+                    return False, str(err)
+
+            wait_until("online soft-limit reload of sessions maxStorageBytes", 150.0, check_reloaded_quota)
+        finally:
+            metrics_pf.terminate()
+            try:
+                metrics_pf.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                metrics_pf.kill()
+
+        # 3d. Verify suspend / resume withdraws and restores catalog-primary-ep without disturbing Raft.
+        run_checked(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "-n",
+                "riffdb-e2e",
+                "patch",
+                "riffdbdatabase",
+                "catalog",
+                "--type=merge",
+                "-p",
+                '{"spec":{"suspended":true}}',
+            ],
+            env=env,
+        )
+        wait_until(
+            "catalog-primary-ep withdrawn while suspended",
+            90.0,
+            lambda: (
+                len(kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "endpointslice", "catalog-primary-ep"], env).get("endpoints") or []) == 0,
+                "waiting for empty endpoints on suspended catalog",
+            ),
+        )
+        run_checked(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "-n",
+                "riffdb-e2e",
+                "patch",
+                "riffdbdatabase",
+                "catalog",
+                "--type=merge",
+                "-p",
+                '{"spec":{"suspended":false}}',
+            ],
+            env=env,
+        )
+        wait_until(
+            "catalog-primary-ep restored after resume",
+            90.0,
+            lambda: (
+                len(eps := (kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "endpointslice", "catalog-primary-ep"], env).get("endpoints") or [])) > 0
+                and eps[0]["addresses"] == [catalog_ip],
+                json.dumps(eps),
+            ),
+        )
+
+        # 3e. Verify storage-only Raft hibernation on `sessions` (`idleHibernateSeconds: 15`):
+        #     wait > 15s idle and confirm ha-e2e-2 keeps designation with ZERO spurious failover,
+        #     then verify authenticated health wakes `sessions` cleanly.
+        time.sleep(20.0)
+        ha_after_idle = kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "riffdbcluster", "ha-e2e"], env)["status"]
+        if ha_after_idle.get("designatedPrimaryByDatabase", {}).get("sessions") != "ha-e2e-2":
+            raise RuntimeError(
+                f"storage-only Raft hibernation caused unexpected primary change for sessions: {ha_after_idle}"
+            )
+        sessions_secret = kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "secret", "sessions-operator-cred"], env)
+        sessions_tok = base64.b64decode(sessions_secret["data"]["credential"]).decode("utf-8").strip()
+        wake_proc = subprocess.run(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "-n",
+                "riffdb-e2e",
+                "exec",
+                "-i",
+                "ha-e2e-2",
+                "-c",
+                "riffdbd",
+                "--",
+                "/bin/sh",
+                "-c",
+                "set -eu; umask 077; f=/var/lib/riffdb/data/.e2e-wake.cred; cat > \"$f\"; chmod 0600 \"$f\"; "
+                "riffdb --output json --endpoint https://127.0.0.1:7443 --tls-trust-root /run/riffdb-protected/riffdb-ca.pem "
+                "--database sessions --credential-file \"$f\" server health; rm -f \"$f\"",
+            ],
+            cwd=ROOT,
+            env=env,
+            input=sessions_tok,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if wake_proc.returncode != 0:
+            raise RuntimeError(f"wake health check failed on hibernated Raft sessions: {wake_proc.stderr}")
+
+        # 3f. Confirm ZERO Pod restarts occurred across online quota reload, suspend/resume, and hibernation wake.
+        pod_uids_after = {
+            name: kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "pod", name], env)["metadata"]["uid"]
+            for name in ("ha-e2e-1", "ha-e2e-2", "ha-e2e-3")
+        }
+        if pod_uids_after != pod_uids_before:
+            raise RuntimeError(f"unexpected Pod restarts during online Raft lifecycle: {pod_uids_before} -> {pod_uids_after}")
 
         wait_until(
             "Raft backup ledger-e2e-snap-1 Succeeded in RustFS",

@@ -21,6 +21,21 @@ spec:
     clusterPort: 7444
     audience: ha-e2e
     terminationGracePeriodSeconds: 25
+  network:
+    enforceStrictEgress: true
+    allowedEgressRules:
+      - peer:
+          podSelector:
+            app: rustfs
+        ports: [9000]
+  security:
+    keyRotation:
+      enabled: true
+      rotateEveryHours: 720
+  telemetry:
+    metrics:
+      enabled: true
+      port: 9464
   tls:
     mode: internal
   digestKeys:
@@ -42,6 +57,7 @@ spec:
       tag: "0.3.0-e2e"
       pullPolicy: IfNotPresent
   maintenance:
+    primaryBalancing: auto
     preferredPrimaryByDatabase:
       ledger: ha-e2e-1
       sessions: ha-e2e-2
@@ -56,6 +72,12 @@ spec:
     name: ha-e2e
   alias: ledger
   environment: production
+  limits:
+    extentProfile: compact
+    cacheProfile: compact
+    maxStorageBytes: 536870912
+    maxWriteRps: 500
+    writeBurst: 1000
   bootstrap:
     mode: managed
     operatorSecretName: ledger-operator-cred
@@ -71,10 +93,36 @@ spec:
     name: ha-e2e
   alias: sessions
   environment: production
+  limits:
+    extentProfile: compact
+    cacheProfile: compact
+    maxStorageBytes: 536870912
+    maxWriteRps: 500
+    writeBurst: 1000
+    idleHibernateSeconds: 15
   bootstrap:
     mode: managed
     operatorSecretName: sessions-operator-cred
     readinessSecretName: sessions-readiness-cred
+---
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBDatabase
+metadata:
+  name: catalog
+  namespace: riffdb-e2e
+spec:
+  clusterRef:
+    name: ha-e2e
+  alias: catalog
+  environment: production
+  limits:
+    extentProfile: compact
+    cacheProfile: compact
+    maxStorageBytes: 536870912
+  bootstrap:
+    mode: managed
+    operatorSecretName: catalog-operator-cred
+    readinessSecretName: catalog-readiness-cred
 ---
 apiVersion: riffdb.dev/v1alpha1
 kind: RiffDBBackup

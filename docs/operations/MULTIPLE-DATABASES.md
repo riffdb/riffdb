@@ -56,10 +56,18 @@ active peer aliases:
   without restarting the process or interrupting sibling databases, and
   refreshes `riffdb_database_storage_quota_bytes` on `/metrics`. Immutable
   fields (`path`, `backup_root`, `projections_root`, `environment`,
-  `[databases.<alias>.outbox]`, `extent_profile`, `max_blocking_operations`,
-  `blocking_worker_threads`, `max_coordinator_capacity`,
-  `idle_hibernate_seconds`, and control-plane topology) remain strictly
-  fail-closed (`retained_database_changed`) and require a restart.
+  `[databases.<alias>.outbox]`, `extent_profile`, `cache_profile`,
+  `max_blocking_operations`, `blocking_worker_threads`,
+  `max_coordinator_capacity`, `idle_hibernate_seconds`, and control-plane
+  topology) remain strictly fail-closed (`retained_database_changed`) and
+  require a restart.
+- **Online Raft retirement:** For a Raft-enabled database whose non-primary
+  members have already been removed via `riffdb cluster member remove` (`<= 1`
+  member remaining), writing the audited `<alias>.control.redb.retired` marker
+  beside `<alias>.control.redb` authorizes removing `[databases.<alias>]` from
+  `riffdbd.toml` online without restarting sibling Raft databases (`ADR-0445`
+  Decision 5). Attempting online removal while `> 1` member remains or without
+  the retirement marker fails closed.
 - **Online digest-key rotation:** Updating `capability_keys` or
   `idempotency_keys` on disk (atomically replacing a mode-`0600` regular file
   with a new active signing key ID prepended while retaining every previously
@@ -724,6 +732,53 @@ configured database is a follower or hibernated:
 - `riffdb_database_role{database="<alias>",role="primary|follower"}`
 - `riffdb_database_command_requests_total{database="<alias>"}`
 - `riffdb_database_commits_total{database="<alias>"}`
+
+## High-Density Packing (`cache_profile`, Shared Worker Pools, and Raft Storage-Only Hibernation)
+
+To pack dozens to hundreds of mostly-quiet databases (including HA Raft
+databases, up to `512` per process) onto modest nodes without weakening
+durability or per-database fault isolation (`ADR-0446`):
+
+- **Compact cache and extent profiles:** Under `[databases.<alias>.limits]`, set
+  `extent_profile = "compact"` (`8 MiB` journal extents instead of `64 MiB`) and
+  `cache_profile = "compact"` (`2 MiB` primary `redb` cache, `512 KiB` derived
+  sidecar cache, and `1 MiB` per-scope positive command-locator cache ceiling
+  instead of `12 MiB` / `4 MiB` / `16 MiB`). Both profiles are immutable once a
+  database is opened and leave commit durability, journal framing, and MVCC
+  semantics unchanged.
+- **Process-wide shared bounded worker pools:** `riffdbd` multiplexes blocking
+  reads, command evaluation/writing/completion, projections, scrub, retention,
+  source publication, saga recovery, and registration maintenance across bounded
+  `O(cores)` process-wide pools gated by each database's
+  `max_blocking_operations` permit and explicit `DatabaseAlias` scope. Optional
+  contract-driven workers stay dormant when unused, keeping process OS-thread
+  counts bounded (`O(cores)` rather than `O(databases)`) while preserving strict
+  per-database error isolation.
+- **Storage-only hibernation for idle Raft databases:** Configuring
+  `idle_hibernate_seconds` (`1..=86400`) on a Raft-enabled database enables
+  **storage-only hibernation** (`ADR-0446` Decision 3, amending `ADR-0444`
+  Decision 4). Once leadership and membership are settled with zero learners and
+  every active voter has acknowledged the durable tail, an idle primary drains
+  and cleanly closes its data `redb`, derived sidecar, and data workers
+  (`CleanCloseState::Clean`) while keeping its `ControlPlane` (OpenRaft),
+  `<alias>.control.redb`, persisted `ControlVoteCell`, rollback marker, and
+  `AppendBatch` heartbeats resident. Any incoming client RPC, lagging-member
+  replication open, promotion, demotion, or maintenance operation wakes the data
+  store in a single flight after verifying applied designation and persisted
+  vote fencing; a primary deposed while storage-hibernated transitions directly
+  to follower restart and never admits writes at a stale epoch.
+
+```toml
+[databases.tenant_alpha.limits]
+extent_profile = "compact"
+cache_profile = "compact"
+max_storage_bytes = 1073741824
+max_write_rps = 200
+write_burst = 400
+max_read_rps = 500
+read_burst = 1000
+idle_hibernate_seconds = 300
+```
 
 ## Isolation and operations
 
