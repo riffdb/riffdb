@@ -199,6 +199,18 @@ async fn reconcile_cluster_cr(
         .as_deref()
         .ok_or_else(|| ReconcileFailure("RiffDBCluster missing metadata.name".to_owned()))?;
 
+    // Fetch the authoritative live CR from the API server so intermediate reflector
+    // watch events (e.g. a mid-reconcile status patch carrying an in-flight request_id)
+    // never overwrite a newer cleared status snapshot.
+    let cluster_api: Api<RiffDBCluster> = Api::namespaced(ctx.store.client().clone(), ns);
+    let Some(cluster) = cluster_api
+        .get_opt(cluster_name)
+        .await
+        .map_err(|err| ReconcileFailure(format!("failed to read RiffDBCluster: {err}")))?
+    else {
+        return Ok(Action::await_change());
+    };
+
     let db_api: Api<RiffDBDatabase> = Api::namespaced(ctx.store.client().clone(), ns);
     let all_dbs = db_api
         .list(&ListParams::default())
@@ -244,6 +256,19 @@ async fn reconcile_database_cr(
     ctx: Arc<ControllerContext>,
 ) -> Result<Action, ReconcileFailure> {
     let ns = database.metadata.namespace.as_deref().unwrap_or("default");
+    let db_name = database
+        .metadata
+        .name
+        .as_deref()
+        .ok_or_else(|| ReconcileFailure("RiffDBDatabase missing metadata.name".to_owned()))?;
+    let db_api: Api<RiffDBDatabase> = Api::namespaced(ctx.store.client().clone(), ns);
+    let Some(database) = db_api
+        .get_opt(db_name)
+        .await
+        .map_err(|err| ReconcileFailure(format!("failed to read RiffDBDatabase: {err}")))?
+    else {
+        return Ok(Action::await_change());
+    };
     let cluster_api: Api<RiffDBCluster> = Api::namespaced(ctx.store.client().clone(), ns);
     let Some(cluster) = cluster_api
         .get_opt(&database.spec.cluster_ref.name)
@@ -282,6 +307,19 @@ async fn reconcile_backup_cr(
     ctx: Arc<ControllerContext>,
 ) -> Result<Action, ReconcileFailure> {
     let ns = backup.metadata.namespace.as_deref().unwrap_or("default");
+    let backup_name = backup
+        .metadata
+        .name
+        .as_deref()
+        .ok_or_else(|| ReconcileFailure("RiffDBBackup missing metadata.name".to_owned()))?;
+    let backup_api: Api<RiffDBBackup> = Api::namespaced(ctx.store.client().clone(), ns);
+    let Some(backup) = backup_api
+        .get_opt(backup_name)
+        .await
+        .map_err(|err| ReconcileFailure(format!("failed to read RiffDBBackup: {err}")))?
+    else {
+        return Ok(Action::await_change());
+    };
     let db_api: Api<RiffDBDatabase> = Api::namespaced(ctx.store.client().clone(), ns);
     let Some(db) = db_api
         .get_opt(&backup.spec.database_ref.name)
@@ -404,6 +442,19 @@ async fn reconcile_restore_cr(
     ctx: Arc<ControllerContext>,
 ) -> Result<Action, ReconcileFailure> {
     let ns = restore.metadata.namespace.as_deref().unwrap_or("default");
+    let restore_name = restore
+        .metadata
+        .name
+        .as_deref()
+        .ok_or_else(|| ReconcileFailure("RiffDBRestore missing metadata.name".to_owned()))?;
+    let restore_api: Api<RiffDBRestore> = Api::namespaced(ctx.store.client().clone(), ns);
+    let Some(restore) = restore_api
+        .get_opt(restore_name)
+        .await
+        .map_err(|err| ReconcileFailure(format!("failed to read RiffDBRestore: {err}")))?
+    else {
+        return Ok(Action::await_change());
+    };
     let backup_api: Api<RiffDBBackup> = Api::namespaced(ctx.store.client().clone(), ns);
     let referenced_backup = match &restore.spec.source.backup_ref {
         Some(name) => backup_api

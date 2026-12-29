@@ -359,6 +359,8 @@ struct PerDbRaftState {
     members: Vec<ClusterMemberView>,
     policy: ClusterPolicyView,
     switchovers: Vec<u64>,
+    seen_non_replayable_request_ids: std::collections::BTreeSet<[u8; 16]>,
+    refuse_next_set_policy: Option<ClusterRefusalKind>,
 }
 
 impl PerDbRaftState {
@@ -379,7 +381,18 @@ impl PerDbRaftState {
                 auto_failover: false,
             },
             switchovers: Vec::new(),
+            seen_non_replayable_request_ids: std::collections::BTreeSet::new(),
+            refuse_next_set_policy: None,
         }
+    }
+
+    fn record_non_replayable_request_id(&mut self, request_id: [u8; 16]) -> Result<(), PortError> {
+        if !self.seen_non_replayable_request_ids.insert(request_id) {
+            return Err(PortError::Permanent(
+                "validation_failed: request validation failed".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     fn status_for(&self, tls_identity: &str) -> Option<ClusterStatusView> {
@@ -613,12 +626,17 @@ impl RiffDbAdminPort for MultiDbMockAdmin {
     fn cluster_set_policy<'a>(
         &'a self,
         target: &'a RiffDbDialTarget,
-        _request_id: &'a [u8; 16],
+        request_id: &'a [u8; 16],
         policy: ClusterPolicyView,
     ) -> PortFuture<'a, ClusterRpcOutcome> {
+        let req_id = *request_id;
         Box::pin(async move {
             let mut map = self.raft_by_db.lock().unwrap();
             let state = map.get_mut(&target.database_alias).unwrap();
+            state.record_non_replayable_request_id(req_id)?;
+            if let Some(refusal) = state.refuse_next_set_policy.take() {
+                return Ok(ClusterRpcOutcome::Refused(refusal));
+            }
             state.policy = policy;
             Ok(ClusterRpcOutcome::Status(
                 state.status_for(&target.tls_server_name).unwrap(),
@@ -1083,4 +1101,130 @@ async fn operator_reconciles_multiple_databases_on_one_raft_cluster() {
         .await
         .expect_err("must refuse > 512 databases on Raft cluster");
     assert!(matches!(err, RaftReconcileError::Validation(_)));
+}
+
+#[tokio::test]
+async fn multi_db_raft_clears_consumed_request_id_after_refusal_and_reused_id_validation_failure() {
+    let store = InMemoryKube::default();
+    let admin = MultiDbMockAdmin::new(&["alpha", "beta"]);
+    let clock = FixedClock::new(1_767_000_000);
+    let ns = "hobby-pool";
+
+    let mut cluster = make_cluster("reqid-ha");
+    cluster
+        .spec
+        .maintenance
+        .preferred_primary_by_database
+        .clear();
+    let db_alpha = make_db("reqid-ha", "alpha");
+    let db_beta = make_db("reqid-ha", "beta");
+    let dbs = vec![db_alpha, db_beta];
+
+    for secret_name in ["alpha-operator", "beta-operator"] {
+        store
+            .upsert_secret(
+                ns,
+                build_secret(
+                    ns,
+                    secret_name,
+                    BTreeMap::new(),
+                    BTreeMap::from([(KEY_OPERATOR_CREDENTIAL.to_owned(), b"tok-op".to_vec())]),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Inject a one-shot BarrierNotCovered refusal on alpha's SetPolicy so we prove the
+    // consumed request_id is cleared in persisted status rather than replayed into
+    // `validation_failed: request validation failed` (`ADR-0374` / `ADR-0391`).
+    admin
+        .raft_by_db
+        .lock()
+        .unwrap()
+        .get_mut("alpha")
+        .unwrap()
+        .refuse_next_set_policy = Some(ClusterRefusalKind::BarrierNotCovered);
+
+    let mut injected_stale_beta_req_id = false;
+    let mut ready_status = None;
+    for step in 0..40 {
+        clock.tick();
+        let current = match reconcile_raft_cluster(&store, &admin, &clock, &cluster, &dbs).await {
+            Ok(status) => status,
+            Err(RaftReconcileError::Port(PortError::Transient(_))) => {
+                // Reload the persisted status written before the transient retry error!
+                store
+                    .cluster_statuses
+                    .lock()
+                    .unwrap()
+                    .get(&(ns.to_owned(), "reqid-ha".to_owned()))
+                    .cloned()
+                    .expect("persisted status after transient error")
+            }
+            Err(other) => {
+                panic!("reconcile step {step} must not livelock with permanent error: {other}")
+            }
+        };
+        cluster.status = Some(current.clone());
+
+        if step == 0 {
+            admin.mark_all_seeds_restarted();
+        }
+        for (idx, inst) in current.instances.iter().enumerate() {
+            if store.get_pod(ns, &inst.name).await.unwrap().is_some() {
+                store
+                    .mark_pod_ready(ns, &inst.name, &format!("10.244.2.{}", 11 + idx))
+                    .await;
+            }
+        }
+
+        // Once beta reaches 3 voters (still Local policy), simulate a stale watch /
+        // crash-recovered status carrying an already-audited request_id for beta.
+        if !injected_stale_beta_req_id {
+            let beta_ready_for_policy = {
+                let map = admin.raft_by_db.lock().unwrap();
+                let beta = &map["beta"];
+                beta.members.iter().filter(|m| m.voter).count() == 3
+                    && beta.policy.mode == CommitAcknowledgementMode::Local
+            };
+            if beta_ready_for_policy {
+                injected_stale_beta_req_id = true;
+                let consumed = [
+                    0x01, 0xa2, 0xc3, 0x99, 0xdf, 0x38, 0x7d, 0xb7, 0x8c, 0x45, 0x5a, 0xe5, 0x7d,
+                    0x9b, 0xd0, 0x20,
+                ];
+                admin
+                    .raft_by_db
+                    .lock()
+                    .unwrap()
+                    .get_mut("beta")
+                    .unwrap()
+                    .seen_non_replayable_request_ids
+                    .insert(consumed);
+                if let Some(st) = cluster.status.as_mut() {
+                    st.in_flight_cluster_request_ids_by_database.insert(
+                        "beta".to_owned(),
+                        "01a2c399df387db78c455ae57d9bd020".to_owned(),
+                    );
+                }
+            }
+        }
+
+        if current.phase == ClusterPhase::Ready {
+            let map = admin.raft_by_db.lock().unwrap();
+            if map["alpha"].policy.mode == CommitAcknowledgementMode::Quorum
+                && map["beta"].policy.mode == CommitAcknowledgementMode::Quorum
+            {
+                ready_status = Some(current);
+                break;
+            }
+        }
+    }
+
+    let status = ready_status.expect("cluster must recover from refusal and stale request_id");
+    assert!(
+        status.in_flight_cluster_request_ids_by_database.is_empty(),
+        "no stale in-flight request IDs may remain after convergence"
+    );
 }

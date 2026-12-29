@@ -587,8 +587,8 @@ pub async fn reconcile_raft_cluster(
                 .patch_cluster_status(namespace, cluster_name, status.clone())
                 .await?;
 
-            match admin.cluster_initialize(seed_target, &req_id).await? {
-                ClusterRpcOutcome::Status(initialized) => {
+            match admin.cluster_initialize(seed_target, &req_id).await {
+                Ok(ClusterRpcOutcome::Status(initialized)) => {
                     let cid = hex_bytes(&initialized.cluster_id);
                     status
                         .cluster_ids_by_database
@@ -610,15 +610,35 @@ pub async fn reconcile_raft_cluster(
                     }
                     initialized_seed_name = Some(seed_name.clone());
                 }
-                ClusterRpcOutcome::Refused(ClusterRefusalKind::AlreadyInitialised) => {
+                Ok(ClusterRpcOutcome::Refused(ClusterRefusalKind::AlreadyInitialised)) => {
                     clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
                     initialized_seed_name = Some(seed_name.clone());
                 }
-                ClusterRpcOutcome::Refused(other) => {
-                    return Err(RaftReconcileError::Port(PortError::Transient(format!(
-                        "cluster init refused for database '{alias}': {other:?}"
-                    ))));
+                Ok(ClusterRpcOutcome::Refused(other)) => {
+                    return clear_consumed_request_id_and_retry(
+                        store,
+                        namespace,
+                        cluster_name,
+                        &mut status,
+                        alias,
+                        multi_db,
+                        format!("cluster init refused for database '{alias}': {other:?}"),
+                    )
+                    .await;
                 }
+                Err(err) if is_consumed_request_id_error(&err) => {
+                    return clear_consumed_request_id_and_retry(
+                        store,
+                        namespace,
+                        cluster_name,
+                        &mut status,
+                        alias,
+                        multi_db,
+                        format!("cluster init request_id already consumed for '{alias}': {err}"),
+                    )
+                    .await;
+                }
+                Err(err) => return Err(err.into()),
             }
         }
     }
@@ -873,9 +893,9 @@ pub async fn reconcile_raft_cluster(
                         .await?;
                     match admin
                         .cluster_promote_learner(primary_dial, &req_id, learner.node_id)
-                        .await?
+                        .await
                     {
-                        ClusterRpcOutcome::Status(updated) => {
+                        Ok(ClusterRpcOutcome::Status(updated)) => {
                             clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
                             apply_database_membership_snapshot(
                                 &mut status,
@@ -897,9 +917,10 @@ pub async fn reconcile_raft_cluster(
                                 &pod_ips,
                             )
                             .await?;
+                            performed_cluster_mutation = true;
                             break;
                         }
-                        ClusterRpcOutcome::Refused(ClusterRefusalKind::LearnerBehind) => {
+                        Ok(ClusterRpcOutcome::Refused(ClusterRefusalKind::LearnerBehind)) => {
                             clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
                             status.phase = ClusterPhase::Bootstrapping;
                             status.conditions = vec![make_condition(
@@ -918,11 +939,35 @@ pub async fn reconcile_raft_cluster(
                                 .await?;
                             return Ok(status);
                         }
-                        ClusterRpcOutcome::Refused(other) => {
-                            return Err(RaftReconcileError::Port(PortError::Transient(format!(
-                                "promote learner refused for database '{alias}': {other:?}"
-                            ))));
+                        Ok(ClusterRpcOutcome::Refused(other)) => {
+                            return clear_consumed_request_id_and_retry(
+                                store,
+                                namespace,
+                                cluster_name,
+                                &mut status,
+                                alias,
+                                multi_db,
+                                format!(
+                                    "promote learner refused for database '{alias}': {other:?}"
+                                ),
+                            )
+                            .await;
                         }
+                        Err(err) if is_consumed_request_id_error(&err) => {
+                            return clear_consumed_request_id_and_retry(
+                                store,
+                                namespace,
+                                cluster_name,
+                                &mut status,
+                                alias,
+                                multi_db,
+                                format!(
+                                    "promote learner request_id already consumed for '{alias}': {err}"
+                                ),
+                            )
+                            .await;
+                        }
+                        Err(err) => return Err(err.into()),
                     }
                 } else {
                     status.phase = ClusterPhase::Bootstrapping;
@@ -980,9 +1025,9 @@ pub async fn reconcile_raft_cluster(
             let endpoint = format!("https://{next_dns}:{}", cluster.spec.listener.cluster_port);
             match admin
                 .cluster_add_learner(primary_dial, &req_id, &endpoint, &next_dns)
-                .await?
+                .await
             {
-                ClusterRpcOutcome::Status(updated) => {
+                Ok(ClusterRpcOutcome::Status(updated)) => {
                     clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
                     apply_database_membership_snapshot(&mut status, alias, first_alias, &updated);
                     refresh_aggregate_instance_roles(&mut status);
@@ -1056,11 +1101,31 @@ pub async fn reconcile_raft_cluster(
                         .await?;
                     return Ok(status);
                 }
-                ClusterRpcOutcome::Refused(other) => {
-                    return Err(RaftReconcileError::Port(PortError::Transient(format!(
-                        "add learner refused for database '{alias}': {other:?}"
-                    ))));
+                Ok(ClusterRpcOutcome::Refused(other)) => {
+                    return clear_consumed_request_id_and_retry(
+                        store,
+                        namespace,
+                        cluster_name,
+                        &mut status,
+                        alias,
+                        multi_db,
+                        format!("add learner refused for database '{alias}': {other:?}"),
+                    )
+                    .await;
                 }
+                Err(err) if is_consumed_request_id_error(&err) => {
+                    return clear_consumed_request_id_and_retry(
+                        store,
+                        namespace,
+                        cluster_name,
+                        &mut status,
+                        alias,
+                        multi_db,
+                        format!("add learner request_id already consumed for '{alias}': {err}"),
+                    )
+                    .await;
+                }
+                Err(err) => return Err(err.into()),
             }
         } else {
             // 11c. Target voter count reached -> reconcile replicated acknowledgement & auto-failover policy.
@@ -1078,9 +1143,9 @@ pub async fn reconcile_raft_cluster(
                     .await?;
                 match admin
                     .cluster_set_policy(primary_dial, &req_id, desired_policy)
-                    .await?
+                    .await
                 {
-                    ClusterRpcOutcome::Status(updated) => {
+                    Ok(ClusterRpcOutcome::Status(updated)) => {
                         clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
                         apply_database_membership_snapshot(
                             &mut status,
@@ -1089,13 +1154,34 @@ pub async fn reconcile_raft_cluster(
                             &updated,
                         );
                         refresh_aggregate_instance_roles(&mut status);
+                        performed_cluster_mutation = true;
                         break;
                     }
-                    ClusterRpcOutcome::Refused(other) => {
-                        return Err(RaftReconcileError::Port(PortError::Transient(format!(
-                            "set policy refused for database '{alias}': {other:?}"
-                        ))));
+                    Ok(ClusterRpcOutcome::Refused(other)) => {
+                        return clear_consumed_request_id_and_retry(
+                            store,
+                            namespace,
+                            cluster_name,
+                            &mut status,
+                            alias,
+                            multi_db,
+                            format!("set policy refused for database '{alias}': {other:?}"),
+                        )
+                        .await;
                     }
+                    Err(err) if is_consumed_request_id_error(&err) => {
+                        return clear_consumed_request_id_and_retry(
+                            store,
+                            namespace,
+                            cluster_name,
+                            &mut status,
+                            alias,
+                            multi_db,
+                            format!("set policy request_id already consumed for '{alias}': {err}"),
+                        )
+                        .await;
+                    }
+                    Err(err) => return Err(err.into()),
                 }
             }
 
@@ -1132,9 +1218,9 @@ pub async fn reconcile_raft_cluster(
                     .await?;
                 match admin
                     .cluster_switchover(primary_dial, &req_id, target_node_id)
-                    .await?
+                    .await
                 {
-                    ClusterRpcOutcome::Status(updated) => {
+                    Ok(ClusterRpcOutcome::Status(updated)) => {
                         clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
                         apply_database_membership_snapshot(
                             &mut status,
@@ -1159,16 +1245,40 @@ pub async fn reconcile_raft_cluster(
                         performed_cluster_mutation = true;
                         break;
                     }
-                    ClusterRpcOutcome::Refused(ClusterRefusalKind::TargetBehind) => {
+                    Ok(ClusterRpcOutcome::Refused(ClusterRefusalKind::TargetBehind)) => {
                         clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
                         performed_cluster_mutation = true;
                         break;
                     }
-                    ClusterRpcOutcome::Refused(other) => {
-                        return Err(RaftReconcileError::Port(PortError::Transient(format!(
-                            "preferred primary switchover refused for database '{alias}': {other:?}"
-                        ))));
+                    Ok(ClusterRpcOutcome::Refused(other)) => {
+                        return clear_consumed_request_id_and_retry(
+                            store,
+                            namespace,
+                            cluster_name,
+                            &mut status,
+                            alias,
+                            multi_db,
+                            format!(
+                                "preferred primary switchover refused for database '{alias}': {other:?}"
+                            ),
+                        )
+                        .await;
                     }
+                    Err(err) if is_consumed_request_id_error(&err) => {
+                        return clear_consumed_request_id_and_retry(
+                            store,
+                            namespace,
+                            cluster_name,
+                            &mut status,
+                            alias,
+                            multi_db,
+                            format!(
+                                "preferred primary switchover request_id already consumed for '{alias}': {err}"
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(err) => return Err(err.into()),
                 }
             }
         }
@@ -1259,9 +1369,9 @@ pub async fn reconcile_raft_cluster(
                     .await?;
                 match admin
                     .cluster_switchover(primary_dial, &req_id, target_node_id)
-                    .await?
+                    .await
                 {
-                    ClusterRpcOutcome::Status(updated) => {
+                    Ok(ClusterRpcOutcome::Status(updated)) => {
                         clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
                         apply_database_membership_snapshot(
                             &mut status,
@@ -1285,15 +1395,39 @@ pub async fn reconcile_raft_cluster(
                         .await?;
                         break 'balance;
                     }
-                    ClusterRpcOutcome::Refused(ClusterRefusalKind::TargetBehind) => {
+                    Ok(ClusterRpcOutcome::Refused(ClusterRefusalKind::TargetBehind)) => {
                         clear_in_flight_request_id_for_db(&mut status, alias, multi_db);
                         break 'balance;
                     }
-                    ClusterRpcOutcome::Refused(other) => {
-                        return Err(RaftReconcileError::Port(PortError::Transient(format!(
-                            "auto primary balance switchover refused for database '{alias}': {other:?}"
-                        ))));
+                    Ok(ClusterRpcOutcome::Refused(other)) => {
+                        return clear_consumed_request_id_and_retry(
+                            store,
+                            namespace,
+                            cluster_name,
+                            &mut status,
+                            alias,
+                            multi_db,
+                            format!(
+                                "auto primary balance switchover refused for database '{alias}': {other:?}"
+                            ),
+                        )
+                        .await;
                     }
+                    Err(err) if is_consumed_request_id_error(&err) => {
+                        return clear_consumed_request_id_and_retry(
+                            store,
+                            namespace,
+                            cluster_name,
+                            &mut status,
+                            alias,
+                            multi_db,
+                            format!(
+                                "auto primary balance switchover request_id already consumed for '{alias}': {err}"
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(err) => return Err(err.into()),
                 }
             }
         }
@@ -1697,6 +1831,30 @@ fn clear_in_flight_request_id_for_db(
     status
         .in_flight_cluster_request_ids_by_database
         .remove(alias);
+}
+
+fn is_consumed_request_id_error(err: &PortError) -> bool {
+    matches!(
+        err,
+        PortError::Permanent(msg)
+            if msg.contains("validation_failed") || msg.contains("idempotency_key_reuse")
+    )
+}
+
+async fn clear_consumed_request_id_and_retry(
+    store: &dyn KubeStore,
+    namespace: &str,
+    cluster_name: &str,
+    status: &mut RiffDBClusterStatus,
+    alias: &str,
+    multi_db: bool,
+    reason: String,
+) -> Result<RiffDBClusterStatus, RaftReconcileError> {
+    clear_in_flight_request_id_for_db(status, alias, multi_db);
+    store
+        .patch_cluster_status(namespace, cluster_name, status.clone())
+        .await?;
+    Err(RaftReconcileError::Port(PortError::Transient(reason)))
 }
 
 /// Builds a `RiffDbDialTarget` for one Raft instance using its App TLS trust root and operator token.
