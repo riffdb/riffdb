@@ -679,6 +679,32 @@ riffdb-mcp doctor --config ~/.config/riffdb/mcp-myapp.toml
 The doctor verifies routing and credential/tool discovery without widening a
 narrow application role merely to grant health access.
 
+## Per-database disk quotas and multi-database Prometheus metrics
+
+Each `[databases.<alias>.limits]` block may configure `max_storage_bytes`
+(minimum `65536` bytes) alongside rate and concurrency limits. The resource
+governor accounts for the full on-disk footprint owned by that alias—its
+`.redb` store, `.riffdb-format*` markers, active/checkpoint/next/sealed
+`.riffjournal*` files, `.derived` and `<alias>.control.redb` state,
+`projections_root`, configured `outbox` directory, and `backup_root`—using a
+bounded TTL cache (`250ms`) so hot write paths avoid re-walking directories on
+every RPC. When an alias reaches or exceeds `max_storage_bytes`, storage-growing
+writes on that alias fail closed with `Overloaded` while reads, uncertainty
+recovery, capability revocation, application exports, health probes, and
+sibling databases remain unaffected.
+
+When `[server] metrics_listen` is configured on loopback, `GET /metrics`
+exports bounded, cardinality-safe per-database Prometheus gauges and counters
+for all hosted primary and follower aliases (`1..=512`), even when the first
+configured database is a follower or hibernated:
+
+- `riffdb_database_storage_bytes{database="<alias>",category="authoritative|journal|derived|projections|outbox|backups"}`
+- `riffdb_database_total_storage_bytes{database="<alias>"}`
+- `riffdb_database_storage_quota_bytes{database="<alias>"}` (`0` when unlimited)
+- `riffdb_database_role{database="<alias>",role="primary|follower"}`
+- `riffdb_database_command_requests_total{database="<alias>"}`
+- `riffdb_database_commits_total{database="<alias>"}`
+
 ## Isolation and operations
 
 Backup, restore, reset, and removal operate on one database while the service is

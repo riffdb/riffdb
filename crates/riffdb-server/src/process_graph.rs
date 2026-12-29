@@ -368,11 +368,7 @@ impl ProductionGraphBuilder {
             replication_quorum: database.replication().clone(),
             outbox_destination: database.effective_outbox(),
             database_path: database.database_path().to_path_buf(),
-            metrics_listen_address: if is_primary_database {
-                config.metrics_listen_address()
-            } else {
-                None
-            },
+            metrics_listen_address: config.metrics_listen_address(),
             telemetry_flight_recorder_path: if is_primary_database {
                 config
                     .telemetry_flight_recorder_path()
@@ -1158,7 +1154,7 @@ impl ProductionGraphBuilder {
         .with_contract_migration(migration)
         .with_application_installation(installation)
         .with_storage_capacity_reporter(Arc::new(
-            crate::storage_capacity_log::StorageCapacityLog::new(database_alias),
+            crate::storage_capacity_log::StorageCapacityLog::new(database_alias.clone()),
         ));
         // ADR-0387 decision 12: the cluster operator surface, on a node that
         // hosts a control plane, running or awaiting `cluster init`, and
@@ -1194,16 +1190,17 @@ impl ProductionGraphBuilder {
             .with_application_reimport(application_reimport)
             .with_saga_coordinator(saga_coordinator)
             .with_proposal_audit(Arc::new(proposal_audit.clone()));
+        let disk_paths = crate::config::DatabaseDiskPaths::new(
+            database_path.clone(),
+            projections_root.clone(),
+            outbox_destination
+                .as_ref()
+                .and_then(|outbox| outbox.directory().map(std::path::Path::to_path_buf)),
+            Some(backup_root.clone()),
+        );
         let providers = if limits.has_admission_governor() {
             providers.with_resource_admission(Arc::new(
-                crate::config::ServerDatabaseResourceGovernor::new(
-                    limits,
-                    database_path.clone(),
-                    projections_root.clone(),
-                    outbox_destination
-                        .as_ref()
-                        .and_then(|outbox| outbox.directory().map(std::path::Path::to_path_buf)),
-                ),
+                crate::config::ServerDatabaseResourceGovernor::new(limits, disk_paths.clone()),
             ))
         } else {
             providers
@@ -1740,14 +1737,23 @@ impl ProductionGraphBuilder {
                 control_admission.clone(),
             )
         });
-        let telemetry_exporter = crate::telemetry_exporter::RunningTelemetryExporter::start(
-            Arc::clone(&observability),
-            database_path,
-            metrics_listen_address,
-            telemetry_flight_recorder_path,
-            telemetry_flight_interval,
-            telemetry_push,
-        );
+        let telemetry_descriptor = crate::telemetry_exporter::DatabaseMetricsDescriptor {
+            alias: database_alias.clone(),
+            role: crate::telemetry_exporter::DatabaseServingRole::Primary,
+            disk_paths,
+            max_storage_bytes: limits.max_storage_bytes().map(std::num::NonZeroU64::get),
+            observability: Some(Arc::clone(&observability)),
+        };
+        let telemetry_exporter =
+            crate::telemetry_exporter::RunningTelemetryExporter::start_for_database(
+                Arc::clone(&observability),
+                database_path,
+                telemetry_descriptor,
+                metrics_listen_address,
+                telemetry_flight_recorder_path,
+                telemetry_flight_interval,
+                telemetry_push,
+            );
         Ok(RunningProductionGraph {
             offline_cutover_activation,
             prepared_cutover_hold,

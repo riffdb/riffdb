@@ -2,37 +2,338 @@
 //! periodic NDJSON soak flight-recorder writer (`ADR-0306`), and periodic +
 //! shutdown-drained OTLP/HTTP JSON metrics push exporter (`ADR-0332`).
 
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::future::IntoFuture;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::routing::get;
-use riffdb_observability::{Observability, RequiredGauge};
+use riffdb_observability::{Observability, RequiredCounter, RequiredGauge};
+use riffdb_types::DatabaseAlias;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 use zeroize::Zeroizing;
 
-use crate::config::TelemetryPushConfig;
+use crate::config::{DatabaseDiskPaths, TelemetryPushConfig};
 use crate::daemon::{load_client_ca_root_store, read_transport_file};
 
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 const OTEL_JSON_CONTENT_TYPE: &str = "application/json";
 const MAX_JOURNAL_SIBLING_SCAN_ENTRIES: usize = 256;
+const MAX_REGISTERED_DATABASES: usize = 512;
 const TELEMETRY_PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BEARER_TOKEN_FILE_BYTES: u64 = 4_096;
 
+/// Serving role exported on `riffdb_database_role{database="...",role="..."}`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DatabaseServingRole {
+    Primary,
+    Follower,
+}
+
+impl DatabaseServingRole {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Follower => "follower",
+        }
+    }
+}
+
+/// Registration metadata for one hosted database on the shared metrics listener.
+#[derive(Clone)]
+pub(crate) struct DatabaseMetricsDescriptor {
+    pub(crate) alias: DatabaseAlias,
+    pub(crate) role: DatabaseServingRole,
+    pub(crate) disk_paths: DatabaseDiskPaths,
+    pub(crate) max_storage_bytes: Option<u64>,
+    pub(crate) observability: Option<Arc<Observability>>,
+}
+
+struct RegisteredDatabaseEntry {
+    generation: u64,
+    descriptor: DatabaseMetricsDescriptor,
+}
+
+#[derive(Default)]
+struct MultiDatabaseMetricsRegistry {
+    databases: RwLock<BTreeMap<DatabaseAlias, RegisteredDatabaseEntry>>,
+    next_generation: AtomicU64,
+}
+
+impl MultiDatabaseMetricsRegistry {
+    fn register(&self, descriptor: DatabaseMetricsDescriptor) -> Option<u64> {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut guard = self
+            .databases
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.contains_key(&descriptor.alias) && guard.len() >= MAX_REGISTERED_DATABASES {
+            return None;
+        }
+        guard.insert(
+            descriptor.alias.clone(),
+            RegisteredDatabaseEntry {
+                generation,
+                descriptor,
+            },
+        );
+        Some(generation)
+    }
+
+    fn unregister(&self, alias: &DatabaseAlias, generation: u64) {
+        let mut guard = self
+            .databases
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .get(alias)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            guard.remove(alias);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<DatabaseMetricsDescriptor> {
+        let guard = self
+            .databases
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .values()
+            .map(|entry| entry.descriptor.clone())
+            .collect()
+    }
+}
+
+struct SharedMetricsListener {
+    key: Option<SocketAddr>,
+    local_address: Option<SocketAddr>,
+    registry: Arc<MultiDatabaseMetricsRegistry>,
+    shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
+    http_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SharedMetricsListener {
+    fn start(
+        key: Option<SocketAddr>,
+        listen_addr: SocketAddr,
+        fallback_observability: Option<Arc<Observability>>,
+        fallback_database_path: Option<PathBuf>,
+    ) -> Arc<Self> {
+        let registry = Arc::new(MultiDatabaseMetricsRegistry::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut local_address = None;
+        let mut http_task = None;
+
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            if !listen_addr.ip().is_loopback() {
+                tracing::warn!(
+                    %listen_addr,
+                    "refusing to start telemetry exporter on non-loopback address"
+                );
+            } else {
+                match std::net::TcpListener::bind(listen_addr).and_then(|listener| {
+                    listener.set_nonblocking(true)?;
+                    Ok(listener)
+                }) {
+                    Ok(std_listener) => {
+                        local_address = std_listener.local_addr().ok();
+                        let state = MetricsHttpState {
+                            fallback_observability: fallback_observability.clone(),
+                            fallback_database_path: fallback_database_path.clone(),
+                            registry: Arc::clone(&registry),
+                        };
+                        let mut rx = shutdown_rx;
+                        http_task = Some(runtime.spawn(async move {
+                            let listener = match tokio::net::TcpListener::from_std(std_listener) {
+                                Ok(listener) => listener,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        %error,
+                                        "telemetry exporter failed to adopt listener"
+                                    );
+                                    return;
+                                }
+                            };
+                            let router = Router::new()
+                                .route("/metrics", get(handle_prometheus_metrics))
+                                .route("/v1/metrics", get(handle_otel_json_metrics))
+                                .with_state(state);
+                            let server = axum::serve(listener, router)
+                                .with_graceful_shutdown(async move {
+                                    while !*rx.borrow_and_update() {
+                                        if rx.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .into_future();
+                            if let Err(error) = server.await {
+                                tracing::warn!(
+                                    %error,
+                                    "telemetry exporter HTTP server exited with error"
+                                );
+                            }
+                        }));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %listen_addr,
+                            %error,
+                            "telemetry exporter failed to bind metrics listener"
+                        );
+                    }
+                }
+            }
+        } else {
+            tracing::warn!(
+                "telemetry exporter started without an active Tokio runtime; HTTP listener skipped"
+            );
+        }
+
+        Arc::new(Self {
+            key,
+            local_address,
+            registry,
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            http_task: Mutex::new(http_task),
+        })
+    }
+
+    async fn shutdown_async(&self) {
+        let tx = self
+            .shutdown_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(tx) = tx {
+            let _ = tx.send(true);
+        }
+        let task = self
+            .http_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
+        }
+    }
+
+    fn shutdown_sync(&self) {
+        if let Some(tx) = self
+            .shutdown_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self
+            .http_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for SharedMetricsListener {
+    fn drop(&mut self) {
+        if let Some(key) = self.key {
+            let mut hub = SHARED_METRICS_LISTENERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if hub.get(&key).is_some_and(|weak| weak.strong_count() == 0) {
+                hub.remove(&key);
+            }
+        }
+        self.shutdown_sync();
+    }
+}
+
+static SHARED_METRICS_LISTENERS: LazyLock<Mutex<HashMap<SocketAddr, Weak<SharedMetricsListener>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn acquire_shared_metrics_listener(
+    listen_addr: SocketAddr,
+    fallback_observability: Option<Arc<Observability>>,
+    fallback_database_path: Option<PathBuf>,
+) -> Arc<SharedMetricsListener> {
+    if listen_addr.port() == 0 {
+        return SharedMetricsListener::start(
+            None,
+            listen_addr,
+            fallback_observability,
+            fallback_database_path,
+        );
+    }
+    let mut hub = SHARED_METRICS_LISTENERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = hub.get(&listen_addr).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = SharedMetricsListener::start(
+        Some(listen_addr),
+        listen_addr,
+        fallback_observability,
+        fallback_database_path,
+    );
+    hub.insert(listen_addr, Arc::downgrade(&created));
+    created
+}
+
+/// RAII registration keeping a hosted database exported on the shared loopback
+/// `/metrics` listener until the database stops, demotes, or hibernates.
+pub(crate) struct DatabaseMetricsRegistrationGuard {
+    listener: Arc<SharedMetricsListener>,
+    alias: DatabaseAlias,
+    generation: Option<u64>,
+}
+
+impl Drop for DatabaseMetricsRegistrationGuard {
+    fn drop(&mut self) {
+        if let Some(generation) = self.generation.take() {
+            self.listener.registry.unregister(&self.alias, generation);
+        }
+    }
+}
+
+/// Registers a follower database on the process-wide metrics listener (if configured).
+pub(crate) fn register_follower_database(
+    descriptor: DatabaseMetricsDescriptor,
+    metrics_listen_address: Option<SocketAddr>,
+) -> Option<DatabaseMetricsRegistrationGuard> {
+    let listen_addr = metrics_listen_address?;
+    let listener = acquire_shared_metrics_listener(listen_addr, None, None);
+    let alias = descriptor.alias.clone();
+    let generation = listener.registry.register(descriptor);
+    Some(DatabaseMetricsRegistrationGuard {
+        listener,
+        alias,
+        generation,
+    })
+}
+
 #[derive(Clone)]
 struct MetricsHttpState {
-    observability: Arc<Observability>,
-    database_path: PathBuf,
+    fallback_observability: Option<Arc<Observability>>,
+    fallback_database_path: Option<PathBuf>,
+    registry: Arc<MultiDatabaseMetricsRegistry>,
 }
 
 /// Owns the optional loopback HTTP metrics server, periodic NDJSON flight recorder,
@@ -51,18 +352,61 @@ pub(crate) struct RunningTelemetryExporter {
     flight_recorder_path: Option<PathBuf>,
     push_source: Option<crate::telemetry_metrics_worker::MetricsSource>,
     shutdown_tx: Option<watch::Sender<bool>>,
-    http_task: Option<JoinHandle<()>>,
+    metrics_listener: Option<Arc<SharedMetricsListener>>,
+    metrics_registration: Option<DatabaseMetricsRegistrationGuard>,
     flight_task: Option<JoinHandle<()>>,
 }
 
 impl RunningTelemetryExporter {
     /// Starts the configured loopback metrics listener, periodic flight recorder,
-    /// and/or OTLP/HTTP JSON push exporter.
-    ///
-    /// When none is configured, returns an inert handle with zero I/O or tasks.
+    /// and/or OTLP/HTTP JSON push exporter without a per-database alias descriptor.
+    #[cfg(test)]
     pub(crate) fn start(
         observability: Arc<Observability>,
         database_path: PathBuf,
+        metrics_listen_address: Option<SocketAddr>,
+        flight_recorder_path: Option<PathBuf>,
+        flight_interval: Duration,
+        telemetry_push: Option<TelemetryPushConfig>,
+    ) -> Self {
+        Self::start_inner(
+            observability,
+            database_path,
+            None,
+            metrics_listen_address,
+            flight_recorder_path,
+            flight_interval,
+            telemetry_push,
+        )
+    }
+
+    /// Starts telemetry for one hosted database, registering it in the
+    /// process-wide multi-database Prometheus registry when `metrics_listen_address`
+    /// is configured (`ADR-0445` Decision 1).
+    pub(crate) fn start_for_database(
+        observability: Arc<Observability>,
+        database_path: PathBuf,
+        descriptor: DatabaseMetricsDescriptor,
+        metrics_listen_address: Option<SocketAddr>,
+        flight_recorder_path: Option<PathBuf>,
+        flight_interval: Duration,
+        telemetry_push: Option<TelemetryPushConfig>,
+    ) -> Self {
+        Self::start_inner(
+            observability,
+            database_path,
+            Some(descriptor),
+            metrics_listen_address,
+            flight_recorder_path,
+            flight_interval,
+            telemetry_push,
+        )
+    }
+
+    fn start_inner(
+        observability: Arc<Observability>,
+        database_path: PathBuf,
+        descriptor: Option<DatabaseMetricsDescriptor>,
         metrics_listen_address: Option<SocketAddr>,
         flight_recorder_path: Option<PathBuf>,
         flight_interval: Duration,
@@ -79,7 +423,8 @@ impl RunningTelemetryExporter {
                 flight_recorder_path: None,
                 push_source: None,
                 shutdown_tx: None,
-                http_task: None,
+                metrics_listener: None,
+                metrics_registration: None,
                 flight_task: None,
             };
         }
@@ -90,76 +435,34 @@ impl RunningTelemetryExporter {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut local_address = None;
-        let mut http_task = None;
+        let mut metrics_listener = None;
+        let mut metrics_registration = None;
         let mut flight_task = None;
 
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            if let Some(listen_addr) = metrics_listen_address {
-                if !listen_addr.ip().is_loopback() {
-                    tracing::warn!(
-                        %listen_addr,
-                        "refusing to start telemetry exporter on non-loopback address"
-                    );
-                } else {
-                    match std::net::TcpListener::bind(listen_addr).and_then(|listener| {
-                        listener.set_nonblocking(true)?;
-                        Ok(listener)
-                    }) {
-                        Ok(std_listener) => {
-                            local_address = std_listener.local_addr().ok();
-                            let state = MetricsHttpState {
-                                observability: Arc::clone(&observability),
-                                database_path: database_path.clone(),
-                            };
-                            let mut rx = shutdown_rx.clone();
-                            http_task = Some(runtime.spawn(async move {
-                                let listener = match tokio::net::TcpListener::from_std(std_listener)
-                                {
-                                    Ok(listener) => listener,
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            %error,
-                                            "telemetry exporter failed to adopt listener"
-                                        );
-                                        return;
-                                    }
-                                };
-                                let router = Router::new()
-                                    .route("/metrics", get(handle_prometheus_metrics))
-                                    .route("/v1/metrics", get(handle_otel_json_metrics))
-                                    .with_state(state);
-                                let server = axum::serve(listener, router)
-                                    .with_graceful_shutdown(async move {
-                                        while !*rx.borrow_and_update() {
-                                            if rx.changed().await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                    })
-                                    .into_future();
-                                if let Err(error) = server.await {
-                                    tracing::warn!(
-                                        %error,
-                                        "telemetry exporter HTTP server exited with error"
-                                    );
-                                }
-                            }));
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                %listen_addr,
-                                %error,
-                                "telemetry exporter failed to bind metrics listener"
-                            );
-                        }
-                    }
-                }
+        if let Some(listen_addr) = metrics_listen_address {
+            let listener = acquire_shared_metrics_listener(
+                listen_addr,
+                Some(Arc::clone(&observability)),
+                Some(database_path.clone()),
+            );
+            local_address = listener.local_address;
+            if let Some(descriptor) = descriptor {
+                let alias = descriptor.alias.clone();
+                let generation = listener.registry.register(descriptor);
+                metrics_registration = Some(DatabaseMetricsRegistrationGuard {
+                    listener: Arc::clone(&listener),
+                    alias,
+                    generation,
+                });
             }
+            metrics_listener = Some(listener);
+        }
 
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             if let Some(path) = flight_recorder_path.clone() {
                 let obs = Arc::clone(&observability);
                 let db_path = database_path.clone();
-                let mut rx = shutdown_rx.clone();
+                let mut rx = shutdown_rx;
                 let interval_duration = flight_interval.max(Duration::from_millis(100));
                 flight_task = Some(runtime.spawn(async move {
                     let mut interval = tokio::time::interval_at(
@@ -186,9 +489,9 @@ impl RunningTelemetryExporter {
                     }
                 }));
             }
-        } else if metrics_listen_address.is_some() || flight_recorder_path.is_some() {
+        } else if flight_recorder_path.is_some() {
             tracing::warn!(
-                "telemetry exporter started without an active Tokio runtime; HTTP listener and periodic flight recorder skipped"
+                "telemetry exporter started without an active Tokio runtime; periodic flight recorder skipped"
             );
         }
 
@@ -225,7 +528,8 @@ impl RunningTelemetryExporter {
             flight_recorder_path,
             push_source,
             shutdown_tx: Some(shutdown_tx),
-            http_task,
+            metrics_listener,
+            metrics_registration,
             flight_task,
         }
     }
@@ -245,9 +549,11 @@ impl RunningTelemetryExporter {
             task.abort();
             let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
         }
-        if let Some(task) = self.http_task.take() {
-            task.abort();
-            let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
+        drop(self.metrics_registration.take());
+        if let Some(listener) = self.metrics_listener.take()
+            && Arc::strong_count(&listener) == 1
+        {
+            listener.shutdown_async().await;
         }
         if let Some(worker) = self
             .push_source
@@ -270,9 +576,8 @@ impl RunningTelemetryExporter {
         if let Some(task) = self.flight_task.take() {
             task.abort();
         }
-        if let Some(task) = self.http_task.take() {
-            task.abort();
-        }
+        drop(self.metrics_registration.take());
+        drop(self.metrics_listener.take());
         if let Some(source) = self.push_source.take() {
             let _ = source.stop();
         }
@@ -291,14 +596,18 @@ impl Drop for RunningTelemetryExporter {
 async fn handle_prometheus_metrics(
     State(state): State<MetricsHttpState>,
 ) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
-    let (storage_bytes, _) = measure_storage_and_journal_bytes(&state.database_path);
-    state
-        .observability
-        .metrics()
-        .set_required_gauge(RequiredGauge::StorageBytes, storage_bytes);
-    let body = state
-        .observability
-        .encode_prometheus_v1_at(current_unix_timestamp_nanos());
+    let databases = state.registry.snapshot();
+    let mut body = if let Some((obs, db_path)) = select_primary_observability(&state, &databases) {
+        let (storage_bytes, _) = measure_storage_and_journal_bytes(&db_path);
+        obs.metrics()
+            .set_required_gauge(RequiredGauge::StorageBytes, storage_bytes);
+        obs.encode_prometheus_v1_at(current_unix_timestamp_nanos())
+    } else {
+        String::new()
+    };
+    if !databases.is_empty() {
+        append_multi_database_prometheus_metrics(&mut body, &databases);
+    }
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)],
@@ -309,20 +618,148 @@ async fn handle_prometheus_metrics(
 async fn handle_otel_json_metrics(
     State(state): State<MetricsHttpState>,
 ) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
-    let (storage_bytes, _) = measure_storage_and_journal_bytes(&state.database_path);
-    state
-        .observability
-        .metrics()
-        .set_required_gauge(RequiredGauge::StorageBytes, storage_bytes);
-    let timestamp_unix_nanos = current_unix_timestamp_nanos();
-    let body = state
-        .observability
-        .encode_otel_json_v1(timestamp_unix_nanos);
+    let databases = state.registry.snapshot();
+    let body = if let Some((obs, db_path)) = select_primary_observability(&state, &databases) {
+        let (storage_bytes, _) = measure_storage_and_journal_bytes(&db_path);
+        obs.metrics()
+            .set_required_gauge(RequiredGauge::StorageBytes, storage_bytes);
+        obs.encode_otel_json_v1(current_unix_timestamp_nanos())
+    } else {
+        "{\"resourceMetrics\":[]}\n".to_owned()
+    };
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, OTEL_JSON_CONTENT_TYPE)],
         body,
     )
+}
+
+fn select_primary_observability(
+    state: &MetricsHttpState,
+    databases: &[DatabaseMetricsDescriptor],
+) -> Option<(Arc<Observability>, PathBuf)> {
+    if let Some(entry) = databases.iter().find(|entry| entry.observability.is_some())
+        && let Some(obs) = &entry.observability
+    {
+        return Some((
+            Arc::clone(obs),
+            state.fallback_database_path.clone().unwrap_or_default(),
+        ));
+    }
+    match (&state.fallback_observability, &state.fallback_database_path) {
+        (Some(obs), Some(path)) => Some((Arc::clone(obs), path.clone())),
+        _ => None,
+    }
+}
+
+fn append_multi_database_prometheus_metrics(
+    output: &mut String,
+    databases: &[DatabaseMetricsDescriptor],
+) {
+    let measurements: Vec<_> = databases
+        .iter()
+        .map(|entry| (entry, entry.disk_paths.measure()))
+        .collect();
+
+    let _ = writeln!(
+        output,
+        "# HELP riffdb_database_storage_bytes Observed on-disk bytes per hosted database and storage category."
+    );
+    let _ = writeln!(output, "# TYPE riffdb_database_storage_bytes gauge");
+    for (entry, breakdown) in &measurements {
+        let alias = entry.alias.as_str();
+        for (category, bytes) in [
+            ("authoritative", breakdown.authoritative_bytes),
+            ("journal", breakdown.journal_bytes),
+            ("derived", breakdown.derived_bytes),
+            ("projections", breakdown.projections_bytes),
+            ("outbox", breakdown.outbox_bytes),
+            ("backups", breakdown.backup_bytes),
+        ] {
+            let _ = writeln!(
+                output,
+                "riffdb_database_storage_bytes{{database=\"{alias}\",category=\"{category}\"}} {bytes}"
+            );
+        }
+    }
+
+    let _ = writeln!(
+        output,
+        "# HELP riffdb_database_total_storage_bytes Total observed on-disk bytes per hosted database."
+    );
+    let _ = writeln!(output, "# TYPE riffdb_database_total_storage_bytes gauge");
+    for (entry, breakdown) in &measurements {
+        let alias = entry.alias.as_str();
+        let _ = writeln!(
+            output,
+            "riffdb_database_total_storage_bytes{{database=\"{alias}\"}} {}",
+            breakdown.total_bytes()
+        );
+    }
+
+    let _ = writeln!(
+        output,
+        "# HELP riffdb_database_storage_quota_bytes Configured storage quota bytes per hosted database (0 when unlimited)."
+    );
+    let _ = writeln!(output, "# TYPE riffdb_database_storage_quota_bytes gauge");
+    for (entry, _) in &measurements {
+        let alias = entry.alias.as_str();
+        let quota = entry.max_storage_bytes.unwrap_or(0);
+        let _ = writeln!(
+            output,
+            "riffdb_database_storage_quota_bytes{{database=\"{alias}\"}} {quota}"
+        );
+    }
+
+    let _ = writeln!(
+        output,
+        "# HELP riffdb_database_role Active serving role of a hosted database."
+    );
+    let _ = writeln!(output, "# TYPE riffdb_database_role gauge");
+    for (entry, _) in &measurements {
+        let alias = entry.alias.as_str();
+        let role = entry.role.as_str();
+        let _ = writeln!(
+            output,
+            "riffdb_database_role{{database=\"{alias}\",role=\"{role}\"}} 1"
+        );
+    }
+
+    let _ = writeln!(
+        output,
+        "# HELP riffdb_database_command_requests_total Total command requests recorded for a hosted database."
+    );
+    let _ = writeln!(
+        output,
+        "# TYPE riffdb_database_command_requests_total counter"
+    );
+    for (entry, _) in &measurements {
+        let alias = entry.alias.as_str();
+        let requests = entry.observability.as_ref().map_or(0, |obs| {
+            obs.metrics()
+                .required_counter(RequiredCounter::CommandRequests)
+        });
+        let _ = writeln!(
+            output,
+            "riffdb_database_command_requests_total{{database=\"{alias}\"}} {requests}"
+        );
+    }
+
+    let _ = writeln!(
+        output,
+        "# HELP riffdb_database_commits_total Total commits recorded for a hosted database."
+    );
+    let _ = writeln!(output, "# TYPE riffdb_database_commits_total counter");
+    for (entry, _) in &measurements {
+        let alias = entry.alias.as_str();
+        let commits = entry.observability.as_ref().map_or(0, |obs| {
+            obs.metrics().required_counter(RequiredCounter::Commits)
+        });
+        let _ = writeln!(
+            output,
+            "riffdb_database_commits_total{{database=\"{alias}\"}} {commits}"
+        );
+    }
 }
 
 fn append_flight_record_snapshot(

@@ -29,6 +29,9 @@ pub(crate) const MAX_IDLE_HIBERNATE_SECONDS: u64 = 86_400;
 const TOKENS_PER_OPERATION: u128 = 1_000_000_000;
 const MAX_QUOTA_DIRECTORY_DEPTH: usize = 8;
 const MAX_QUOTA_DIRECTORY_ENTRIES: usize = 4_096;
+/// Bounded TTL cache for storage-quota filesystem accounting so hot write paths
+/// avoid re-walking directories on every RPC while enforcing quotas promptly.
+pub(crate) const STORAGE_QUOTA_CACHE_TTL: Duration = Duration::from_millis(250);
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,7 +103,6 @@ impl Default for DatabaseLimitsConfig {
 }
 
 impl DatabaseLimitsConfig {
-    #[cfg(test)]
     pub(crate) const fn max_storage_bytes(self) -> Option<NonZeroU64> {
         self.max_storage_bytes
     }
@@ -298,67 +300,167 @@ impl TokenBucket {
     }
 }
 
-struct StorageQuotaPaths {
-    max_storage_bytes: NonZeroU64,
+/// All on-disk paths owned by one hosted database for total storage quota
+/// enforcement and Prometheus usage metrics (`ADR-0445` Decision 1).
+#[derive(Clone, Debug)]
+pub(crate) struct DatabaseDiskPaths {
     database_path: PathBuf,
+    control_store_path: PathBuf,
     projections_root: PathBuf,
     outbox_root: Option<PathBuf>,
+    backup_root: Option<PathBuf>,
+}
+
+/// Categorized on-disk byte accounting for one hosted database.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DatabaseDiskBreakdown {
+    pub(crate) authoritative_bytes: u64,
+    pub(crate) journal_bytes: u64,
+    pub(crate) derived_bytes: u64,
+    pub(crate) projections_bytes: u64,
+    pub(crate) outbox_bytes: u64,
+    pub(crate) backup_bytes: u64,
+}
+
+impl DatabaseDiskBreakdown {
+    pub(crate) const fn total_bytes(self) -> u64 {
+        self.authoritative_bytes
+            .saturating_add(self.journal_bytes)
+            .saturating_add(self.derived_bytes)
+            .saturating_add(self.projections_bytes)
+            .saturating_add(self.outbox_bytes)
+            .saturating_add(self.backup_bytes)
+    }
+}
+
+impl DatabaseDiskPaths {
+    pub(crate) fn new(
+        database_path: PathBuf,
+        projections_root: PathBuf,
+        outbox_root: Option<PathBuf>,
+        backup_root: Option<PathBuf>,
+    ) -> Self {
+        let control_store_path = riffdb_storage_redb::control_store_path(&database_path);
+        Self {
+            database_path,
+            control_store_path,
+            projections_root,
+            outbox_root,
+            backup_root,
+        }
+    }
+
+    pub(crate) fn measure(&self) -> DatabaseDiskBreakdown {
+        let mut authoritative_bytes = 0_u64;
+        for path in authoritative_database_files(&self.database_path) {
+            authoritative_bytes = authoritative_bytes.saturating_add(regular_file_len(&path));
+        }
+        let journal_bytes = journal_and_extent_bytes(&self.database_path);
+        let mut derived_bytes = regular_file_len(&append_suffix(&self.database_path, ".derived"))
+            .saturating_add(regular_file_len(&self.control_store_path));
+        let legacy_control = append_suffix(&self.database_path, ".control.redb");
+        if legacy_control != self.control_store_path {
+            derived_bytes = derived_bytes.saturating_add(regular_file_len(&legacy_control));
+        }
+        let projections_bytes = directory_tree_bytes(&self.projections_root);
+        let outbox_bytes = self.outbox_root.as_deref().map_or(0, directory_tree_bytes);
+        let backup_bytes = self.backup_root.as_deref().map_or(0, directory_tree_bytes);
+        DatabaseDiskBreakdown {
+            authoritative_bytes,
+            journal_bytes,
+            derived_bytes,
+            projections_bytes,
+            outbox_bytes,
+            backup_bytes,
+        }
+    }
+}
+
+struct StorageQuotaPaths {
+    max_storage_bytes: NonZeroU64,
+    paths: DatabaseDiskPaths,
+    cache: Mutex<Option<(Instant, u64)>>,
 }
 
 impl StorageQuotaPaths {
-    fn is_within_quota(&self) -> bool {
-        self.observed_storage_bytes() < self.max_storage_bytes.get()
+    fn new(max_storage_bytes: NonZeroU64, paths: DatabaseDiskPaths) -> Self {
+        Self {
+            max_storage_bytes,
+            paths,
+            cache: Mutex::new(None),
+        }
     }
 
-    fn observed_storage_bytes(&self) -> u64 {
-        let mut total = 0_u64;
-        for path in owned_database_files(&self.database_path) {
-            if let Ok(metadata) = fs::symlink_metadata(&path)
-                && metadata.is_file()
+    fn is_within_quota(&self, now: Instant) -> bool {
+        self.observed_storage_bytes(now) < self.max_storage_bytes.get()
+    }
+
+    fn observed_storage_bytes(&self, now: Instant) -> u64 {
+        {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((measured_at, cached_bytes)) = *guard
+                && now.saturating_duration_since(measured_at) < STORAGE_QUOTA_CACHE_TTL
             {
-                total = total.saturating_add(metadata.len());
+                return cached_bytes;
             }
         }
-        total = total.saturating_add(sealed_extent_bytes(&self.database_path));
-        total = total.saturating_add(directory_tree_bytes(&self.projections_root));
-        if let Some(outbox_root) = &self.outbox_root {
-            total = total.saturating_add(directory_tree_bytes(outbox_root));
-        }
-        total
+        let measured = self.paths.measure().total_bytes();
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((now, measured));
+        measured
     }
 }
 
-fn owned_database_files(database_path: &Path) -> [PathBuf; 4] {
-    let mut journal = database_path.as_os_str().to_os_string();
-    journal.push(".journal");
-    let mut format = database_path.as_os_str().to_os_string();
-    format.push(".format");
-    let mut derived = database_path.as_os_str().to_os_string();
-    derived.push(".derived");
+fn append_suffix(database_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = database_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn regular_file_len(path: &Path) -> u64 {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .map_or(0, |meta| meta.len())
+}
+
+fn authoritative_database_files(database_path: &Path) -> [PathBuf; 4] {
     [
         database_path.to_path_buf(),
-        PathBuf::from(journal),
-        PathBuf::from(format),
-        PathBuf::from(derived),
+        append_suffix(database_path, ".riffdb-format"),
+        append_suffix(database_path, ".riffdb-format-v1"),
+        append_suffix(database_path, ".format"),
     ]
 }
 
-fn sealed_extent_bytes(database_path: &Path) -> u64 {
-    let Some(parent) = database_path.parent() else {
-        return 0;
-    };
+fn journal_and_extent_bytes(database_path: &Path) -> u64 {
     let Some(file_name) = database_path.file_name().and_then(OsStr::to_str) else {
         return 0;
     };
-    let prefix = format!("{file_name}.journal.ext.");
+    let parent = database_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let riffjournal_prefix = format!("{file_name}.riffjournal");
+    let legacy_journal = format!("{file_name}.journal");
+    let legacy_extent_prefix = format!("{file_name}.journal.ext.");
     let Ok(entries) = fs::read_dir(parent) else {
         return 0;
     };
     let mut total = 0_u64;
     for entry in entries.take(MAX_QUOTA_DIRECTORY_ENTRIES).flatten() {
         let name = entry.file_name();
-        if name.to_str().is_some_and(|text| text.starts_with(&prefix))
-            && let Ok(metadata) = entry.metadata()
+        if name.to_str().is_some_and(|text| {
+            text.starts_with(&riffjournal_prefix)
+                || text == legacy_journal
+                || text.starts_with(&legacy_extent_prefix)
+        }) && let Ok(metadata) = entry.metadata()
             && metadata.is_file()
         {
             total = total.saturating_add(metadata.len());
@@ -410,26 +512,13 @@ pub(crate) struct ServerDatabaseResourceGovernor {
 }
 
 impl ServerDatabaseResourceGovernor {
-    pub(crate) fn new(
-        limits: DatabaseLimitsConfig,
-        database_path: PathBuf,
-        projections_root: PathBuf,
-        outbox_root: Option<PathBuf>,
-    ) -> Self {
-        Self::with_clock(
-            limits,
-            database_path,
-            projections_root,
-            outbox_root,
-            Arc::new(Instant::now),
-        )
+    pub(crate) fn new(limits: DatabaseLimitsConfig, disk_paths: DatabaseDiskPaths) -> Self {
+        Self::with_clock(limits, disk_paths, Arc::new(Instant::now))
     }
 
     pub(crate) fn with_clock(
         limits: DatabaseLimitsConfig,
-        database_path: PathBuf,
-        projections_root: PathBuf,
-        outbox_root: Option<PathBuf>,
+        disk_paths: DatabaseDiskPaths,
         clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     ) -> Self {
         let now = clock();
@@ -437,12 +526,7 @@ impl ServerDatabaseResourceGovernor {
             clock,
             storage_quota: limits
                 .max_storage_bytes
-                .map(|max_storage_bytes| StorageQuotaPaths {
-                    max_storage_bytes,
-                    database_path,
-                    projections_root,
-                    outbox_root,
-                }),
+                .map(|max_storage_bytes| StorageQuotaPaths::new(max_storage_bytes, disk_paths)),
             write_bucket: limits
                 .write_rate
                 .map(|config| TokenBucket::new(config, now)),
@@ -456,13 +540,13 @@ impl DatabaseResourceAdmissionPort for ServerDatabaseResourceGovernor {
         if operation_is_exempt_from_resource_limits(operation) {
             return Ok(());
         }
+        let now = (self.clock)();
         if operation_grows_authoritative_storage(operation)
             && let Some(storage_quota) = &self.storage_quota
-            && !storage_quota.is_within_quota()
+            && !storage_quota.is_within_quota(now)
         {
             return Err(PublicError::overloaded());
         }
-        let now = (self.clock)();
         if operation_uses_write_rate_bucket(operation) {
             if let Some(bucket) = &self.write_bucket
                 && !bucket.try_acquire(now)
@@ -572,9 +656,7 @@ mod tests {
         .unwrap();
         let governor = ServerDatabaseResourceGovernor::with_clock(
             limits,
-            db_path.clone(),
-            projections_root.clone(),
-            None,
+            DatabaseDiskPaths::new(db_path.clone(), projections_root.clone(), None, None),
             Arc::new(move || *clock_now.lock().unwrap()),
         );
 
@@ -661,5 +743,109 @@ mod tests {
                 "{safe_operation:?} must remain admissible at storage ceiling"
             );
         }
+    }
+
+    #[test]
+    fn disk_accounting_measures_current_files_and_caches_within_ttl() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("tenant.redb");
+        let projections_root = root.path().join("projections");
+        let outbox_root = root.path().join("outbox");
+        let backup_root = root.path().join("backups");
+        fs::create_dir_all(&projections_root).unwrap();
+        fs::create_dir_all(&outbox_root).unwrap();
+        fs::create_dir_all(&backup_root).unwrap();
+
+        fs::write(&db_path, vec![0_u8; 4_096]).unwrap();
+        fs::write(
+            root.path().join("tenant.redb.riffdb-format-v1"),
+            vec![0_u8; 512],
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("tenant.redb.riffjournal"),
+            vec![0_u8; 16_384],
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("tenant.redb.riffjournal.checkpoint"),
+            vec![0_u8; 2_048],
+        )
+        .unwrap();
+        fs::write(
+            root.path()
+                .join("tenant.redb.riffjournal.ext.0000000000000001"),
+            vec![0_u8; 8_192],
+        )
+        .unwrap();
+        fs::write(root.path().join("tenant.redb.derived"), vec![0_u8; 1_024]).unwrap();
+        fs::write(
+            riffdb_storage_redb::control_store_path(&db_path),
+            vec![0_u8; 3_072],
+        )
+        .unwrap();
+        fs::write(projections_root.join("p.bin"), vec![0_u8; 4_096]).unwrap();
+        fs::write(outbox_root.join("o.bin"), vec![0_u8; 2_048]).unwrap();
+        fs::write(backup_root.join("b.bin"), vec![0_u8; 8_192]).unwrap();
+
+        // Sibling database files in the same directory MUST NOT leak into tenant's quota.
+        fs::write(
+            root.path().join("other.redb.riffjournal"),
+            vec![0_u8; 100_000],
+        )
+        .unwrap();
+
+        let disk_paths = DatabaseDiskPaths::new(
+            db_path.clone(),
+            projections_root,
+            Some(outbox_root),
+            Some(backup_root.clone()),
+        );
+        let breakdown = disk_paths.measure();
+        assert_eq!(breakdown.authoritative_bytes, 4_096 + 512);
+        assert_eq!(breakdown.journal_bytes, 16_384 + 2_048 + 8_192);
+        assert_eq!(breakdown.derived_bytes, 1_024 + 3_072);
+        assert_eq!(breakdown.projections_bytes, 4_096);
+        assert_eq!(breakdown.outbox_bytes, 2_048);
+        assert_eq!(breakdown.backup_bytes, 8_192);
+        assert_eq!(breakdown.total_bytes(), 49_664);
+
+        // Verify TTL caching: a 64 KiB quota admits writes initially, stays cached
+        // for < STORAGE_QUOTA_CACHE_TTL even after disk grows, and trips once TTL elapses.
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let clock_now = Arc::clone(&now);
+        let limits = parse_limits(Some(LimitsDocument {
+            max_storage_bytes: Some(64 * 1024),
+            ..LimitsDocument::default()
+        }))
+        .unwrap();
+        let governor = ServerDatabaseResourceGovernor::with_clock(
+            limits,
+            disk_paths,
+            Arc::new(move || *clock_now.lock().unwrap()),
+        );
+        assert!(
+            governor
+                .admit_operation(ServiceOperationV1::ExecuteCommand)
+                .is_ok()
+        );
+        // Push total past 64 KiB while still inside TTL window.
+        fs::write(backup_root.join("extra.bin"), vec![0_u8; 32 * 1024]).unwrap();
+        *now.lock().unwrap() += Duration::from_millis(50);
+        assert!(
+            governor
+                .admit_operation(ServiceOperationV1::ExecuteCommand)
+                .is_ok(),
+            "within TTL window, quota check must serve cached measurement"
+        );
+        // Advance past TTL: governor refreshes and fails closed with Overloaded.
+        *now.lock().unwrap() += STORAGE_QUOTA_CACHE_TTL;
+        assert_eq!(
+            governor
+                .admit_operation(ServiceOperationV1::ExecuteCommand)
+                .unwrap_err()
+                .kind(),
+            riffdb_errors::PublicErrorKind::Overloaded
+        );
     }
 }

@@ -21,6 +21,11 @@ pub(super) struct RunningFollowerGeneration {
     alias: riffdb_types::DatabaseAlias,
     worker: RunningFollowerReceiver,
     service: crate::process_graph::RunningFollowerService,
+    #[expect(
+        dead_code,
+        reason = "RAII guard keeps follower database registered on the shared metrics listener"
+    )]
+    metrics_registration: Option<crate::telemetry_exporter::DatabaseMetricsRegistrationGuard>,
 }
 impl RunningFollowerGeneration {
     pub(super) fn is_available(&self) -> bool {
@@ -506,11 +511,33 @@ async fn start_inner(
             return Err(DaemonError::GraphBuild(error));
         }
     };
+    let follower_disk_paths = crate::config::DatabaseDiskPaths::new(
+        database.database_path().to_path_buf(),
+        database.projections_root().to_path_buf(),
+        database
+            .effective_outbox()
+            .and_then(|outbox| outbox.directory().map(std::path::Path::to_path_buf)),
+        Some(database.backup_root().to_path_buf()),
+    );
+    let metrics_registration = crate::telemetry_exporter::register_follower_database(
+        crate::telemetry_exporter::DatabaseMetricsDescriptor {
+            alias: database.alias().clone(),
+            role: crate::telemetry_exporter::DatabaseServingRole::Follower,
+            disk_paths: follower_disk_paths,
+            max_storage_bytes: database
+                .limits()
+                .max_storage_bytes()
+                .map(std::num::NonZeroU64::get),
+            observability: None,
+        },
+        config.metrics_listen_address(),
+    );
     match RunningFollowerReceiver::start_with_routing(receiver, peer, routing) {
         Ok(worker) => Ok(Some(RunningFollowerGeneration {
             alias: database.alias().clone(),
             worker,
             service,
+            metrics_registration,
         })),
         Err(error) => {
             service

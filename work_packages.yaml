@@ -49329,6 +49329,12 @@ work_packages:
     interface_safety: Storage quotas remain fail-closed without letting a tenant bypass limits via journals, sealed extents, projections, outbox, or backups; metrics expose no secret material or paths.
     scale: Directory walks are strictly entry-bounded and TTL-cached; Prometheus metric series are bounded to <= 512 aliases times fixed low-cardinality labels.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-29'
+    decisions_taken:
+    - Used a 250ms TTL cache keyed on the resource governor's injected clock so hot write paths avoid re-walking directories per RPC while keeping unit tests deterministic.
+    - Shared one loopback metrics HTTP listener per non-ephemeral metrics_listen address across all primary and follower databases via RAII registration guards so metrics remain live even if the first database is a follower or hibernated.
 
 - id: WP-1055
   name: Online digest-key rotation and soft per-database limit reload in riffdbd

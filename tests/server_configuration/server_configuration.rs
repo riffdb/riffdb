@@ -900,3 +900,368 @@ fn write_protected(path: &Path, bytes: &[u8]) -> TestResult<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
+
+fn http_get(address: SocketAddr, path: &str) -> TestResult<(u16, String)> {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or("HTTP server returned no header terminator")?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or("invalid HTTP status line")?;
+    Ok((status, body.to_owned()))
+}
+
+fn parse_prometheus_gauge(body: &str, metric_prefix: &str) -> Option<u64> {
+    body.lines().find_map(|line| {
+        let rest = line.strip_prefix(metric_prefix)?;
+        let value = rest.split_ascii_whitespace().next()?;
+        value.parse::<u64>().ok()
+    })
+}
+
+/// ADR-0445 Decision 1 (`WP-1054` public-boundary proof):
+/// Proves that `ServerDatabaseResourceGovernor` enforces total per-database disk
+/// quotas across all current owned files (`.redb`, `.riffjournal*`, sealed
+/// `.riffjournal.ext.*`, `.derived`, `.control.redb`, `.riffdb-format*`,
+/// `projections_root`, `outbox_root`, and `backup_root`) without fencing sibling
+/// databases, and that `metrics_listen` exports bounded per-database usage
+/// metrics across every hosted alias (`alpha` and `beta`), not only the first.
+#[test]
+fn multi_db_total_storage_quota_and_metrics_cover_all_hosted_databases() -> TestResult<()> {
+    use riffdb_client_rust::{BearerCredential, CallMetadata, RiffDbClient, generate_request_id};
+    use riffdb_errors::PublicErrorKind;
+    use riffdb_proto::v1;
+    use riffdb_types::DatabaseAlias;
+
+    let root = TestRoot::new("wp1054-quota-metrics")?;
+    let paths = ProcessPaths::new(root.path())?;
+    let app_addr = reserve_loopback_address()?;
+    let metrics_addr = reserve_loopback_address()?;
+
+    let alpha_db = root.path().join("alpha.redb");
+    let alpha_backups = root.path().join("alpha-backups");
+    let alpha_proj = root.path().join("alpha-projections");
+    let beta_db = root.path().join("beta.redb");
+    let beta_backups = root.path().join("beta-backups");
+    let beta_proj = root.path().join("beta-projections");
+    fs::create_dir_all(&alpha_backups)?;
+    fs::create_dir_all(&alpha_proj)?;
+    fs::create_dir_all(&beta_backups)?;
+    fs::create_dir_all(&beta_proj)?;
+
+    // 12 MiB quota on alpha: larger than initial compact journal (~8 MiB) + empty redb,
+    // small enough to trip cleanly once we add a 5 MiB sealed extent + 1 MiB backup file.
+    let alpha_quota_bytes: u64 = 12 * 1024 * 1024;
+    let config_doc = format!(
+        "[server]\n\
+         audience = \"wp1054-audience\"\n\
+         capability_keys = {cap:?}\n\
+         idempotency_keys = {idem:?}\n\
+         metrics_listen = {metrics:?}\n\
+         \n\
+         [server.application_listener]\n\
+         mode = \"loopback_cleartext\"\n\
+         listen = {app:?}\n\
+         \n\
+         [databases.alpha]\n\
+         path = {alpha_db:?}\n\
+         environment = \"test\"\n\
+         backup_root = {alpha_backups:?}\n\
+         projections_root = {alpha_proj:?}\n\
+         \n\
+         [databases.alpha.limits]\n\
+         extent_profile = \"compact\"\n\
+         max_storage_bytes = {alpha_quota_bytes}\n\
+         \n\
+         [databases.beta]\n\
+         path = {beta_db:?}\n\
+         environment = \"test\"\n\
+         backup_root = {beta_backups:?}\n\
+         projections_root = {beta_proj:?}\n\
+         \n\
+         [databases.beta.limits]\n\
+         extent_profile = \"compact\"\n",
+        cap = paths.capability_keys.to_str().ok_or("utf8")?,
+        idem = paths.idempotency_keys.to_str().ok_or("utf8")?,
+        metrics = metrics_addr.to_string(),
+        app = app_addr.to_string(),
+        alpha_db = alpha_db.to_str().ok_or("utf8")?,
+        alpha_backups = alpha_backups.to_str().ok_or("utf8")?,
+        alpha_proj = alpha_proj.to_str().ok_or("utf8")?,
+        beta_db = beta_db.to_str().ok_or("utf8")?,
+        beta_backups = beta_backups.to_str().ok_or("utf8")?,
+        beta_proj = beta_proj.to_str().ok_or("utf8")?,
+    );
+    let config_path = root.path().join("riffdb.toml");
+    fs::write(&config_path, config_doc)?;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    clear_server_environment(&mut command);
+    command.arg("--config").arg(&config_path);
+
+    let endpoint = format!("http://{app_addr}");
+    run_to_readiness_with(command, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())?
+                .connect()
+                .await?;
+            let mut client = RiffDbClient::from_channel(channel);
+            async fn bootstrap_db(
+                client: &mut RiffDbClient,
+                alias: &'static str,
+                seed: u8,
+            ) -> TestResult<String> {
+                use riffdb_auth::bootstrap_secret::{SystemEntropy, generate_bootstrap_credential};
+                use riffdb_client_rust::{
+                    BootstrapCallMetadata, BootstrapCredential as TransportBootstrapCredential,
+                    generate_request_id,
+                };
+                use riffdb_proto::v1;
+                use riffdb_types::DatabaseAlias;
+
+                let credential = generate_bootstrap_credential(
+                    1_700_000_000_000 + u64::from(seed),
+                    &SystemEntropy,
+                )
+                .expect("bootstrap credential");
+                let token = std::str::from_utf8(credential.token().expose_secret())
+                    .expect("utf8 token")
+                    .to_owned();
+                let cap_id = credential.capability_id().into_bytes().to_vec();
+                let meta = BootstrapCallMetadata::new(
+                    TransportBootstrapCredential::new(&token).expect("transport bootstrap"),
+                )
+                .with_database(DatabaseAlias::new(alias).unwrap());
+                let resp = client
+                    .create_bootstrap_capability(
+                        v1::CreateCapabilityRequest {
+                            request_id: generate_request_id()?.into_bytes().to_vec(),
+                            mode: v1::CapabilityCreateMode::Bootstrap as i32,
+                            capability_id: cap_id,
+                            principal_id: format!("admin-{alias}"),
+                            actor_kind: v1::ActorKind::Human as i32,
+                            requested_lifetime_seconds: 3_600,
+                            audiences: vec!["wp1054-audience".to_owned()],
+                            grant: Some(v1::CapabilityGrant {
+                                tenant_scope: Some(v1::TenantScope {
+                                    scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                                }),
+                                partition_scope: Some(v1::PartitionScope {
+                                    scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                                }),
+                                permissions: vec![
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::DeployContract(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::ReadHealth(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::AdministerCapabilities(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                ],
+                                max_scan_rows: 100,
+                                ..v1::CapabilityGrant::default()
+                            }),
+                            rotates_capability_id: None,
+                        },
+                        &meta,
+                    )
+                    .await?;
+                match resp.result {
+                    Some(v1::create_capability_response::Result::Bootstrap(b)) => match b.result {
+                        Some(v1::bootstrap_create_capability_result::Result::Created(_)) => Ok(token),
+                        other => Err(format!("unexpected bootstrap result: {other:?}").into()),
+                    },
+                    other => Err(format!("unexpected create response: {other:?}").into()),
+                }
+            }
+
+            let alpha_token = bootstrap_db(&mut client, "alpha", 1).await?;
+            let beta_token = bootstrap_db(&mut client, "beta", 2).await?;
+
+            // 1. Scrape /metrics and assert BOTH alpha and beta usage metrics are exported.
+            let (status, metrics_body) = http_get(metrics_addr, "/metrics")?;
+            assert_eq!(status, 200, "metrics endpoint must return 200 OK");
+            for expected in [
+                "riffdb_database_storage_bytes{database=\"alpha\",category=\"authoritative\"} ",
+                "riffdb_database_storage_bytes{database=\"alpha\",category=\"journal\"} ",
+                "riffdb_database_storage_bytes{database=\"alpha\",category=\"derived\"} ",
+                "riffdb_database_storage_bytes{database=\"alpha\",category=\"projections\"} ",
+                "riffdb_database_storage_bytes{database=\"alpha\",category=\"outbox\"} ",
+                "riffdb_database_storage_bytes{database=\"alpha\",category=\"backups\"} ",
+                "riffdb_database_total_storage_bytes{database=\"alpha\"} ",
+                "riffdb_database_storage_quota_bytes{database=\"alpha\"} 12582912",
+                "riffdb_database_role{database=\"alpha\",role=\"primary\"} 1",
+                "riffdb_database_storage_bytes{database=\"beta\",category=\"authoritative\"} ",
+                "riffdb_database_storage_bytes{database=\"beta\",category=\"journal\"} ",
+                "riffdb_database_total_storage_bytes{database=\"beta\"} ",
+                "riffdb_database_role{database=\"beta\",role=\"primary\"} 1",
+            ] {
+                assert!(
+                    metrics_body.contains(expected),
+                    "missing multi-DB metric line {expected:?} in /metrics:\n{metrics_body}"
+                );
+            }
+            let alpha_authoritative = parse_prometheus_gauge(
+                &metrics_body,
+                "riffdb_database_storage_bytes{database=\"alpha\",category=\"authoritative\"} ",
+            )
+            .ok_or("missing alpha authoritative gauge")?;
+            assert!(
+                alpha_authoritative > 0,
+                "alpha authoritative .redb must be accounted in authoritative gauge (got {alpha_authoritative})"
+            );
+            let beta_authoritative = parse_prometheus_gauge(
+                &metrics_body,
+                "riffdb_database_storage_bytes{database=\"beta\",category=\"authoritative\"} ",
+            )
+            .ok_or("missing beta authoritative gauge")?;
+            assert!(
+                beta_authoritative > 0,
+                "beta authoritative .redb must be accounted in authoritative gauge (got {beta_authoritative})"
+            );
+
+            // 2. Grow alpha's disk footprint past 12 MiB via an 11 MiB sealed
+            //    .riffjournal.sealed.* extent and a 2 MiB backup file.
+            fs::write(
+                root.path()
+                    .join("alpha.redb.riffjournal.sealed.0000000000000001"),
+                vec![0_u8; 11 * 1024 * 1024],
+            )?;
+            fs::write(
+                alpha_backups.join("backup-sample.bin"),
+                vec![0_u8; 2 * 1024 * 1024],
+            )?;
+            // Wait slightly longer than the quota cache TTL so the governor refreshes disk usage.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+
+            let (_, refreshed_body) = http_get(metrics_addr, "/metrics")?;
+            let alpha_journal_gauge = parse_prometheus_gauge(
+                &refreshed_body,
+                "riffdb_database_storage_bytes{database=\"alpha\",category=\"journal\"} ",
+            )
+            .ok_or("missing alpha journal gauge")?;
+            assert!(
+                alpha_journal_gauge >= 11 * 1024 * 1024,
+                "alpha sealed .riffjournal extent must be accounted in journal gauge (got {alpha_journal_gauge})"
+            );
+            let alpha_backups_gauge = parse_prometheus_gauge(
+                &refreshed_body,
+                "riffdb_database_storage_bytes{database=\"alpha\",category=\"backups\"} ",
+            )
+            .ok_or("missing alpha backups gauge")?;
+            assert!(alpha_backups_gauge >= 2 * 1024 * 1024);
+            let alpha_total_gauge = parse_prometheus_gauge(
+                &refreshed_body,
+                "riffdb_database_total_storage_bytes{database=\"alpha\"} ",
+            )
+            .ok_or("missing alpha total gauge")?;
+            assert!(
+                alpha_total_gauge > alpha_quota_bytes,
+                "alpha total storage {alpha_total_gauge} must exceed quota {alpha_quota_bytes}"
+            );
+
+            // 3. Storage-growing DeployContract on alpha MUST fail closed with Overloaded.
+            async fn deploy_minimal_contract(
+                client: &mut RiffDbClient,
+                alias: &'static str,
+                token: &str,
+            ) -> Result<v1::DeployContractResponse, riffdb_client_rust::ClientError> {
+                use riffdb_client_rust::{BearerCredential, CallMetadata, generate_request_id};
+                use riffdb_proto::v1;
+                use riffdb_types::DatabaseAlias;
+
+                const MINIMAL_CONTRACT: &str = "\
+contract wp1054.quota version 1
+
+entity Note {
+  id: Uuid primary key
+  title: String
+}
+
+command CreateNote(id: Uuid, title: String) -> Note {
+  create Note {
+    id: id,
+    title: title,
+  }
+}
+";
+                let req_id = generate_request_id()
+                    .expect("request id")
+                    .into_bytes()
+                    .to_vec();
+                let meta = CallMetadata::authenticated(BearerCredential::new(token).unwrap())
+                    .with_database(DatabaseAlias::new(alias).unwrap());
+                client
+                    .deploy_contract(
+                        v1::DeployContractRequest {
+                            request_id: req_id,
+                            source: MINIMAL_CONTRACT.to_owned(),
+                            expected_active_version: None,
+                            expected_active_bundle_hash: Vec::new(),
+                            expected_candidate_bundle_hash: Vec::new(),
+                            retire_serving_versions_before: None,
+                        },
+                        &meta,
+                    )
+                    .await
+            }
+
+            let alpha_err = deploy_minimal_contract(&mut client, "alpha", &alpha_token)
+                .await
+                .expect_err("alpha write must be refused with Overloaded at total storage quota");
+            assert_eq!(
+                alpha_err.public_error().map(|e| e.kind()),
+                Some(PublicErrorKind::Overloaded),
+                "expected Overloaded, got {alpha_err:?}"
+            );
+
+            // Health on alpha remains exempt at storage quota ceiling.
+            let alpha_meta = CallMetadata::authenticated(BearerCredential::new(&alpha_token).unwrap())
+                .with_database(DatabaseAlias::new("alpha").unwrap());
+            client
+                .health(
+                    v1::HealthRequest {
+                        request_id: Some(generate_request_id()?.into_bytes().to_vec()),
+                    },
+                    &alpha_meta,
+                )
+                .await?;
+
+            // Sibling beta remains completely unfenced and accepts writes!
+            deploy_minimal_contract(&mut client, "beta", &beta_token).await?;
+
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        })
+    })?;
+    Ok(())
+}
