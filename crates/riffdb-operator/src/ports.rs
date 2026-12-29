@@ -462,6 +462,14 @@ pub trait RiffDbAdminPort: Send + Sync {
         capability_id: &'a str,
     ) -> PortFuture<'a, ()>;
 
+    /// Issues a `ReplicateChangelog` bearer credential for Raft follower streams.
+    fn mint_replication_capability<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        audience: &'a str,
+        lifetime_seconds: u64,
+    ) -> PortFuture<'a, Zeroizing<String>>;
+
     /// Reads the applied Raft cluster status from a member (`GetClusterStatus`).
     fn get_cluster_status<'a>(
         &'a self,

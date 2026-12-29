@@ -4,7 +4,7 @@
 //! custom resources alongside a lightweight `/healthz` + `/readyz` HTTP probe listener.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -15,6 +15,7 @@ use kube::Client;
 use kube::api::{Api, ListParams};
 use kube::runtime::controller::{Action, Config as ControllerConfig, Controller};
 use kube::runtime::watcher;
+use serde::Deserialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
@@ -22,18 +23,23 @@ use zeroize::Zeroizing;
 use crate::backup_sync::S3BackupSyncStore;
 use crate::client::RiffDbGrpcAdminClient;
 use crate::crd::{
-    ClusterMode, ClusterPhase, ClusterTlsMode, InstanceRole, RiffDBBackup, RiffDBCluster,
-    RiffDBDatabase, RiffDBRestore, RiffDBScheduledBackup,
+    ClusterMode, ClusterPhase, ClusterTlsMode, InstanceRole, ObjectStoreSpec, RiffDBBackup,
+    RiffDBCluster, RiffDBDatabase, RiffDBRestore, RiffDBScheduledBackup,
 };
 use crate::kube_store::KubeApiStore;
-use crate::ports::{KubeStore as _, RiffDbDialTarget, SystemClock, read_secret_utf8};
+use crate::ports::{
+    KubeStore as _, ObjectStoragePort, PortError, PortFuture, RiffDbDialTarget, SystemClock,
+    UploadedBackupReceipt, read_secret_utf8,
+};
 use crate::reconcile::backup::{BackupReconcileAction, reconcile_backup};
 use crate::reconcile::database::{KEY_OPERATOR_CREDENTIAL, reconcile_database};
 use crate::reconcile::endpoints::EndpointBackend;
+use crate::reconcile::network::members_headless_service_name;
 use crate::reconcile::raft::reconcile_raft_cluster;
 use crate::reconcile::restore::{RestoreReconcileAction, reconcile_restore};
 use crate::reconcile::scheduled_backup::{LABEL_SCHEDULED_BACKUP, reconcile_scheduled_backup};
 use crate::reconcile::standalone::{instance_name_for_sequence, reconcile_standalone_cluster};
+use crate::s3::S3Credentials;
 use crate::tls::{KEY_APP_CA_CERT, instance_app_tls_secret_name};
 
 /// Bounded per-controller reconcile concurrency.
@@ -206,10 +212,16 @@ async fn reconcile_cluster_cr(
 
     match cluster.spec.topology.mode {
         ClusterMode::Standalone => {
-            reconcile_standalone_cluster(&ctx.store, &ctx.clock, &cluster, &bound_dbs)
+            let status = reconcile_standalone_cluster(&ctx.store, &ctx.clock, &cluster, &bound_dbs)
                 .await
                 .map_err(|err| ReconcileFailure(err.to_string()))?;
-            Ok(Action::requeue(Duration::from_secs(STEADY_RESYNC_SECS)))
+            if status.phase == ClusterPhase::Ready {
+                Ok(Action::requeue(Duration::from_secs(STEADY_RESYNC_SECS)))
+            } else {
+                Ok(Action::requeue(Duration::from_secs(
+                    CONVERGING_REQUEUE_SECS,
+                )))
+            }
         }
         ClusterMode::Raft => {
             let status =
@@ -244,7 +256,7 @@ async fn reconcile_database_cr(
     let (primary_backend, follower_backends) =
         resolve_cluster_backends(&ctx.store, ns, &cluster, &database.spec.alias).await?;
 
-    reconcile_database(
+    let db_status = reconcile_database(
         &ctx.store,
         &ctx.admin,
         &ctx.clock,
@@ -256,7 +268,13 @@ async fn reconcile_database_cr(
     .await
     .map_err(|err| ReconcileFailure(err.to_string()))?;
 
-    Ok(Action::requeue(Duration::from_secs(STEADY_RESYNC_SECS)))
+    if db_status.ready {
+        Ok(Action::requeue(Duration::from_secs(STEADY_RESYNC_SECS)))
+    } else {
+        Ok(Action::requeue(Duration::from_secs(
+            CONVERGING_REQUEUE_SECS,
+        )))
+    }
 }
 
 async fn reconcile_backup_cr(
@@ -286,23 +304,47 @@ async fn reconcile_backup_cr(
         return Ok(Action::requeue(Duration::from_secs(10)));
     };
     let dial = build_dial_target(&ctx.store, &cluster, &db, &primary_instance).await?;
-    let local_dir = ctx
-        .backup_root_dir
-        .join(&db.spec.alias)
-        .join(&backup.spec.backup_name);
 
-    let (_st, action) = reconcile_backup(
-        &ctx.store,
-        &ctx.admin,
-        &ctx.object_store,
-        &ctx.clock,
-        &backup,
-        &primary_instance,
-        &dial,
-        &local_dir,
-    )
-    .await
-    .map_err(|err| ReconcileFailure(err.to_string()))?;
+    let (_st, action) = if cluster.spec.backup_sync.enabled {
+        let sidecar_store = PodExecObjectStoragePort {
+            store: &ctx.store,
+            namespace: ns.to_owned(),
+            pod_name: primary_instance.clone(),
+            database_alias: db.spec.alias.clone(),
+        };
+        let pod_backup_dir = PathBuf::from("/var/lib/riffdb/backups")
+            .join(&db.spec.alias)
+            .join(&backup.spec.backup_name);
+        reconcile_backup(
+            &ctx.store,
+            &ctx.admin,
+            &sidecar_store,
+            &ctx.clock,
+            &backup,
+            &primary_instance,
+            &dial,
+            &pod_backup_dir,
+        )
+        .await
+        .map_err(|err| ReconcileFailure(err.to_string()))?
+    } else {
+        let local_dir = ctx
+            .backup_root_dir
+            .join(&db.spec.alias)
+            .join(&backup.spec.backup_name);
+        reconcile_backup(
+            &ctx.store,
+            &ctx.admin,
+            &ctx.object_store,
+            &ctx.clock,
+            &backup,
+            &primary_instance,
+            &dial,
+            &local_dir,
+        )
+        .await
+        .map_err(|err| ReconcileFailure(err.to_string()))?
+    };
 
     Ok(match action {
         BackupReconcileAction::Done => Action::await_change(),
@@ -543,6 +585,12 @@ async fn resolve_cluster_backends(
                     }
                 }
             }
+            // Before `cluster init`, the single seed Pod (`<cluster>-1`) is initializing with no
+            // designated primary yet. Expose it as primary so `RiffDBDatabase` completes loopback
+            // managed bootstrap and unblocks `reconcile_raft_cluster`'s `cluster init`.
+            if primary.is_none() && instances.len() == 1 && followers.len() == 1 {
+                primary = followers.pop();
+            }
             Ok((primary, followers))
         }
     }
@@ -605,7 +653,16 @@ async fn build_dial_target(
         ReconcileFailure("operator credential secret missing credential".to_owned())
     })?;
 
-    let dns = format!("{instance_name}.{ns}.svc");
+    let cluster_name = cluster.metadata.name.as_deref().unwrap_or_default();
+    let dns = match cluster.spec.topology.mode {
+        ClusterMode::Standalone => format!("{cluster_name}.{ns}.svc"),
+        ClusterMode::Raft => {
+            format!(
+                "{instance_name}.{}.{ns}.svc",
+                members_headless_service_name(cluster_name)
+            )
+        }
+    };
     Ok(RiffDbDialTarget {
         endpoint: format!("https://{dns}:{}", cluster.spec.listener.port),
         tls_server_name: dns,
@@ -613,6 +670,110 @@ async fn build_dial_target(
         database_alias: db.spec.alias.clone(),
         bearer_token: Zeroizing::new(token),
     })
+}
+
+/// Runs `riffdb-operator backup-sync-agent` inside the target Pod's read-only
+/// `backup-sync-agent` sidecar container so uploads read directly from the Pod's
+/// `/var/lib/riffdb/backups` PVC without granting the operator Pod PVC access.
+struct PodExecObjectStoragePort<'s> {
+    store: &'s KubeApiStore,
+    namespace: String,
+    pod_name: String,
+    database_alias: String,
+}
+
+#[derive(Deserialize)]
+struct SyncAgentUploadReceipt {
+    manifest_sha256: String,
+    object_store_uri: String,
+}
+
+impl ObjectStoragePort for PodExecObjectStoragePort<'_> {
+    fn upload_backup<'a>(
+        &'a self,
+        spec: &'a ObjectStoreSpec,
+        creds: &'a S3Credentials,
+        backup_name: &'a str,
+        _local_backup_dir: &'a Path,
+    ) -> PortFuture<'a, UploadedBackupReceipt> {
+        Box::pin(async move {
+            let backup_root = format!("/var/lib/riffdb/backups/{}", self.database_alias);
+            let mut cmd = vec![
+                "/usr/bin/env".to_owned(),
+                format!("RIFFDB_S3_ACCESS_KEY_ID={}", creds.access_key_id),
+                format!(
+                    "RIFFDB_S3_SECRET_ACCESS_KEY={}",
+                    creds.secret_access_key.as_str()
+                ),
+                "riffdb-operator".to_owned(),
+                "backup-sync-agent".to_owned(),
+                "upload".to_owned(),
+                "--backup-root".to_owned(),
+                backup_root,
+                "--backup-name".to_owned(),
+                backup_name.to_owned(),
+                "--bucket".to_owned(),
+                spec.bucket.clone(),
+                "--prefix".to_owned(),
+                spec.prefix.clone(),
+                "--endpoint".to_owned(),
+                spec.endpoint.clone(),
+                "--region".to_owned(),
+                spec.region.clone(),
+            ];
+            if spec.force_path_style {
+                cmd.push("--force-path-style".to_owned());
+            }
+            if spec.allow_insecure_http {
+                cmd.push("--allow-insecure-http".to_owned());
+            }
+            let out = self
+                .store
+                .exec_in_pod(&self.namespace, &self.pod_name, "backup-sync-agent", cmd)
+                .await?;
+            if out.exit_code != 0 {
+                return Err(PortError::Transient(format!(
+                    "backup-sync-agent upload exited with code {}: {}",
+                    out.exit_code,
+                    out.stderr.trim()
+                )));
+            }
+            let parsed: SyncAgentUploadReceipt =
+                serde_json::from_str(out.stdout.trim()).map_err(|err| {
+                    PortError::Transient(format!(
+                        "backup-sync-agent returned malformed upload receipt: {err}"
+                    ))
+                })?;
+            Ok(UploadedBackupReceipt {
+                manifest_sha256: parsed.manifest_sha256,
+                object_store_uri: parsed.object_store_uri,
+            })
+        })
+    }
+
+    fn download_backup<'a>(
+        &'a self,
+        _spec: &'a ObjectStoreSpec,
+        _creds: &'a S3Credentials,
+        _backup_name: &'a str,
+        _expected_manifest_sha256: Option<&'a str>,
+        _destination_dir: &'a Path,
+    ) -> PortFuture<'a, String> {
+        Box::pin(async move {
+            Err(PortError::Permanent(
+                "read-only backup-sync-agent sidecar never writes into backup_root".to_owned(),
+            ))
+        })
+    }
+
+    fn delete_backup<'a>(
+        &'a self,
+        _spec: &'a ObjectStoreSpec,
+        _creds: &'a S3Credentials,
+        _backup_name: &'a str,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
 }
 
 async fn serve_health_probes(listener: TcpListener, ready: Arc<AtomicBool>) {

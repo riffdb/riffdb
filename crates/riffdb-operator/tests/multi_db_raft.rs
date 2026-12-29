@@ -344,7 +344,9 @@ impl PerDbRaftState {
             seed_restarted: false,
             cluster_id: [seed; 16],
             database_id: [seed.wrapping_add(0x40); 16],
-            next_node_id: u64::from(seed) * 100 + 1,
+            // Exercise full unsigned 64-bit Raft node IDs (`> i64::MAX`) to prove CRD status
+            // serialization never overflows Kubernetes OpenAPI signed int64 fields.
+            next_node_id: (1u64 << 63) + u64::from(seed) * 100 + 1,
             designated_node_id: 0,
             members: Vec::new(),
             policy: ClusterPolicyView {
@@ -427,6 +429,15 @@ impl RiffDbAdminPort for MultiDbMockAdmin {
         _cap_id: &'a str,
     ) -> PortFuture<'a, ()> {
         Box::pin(async move { Ok(()) })
+    }
+
+    fn mint_replication_capability<'a>(
+        &'a self,
+        _target: &'a RiffDbDialTarget,
+        _audience: &'a str,
+        _lifetime: u64,
+    ) -> PortFuture<'a, zeroize::Zeroizing<String>> {
+        Box::pin(async move { Ok(zeroize::Zeroizing::new("tok-repl".to_owned())) })
     }
 
     fn get_cluster_status<'a>(
@@ -966,7 +977,13 @@ async fn operator_reconciles_multiple_databases_on_one_raft_cluster() {
         .maintenance
         .preferred_primary_by_database
         .clear();
-    let alpha_node3_id = ready_status.instances[2].node_ids_by_database["alpha"];
+    let alpha_node3_id: u64 = ready_status.instances[2].node_ids_by_database["alpha"]
+        .parse()
+        .expect("u64 node_id string");
+    assert!(
+        alpha_node3_id > i64::MAX as u64,
+        "test must exercise > i64::MAX unsigned 64-bit Raft node IDs"
+    );
     admin
         .raft_by_db
         .lock()

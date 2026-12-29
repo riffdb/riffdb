@@ -11,9 +11,9 @@ use std::fmt;
 use k8s_openapi::api::core::v1::{
     Capabilities, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort, EmptyDirVolumeSource,
     ExecAction, KeyToPath, PersistentVolumeClaim, PersistentVolumeClaimSpec,
-    PersistentVolumeClaimVolumeSource, Pod, PodSpec, Probe, ProjectedVolumeSource,
-    ResourceRequirements, SecretProjection, SecretVolumeSource, SecurityContext, Service,
-    ServicePort, ServiceSpec, Volume, VolumeMount, VolumeProjection,
+    PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec, Probe,
+    ProjectedVolumeSource, ResourceRequirements, SecretProjection, SecretVolumeSource,
+    SecurityContext, Service, ServicePort, ServiceSpec, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -622,6 +622,7 @@ fn build_standalone_pod(
             command: Some(vec![
                 "riffdb-operator".to_owned(),
                 "backup-sync-agent".to_owned(),
+                "hold".to_owned(),
             ]),
             security_context: Some(SecurityContext {
                 run_as_non_root: Some(true),
@@ -745,6 +746,10 @@ fn build_standalone_pod(
         },
         spec: Some(PodSpec {
             automount_service_account_token: Some(false),
+            security_context: Some(PodSecurityContext {
+                fs_group: Some(RIFFDB_UID_GID),
+                ..PodSecurityContext::default()
+            }),
             termination_grace_period_seconds: Some(i64::from(
                 spec.listener.termination_grace_period_seconds,
             )),

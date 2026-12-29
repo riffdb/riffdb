@@ -191,7 +191,7 @@ pub async fn reconcile_raft_rolling_upgrade(
         .instances
         .iter()
         .find(|i| i.role == InstanceRole::Follower && i.ready && i.running_image == target_image)
-        .and_then(|i| i.node_id);
+        .and_then(|i| i.node_id.as_deref()?.parse::<u64>().ok());
 
     let Some(target_node_id) = upgraded_follower_node_id else {
         return Ok(UpgradeStepOutcome::BlockedUnhealthy);
@@ -223,10 +223,11 @@ pub async fn reconcile_raft_rolling_upgrade(
                     };
                 }
             }
+            let designated_str = updated.designated_node_id.to_string();
             status.designated_primary_instance = status
                 .instances
                 .iter()
-                .find(|i| i.node_id == Some(updated.designated_node_id))
+                .find(|i| i.node_id.as_deref() == Some(designated_str.as_str()))
                 .map(|i| i.name.clone());
             status.phase = ClusterPhase::Upgrading;
             status.conditions = vec![make_condition(
@@ -312,8 +313,9 @@ pub async fn reconcile_preferred_primary_switchover(
         .and_then(|i| {
             i.node_ids_by_database
                 .get(database_alias)
-                .copied()
-                .or(i.node_id)
+                .map(String::as_str)
+                .or(i.node_id.as_deref())
+                .and_then(|raw| raw.parse::<u64>().ok())
         })
     else {
         return Ok(false);
@@ -350,7 +352,7 @@ pub async fn reconcile_preferred_primary_switchover(
                     inst.roles_by_database
                         .insert(database_alias.to_owned(), db_role);
                     inst.node_ids_by_database
-                        .insert(database_alias.to_owned(), member.node_id);
+                        .insert(database_alias.to_owned(), member.node_id.to_string());
                     if status.designated_primary_by_database.len() <= 1 {
                         inst.role = db_role;
                     }

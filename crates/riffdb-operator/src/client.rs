@@ -243,6 +243,76 @@ impl RiffDbAdminPort for RiffDbGrpcAdminClient {
         })
     }
 
+    fn mint_replication_capability<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        audience: &'a str,
+        lifetime_seconds: u64,
+    ) -> PortFuture<'a, Zeroizing<String>> {
+        Box::pin(async move {
+            let (mut client, metadata) = self.connect(target).await?;
+            let now_ms = current_unix_millis();
+            let new_cap_id =
+                CapabilityId::from_unix_milliseconds_and_random(now_ms, random_ten_bytes()?)
+                    .map_err(|_| {
+                        PortError::Transient("failed to generate capability ID".to_owned())
+                    })?;
+            let req = v1::CreateCapabilityRequest {
+                request_id: Vec::new(),
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: new_cap_id.into_bytes().to_vec(),
+                principal_id: format!("riffdb-member-replication-{}", target.database_alias),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: u32::try_from(lifetime_seconds).unwrap_or(2_592_000),
+                audiences: vec![audience.to_owned()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions: vec![v1::CapabilityPermission {
+                        permission: Some(
+                            v1::capability_permission::Permission::ReplicateChangelog(v1::Unit {}),
+                        ),
+                    }],
+                    field_visibility: Vec::new(),
+                    max_scan_rows: 1_000,
+                    approval_required: Vec::new(),
+                    row_policy: None,
+                    export: None,
+                    reimport: None,
+                    vector_inspection: None,
+                }),
+                rotates_capability_id: None,
+            };
+            let template = NormalCapabilityCreateTemplate::new(req).map_err(|_| {
+                PortError::Permanent("invalid replication capability template".to_owned())
+            })?;
+            let budget = AttemptBudget::new(3)
+                .ok_or_else(|| PortError::Permanent("invalid attempt budget".to_owned()))?;
+            let response = client
+                .create_capability_with_retry(&template, budget, &metadata)
+                .await
+                .map_err(map_client_error)?;
+            match response.result {
+                Some(v1::create_capability_response::Result::Normal(normal)) => match normal.result
+                {
+                    Some(v1::normal_create_capability_result::Result::Created(created)) => {
+                        Ok(Zeroizing::new(created.token))
+                    }
+                    _ => Err(PortError::Transient(
+                        "replication capability creation did not return a token".to_owned(),
+                    )),
+                },
+                _ => Err(PortError::Transient(
+                    "replication capability creation returned unexpected variant".to_owned(),
+                )),
+            }
+        })
+    }
+
     fn get_cluster_status<'a>(
         &'a self,
         target: &'a RiffDbDialTarget,

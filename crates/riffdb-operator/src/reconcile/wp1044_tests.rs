@@ -599,8 +599,12 @@ async fn database_managed_bootstrap_rotation_and_endpoint_slice_routing() {
     assert!(status1.ready);
     assert_eq!(store.exec_calls.lock().unwrap().len(), 1);
     let exec_cmd = store.exec_calls.lock().unwrap()[0].2.clone();
-    assert!(exec_cmd.contains(&"https://127.0.0.1:7443".to_owned()));
-    assert!(!exec_cmd.contains(&"--force".to_owned()));
+    assert!(
+        exec_cmd
+            .iter()
+            .any(|arg| arg.contains("https://127.0.0.1:7443"))
+    );
+    assert!(!exec_cmd.iter().any(|arg| arg.contains("--force")));
 
     // Verify EndpointSlice points to primary Pod IP.
     let ep_slice = store

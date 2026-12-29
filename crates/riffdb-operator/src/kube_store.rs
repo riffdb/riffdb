@@ -14,7 +14,7 @@ use kube::api::{
     PatchParams, PostParams,
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::io::AsyncReadExt as _;
 use zeroize::Zeroizing;
 
@@ -85,9 +85,19 @@ where
         + std::fmt::Debug,
     S: Serialize,
 {
-    let body = json!({ "status": status });
-    let params = PatchParams::apply(FIELD_MANAGER);
-    api.patch_status(name, &params, &Patch::Merge(&body))
+    // Replace the entire `/status` subresource atomically (fetching the current
+    // `resourceVersion`) so cleared `Option::None` fields and emptied `BTreeMap`
+    // keys such as `inFlightClusterRequestIdsByDatabase` are always removed in
+    // etcd instead of retained across merge/apply patches.
+    let current = api.get_status(name).await.map_err(map_kube_error)?;
+    let mut doc = serde_json::to_value(&current)
+        .map_err(|err| PortError::Permanent(format!("failed to serialize CR status: {err}")))?;
+    doc["status"] = serde_json::to_value(status)
+        .map_err(|err| PortError::Permanent(format!("failed to serialize status body: {err}")))?;
+    let updated: K = serde_json::from_value(doc).map_err(|err| {
+        PortError::Permanent(format!("failed to decode updated CR status: {err}"))
+    })?;
+    api.replace_status(name, &PostParams::default(), &updated)
         .await
         .map_err(map_kube_error)?;
     Ok(())

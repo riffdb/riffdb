@@ -40,9 +40,9 @@ rules:
     verbs: ["create", "patch"]
   {{- if .Values.rbac.allowManagedBootstrapExec }}
   - apiGroups: [""]
-    # Loopback managed bootstrap only (ADR-0443 Decision 2).
+    # Loopback managed bootstrap and read-only backup-sync-agent sidecar exec (ADR-0443 Decision 2).
     resources: ["pods/exec"]
-    verbs: ["create"]
+    verbs: ["create", "get"]
   {{- end }}
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]

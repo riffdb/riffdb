@@ -20,18 +20,23 @@ spec:
   tls:
     mode: internal
   digestKeys:
-    mode: generated
+    secretRef: pool-e2e-digest-keys
+    autoGenerate: true
   storage:
     data:
       size: 2Gi
     backups:
       size: 2Gi
   resources:
-    requests:
-      cpu: 100m
-      memory: 256Mi
-    limits:
-      memory: 512Mi
+    cpuRequest: 100m
+    memoryRequest: 256Mi
+    memoryLimit: 512Mi
+  backupSync:
+    enabled: true
+    image:
+      repository: riffdb/riffdb-operator
+      tag: "0.3.0-e2e"
+      pullPolicy: IfNotPresent
 ---
 apiVersion: riffdb.dev/v1alpha1
 kind: RiffDBDatabase
@@ -42,10 +47,12 @@ spec:
   clusterRef:
     name: pool-e2e
   alias: billing
+  environment: production
   bootstrap:
     mode: managed
     operatorSecretName: billing-operator-cred
-  hibernation:
+    readinessSecretName: billing-readiness-cred
+  limits:
     idleHibernateSeconds: 300
 ---
 apiVersion: riffdb.dev/v1alpha1
@@ -57,9 +64,11 @@ spec:
   clusterRef:
     name: pool-e2e
   alias: analytics
+  environment: production
   bootstrap:
     mode: managed
     operatorSecretName: analytics-operator-cred
+    readinessSecretName: analytics-readiness-cred
 ---
 apiVersion: riffdb.dev/v1alpha1
 kind: RiffDBBackup
@@ -105,17 +114,3 @@ spec:
     retireAfterUpload: true
   retention:
     retainCount: 3
----
-apiVersion: riffdb.dev/v1alpha1
-kind: RiffDBRestore
-metadata:
-  name: billing-in-place-restore
-  namespace: riffdb-e2e
-spec:
-  source:
-    backupRef: billing-e2e-snap-1
-  target:
-    mode: inPlace
-    databaseRef:
-      name: billing
-    confirmReplaceCurrentDatabase: true

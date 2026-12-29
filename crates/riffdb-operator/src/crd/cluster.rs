@@ -631,12 +631,12 @@ pub struct InstanceStatus {
     pub ready: bool,
     /// Observed aggregate instance role (`Primary` if primary for any database).
     pub role: InstanceRole,
-    /// Raft node ID once assigned by `cluster init` or `member add` (first database convenience field).
+    /// Raft node ID as unsigned 64-bit decimal string (avoids Kubernetes OpenAPI signed int64 overflow).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<u64>,
-    /// Per-database Raft node IDs for multi-database Raft clusters (`ADR-0444`).
+    pub node_id: Option<String>,
+    /// Per-database Raft node IDs as unsigned 64-bit decimal strings (`ADR-0444`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub node_ids_by_database: BTreeMap<String, u64>,
+    pub node_ids_by_database: BTreeMap<String, String>,
     /// Per-database observed Raft roles for multi-database Raft clusters (`ADR-0444`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub roles_by_database: BTreeMap<String, InstanceRole>,

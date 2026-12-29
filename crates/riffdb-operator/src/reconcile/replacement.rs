@@ -86,12 +86,17 @@ pub async fn reconcile_explicit_voter_replacement(
     else {
         return Ok(ReplacementOutcome::NoReplacementRequested);
     };
-    let Some(old_node_id) = old_inst.node_id.or_else(|| {
-        cs.members
-            .iter()
-            .find(|m| m.tls_identity == old_inst.tls_identity)
-            .map(|m| m.node_id)
-    }) else {
+    let Some(old_node_id) = old_inst
+        .node_id
+        .as_deref()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .or_else(|| {
+            cs.members
+                .iter()
+                .find(|m| m.tls_identity == old_inst.tls_identity)
+                .map(|m| m.node_id)
+        })
+    else {
         return Err(RaftReconcileError::Validation(format!(
             "replaceVoter target '{}' has no known Raft node_id",
             intent.instance_name
@@ -115,7 +120,7 @@ pub async fn reconcile_explicit_voter_replacement(
             .instances
             .iter()
             .find(|i| i.name != old_inst.name && i.role == InstanceRole::Follower && i.ready)
-            .and_then(|i| i.node_id)
+            .and_then(|i| i.node_id.as_deref()?.parse::<u64>().ok())
         else {
             return Err(RaftReconcileError::Port(PortError::Transient(
                 "cannot replace designated primary without another healthy follower voter"
@@ -196,7 +201,7 @@ pub async fn reconcile_explicit_voter_replacement(
                 if let Some(added) = updated.members.iter().find(|m| m.tls_identity == new_dns)
                     && let Some(inst) = status.instances.iter_mut().find(|i| i.name == new_name)
                 {
-                    inst.node_id = Some(added.node_id);
+                    inst.node_id = Some(added.node_id.to_string());
                 }
                 let join_bytes = encode_join_file(&updated)?;
                 let join_secret = build_secret(
@@ -294,7 +299,7 @@ pub async fn reconcile_explicit_voter_replacement(
                     .iter()
                     .find(|m| m.tls_identity == inst.tls_identity)
                 {
-                    inst.node_id = Some(member.node_id);
+                    inst.node_id = Some(member.node_id.to_string());
                     inst.role = if member.node_id == updated.designated_node_id {
                         InstanceRole::Primary
                     } else if member.voter {

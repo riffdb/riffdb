@@ -11,12 +11,14 @@ use std::fmt::{self, Write as _};
 use k8s_openapi::api::core::v1::{
     Capabilities, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort, EmptyDirVolumeSource,
     ExecAction, KeyToPath, PersistentVolumeClaim, PersistentVolumeClaimSpec,
-    PersistentVolumeClaimVolumeSource, Pod, PodSpec, Probe, ProjectedVolumeSource,
-    ResourceRequirements, SecretProjection, SecurityContext, Volume, VolumeMount, VolumeProjection,
+    PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec, Probe,
+    ProjectedVolumeSource, ResourceRequirements, SecretProjection, SecurityContext, Volume,
+    VolumeMount, VolumeProjection,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use riffdb_types::{ClusterJoinFileV1, ClusterJoinMemberV1, RequestId};
+use ring::rand::{SecureRandom as _, SystemRandom};
 use zeroize::Zeroizing;
 
 use crate::config_render::{ANNOTATION_DB_FINGERPRINTS, render_raft_member_configs};
@@ -115,6 +117,31 @@ pub fn member_join_file_secret_name(instance_name: &str) -> String {
 #[must_use]
 pub fn member_database_join_file_secret_name(instance_name: &str, database_alias: &str) -> String {
     format!("{instance_name}-join-{database_alias}")
+}
+
+/// Secret key inside `<cluster>-<alias>-replication-cred` storing the `ReplicateChangelog` bearer.
+pub const KEY_REPLICATION_CREDENTIAL: &str = "credential";
+
+/// Canonical replication credential Secret name for one Raft database.
+#[must_use]
+pub fn member_replication_credential_secret_name(
+    cluster_name: &str,
+    database_alias: &str,
+    multi_db: bool,
+) -> String {
+    if multi_db {
+        format!("{cluster_name}-{database_alias}-replication-cred")
+    } else {
+        format!("{cluster_name}-replication-cred")
+    }
+}
+
+fn replication_credential_mount_filename(database_alias: &str, multi_db: bool) -> String {
+    if multi_db {
+        format!("member-replication-{database_alias}.credential")
+    } else {
+        "member-replication.credential".to_owned()
+    }
 }
 
 fn join_file_secret_for(instance_name: &str, database_alias: &str, multi_db: bool) -> String {
@@ -399,7 +426,11 @@ pub async fn reconcile_raft_cluster(
         }
     }
 
-    if operator_tokens.is_empty() {
+    if operator_tokens.is_empty()
+        || (status.cluster_ids_by_database.is_empty()
+            && status.cluster_id.is_none()
+            && !missing_bootstrap_secrets.is_empty())
+    {
         let seed_inst = status.instances[0].clone();
         ensure_member_resources_multi(
             store,
@@ -503,6 +534,36 @@ pub async fn reconcile_raft_cluster(
         if probe.latest_status.is_none()
             && let Some((seed_name, seed_target)) = &probe.seed_needs_init
         {
+            // Mint and persist a real `ReplicateChangelog` bearer credential before initializing
+            // the control plane so the mandatory post-init seed restart and all joiners mount it.
+            let repl_secret_name =
+                member_replication_credential_secret_name(cluster_name, alias, multi_db);
+            let needs_mint = store
+                .get_secret(namespace, &repl_secret_name)
+                .await?
+                .and_then(|s| read_secret_utf8(&s, KEY_REPLICATION_CREDENTIAL))
+                .is_none_or(|val| val.trim().is_empty() || val.trim() == "pending-bootstrap");
+            if needs_mint {
+                let repl_lifetime = db.spec.bootstrap.credential_rotation.lifetime_seconds;
+                let repl_token = admin
+                    .mint_replication_capability(
+                        seed_target,
+                        &cluster.spec.listener.audience,
+                        repl_lifetime,
+                    )
+                    .await?;
+                let repl_secret = build_secret(
+                    namespace,
+                    &repl_secret_name,
+                    cluster_labels(cluster_name, "replication-credential"),
+                    BTreeMap::from([(
+                        KEY_REPLICATION_CREDENTIAL.to_owned(),
+                        repl_token.as_bytes().to_vec(),
+                    )]),
+                );
+                store.upsert_secret(namespace, repl_secret).await?;
+            }
+
             let req_id = ensure_in_flight_request_id_for_db(&mut status, alias, multi_db, clock);
             store
                 .patch_cluster_status(namespace, cluster_name, status.clone())
@@ -521,11 +582,12 @@ pub async fn reconcile_raft_cluster(
                     if let Some(seed_inst) =
                         status.instances.iter_mut().find(|i| i.name == *seed_name)
                     {
+                        let node_str = initialized.answering_node_id.to_string();
                         seed_inst
                             .node_ids_by_database
-                            .insert(alias.clone(), initialized.answering_node_id);
+                            .insert(alias.clone(), node_str.clone());
                         if alias == first_alias {
-                            seed_inst.node_id = Some(initialized.answering_node_id);
+                            seed_inst.node_id = Some(node_str);
                         }
                     }
                     initialized_seed_name = Some(seed_name.clone());
@@ -560,10 +622,25 @@ pub async fn reconcile_raft_cluster(
         return Ok(status);
     }
 
-    // If seed was deleted after init (or any existing instance pod is absent), recreate it cleanly.
+    // If seed was deleted after init (or any already-joined instance pod is absent), recreate it cleanly.
+    // Never launch a joiner Pod (`sequence > 1`) until every database has written its join-file Secret,
+    // otherwise `riffdbd` started with `mode = "follower"` refuses databases lacking a `join_file`.
     for inst in &status.instances {
         if store.get_pod(namespace, &inst.name).await?.is_none() {
             let is_joiner = inst.sequence > 1;
+            if is_joiner {
+                let mut all_joins_ready = true;
+                for db in &dbs {
+                    let secret_name = join_file_secret_for(&inst.name, &db.spec.alias, multi_db);
+                    if store.get_secret(namespace, &secret_name).await?.is_none() {
+                        all_joins_ready = false;
+                        break;
+                    }
+                }
+                if !all_joins_ready {
+                    continue;
+                }
+            }
             ensure_member_resources_multi(
                 store,
                 clock,
@@ -719,6 +796,19 @@ pub async fn reconcile_raft_cluster(
                     join_bytes,
                 )
                 .await?;
+                let mut all_joins_ready = true;
+                for other_db in &dbs {
+                    let sname = join_file_secret_for(&inst.name, &other_db.spec.alias, multi_db);
+                    if store.get_secret(namespace, &sname).await?.is_none() {
+                        all_joins_ready = false;
+                        break;
+                    }
+                }
+                if !all_joins_ready {
+                    // Sibling database(s) still need `AddLearner` + join-file Secret for this Pod
+                    // before launching it; advance to the next database in this loop.
+                    continue;
+                }
                 ensure_member_resources_multi(
                     store,
                     clock,
@@ -861,19 +951,33 @@ pub async fn reconcile_raft_cluster(
                         BTreeMap::from([(KEY_CLUSTER_JOIN_JSON.to_owned(), join_bytes)]),
                     );
                     store.upsert_secret(namespace, join_secret).await?;
-                    ensure_member_resources_multi(
-                        store,
-                        clock,
-                        namespace,
-                        cluster_name,
-                        &cluster.spec,
-                        &dbs,
-                        &next_name,
-                        &next_dns,
-                        &extra_sans,
-                        true,
-                    )
-                    .await?;
+                    // Only launch the new joiner Pod once every bound database on the cluster has
+                    // written its per-database join-file Secret (`mode = "follower"` requires a
+                    // `join_file` on every configured Raft database on first start).
+                    let mut all_joins_ready = true;
+                    for other_db in &dbs {
+                        let sname =
+                            join_file_secret_for(&next_name, &other_db.spec.alias, multi_db);
+                        if store.get_secret(namespace, &sname).await?.is_none() {
+                            all_joins_ready = false;
+                            break;
+                        }
+                    }
+                    if all_joins_ready {
+                        ensure_member_resources_multi(
+                            store,
+                            clock,
+                            namespace,
+                            cluster_name,
+                            &cluster.spec,
+                            &dbs,
+                            &next_name,
+                            &next_dns,
+                            &extra_sans,
+                            true,
+                        )
+                        .await?;
+                    }
                     let updated_names: Vec<String> =
                         status.instances.iter().map(|i| i.name.clone()).collect();
                     reconcile_raft_network(
@@ -961,7 +1065,11 @@ pub async fn reconcile_raft_cluster(
                             && i.roles_by_database.get(alias).copied()
                                 == Some(InstanceRole::Follower)
                     })
-                    .and_then(|i| i.node_ids_by_database.get(alias).copied())
+                    .and_then(|i| {
+                        i.node_ids_by_database
+                            .get(alias)
+                            .and_then(|raw| raw.parse::<u64>().ok())
+                    })
             {
                 let req_id =
                     ensure_in_flight_request_id_for_db(&mut status, alias, multi_db, clock);
@@ -1178,6 +1286,33 @@ pub async fn ensure_member_resources_multi(
     let multi_db = dbs.len() > 1;
     let mut join_file_paths_by_alias: BTreeMap<String, String> = BTreeMap::new();
     let mut join_mounts: Vec<(String, String, bool)> = Vec::new();
+    let mut repl_cred_mounts: Vec<(String, String)> = Vec::with_capacity(dbs.len());
+
+    for db in dbs {
+        let alias = &db.spec.alias;
+        let repl_secret_name =
+            member_replication_credential_secret_name(cluster_name, alias, multi_db);
+        if store
+            .get_secret(namespace, &repl_secret_name)
+            .await?
+            .is_none()
+        {
+            let placeholder = build_secret(
+                namespace,
+                &repl_secret_name,
+                cluster_labels(cluster_name, "replication-credential"),
+                BTreeMap::from([(
+                    KEY_REPLICATION_CREDENTIAL.to_owned(),
+                    b"pending-bootstrap".to_vec(),
+                )]),
+            );
+            store.upsert_secret(namespace, placeholder).await?;
+        }
+        repl_cred_mounts.push((
+            repl_secret_name,
+            replication_credential_mount_filename(alias, multi_db),
+        ));
+    }
 
     if is_joiner {
         for db in dbs {
@@ -1269,6 +1404,7 @@ pub async fn ensure_member_resources_multi(
             &cm_name,
             &tls.app_tls_secret,
             &member_tls_secret,
+            &repl_cred_mounts,
             &join_mounts,
             &data_pvc,
             &backups_pvc,
@@ -1300,7 +1436,7 @@ fn desired_cluster_policy_from_spec(rep: &ClusterReplicationPolicySpec) -> Clust
     }
 }
 
-/// Persists or reuses a deterministic UUIDv7 `request_id` in `status.in_flight_cluster_request_id`
+/// Persists or reuses a persisted UUIDv7 `request_id` in `status.in_flight_cluster_request_id`
 /// so retries across controller restarts replay idempotently (`ADR-0387` Amendment 6).
 pub fn ensure_in_flight_request_id(
     status: &mut RiffDBClusterStatus,
@@ -1311,15 +1447,12 @@ pub fn ensure_in_flight_request_id(
     {
         return bytes;
     }
-    let now_ms = clock.now_unix_seconds().saturating_mul(1_000).max(1);
-    let seq_bytes = status.next_instance_sequence.to_be_bytes();
-    let mut rand = [0u8; 10];
-    rand[..8].copy_from_slice(&seq_bytes);
-    rand[8] = u8::try_from(status.instances.len() & 0xff).unwrap_or(1);
-    rand[9] = 0x42;
-    let bytes = RequestId::from_unix_milliseconds_and_random(now_ms, rand)
-        .map(|id| id.into_bytes())
-        .unwrap_or([0x71; 16]);
+    let bytes = mint_fresh_request_id(
+        clock,
+        status.next_instance_sequence,
+        status.instances.len(),
+        0x42,
+    );
     status.in_flight_cluster_request_id = Some(hex_bytes(&bytes));
     bytes
 }
@@ -1341,22 +1474,38 @@ fn ensure_in_flight_request_id_for_db(
     {
         return bytes;
     }
-    let now_ms = clock.now_unix_seconds().saturating_mul(1_000).max(1);
-    let seq_bytes = status.next_instance_sequence.to_be_bytes();
-    let mut rand = [0u8; 10];
-    rand[..8].copy_from_slice(&seq_bytes);
-    rand[8] = u8::try_from(status.instances.len() & 0xff).unwrap_or(1);
     let alias_hash = alias
         .bytes()
         .fold(0x42u8, |acc, b| acc.wrapping_mul(31).wrapping_add(b));
-    rand[9] = alias_hash;
-    let bytes = RequestId::from_unix_milliseconds_and_random(now_ms, rand)
-        .map(|id| id.into_bytes())
-        .unwrap_or([0x71; 16]);
+    let bytes = mint_fresh_request_id(
+        clock,
+        status.next_instance_sequence,
+        status.instances.len(),
+        alias_hash,
+    );
     status
         .in_flight_cluster_request_ids_by_database
         .insert(alias.to_owned(), hex_bytes(&bytes));
     bytes
+}
+
+fn mint_fresh_request_id(
+    clock: &dyn Clock,
+    next_seq: u64,
+    instance_count: usize,
+    tag: u8,
+) -> [u8; 16] {
+    let now_ms = clock.now_unix_seconds().saturating_mul(1_000).max(1);
+    let mut rand = [0u8; 10];
+    if SystemRandom::new().fill(&mut rand).is_err() {
+        let seq_bytes = next_seq.to_be_bytes();
+        rand[..8].copy_from_slice(&seq_bytes);
+        rand[8] = u8::try_from(instance_count & 0xff).unwrap_or(1);
+        rand[9] = tag;
+    }
+    RequestId::from_unix_milliseconds_and_random(now_ms, rand)
+        .map(|id| id.into_bytes())
+        .unwrap_or([0x71; 16])
 }
 
 fn clear_in_flight_request_id_for_db(
@@ -1429,8 +1578,9 @@ fn apply_database_membership_snapshot(
             .iter()
             .find(|m| m.tls_identity == inst.tls_identity)
         {
+            let node_str = member.node_id.to_string();
             inst.node_ids_by_database
-                .insert(alias.to_owned(), member.node_id);
+                .insert(alias.to_owned(), node_str.clone());
             let db_role = if member.node_id == cs.designated_node_id {
                 designated_primary_name = Some(inst.name.clone());
                 InstanceRole::Primary
@@ -1441,7 +1591,7 @@ fn apply_database_membership_snapshot(
             };
             inst.roles_by_database.insert(alias.to_owned(), db_role);
             if alias == first_alias {
-                inst.node_id = Some(member.node_id);
+                inst.node_id = Some(node_str);
             }
         }
     }
@@ -1630,6 +1780,7 @@ fn build_raft_member_pod(
     config_map_name: &str,
     app_tls_secret: &str,
     member_tls_secret: &str,
+    repl_cred_mounts: &[(String, String)],
     join_mounts: &[(String, String, bool)],
     data_pvc: &str,
     backups_pvc: &str,
@@ -1725,6 +1876,20 @@ fn build_raft_member_pod(
             ..VolumeProjection::default()
         },
     ];
+    for (repl_secret, mount_filename) in repl_cred_mounts {
+        secret_projections.push(VolumeProjection {
+            secret: Some(SecretProjection {
+                name: repl_secret.clone(),
+                items: Some(vec![KeyToPath {
+                    key: KEY_REPLICATION_CREDENTIAL.to_owned(),
+                    path: mount_filename.clone(),
+                    mode: None,
+                }]),
+                optional: Some(false),
+            }),
+            ..VolumeProjection::default()
+        });
+    }
     for (join_secret, mount_filename, optional) in join_mounts {
         secret_projections.push(VolumeProjection {
             secret: Some(SecretProjection {
@@ -1872,6 +2037,7 @@ fn build_raft_member_pod(
             command: Some(vec![
                 "riffdb-operator".to_owned(),
                 "backup-sync-agent".to_owned(),
+                "hold".to_owned(),
             ]),
             security_context: Some(SecurityContext {
                 run_as_non_root: Some(true),
@@ -1906,6 +2072,10 @@ fn build_raft_member_pod(
             hostname: Some(instance_name.to_owned()),
             subdomain: Some(members_headless_service_name(cluster_name)),
             automount_service_account_token: Some(false),
+            security_context: Some(PodSecurityContext {
+                fs_group: Some(RIFFDB_UID_GID),
+                ..PodSecurityContext::default()
+            }),
             termination_grace_period_seconds: Some(i64::from(
                 spec.listener.termination_grace_period_seconds,
             )),

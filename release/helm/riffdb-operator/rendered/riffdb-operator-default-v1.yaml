@@ -53,9 +53,9 @@ rules:
     resources: ["events"]
     verbs: ["create", "patch"]
   - apiGroups: [""]
-    # Loopback managed bootstrap only (ADR-0443 Decision 2).
+    # Loopback managed bootstrap and read-only backup-sync-agent sidecar exec (ADR-0443 Decision 2).
     resources: ["pods/exec"]
-    verbs: ["create"]
+    verbs: ["create", "get"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

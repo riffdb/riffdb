@@ -72,6 +72,8 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum BackupSyncAction {
+    /// Holds the sidecar container alive cleanly until SIGTERM/SIGINT so the operator can invoke upload/download via exec.
+    Hold,
     /// Verifies a published local backup directory read-only and uploads it to S3.
     Upload(BackupSyncCommonArgs),
     /// Downloads a backup from S3, verifies every SHA-256 digest, and atomically places it.
@@ -159,8 +161,29 @@ async fn dispatch(command: Command) -> Result<(), String> {
 }
 
 async fn run_backup_sync_agent(action: BackupSyncAction) -> Result<(), String> {
+    if matches!(action, BackupSyncAction::Hold) {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        #[cfg(unix)]
+        let terminate = async {
+            if let Ok(mut sigterm) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sigterm.recv().await;
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        tokio::select! {
+            () = ctrl_c => {}
+            () = terminate => {}
+        }
+        return Ok(());
+    }
     let store = S3BackupSyncStore::new(Arc::new(SystemClock)).map_err(|err| err.to_string())?;
     match action {
+        BackupSyncAction::Hold => Ok(()),
         BackupSyncAction::Upload(args) => {
             let (spec, local_dir) = build_sync_spec_and_path(&args)?;
             let creds = load_s3_credentials_from_dir_or_env(args.credentials_dir.as_deref())

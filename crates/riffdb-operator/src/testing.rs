@@ -559,6 +559,15 @@ impl RiffDbAdminPort for MockRiffDbAdminPort {
         })
     }
 
+    fn mint_replication_capability<'a>(
+        &'a self,
+        _target: &'a RiffDbDialTarget,
+        _audience: &'a str,
+        _lifetime_seconds: u64,
+    ) -> PortFuture<'a, Zeroizing<String>> {
+        Box::pin(async move { Ok(Zeroizing::new("tok-repl".to_owned())) })
+    }
+
     fn get_cluster_status<'a>(
         &'a self,
         target: &'a RiffDbDialTarget,

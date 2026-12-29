@@ -24,18 +24,27 @@ spec:
   tls:
     mode: internal
   digestKeys:
-    mode: generated
+    secretRef: ha-e2e-digest-keys
+    autoGenerate: true
   storage:
     data:
       size: 2Gi
     backups:
       size: 2Gi
   resources:
-    requests:
-      cpu: 100m
-      memory: 256Mi
-    limits:
-      memory: 512Mi
+    cpuRequest: 100m
+    memoryRequest: 256Mi
+    memoryLimit: 512Mi
+  backupSync:
+    enabled: true
+    image:
+      repository: riffdb/riffdb-operator
+      tag: "0.3.0-e2e"
+      pullPolicy: IfNotPresent
+  maintenance:
+    preferredPrimaryByDatabase:
+      ledger: ha-e2e-1
+      sessions: ha-e2e-2
 ---
 apiVersion: riffdb.dev/v1alpha1
 kind: RiffDBDatabase
@@ -46,9 +55,26 @@ spec:
   clusterRef:
     name: ha-e2e
   alias: ledger
+  environment: production
   bootstrap:
     mode: managed
     operatorSecretName: ledger-operator-cred
+    readinessSecretName: ledger-readiness-cred
+---
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBDatabase
+metadata:
+  name: sessions
+  namespace: riffdb-e2e
+spec:
+  clusterRef:
+    name: ha-e2e
+  alias: sessions
+  environment: production
+  bootstrap:
+    mode: managed
+    operatorSecretName: sessions-operator-cred
+    readinessSecretName: sessions-readiness-cred
 ---
 apiVersion: riffdb.dev/v1alpha1
 kind: RiffDBBackup
@@ -70,17 +96,3 @@ spec:
     credentialsSecretRef: rustfs-creds
   localRetention:
     retireAfterUpload: true
----
-apiVersion: riffdb.dev/v1alpha1
-kind: RiffDBRestore
-metadata:
-  name: ledger-dr-restore
-  namespace: riffdb-e2e
-spec:
-  source:
-    backupRef: ledger-e2e-snap-1
-  target:
-    mode: newCluster
-    clusterRef:
-      name: ha-e2e-dr
-    confirmReplaceCurrentDatabase: false

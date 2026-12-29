@@ -17,14 +17,21 @@ Supports two modes:
 from __future__ import annotations
 
 import argparse
+import base64
+import datetime
+import hashlib
+import hmac
+import http.client
 import http.server
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -322,6 +329,191 @@ def run_self_test() -> None:
     print("check-operator-e2e\tself-test\tpassed (CRDs, manifests, loopback SigV4 upload/download/tamper)")
 
 
+def sigv4_request(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    access_key: str,
+    secret_key: str,
+    region: str = "us-east-1",
+    body: bytes = b"",
+) -> tuple[int, bytes]:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(body).hexdigest()
+    host_header = f"{host}:{port}"
+    canonical_headers = (
+        f"host:{host_header}\n"
+        f"x-amz-content-sha256:{payload_hash}\n"
+        f"x-amz-date:{amz_date}\n"
+    )
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canonical_request = (
+        f"{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    )
+    scope = f"{date_stamp}/{region}/s3/aws4_request"
+    string_to_sign = (
+        f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
+        f"{hashlib.sha256(canonical_request.encode()).hexdigest()}"
+    )
+
+    def _hmac(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    k_date = _hmac(("AWS4" + secret_key).encode(), date_stamp)
+    k_region = _hmac(k_date, region)
+    k_service = _hmac(k_region, "s3")
+    k_signing = _hmac(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
+    auth = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+    headers = {
+        "Host": host_header,
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+        "Authorization": auth,
+    }
+    conn = http.client.HTTPConnection(host, port, timeout=15)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def reserve_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def kubectl_json(ctx: str, args: list[str], env: dict[str, str]) -> dict:
+    proc = run_checked(["kubectl", "--context", ctx, *args, "-o", "json"], env=env)
+    return json.loads(proc.stdout)
+
+
+def wait_until(desc: str, timeout_secs: float, fn) -> None:
+    deadline = time.monotonic() + timeout_secs
+    last_state = ""
+    while time.monotonic() < deadline:
+        ok, state = fn()
+        if ok:
+            return
+        last_state = state
+        time.sleep(3.0)
+    raise RuntimeError(f"timed out after {timeout_secs:.0f}s waiting for {desc}; last state: {last_state}")
+
+
+def dump_diagnostics(ctx: str, env: dict[str, str]) -> None:
+    for title, args in [
+        ("pods", ["get", "pods", "-A", "-o", "wide"]),
+        ("clusters", ["-n", "riffdb-e2e", "get", "riffdbclusters", "-o", "yaml"]),
+        ("databases", ["-n", "riffdb-e2e", "get", "riffdbdatabases", "-o", "yaml"]),
+        ("backups", ["-n", "riffdb-e2e", "get", "riffdbbackups", "-o", "yaml"]),
+        ("operator logs", ["-n", "riffdb-system", "logs", "deployment/riffdb-operator", "--tail=120"]),
+        ("ha-e2e-1 logs", ["-n", "riffdb-e2e", "logs", "pod/ha-e2e-1", "-c", "riffdbd", "--tail=80"]),
+        ("ha-e2e-2 logs", ["-n", "riffdb-e2e", "logs", "pod/ha-e2e-2", "-c", "riffdbd", "--tail=80"]),
+        ("ha-e2e-3 logs", ["-n", "riffdb-e2e", "logs", "pod/ha-e2e-3", "-c", "riffdbd", "--tail=80"]),
+    ]:
+        proc = subprocess.run(
+            ["kubectl", "--context", ctx, *args],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        print(f"=== DIAGNOSTIC: {title} ===", file=sys.stderr)
+        print(proc.stdout or proc.stderr, file=sys.stderr)
+
+
+def deploy_contract_in_pod(
+    ctx: str,
+    ns: str,
+    pod_name: str,
+    db_alias: str,
+    operator_secret_name: str,
+    env: dict[str, str],
+) -> None:
+    secret_json = kubectl_json(ctx, ["-n", ns, "get", "secret", operator_secret_name], env)
+    token_b64 = secret_json["data"]["credential"]
+    token = base64.b64decode(token_b64).decode("utf-8").strip()
+    contract_src = (ROOT / "contracts" / "agent-alpha" / "blog.riff").read_text(encoding="utf-8")
+    payload = f"{token}\n---CONTRACT---\n{contract_src}"
+    script = (
+        "set -eu; "
+        "umask 077; "
+        f"dir='/var/lib/riffdb/data/.e2e-deploy-{db_alias}'; "
+        'rm -rf "$dir"; mkdir -p "$dir"; '
+        'IFS= read -r tok; '
+        'printf "%s" "$tok" > "$dir/op.cred"; '
+        'chmod 0600 "$dir/op.cred"; '
+        'IFS= read -r sep; '
+        'cat > "$dir/contract.riff"; '
+        f"riffdb --output json --endpoint https://127.0.0.1:7443 "
+        f"--tls-trust-root /run/riffdb-protected/riffdb-ca.pem "
+        f"--database '{db_alias}' --credential-file \"$dir/op.cred\" "
+        f'contract deploy "$dir/contract.riff"; '
+        'rm -rf "$dir"'
+    )
+    proc = subprocess.run(
+        [
+            "kubectl",
+            "--context",
+            ctx,
+            "-n",
+            ns,
+            "exec",
+            "-i",
+            pod_name,
+            "-c",
+            "riffdbd",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ],
+        cwd=ROOT,
+        env=env,
+        input=payload,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"contract deploy failed for {db_alias} in {pod_name} ({proc.returncode}):\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+
+
+def load_image_into_kind(
+    container_cli: str,
+    is_podman: bool,
+    image: str,
+    cluster_name: str,
+    env: dict[str, str],
+) -> None:
+    if is_podman:
+        with tempfile.TemporaryDirectory(prefix="riffdb-kind-img-") as tmp:
+            archive = Path(tmp) / "image.tar"
+            run_checked([container_cli, "save", "-o", str(archive), image], env=env)
+            run_checked(
+                ["kind", "load", "image-archive", str(archive), "--name", cluster_name],
+                env=env,
+            )
+    else:
+        run_checked(
+            ["kind", "load", "docker-image", image, "--name", cluster_name],
+            env=env,
+        )
+
+
 def run_live_kind_e2e(cluster_name: str) -> None:
     for tool in ("kind", "kubectl", "helm"):
         if shutil.which(tool) is None:
@@ -331,7 +523,11 @@ def run_live_kind_e2e(cluster_name: str) -> None:
         raise RuntimeError("live kind E2E requires 'docker' or 'podman' in PATH")
 
     env = os.environ.copy()
-    if Path(container_cli).name == "podman" and "KIND_EXPERIMENTAL_PROVIDER" not in env:
+    ver_probe = subprocess.run(
+        [container_cli, "--version"], text=True, capture_output=True, check=False
+    )
+    is_podman = "podman" in (ver_probe.stdout + ver_probe.stderr).lower()
+    if is_podman and "KIND_EXPERIMENTAL_PROVIDER" not in env:
         env["KIND_EXPERIMENTAL_PROVIDER"] = "podman"
 
     # Build release binaries for both images without test-fixtures.
@@ -340,6 +536,9 @@ def run_live_kind_e2e(cluster_name: str) -> None:
     run_checked(["cargo", "build", "--release", "-p", "riffdb-cli", "--bin", "riffdb"], env=env)
     run_checked(["cargo", "build", "--release", "-p", "riffdb-driver-host", "--bin", "riffdb-driverd"], env=env)
 
+    op_image = "docker.io/riffdb/riffdb-operator:0.3.0-e2e"
+    srv_image = "docker.io/riffdb/riffdb:0.3.0-e2e"
+
     run_checked(
         [
             container_cli,
@@ -347,7 +546,7 @@ def run_live_kind_e2e(cluster_name: str) -> None:
             "-f",
             "release/container/Dockerfile.operator",
             "-t",
-            "riffdb/riffdb-operator:0.3.0-e2e",
+            op_image,
             ".",
         ],
         env=env,
@@ -359,24 +558,29 @@ def run_live_kind_e2e(cluster_name: str) -> None:
             "-f",
             "release/container/Dockerfile",
             "-t",
-            "riffdb/riffdb:0.3.0-e2e",
+            srv_image,
             ".",
         ],
         env=env,
     )
 
+    # Clean up any leftover cluster of the same name.
+    subprocess.run(
+        ["kind", "delete", "cluster", "--name", cluster_name],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+
     created = False
+    pf_proc: subprocess.Popen[str] | None = None
     try:
         run_checked(["kind", "create", "cluster", "--name", cluster_name, "--wait", "120s"], env=env)
         created = True
-        run_checked(
-            ["kind", "load", "docker-image", "riffdb/riffdb-operator:0.3.0-e2e", "--name", cluster_name],
-            env=env,
-        )
-        run_checked(
-            ["kind", "load", "docker-image", "riffdb/riffdb:0.3.0-e2e", "--name", cluster_name],
-            env=env,
-        )
+        load_image_into_kind(container_cli, is_podman, op_image, cluster_name, env)
+        load_image_into_kind(container_cli, is_podman, srv_image, cluster_name, env)
+
         ctx = f"kind-{cluster_name}"
         run_checked(["kubectl", "--context", ctx, "create", "namespace", "riffdb-e2e"], env=env)
         run_checked(
@@ -402,31 +606,224 @@ def run_live_kind_e2e(cluster_name: str) -> None:
             ],
             env=env,
         )
+
+        # 1. Deploy live RustFS S3-compatible object store and wait for Ready.
         run_checked(["kubectl", "--context", ctx, "apply", "-f", str(MANIFEST_DIR / "rustfs.yaml")], env=env)
-        run_checked(
-            ["kubectl", "--context", ctx, "apply", "-f", str(MANIFEST_DIR / "standalone-multi-db.yaml")],
-            env=env,
-        )
-        run_checked(
-            ["kubectl", "--context", ctx, "apply", "-f", str(MANIFEST_DIR / "raft-ha-cluster.yaml")],
-            env=env,
-        )
         run_checked(
             [
                 "kubectl",
                 "--context",
                 ctx,
                 "-n",
-                "riffdb-system",
+                "riffdb-e2e",
                 "rollout",
                 "status",
-                "deployment/riffdb-operator",
-                "--timeout=120s",
+                "deployment/rustfs",
+                "--timeout=180s",
             ],
             env=env,
         )
-        print(f"check-operator-e2e\tkind\tpassed ({cluster_name})")
+
+        # Port-forward RustFS and create `riffdb-e2e-backups` bucket via real AWS SigV4 PUT.
+        local_s3_port = reserve_loopback_port()
+        pf_proc = subprocess.Popen(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "-n",
+                "riffdb-e2e",
+                "port-forward",
+                "service/rustfs",
+                f"{local_s3_port}:9000",
+            ],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        def create_bucket() -> tuple[bool, str]:
+            try:
+                status, body = sigv4_request(
+                    "127.0.0.1",
+                    local_s3_port,
+                    "PUT",
+                    "/riffdb-e2e-backups",
+                    "rustfsadmin",
+                    "rustfsadmin-e2e-test-key",
+                )
+                return status in (200, 204, 409), f"status={status} body={body[:120]!r}"
+            except Exception as err:
+                return False, str(err)
+
+        wait_until("RustFS bucket creation", 60.0, create_bucket)
+
+        # 2. Apply Standalone multi-DB cluster + RustFS backup and verify end-to-end.
+        run_checked(
+            ["kubectl", "--context", ctx, "apply", "-f", str(MANIFEST_DIR / "standalone-multi-db.yaml")],
+            env=env,
+        )
+        wait_until(
+            "standalone pool-e2e Ready",
+            180.0,
+            lambda: (
+                (st := kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "riffdbcluster", "pool-e2e"], env).get("status", {})).get("phase") == "Ready",
+                json.dumps(st),
+            ),
+        )
+        for db_name, secret_name in (
+            ("billing", "billing-operator-cred"),
+            ("analytics", "analytics-operator-cred"),
+        ):
+            wait_until(
+                f"standalone database {db_name} managed bootstrap",
+                120.0,
+                lambda n=db_name: (
+                    bool((st := kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "riffdbdatabase", n], env).get("status", {})).get("databaseId")),
+                    json.dumps(st),
+                ),
+            )
+            deploy_contract_in_pod(ctx, "riffdb-e2e", "pool-e2e-1", db_name, secret_name, env)
+            wait_until(
+                f"standalone database {db_name} Ready",
+                120.0,
+                lambda n=db_name: (
+                    (st := kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "riffdbdatabase", n], env).get("status", {})).get("ready") is True,
+                    json.dumps(st),
+                ),
+            )
+
+        wait_until(
+            "standalone backup billing-e2e-snap-1 Succeeded in RustFS",
+            180.0,
+            lambda: (
+                (st := kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "riffdbbackup", "billing-e2e-snap-1"], env).get("status", {})).get("phase") == "Succeeded",
+                json.dumps(st),
+            ),
+        )
+        standalone_backup_st = kubectl_json(
+            ctx, ["-n", "riffdb-e2e", "get", "riffdbbackup", "billing-e2e-snap-1"], env
+        )["status"]
+        standalone_sha = standalone_backup_st["manifestSha256"]
+        idx_status, idx_body = sigv4_request(
+            "127.0.0.1",
+            local_s3_port,
+            "GET",
+            "/riffdb-e2e-backups/standalone/billing/billing-e2e-snap-1/riffdb-upload-index-v1.json",
+            "rustfsadmin",
+            "rustfsadmin-e2e-test-key",
+        )
+        if idx_status != 200:
+            raise RuntimeError(f"RustFS missing standalone upload index: HTTP {idx_status}")
+        idx_json = json.loads(idx_body.decode("utf-8"))
+        if idx_json.get("manifest_sha256") != standalone_sha:
+            raise RuntimeError(f"RustFS manifest_sha256 mismatch: {idx_json} vs {standalone_sha}")
+
+        # 3. Apply 3-voter multi-DB Raft HA cluster (ledger + sessions) + RustFS backup!
+        run_checked(
+            ["kubectl", "--context", ctx, "apply", "-f", str(MANIFEST_DIR / "raft-ha-cluster.yaml")],
+            env=env,
+        )
+        # Wait for managed operator bootstrap on seed pod `ha-e2e-1` and deploy contracts
+        # so Raft followers can replicate and backups can run once quorum forms.
+        for db_name, secret_name in (
+            ("ledger", "ledger-operator-cred"),
+            ("sessions", "sessions-operator-cred"),
+        ):
+            wait_until(
+                f"Raft database {db_name} operator secret bootstrapped",
+                180.0,
+                lambda s=secret_name: (
+                    subprocess.run(
+                        ["kubectl", "--context", ctx, "-n", "riffdb-e2e", "get", "secret", s],
+                        cwd=ROOT,
+                        env=env,
+                        capture_output=True,
+                        check=False,
+                    ).returncode
+                    == 0,
+                    f"waiting for secret {s}",
+                ),
+            )
+            # Retry contract deploy briefly across the mandatory post-cluster-init seed restart.
+            def try_deploy(d=db_name, s=secret_name) -> tuple[bool, str]:
+                try:
+                    deploy_contract_in_pod(ctx, "riffdb-e2e", "ha-e2e-1", d, s, env)
+                    return True, "deployed"
+                except Exception as err:
+                    if "already" in str(err).lower() or "version" in str(err).lower():
+                        return True, str(err)
+                    return False, str(err)
+
+            wait_until(f"Raft contract deploy on {db_name}", 180.0, try_deploy)
+
+        wait_until(
+            "3-voter multi-DB Raft ha-e2e Ready with split primaries",
+            300.0,
+            lambda: (
+                (st := kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "riffdbcluster", "ha-e2e"], env).get("status", {})).get("phase") == "Ready"
+                and st.get("designatedPrimaryByDatabase", {}).get("ledger") == "ha-e2e-1"
+                and st.get("designatedPrimaryByDatabase", {}).get("sessions") == "ha-e2e-2",
+                json.dumps(st),
+            ),
+        )
+        ha_status = kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "riffdbcluster", "ha-e2e"], env)["status"]
+        if len(ha_status.get("instances", [])) != 3:
+            raise RuntimeError(f"expected exactly 3 voter pods for ha-e2e, got {ha_status}")
+        cids = ha_status.get("clusterIdsByDatabase", {})
+        if cids.get("ledger") == cids.get("sessions"):
+            raise RuntimeError(f"ledger and sessions must have distinct Raft cluster IDs: {cids}")
+
+        ledger_ep = kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "endpointslice", "ledger-primary-ep"], env)
+        sessions_ep = kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "endpointslice", "sessions-primary-ep"], env)
+        ledger_ip = ledger_ep["endpoints"][0]["addresses"][0]
+        sessions_ip = sessions_ep["endpoints"][0]["addresses"][0]
+        if ledger_ip == sessions_ip:
+            raise RuntimeError(
+                f"expected split primary EndpointSlices for ledger ({ledger_ip}) vs sessions ({sessions_ip})"
+            )
+
+        wait_until(
+            "Raft backup ledger-e2e-snap-1 Succeeded in RustFS",
+            180.0,
+            lambda: (
+                (st := kubectl_json(ctx, ["-n", "riffdb-e2e", "get", "riffdbbackup", "ledger-e2e-snap-1"], env).get("status", {})).get("phase") == "Succeeded",
+                json.dumps(st),
+            ),
+        )
+        raft_backup_st = kubectl_json(
+            ctx, ["-n", "riffdb-e2e", "get", "riffdbbackup", "ledger-e2e-snap-1"], env
+        )["status"]
+        raft_sha = raft_backup_st["manifestSha256"]
+        r_status, r_body = sigv4_request(
+            "127.0.0.1",
+            local_s3_port,
+            "GET",
+            "/riffdb-e2e-backups/raft/ledger/ledger-e2e-snap-1/riffdb-upload-index-v1.json",
+            "rustfsadmin",
+            "rustfsadmin-e2e-test-key",
+        )
+        if r_status != 200:
+            raise RuntimeError(f"RustFS missing Raft upload index: HTTP {r_status}")
+        if json.loads(r_body.decode("utf-8")).get("manifest_sha256") != raft_sha:
+            raise RuntimeError("RustFS Raft backup manifest_sha256 mismatch")
+
+        print(
+            f"check-operator-e2e\tkind\tpassed ({cluster_name}: standalone multi-DB + 3-voter multi-DB Raft split primaries + live RustFS SigV4 backups verified)"
+        )
+    except Exception:
+        if created:
+            dump_diagnostics(f"kind-{cluster_name}", env)
+        raise
     finally:
+        if pf_proc is not None:
+            pf_proc.terminate()
+            try:
+                pf_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pf_proc.kill()
         if created:
             subprocess.run(
                 ["kind", "delete", "cluster", "--name", cluster_name],

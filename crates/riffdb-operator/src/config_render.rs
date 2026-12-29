@@ -215,7 +215,8 @@ pub fn render_standalone_config(
         return Err(ConfigRenderError::ConfigDocumentTooLarge { bytes: toml.len() });
     }
 
-    let liveness_toml = render_liveness_toml(spec.listener.port);
+    let first_alias = ordered.keys().next().copied();
+    let liveness_toml = render_liveness_toml(spec.listener.port, first_alias);
     let database_fingerprints_json =
         serde_json::to_string(&fingerprints).unwrap_or_else(|_| "{}".to_owned());
 
@@ -426,12 +427,13 @@ pub fn render_raft_member_configs(
         return Err(ConfigRenderError::ConfigDocumentTooLarge { bytes: toml.len() });
     }
 
+    let first_alias = ordered.keys().next().copied();
     let database_fingerprints_json =
         serde_json::to_string(&fingerprints).unwrap_or_else(|_| "{}".to_owned());
 
     Ok(RenderedServerConfig {
         riffdbd_toml: toml,
-        liveness_toml: render_liveness_toml(spec.listener.port),
+        liveness_toml: render_liveness_toml(spec.listener.port, first_alias),
         database_fingerprints_json,
     })
 }
@@ -488,8 +490,12 @@ fn append_logging_and_listener(toml: &mut String, spec: &RiffDBClusterSpec, publ
     );
 }
 
-fn render_liveness_toml(port: u16) -> String {
-    format!(
+fn render_liveness_toml(port: u16, first_alias: Option<&str>) -> String {
+    let mut out = format!(
         "[client]\nendpoint = \"https://127.0.0.1:{port}\"\noutput = \"json\"\nmax_attempts = 1\ntls_trust_root = \"/run/riffdb-protected/riffdb-ca.pem\"\n"
-    )
+    );
+    if let Some(alias) = first_alias {
+        let _ = writeln!(out, "database = {alias:?}");
+    }
+    out
 }

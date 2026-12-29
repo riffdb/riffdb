@@ -9,7 +9,9 @@ use std::fmt;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use crate::crd::{DatabaseBootstrapMode, RiffDBCluster, RiffDBDatabase, RiffDBDatabaseStatus};
+use crate::crd::{
+    ClusterMode, DatabaseBootstrapMode, RiffDBCluster, RiffDBDatabase, RiffDBDatabaseStatus,
+};
 use crate::ports::{
     Clock, KubeStore, PortError, RiffDbAdminPort, RiffDbDialTarget, build_secret, read_secret_utf8,
 };
@@ -66,13 +68,26 @@ impl From<PortError> for DatabaseReconcileError {
 struct BootstrapCliEnvelope {
     ok: bool,
     result: Option<BootstrapCliResult>,
+    #[serde(default)]
+    bearer_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BootstrapCliTransition {
+    #[serde(default)]
+    capability_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct BootstrapCliResult {
     status: String,
+    #[serde(default)]
     capability_id: Option<String>,
+    #[serde(default)]
+    transition: Option<BootstrapCliTransition>,
+    #[serde(default)]
     bearer_token: Option<String>,
+    #[serde(default)]
     expires_at_unix: Option<u64>,
 }
 
@@ -193,15 +208,18 @@ pub async fn reconcile_database(
     )
     .await?;
 
+    let dial_dns = match cluster.spec.topology.mode {
+        ClusterMode::Standalone => format!("{cluster_name}.{namespace}.svc"),
+        ClusterMode::Raft => {
+            format!(
+                "{}.{cluster_name}-members.{namespace}.svc",
+                primary.pod_name
+            )
+        }
+    };
     let mut dial_target = RiffDbDialTarget {
-        endpoint: format!(
-            "https://{}.{cluster_name}-members.{namespace}.svc:{}",
-            primary.pod_name, cluster.spec.listener.port
-        ),
-        tls_server_name: format!(
-            "{}.{cluster_name}-members.{namespace}.svc",
-            primary.pod_name
-        ),
+        endpoint: format!("https://{dial_dns}:{}", cluster.spec.listener.port),
+        tls_server_name: dial_dns,
         trust_root_pem,
         database_alias: database.spec.alias.clone(),
         bearer_token: bearer_token.clone(),
@@ -339,62 +357,94 @@ async fn ensure_operator_credential(
                 "/var/lib/riffdb/data/.bootstrap-{}.credential",
                 database.spec.alias
             );
+            let bearer_file = format!(
+                "/var/lib/riffdb/data/.bootstrap-{}.bearer",
+                database.spec.alias
+            );
             // Runs strictly over loopback inside the riffdbd pod (`MULTIPLE-DATABASES.md`)
             // and never passes `--force` so reruns remain idempotent and never clobber authority.
-            let command = vec![
-                "riffdb".to_owned(),
-                "--output".to_owned(),
-                "json".to_owned(),
-                "--endpoint".to_owned(),
-                format!("https://127.0.0.1:{}", cluster.spec.listener.port),
-                "--tls-trust-root".to_owned(),
-                "/run/riffdb-protected/riffdb-ca.pem".to_owned(),
-                "--database".to_owned(),
-                database.spec.alias.clone(),
-                "capability".to_owned(),
-                "bootstrap".to_owned(),
-                "--operator".to_owned(),
-                "--audience".to_owned(),
-                cluster.spec.listener.audience.clone(),
-                "--lifetime-seconds".to_owned(),
-                lifetime.to_string(),
-                "--generate".to_owned(),
-                recovery_file,
-            ];
+            // If the recovery document already exists from an earlier interrupted run, replays
+            // via `--bootstrap-file` rather than minting a conflicting capability.
+            let script = format!(
+                "set -eu; \
+                 if [ -f '{recovery_file}' ]; then \
+                   mode_flag='--bootstrap-file'; \
+                 else \
+                   mode_flag='--generate'; \
+                 fi; \
+                 rm -f '{bearer_file}'; \
+                 out=\"$(riffdb --output json --endpoint https://127.0.0.1:{} --tls-trust-root /run/riffdb-protected/riffdb-ca.pem --database '{}' capability bootstrap --operator --audience '{}' --lifetime-seconds {} \"$mode_flag\" '{recovery_file}' --bearer-output '{bearer_file}')\"; \
+                 tok=\"$(tr -d '\\r\\n' < '{bearer_file}')\"; \
+                 rm -f '{bearer_file}'; \
+                 printf '%s\\n%s\\n' \"$out\" \"$tok\"",
+                cluster.spec.listener.port,
+                database.spec.alias,
+                cluster.spec.listener.audience,
+                lifetime,
+            );
+            let command = vec!["/bin/sh".to_owned(), "-c".to_owned(), script];
             let output = store
                 .exec_in_pod(namespace, &primary.pod_name, CONTAINER_RIFFDBD, command)
                 .await?;
             if output.exit_code != 0 {
-                return Err(DatabaseReconcileError::BootstrapFailed(format!(
-                    "loopback capability bootstrap exited with code {}",
-                    output.exit_code
-                )));
+                let reason_code = output
+                    .stdout
+                    .lines()
+                    .next()
+                    .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .and_then(|val| {
+                        val.get("error")
+                            .and_then(|e| e.get("code"))
+                            .and_then(|c| c.as_str())
+                            .map(ToOwned::to_owned)
+                    });
+                let detail = match reason_code {
+                    Some(code) => format!(
+                        "loopback capability bootstrap exited with code {} (error.code={code})",
+                        output.exit_code
+                    ),
+                    None => format!(
+                        "loopback capability bootstrap exited with code {}",
+                        output.exit_code
+                    ),
+                };
+                return Err(DatabaseReconcileError::BootstrapFailed(detail));
             }
-            let parsed: BootstrapCliEnvelope = serde_json::from_str(output.stdout.as_str())
-                .map_err(|_| {
-                    DatabaseReconcileError::BootstrapFailed(
-                        "loopback bootstrap output was not valid JSON envelope".to_owned(),
-                    )
-                })?;
+            let mut lines = output.stdout.lines();
+            let json_line = lines.next().unwrap_or_default().trim();
+            let trailing_token = lines
+                .next()
+                .map(str::trim)
+                .filter(|tok| !tok.is_empty())
+                .map(ToOwned::to_owned);
+            let parsed: BootstrapCliEnvelope = serde_json::from_str(json_line).map_err(|_| {
+                DatabaseReconcileError::BootstrapFailed(
+                    "loopback bootstrap output was not valid JSON envelope".to_owned(),
+                )
+            })?;
             let result = parsed.result.filter(|_| parsed.ok).ok_or_else(|| {
                 DatabaseReconcileError::BootstrapFailed(
                     "loopback bootstrap returned ok=false".to_owned(),
                 )
             })?;
-            if result.status != "created" {
+            if result.status != "created" && result.status != "replayed" {
                 return Err(DatabaseReconcileError::BootstrapFailed(format!(
                     "unexpected bootstrap status '{}'; inspect server state before retrying",
                     result.status
                 )));
             }
-            let bearer = result
-                .bearer_token
+            let bearer = trailing_token
+                .or(result.bearer_token)
+                .or(parsed.bearer_token)
                 .filter(|tok| !tok.trim().is_empty())
                 .ok_or_else(|| {
                     DatabaseReconcileError::BootstrapFailed(
                         "bootstrap response omitted bearer_token".to_owned(),
                     )
                 })?;
+            let cap_id = result
+                .capability_id
+                .or_else(|| result.transition.and_then(|t| t.capability_id));
             let expires_at = result
                 .expires_at_unix
                 .or_else(|| Some(clock.now_unix_seconds().saturating_add(lifetime)));
@@ -404,11 +454,11 @@ async fn ensure_operator_credential(
                 db_cr_name,
                 secret_name,
                 &bearer,
-                result.capability_id.as_deref(),
+                cap_id.as_deref(),
                 expires_at,
             );
             store.upsert_secret(namespace, secret).await?;
-            Ok((Zeroizing::new(bearer), result.capability_id, expires_at))
+            Ok((Zeroizing::new(bearer), cap_id, expires_at))
         }
     }
 }

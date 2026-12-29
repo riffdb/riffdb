@@ -594,17 +594,13 @@ spec:
                         description: Monotonic instance name (for example `prod-ha-01-1`).
                         type: string
                       nodeId:
-                        description: Raft node ID once assigned by `cluster init` or `member add` (first database convenience field).
-                        format: uint64
-                        minimum: 0.0
+                        description: Raft node ID as unsigned 64-bit decimal string (avoids Kubernetes OpenAPI signed int64 overflow).
                         nullable: true
-                        type: integer
+                        type: string
                       nodeIdsByDatabase:
                         additionalProperties:
-                          format: uint64
-                          minimum: 0.0
-                          type: integer
-                        description: Per-database Raft node IDs for multi-database Raft clusters (`ADR-0444`).
+                          type: string
+                        description: Per-database Raft node IDs as unsigned 64-bit decimal strings (`ADR-0444`).
                         type: object
                       podPhase:
                         description: Current Kubernetes Pod phase.
