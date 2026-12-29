@@ -1265,3 +1265,405 @@ command CreateNote(id: Uuid, title: String) -> Note {
     })?;
     Ok(())
 }
+
+/// ADR-0445 Decision 2 (`WP-1055` public-boundary proof):
+/// Proves that a running `riffdbd` hot-reloads `capability_keys` and
+/// `idempotency_keys` (promoting key 2 while keeping key 1 valid), fails closed
+/// on key-ID drops and world-readable (`0644`) key files, updates soft
+/// per-database limits (`max_storage_bytes`, write/read RPS and burst) online
+/// without restarting sibling databases, and fails closed on immutable-field
+/// drift (e.g. `extent_profile`).
+#[test]
+fn online_reload_rotates_digest_keys_and_updates_soft_limits_without_restart() -> TestResult<()> {
+    use riffdb_auth::bootstrap_secret::{SystemEntropy, generate_bootstrap_credential};
+    use riffdb_client_rust::{
+        BearerCredential, BootstrapCallMetadata,
+        BootstrapCredential as TransportBootstrapCredential, CallMetadata, RiffDbClient,
+        generate_capability_id, generate_request_id,
+    };
+    use riffdb_errors::PublicErrorKind;
+    use riffdb_proto::v1;
+    use riffdb_types::DatabaseAlias;
+
+    const CAP_KEYS_ROTATED_2_1: &[u8] = b"riffdb-capability-digest-keys-v1\n2:404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\n1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n";
+    const IDEM_KEYS_ROTATED_2_1: &[u8] = b"riffdb-idempotency-digest-keys-v1\n2:606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f\n1:202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\n";
+    const CAP_KEYS_DROP_1: &[u8] = b"riffdb-capability-digest-keys-v1\n2:404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\n";
+    const CAP_KEYS_WORLD_READABLE_3_2_1: &[u8] = b"riffdb-capability-digest-keys-v1\n3:808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f\n2:404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\n1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n";
+
+    let root = TestRoot::new("wp1055-online-reload")?;
+    let paths = ProcessPaths::new(root.path())?;
+    let app_addr = reserve_loopback_address()?;
+    let metrics_addr = reserve_loopback_address()?;
+
+    let alpha_db = root.path().join("alpha.redb");
+    let alpha_backups = root.path().join("alpha-backups");
+    let alpha_proj = root.path().join("alpha-projections");
+    let beta_db = root.path().join("beta.redb");
+    let beta_backups = root.path().join("beta-backups");
+    let beta_proj = root.path().join("beta-projections");
+    fs::create_dir_all(&alpha_backups)?;
+    fs::create_dir_all(&alpha_proj)?;
+    fs::create_dir_all(&beta_backups)?;
+    fs::create_dir_all(&beta_proj)?;
+
+    let render_config =
+        |alpha_quota: u64, alpha_write_rps: u32, alpha_extent: &str| -> TestResult<String> {
+            Ok(format!(
+                "[server]\n\
+             audience = \"wp1055-audience\"\n\
+             capability_keys = {cap:?}\n\
+             idempotency_keys = {idem:?}\n\
+             metrics_listen = {metrics:?}\n\
+             \n\
+             [server.application_listener]\n\
+             mode = \"loopback_cleartext\"\n\
+             listen = {app:?}\n\
+             \n\
+             [databases.alpha]\n\
+             path = {alpha_db:?}\n\
+             environment = \"test\"\n\
+             backup_root = {alpha_backups:?}\n\
+             projections_root = {alpha_proj:?}\n\
+             \n\
+             [databases.alpha.limits]\n\
+             extent_profile = {alpha_extent:?}\n\
+             max_storage_bytes = {alpha_quota}\n\
+             max_write_rps = {alpha_write_rps}\n\
+             write_burst = {alpha_write_rps}\n\
+             \n\
+             [databases.beta]\n\
+             path = {beta_db:?}\n\
+             environment = \"test\"\n\
+             backup_root = {beta_backups:?}\n\
+             projections_root = {beta_proj:?}\n\
+             \n\
+             [databases.beta.limits]\n\
+             extent_profile = \"compact\"\n",
+                cap = paths.capability_keys.to_str().ok_or("utf8")?,
+                idem = paths.idempotency_keys.to_str().ok_or("utf8")?,
+                metrics = metrics_addr.to_string(),
+                app = app_addr.to_string(),
+                alpha_db = alpha_db.to_str().ok_or("utf8")?,
+                alpha_backups = alpha_backups.to_str().ok_or("utf8")?,
+                alpha_proj = alpha_proj.to_str().ok_or("utf8")?,
+                beta_db = beta_db.to_str().ok_or("utf8")?,
+                beta_backups = beta_backups.to_str().ok_or("utf8")?,
+                beta_proj = beta_proj.to_str().ok_or("utf8")?,
+            ))
+        };
+
+    let config_path = root.path().join("riffdb.toml");
+    let quota_12m: u64 = 12 * 1024 * 1024;
+    let quota_32m: u64 = 32 * 1024 * 1024;
+    let quota_64m: u64 = 64 * 1024 * 1024;
+    fs::write(&config_path, render_config(quota_12m, 100, "compact")?)?;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    clear_server_environment(&mut command);
+    command.arg("--config").arg(&config_path);
+
+    let endpoint = format!("http://{app_addr}");
+    run_to_readiness_with(command, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())?
+                .connect()
+                .await?;
+            let mut client = RiffDbClient::from_channel(channel);
+
+            async fn bootstrap_admin(
+                client: &mut RiffDbClient,
+                alias: &'static str,
+                seed: u8,
+            ) -> TestResult<String> {
+                let credential = generate_bootstrap_credential(
+                    1_700_000_000_100 + u64::from(seed),
+                    &SystemEntropy,
+                )
+                .expect("bootstrap credential");
+                let token = std::str::from_utf8(credential.token().expose_secret())
+                    .expect("utf8 token")
+                    .to_owned();
+                let cap_id = credential.capability_id().into_bytes().to_vec();
+                let meta = BootstrapCallMetadata::new(
+                    TransportBootstrapCredential::new(&token).expect("transport bootstrap"),
+                )
+                .with_database(DatabaseAlias::new(alias).unwrap());
+                client
+                    .create_bootstrap_capability(
+                        v1::CreateCapabilityRequest {
+                            request_id: generate_request_id()?.into_bytes().to_vec(),
+                            mode: v1::CapabilityCreateMode::Bootstrap as i32,
+                            capability_id: cap_id,
+                            principal_id: format!("admin-{alias}"),
+                            actor_kind: v1::ActorKind::Human as i32,
+                            requested_lifetime_seconds: 3_600,
+                            audiences: vec!["wp1055-audience".to_owned()],
+                            grant: Some(v1::CapabilityGrant {
+                                tenant_scope: Some(v1::TenantScope {
+                                    scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                                }),
+                                partition_scope: Some(v1::PartitionScope {
+                                    scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                                }),
+                                permissions: vec![
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::DeployContract(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::ReadHealth(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::AdministerCapabilities(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                ],
+                                max_scan_rows: 100,
+                                ..v1::CapabilityGrant::default()
+                            }),
+                            rotates_capability_id: None,
+                        },
+                        &meta,
+                    )
+                    .await?;
+                Ok(token)
+            }
+
+            async fn check_health(
+                client: &mut RiffDbClient,
+                alias: &'static str,
+                token: &str,
+            ) -> TestResult<()> {
+                let meta = CallMetadata::authenticated(BearerCredential::new(token)?)
+                    .with_database(DatabaseAlias::new(alias)?);
+                client
+                    .health(
+                        v1::HealthRequest {
+                            request_id: Some(generate_request_id()?.into_bytes().to_vec()),
+                        },
+                        &meta,
+                    )
+                    .await?;
+                Ok(())
+            }
+
+            async fn deploy_v1_contract(
+                client: &mut RiffDbClient,
+                alias: &'static str,
+                token: &str,
+            ) -> Result<v1::DeployContractResponse, riffdb_client_rust::ClientError> {
+                const CONTRACT: &str = "\
+contract wp1055.reload version 1
+
+entity Item {
+  id: Uuid primary key
+  label: String
+}
+
+command CreateItem(id: Uuid, label: String) -> Item {
+  create Item {
+    id: id,
+    label: label,
+  }
+}
+";
+                let meta = CallMetadata::authenticated(BearerCredential::new(token).unwrap())
+                    .with_database(DatabaseAlias::new(alias).unwrap());
+                client
+                    .deploy_contract(
+                        v1::DeployContractRequest {
+                            request_id: generate_request_id().unwrap().into_bytes().to_vec(),
+                            source: CONTRACT.to_owned(),
+                            expected_active_version: None,
+                            expected_active_bundle_hash: Vec::new(),
+                            expected_candidate_bundle_hash: Vec::new(),
+                            retire_serving_versions_before: None,
+                        },
+                        &meta,
+                    )
+                    .await
+            }
+
+            fn atomic_write_secret(path: &Path, bytes: &[u8], mode: u32) -> TestResult<()> {
+                let tmp = path.with_extension("tmp");
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .mode(mode)
+                    .open(&tmp)?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                drop(file);
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+                fs::rename(&tmp, path)?;
+                Ok(())
+            }
+
+            let alpha_token_k1 = bootstrap_admin(&mut client, "alpha", 1).await?;
+            let beta_token_k1 = bootstrap_admin(&mut client, "beta", 2).await?;
+
+            // 1. Rotate capability_keys and idempotency_keys online (key 2 active, key 1 retained).
+            atomic_write_secret(&paths.capability_keys, CAP_KEYS_ROTATED_2_1, 0o600)?;
+            atomic_write_secret(&paths.idempotency_keys, IDEM_KEYS_ROTATED_2_1, 0o600)?;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+
+            // Confirm promoted active key ID 2 in both namespaces via /metrics.
+            let (_, metrics_after_rotate) = http_get(metrics_addr, "/metrics")?;
+            assert!(
+                metrics_after_rotate
+                    .contains("riffdb_digest_active_key_id{namespace=\"capability\"} 2"),
+                "capability key 2 must be promoted online:\n{metrics_after_rotate}"
+            );
+            assert!(
+                metrics_after_rotate
+                    .contains("riffdb_digest_active_key_id{namespace=\"idempotency\"} 2"),
+                "idempotency key 2 must be promoted online:\n{metrics_after_rotate}"
+            );
+
+            // Key-1 credential MUST still authenticate.
+            check_health(&mut client, "alpha", &alpha_token_k1).await?;
+            check_health(&mut client, "beta", &beta_token_k1).await?;
+
+            // Issue a new capability (must be signed under promoted key 2) and verify it works.
+            let alpha_meta_k1 = CallMetadata::authenticated(BearerCredential::new(&alpha_token_k1)?)
+                .with_database(DatabaseAlias::new("alpha")?);
+            let created = client
+                .create_capability(
+                    v1::CreateCapabilityRequest {
+                        request_id: generate_request_id()?.into_bytes().to_vec(),
+                        mode: v1::CapabilityCreateMode::Normal as i32,
+                        capability_id: generate_capability_id()?.into_bytes().to_vec(),
+                        principal_id: "rotated-service".to_owned(),
+                        actor_kind: v1::ActorKind::Service as i32,
+                        requested_lifetime_seconds: 3_600,
+                        audiences: vec!["wp1055-audience".to_owned()],
+                        grant: Some(v1::CapabilityGrant {
+                            tenant_scope: Some(v1::TenantScope {
+                                scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                            }),
+                            partition_scope: Some(v1::PartitionScope {
+                                scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                            }),
+                            permissions: vec![
+                                v1::CapabilityPermission {
+                                    permission: Some(
+                                        v1::capability_permission::Permission::DeployContract(
+                                            v1::Unit {},
+                                        ),
+                                    ),
+                                },
+                                v1::CapabilityPermission {
+                                    permission: Some(
+                                        v1::capability_permission::Permission::ReadHealth(
+                                            v1::Unit {},
+                                        ),
+                                    ),
+                                },
+                            ],
+                            max_scan_rows: 100,
+                            ..v1::CapabilityGrant::default()
+                        }),
+                        rotates_capability_id: None,
+                    },
+                    &alpha_meta_k1,
+                )
+                .await?;
+            let alpha_token_k2 = match created.result {
+                Some(v1::create_capability_response::Result::Normal(n)) => match n.result {
+                    Some(v1::normal_create_capability_result::Result::Created(c)) => c.token,
+                    other => return Err(format!("unexpected normal create: {other:?}").into()),
+                },
+                other => return Err(format!("unexpected create result: {other:?}").into()),
+            };
+            check_health(&mut client, "alpha", &alpha_token_k2).await?;
+
+            // 2. Fail-closed: dropping key 1 from capability_keys MUST be rejected;
+            //    alpha_token_k1 MUST keep authenticating.
+            atomic_write_secret(&paths.capability_keys, CAP_KEYS_DROP_1, 0o600)?;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            check_health(&mut client, "alpha", &alpha_token_k1).await?;
+            check_health(&mut client, "alpha", &alpha_token_k2).await?;
+
+            // 3. Fail-closed: world-readable (0644) capability_keys MUST be rejected.
+            atomic_write_secret(&paths.capability_keys, CAP_KEYS_WORLD_READABLE_3_2_1, 0o644)?;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let (_, metrics_after_bad_perm) = http_get(metrics_addr, "/metrics")?;
+            assert!(
+                metrics_after_bad_perm
+                    .contains("riffdb_digest_active_key_id{namespace=\"capability\"} 2"),
+                "world-readable key file must be rejected without promoting key 3:\n{metrics_after_bad_perm}"
+            );
+            check_health(&mut client, "alpha", &alpha_token_k1).await?;
+            check_health(&mut client, "alpha", &alpha_token_k2).await?;
+            // Restore valid 0600 key file.
+            atomic_write_secret(&paths.capability_keys, CAP_KEYS_ROTATED_2_1, 0o600)?;
+
+            // 4. Soft-limit online reload: grow alpha backups to 13 MiB (> 12 MiB quota),
+            //    confirm Overloaded, then raise max_storage_bytes to 32 MiB online without restart.
+            fs::write(
+                alpha_backups.join("oversized.bin"),
+                vec![0_u8; 13 * 1024 * 1024],
+            )?;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+
+            let err = deploy_v1_contract(&mut client, "alpha", &alpha_token_k2)
+                .await
+                .expect_err("alpha write must be refused at initial 12 MiB quota");
+            assert_eq!(
+                err.public_error().map(|e| e.kind()),
+                Some(PublicErrorKind::Overloaded)
+            );
+
+            // Rewrite riffdb.toml atomically raising alpha's max_storage_bytes to 32 MiB
+            // and adjusting write_rps to 50.
+            let cfg_tmp = root.path().join("riffdb.toml.tmp");
+            fs::write(&cfg_tmp, render_config(quota_32m, 50, "compact")?)?;
+            fs::rename(&cfg_tmp, &config_path)?;
+            tokio::time::sleep(Duration::from_millis(650)).await;
+
+            let (_, metrics_after_raise) = http_get(metrics_addr, "/metrics")?;
+            assert!(
+                metrics_after_raise.contains(&format!(
+                    "riffdb_database_storage_quota_bytes{{database=\"alpha\"}} {quota_32m}"
+                )),
+                "online soft-limit reload must update metrics quota gauge to 32 MiB:\n{metrics_after_raise}"
+            );
+
+            // Now alpha accepts writes again without any daemon restart!
+            deploy_v1_contract(&mut client, "alpha", &alpha_token_k2).await?;
+            // And sibling beta remained completely uninterrupted!
+            deploy_v1_contract(&mut client, "beta", &beta_token_k1).await?;
+
+            // 5. Fail-closed on immutable field drift (extent_profile compact -> standard):
+            //    even though max_storage_bytes also changes to 64 MiB, the entire reload MUST be rejected.
+            fs::write(&cfg_tmp, render_config(quota_64m, 50, "standard")?)?;
+            fs::rename(&cfg_tmp, &config_path)?;
+            tokio::time::sleep(Duration::from_millis(650)).await;
+
+            let (_, metrics_after_illegal) = http_get(metrics_addr, "/metrics")?;
+            assert!(
+                metrics_after_illegal.contains(&format!(
+                    "riffdb_database_storage_quota_bytes{{database=\"alpha\"}} {quota_32m}"
+                )),
+                "immutable extent_profile drift must fail closed and preserve 32 MiB quota:\n{metrics_after_illegal}"
+            );
+
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        })
+    })?;
+    Ok(())
+}

@@ -1218,10 +1218,37 @@ pub(crate) struct ServerAuthoritativeReadPort {
 
 impl ServerAuthoritativeReadPort {
     /// Joins the activated storage bridge, digest custody, and notification source once.
+    #[cfg(test)]
     pub(crate) fn new(
         catalog: &ServerCatalogReadPort,
         digest_provider: Arc<dyn IdempotencyDigestProvider>,
         readable_digests: ReadableIdempotencyDigestInventory,
+        database_id: DatabaseId,
+        environment: Environment,
+        notifications: FirstCommitNotificationHub,
+        driver: &BlockingPortDriver,
+    ) -> Self {
+        Self::with_live_idempotency_keys(
+            catalog,
+            digest_provider,
+            None,
+            readable_digests,
+            database_id,
+            environment,
+            notifications,
+            driver,
+        )
+    }
+
+    /// Joins the activated storage bridge with a live hot-reloading
+    /// `IdempotencyDigestKeyProvider` so newly promoted key IDs are immediately
+    /// readable for outcome lookup (`ADR-0445` Decision 2).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_live_idempotency_keys(
+        catalog: &ServerCatalogReadPort,
+        digest_provider: Arc<dyn IdempotencyDigestProvider>,
+        live_idempotency_keys: Option<Arc<riffdb_auth::IdempotencyDigestKeyProvider>>,
+        fallback_readable_digests: ReadableIdempotencyDigestInventory,
         database_id: DatabaseId,
         environment: Environment,
         notifications: FirstCommitNotificationHub,
@@ -1437,10 +1464,19 @@ impl ServerAuthoritativeReadPort {
         let outcome_database_id = database_id;
         let outcome_environment = environment.clone();
         let outcome = driver.executor(move |request| {
+            let live_inventory = live_idempotency_keys.as_ref().and_then(|keys| {
+                ReadableIdempotencyDigestInventory::new(
+                    keys.readable_key_ids().map(ReadableDigestKey::v1).collect(),
+                )
+                .ok()
+            });
+            let active_readable = live_inventory
+                .as_ref()
+                .unwrap_or(&fallback_readable_digests);
             read_outcome(
                 &outcome_storage,
                 digest_provider.as_ref(),
-                &readable_digests,
+                active_readable,
                 outcome_database_id,
                 &outcome_environment,
                 request,

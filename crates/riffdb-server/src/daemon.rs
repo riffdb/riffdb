@@ -45,7 +45,7 @@ use std::time::Duration;
 use futures_util::stream::FuturesUnordered;
 use riffdb_api_grpc::{GrpcApplication, GrpcDatabaseRoutes, GrpcLifecycleRoute, GrpcRequestLimits};
 use riffdb_api_mcp::MCP_PROTOCOL_VERSION;
-use riffdb_auth::{NoopAuthenticationTelemetry, load_digest_key_providers};
+use riffdb_auth::NoopAuthenticationTelemetry;
 use riffdb_config::{
     ApplicationListenerConfig, DirectTlsListenerConfig, ListenerBounds, LocalSocketListenerConfig,
     LoopbackCleartextListener, TlsServerIdentity,
@@ -5309,14 +5309,7 @@ async fn shutdown_before_ready(
 }
 
 fn load_production_digest_keys(config: &ServerConfig) -> Result<ProductionDigestKeys, DaemonError> {
-    load_digest_key_providers(
-        None,
-        Some(config.capability_key_path()),
-        None,
-        Some(config.idempotency_key_path()),
-    )
-    .map(ProductionDigestKeys::new)
-    .map_err(|_| DaemonError::DigestKeys)
+    crate::key_reload::load_or_attach_digest_keys(config)
 }
 
 fn startup_validation_inputs(

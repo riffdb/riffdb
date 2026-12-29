@@ -1,6 +1,6 @@
 //! Typed operational digest-key custody and exact configuration documents.
 
-use std::{error::Error, fmt, path::Path};
+use std::{error::Error, fmt, path::Path, sync::RwLock};
 
 use riffdb_types::{
     CapabilityTokenDigest, DigestKeyId, KeyedDigest, KeyedHashDomain, hash_capability_token_secret,
@@ -167,40 +167,61 @@ impl fmt::Debug for SecretDigestKey {
 ///
 /// Configuration order is retained exactly. The first entry is the only write
 /// key. Owned key material is non-`Clone`, never exposed, and zeroized on drop.
+/// Supports validated online rotation via [`Self::try_reload_from`] (`ADR-0445` Decision 2).
 pub struct CapabilityDigestKeyProvider {
-    keys: Vec<SecretDigestKey>,
+    keys: RwLock<Vec<SecretDigestKey>>,
 }
 
 impl CapabilityDigestKeyProvider {
     /// Parses the exact capability-key document defined by ADR-0009.
     pub fn parse_document(document: &[u8]) -> Result<Self, DigestKeyDocumentError> {
-        parse_document(document, CAPABILITY_HEADER).map(|keys| Self { keys })
+        parse_document(document, CAPABILITY_HEADER).map(|keys| Self {
+            keys: RwLock::new(keys),
+        })
     }
 
     /// Returns the current write key's nonsecret identifier.
     #[must_use]
     pub fn current_key_id(&self) -> DigestKeyId {
-        self.keys[0].id
+        self.keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+            .id
     }
 
     /// Iterates current then readable previous nonsecret key identifiers.
     pub fn readable_key_ids(&self) -> impl ExactSizeIterator<Item = DigestKeyId> + '_ {
-        self.keys.iter().map(|key| key.id)
+        let ids: Vec<DigestKeyId> = self
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|key| key.id)
+            .collect();
+        ids.into_iter()
     }
 
     /// Computes the current-key digest for one already decoded raw token.
     #[must_use]
     pub fn current_digest(&self, token: &RawCapabilityToken) -> CapabilityTokenDigest {
-        capability_digest(&self.keys[0], token)
+        let keys = self
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        capability_digest(&keys[0], token)
     }
 
     /// Computes the current-key contextual-causation MAC without exposing key material.
     #[must_use]
     pub fn current_contextual_causation_mac(&self, canonical_payload: &[u8]) -> KeyedDigest {
+        let keys = self
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         keyed_hash_secret(
             KeyedHashDomain::ContextualCausation,
-            self.keys[0].id,
-            &self.keys[0].material,
+            keys[0].id,
+            &keys[0].material,
             canonical_payload,
         )
     }
@@ -212,7 +233,11 @@ impl CapabilityDigestKeyProvider {
         canonical_payload: &[u8],
         supplied: &[u8; 32],
     ) -> bool {
-        self.keys.iter().fold(false, |matched, key| {
+        let keys = self
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        keys.iter().fold(false, |matched, key| {
             let expected = keyed_hash_secret(
                 KeyedHashDomain::ContextualCausation,
                 key.id,
@@ -246,8 +271,11 @@ impl CapabilityDigestKeyProvider {
         &self,
         token: &RawCapabilityToken,
     ) -> CapabilityDigestCandidates {
-        let digests = self
+        let keys = self
             .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let digests = keys
             .iter()
             .map(|key| capability_digest(key, token))
             .collect::<Vec<_>>();
@@ -256,14 +284,44 @@ impl CapabilityDigestKeyProvider {
             digests,
         }
     }
+
+    /// Atomically swaps the key ring with `candidate` (`ADR-0445` Decision 2).
+    ///
+    /// Fails closed if any currently loaded readable key ID is omitted from
+    /// `candidate` or if an existing key ID's secret material changed.
+    pub fn try_reload_from(
+        &self,
+        candidate: Self,
+    ) -> Result<DigestKeyRotationSummary, DigestKeyReloadError> {
+        let next = candidate
+            .keys
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut current = self
+            .keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        validate_key_ring_reload(&current, &next)?;
+        let summary = DigestKeyRotationSummary {
+            previous_active_key_id: current[0].id,
+            active_key_id: next[0].id,
+            readable_key_count: next.len(),
+        };
+        *current = next;
+        Ok(summary)
+    }
 }
 
 impl fmt::Debug for CapabilityDigestKeyProvider {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys = self
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         formatter
             .debug_struct("CapabilityDigestKeyProvider")
-            .field("current_key_id", &self.current_key_id())
-            .field("readable_key_count", &self.keys.len())
+            .field("current_key_id", &keys[0].id)
+            .field("readable_key_count", &keys.len())
             .field("key_material", &"[REDACTED]")
             .finish()
     }
@@ -341,38 +399,58 @@ impl fmt::Debug for BootstrapDigestCandidates {
 ///
 /// The provider accepts only an already canonical idempotency payload and
 /// returns domain-fixed digests; operational key bytes never cross this API.
+/// Supports validated online rotation via [`Self::try_reload_from`] (`ADR-0445` Decision 2).
 pub struct IdempotencyDigestKeyProvider {
-    keys: Vec<SecretDigestKey>,
+    keys: RwLock<Vec<SecretDigestKey>>,
 }
 
 impl IdempotencyDigestKeyProvider {
     /// Parses the exact idempotency-key document defined by ADR-0009.
     pub fn parse_document(document: &[u8]) -> Result<Self, DigestKeyDocumentError> {
-        parse_document(document, IDEMPOTENCY_HEADER).map(|keys| Self { keys })
+        parse_document(document, IDEMPOTENCY_HEADER).map(|keys| Self {
+            keys: RwLock::new(keys),
+        })
     }
 
     /// Returns the current write key's nonsecret identifier.
     #[must_use]
     pub fn current_key_id(&self) -> DigestKeyId {
-        self.keys[0].id
+        self.keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+            .id
     }
 
     /// Iterates current then readable previous nonsecret key identifiers.
     pub fn readable_key_ids(&self) -> impl ExactSizeIterator<Item = DigestKeyId> + '_ {
-        self.keys.iter().map(|key| key.id)
+        let ids: Vec<DigestKeyId> = self
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|key| key.id)
+            .collect();
+        ids.into_iter()
     }
 
     /// Computes the current-key digest for a canonical idempotency payload.
     #[must_use]
     pub fn current_digest(&self, canonical_payload: &[u8]) -> KeyedDigest {
-        idempotency_digest(&self.keys[0], canonical_payload)
+        let keys = self
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        idempotency_digest(&keys[0], canonical_payload)
     }
 
     /// Computes every readable-key candidate before any match is selected.
     #[must_use]
     pub fn digest_candidates(&self, canonical_payload: &[u8]) -> IdempotencyDigestCandidates {
-        let digests = self
+        let keys = self
             .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let digests = keys
             .iter()
             .map(|key| idempotency_digest(key, canonical_payload))
             .collect::<Vec<_>>();
@@ -381,17 +459,156 @@ impl IdempotencyDigestKeyProvider {
             digests,
         }
     }
+
+    /// Atomically swaps the key ring with `candidate` (`ADR-0445` Decision 2).
+    ///
+    /// Fails closed if any currently loaded readable key ID is omitted from
+    /// `candidate` or if an existing key ID's secret material changed.
+    pub fn try_reload_from(
+        &self,
+        candidate: Self,
+    ) -> Result<DigestKeyRotationSummary, DigestKeyReloadError> {
+        let next = candidate
+            .keys
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut current = self
+            .keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        validate_key_ring_reload(&current, &next)?;
+        let summary = DigestKeyRotationSummary {
+            previous_active_key_id: current[0].id,
+            active_key_id: next[0].id,
+            readable_key_count: next.len(),
+        };
+        *current = next;
+        Ok(summary)
+    }
 }
 
 impl fmt::Debug for IdempotencyDigestKeyProvider {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys = self
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         formatter
             .debug_struct("IdempotencyDigestKeyProvider")
-            .field("current_key_id", &self.current_key_id())
-            .field("readable_key_count", &self.keys.len())
+            .field("current_key_id", &keys[0].id)
+            .field("readable_key_count", &keys.len())
             .field("key_material", &"[REDACTED]")
             .finish()
     }
+}
+
+/// Non-secret summary of a validated online digest-key reload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DigestKeyRotationSummary {
+    /// Previously active write key identifier.
+    pub previous_active_key_id: DigestKeyId,
+    /// Newly active write key identifier.
+    pub active_key_id: DigestKeyId,
+    /// Total readable keys in the updated ring.
+    pub readable_key_count: usize,
+}
+
+/// Safe, non-secret refusal for an online digest-key reload attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DigestKeyReloadError {
+    /// Candidate key ring was empty.
+    EmptyCandidate,
+    /// Candidate key ring omitted a currently loaded readable key ID.
+    KeyDropped,
+    /// Candidate key ring reused an existing key ID with different secret bytes.
+    KeyMaterialMismatch,
+}
+
+impl fmt::Display for DigestKeyReloadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyCandidate => formatter.write_str("candidate digest-key ring is empty"),
+            Self::KeyDropped => {
+                formatter.write_str("candidate digest-key ring dropped a currently active key ID")
+            }
+            Self::KeyMaterialMismatch => formatter
+                .write_str("candidate digest-key ring changed key material for an existing key ID"),
+        }
+    }
+}
+
+impl Error for DigestKeyReloadError {}
+
+fn validate_key_ring_reload(
+    current: &[SecretDigestKey],
+    candidate: &[SecretDigestKey],
+) -> Result<(), DigestKeyReloadError> {
+    if candidate.is_empty() {
+        return Err(DigestKeyReloadError::EmptyCandidate);
+    }
+    for existing in current {
+        let Some(matched) = candidate.iter().find(|entry| entry.id == existing.id) else {
+            return Err(DigestKeyReloadError::KeyDropped);
+        };
+        let diff = existing
+            .material
+            .as_ref()
+            .iter()
+            .zip(matched.material.as_ref())
+            .fold(0_u8, |acc, (a, b)| acc | (a ^ b));
+        if diff != 0 {
+            return Err(DigestKeyReloadError::KeyMaterialMismatch);
+        }
+    }
+    Ok(())
+}
+
+/// Atomically validates and reloads both typed digest-key rings together
+/// (`ADR-0445` Decision 2).
+///
+/// Cross-namespace disjointness is already enforced by constructing `candidate`
+/// (`DigestKeyProviders`). Both key rings are validated before either write
+/// lock is mutated so a refusal in one namespace leaves the other untouched.
+pub fn try_reload_digest_key_pair(
+    capability: &CapabilityDigestKeyProvider,
+    idempotency: &IdempotencyDigestKeyProvider,
+    candidate: DigestKeyProviders,
+) -> Result<(DigestKeyRotationSummary, DigestKeyRotationSummary), DigestKeyReloadError> {
+    let (next_cap_provider, next_idem_provider) = candidate.into_parts();
+    let next_cap = next_cap_provider
+        .keys
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let next_idem = next_idem_provider
+        .keys
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut cur_cap = capability
+        .keys
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cur_idem = idempotency
+        .keys
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    validate_key_ring_reload(&cur_cap, &next_cap)?;
+    validate_key_ring_reload(&cur_idem, &next_idem)?;
+
+    let cap_summary = DigestKeyRotationSummary {
+        previous_active_key_id: cur_cap[0].id,
+        active_key_id: next_cap[0].id,
+        readable_key_count: next_cap.len(),
+    };
+    let idem_summary = DigestKeyRotationSummary {
+        previous_active_key_id: cur_idem[0].id,
+        active_key_id: next_idem[0].id,
+        readable_key_count: next_idem.len(),
+    };
+    *cur_cap = next_cap;
+    *cur_idem = next_idem;
+    Ok((cap_summary, idem_summary))
 }
 
 /// Bounded idempotency digests for every configured readable key.
@@ -436,13 +653,23 @@ impl DigestKeyProviders {
         capability: CapabilityDigestKeyProvider,
         idempotency: IdempotencyDigestKeyProvider,
     ) -> Result<Self, DigestKeyNamespaceError> {
-        if capability.keys.iter().any(|capability_key| {
-            idempotency.keys.iter().any(|idempotency_key| {
+        let cap_keys = capability
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idem_keys = idempotency
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cap_keys.iter().any(|capability_key| {
+            idem_keys.iter().any(|idempotency_key| {
                 capability_key.material.as_ref() == idempotency_key.material.as_ref()
             })
         }) {
             return Err(DigestKeyNamespaceError::ReusedKeyMaterial);
         }
+        drop(cap_keys);
+        drop(idem_keys);
         Ok(Self {
             capability,
             idempotency,
@@ -1011,6 +1238,61 @@ mod tests {
             provider.current_key_id(),
             DigestKeyId::new(7).expect("nonzero")
         );
+    }
+
+    #[test]
+    fn online_reload_promotes_new_key_and_fails_closed_on_key_drop_or_mutation() {
+        let cap_v1 = CapabilityDigestKeyProvider::parse_document(&capability_document(&format!(
+            "1:{KEY_ZERO_TO_31}\n"
+        )))
+        .expect("cap v1");
+        let idem_v1 = IdempotencyDigestKeyProvider::parse_document(&idempotency_document(
+            &format!("1:{KEY_32_TO_63}\n"),
+        ))
+        .expect("idem v1");
+
+        // Promote key 2 while retaining key 1 in both namespaces.
+        let key_cap_2 = encode_hex(&[0x41_u8; 32]);
+        let key_idem_2 = encode_hex(&[0x52_u8; 32]);
+        let next_pair = DigestKeyProviders::parse_documents(
+            &capability_document(&format!("2:{key_cap_2}\n1:{KEY_ZERO_TO_31}\n")),
+            &idempotency_document(&format!("2:{key_idem_2}\n1:{KEY_32_TO_63}\n")),
+        )
+        .expect("rotated pair");
+        let (cap_summary, idem_summary) =
+            try_reload_digest_key_pair(&cap_v1, &idem_v1, next_pair).expect("reload succeeds");
+        assert_eq!(cap_summary.previous_active_key_id.get(), 1);
+        assert_eq!(cap_summary.active_key_id.get(), 2);
+        assert_eq!(cap_summary.readable_key_count, 2);
+        assert_eq!(idem_summary.active_key_id.get(), 2);
+        assert_eq!(cap_v1.current_key_id().get(), 2);
+        assert_eq!(idem_v1.current_key_id().get(), 2);
+
+        // Fail closed when dropping key 1 from capability ring.
+        let drop_pair = DigestKeyProviders::parse_documents(
+            &capability_document(&format!("2:{key_cap_2}\n")),
+            &idempotency_document(&format!("2:{key_idem_2}\n1:{KEY_32_TO_63}\n")),
+        )
+        .expect("parse drop pair");
+        assert_eq!(
+            try_reload_digest_key_pair(&cap_v1, &idem_v1, drop_pair).unwrap_err(),
+            DigestKeyReloadError::KeyDropped
+        );
+
+        // Fail closed when mutating key material for an existing key ID.
+        let mutated = encode_hex(&[0x99_u8; 32]);
+        let mutated_pair = DigestKeyProviders::parse_documents(
+            &capability_document(&format!("2:{key_cap_2}\n1:{mutated}\n")),
+            &idempotency_document(&format!("2:{key_idem_2}\n1:{KEY_32_TO_63}\n")),
+        )
+        .expect("parse mutated pair");
+        assert_eq!(
+            try_reload_digest_key_pair(&cap_v1, &idem_v1, mutated_pair).unwrap_err(),
+            DigestKeyReloadError::KeyMaterialMismatch
+        );
+        // Active rings remain completely intact after refused reloads.
+        assert_eq!(cap_v1.readable_key_ids().len(), 2);
+        assert_eq!(idem_v1.readable_key_ids().len(), 2);
     }
 
     fn encode_hex(bytes: &[u8]) -> String {

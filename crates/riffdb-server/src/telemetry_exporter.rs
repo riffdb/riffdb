@@ -17,6 +17,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::routing::get;
+use riffdb_auth::{CapabilityDigestKeyProvider, IdempotencyDigestKeyProvider};
 use riffdb_observability::{Observability, RequiredCounter, RequiredGauge};
 use riffdb_types::DatabaseAlias;
 use tokio::sync::watch;
@@ -101,6 +102,18 @@ impl MultiDatabaseMetricsRegistry {
             .is_some_and(|entry| entry.generation == generation)
         {
             guard.remove(alias);
+        }
+    }
+
+    fn update_quota(&self, alias: &DatabaseAlias, generation: u64, max_storage_bytes: Option<u64>) {
+        let mut guard = self
+            .databases
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(alias)
+            && entry.generation == generation
+        {
+            entry.descriptor.max_storage_bytes = max_storage_bytes;
         }
     }
 
@@ -268,6 +281,36 @@ impl Drop for SharedMetricsListener {
 static SHARED_METRICS_LISTENERS: LazyLock<Mutex<HashMap<SocketAddr, Weak<SharedMetricsListener>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+type DigestKeyProvidersSlot = Option<(
+    Weak<CapabilityDigestKeyProvider>,
+    Weak<IdempotencyDigestKeyProvider>,
+)>;
+
+static ACTIVE_DIGEST_KEY_PROVIDERS: LazyLock<Mutex<DigestKeyProvidersSlot>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Registers the process's live digest-key providers so `/metrics` can export
+/// non-secret active key IDs (`riffdb_digest_active_key_id`).
+pub(crate) fn register_digest_key_providers(
+    capability: Arc<CapabilityDigestKeyProvider>,
+    idempotency: Arc<IdempotencyDigestKeyProvider>,
+) {
+    let mut guard = ACTIVE_DIGEST_KEY_PROVIDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some((Arc::downgrade(&capability), Arc::downgrade(&idempotency)));
+}
+
+fn active_digest_key_ids() -> Option<(u32, u32)> {
+    let guard = ACTIVE_DIGEST_KEY_PROVIDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (cap_weak, idem_weak) = guard.as_ref()?;
+    let cap = cap_weak.upgrade()?;
+    let idem = idem_weak.upgrade()?;
+    Some((cap.current_key_id().get(), idem.current_key_id().get()))
+}
+
 fn acquire_shared_metrics_listener(
     listen_addr: SocketAddr,
     fallback_observability: Option<Arc<Observability>>,
@@ -303,6 +346,16 @@ pub(crate) struct DatabaseMetricsRegistrationGuard {
     listener: Arc<SharedMetricsListener>,
     alias: DatabaseAlias,
     generation: Option<u64>,
+}
+
+impl DatabaseMetricsRegistrationGuard {
+    fn update_storage_quota(&self, max_storage_bytes: Option<u64>) {
+        if let Some(generation) = self.generation {
+            self.listener
+                .registry
+                .update_quota(&self.alias, generation, max_storage_bytes);
+        }
+    }
 }
 
 impl Drop for DatabaseMetricsRegistrationGuard {
@@ -539,6 +592,14 @@ impl RunningTelemetryExporter {
         self.local_address
     }
 
+    /// Updates the exported `riffdb_database_storage_quota_bytes` gauge after
+    /// an online soft-limit reload (`ADR-0445` Decision 2).
+    pub(crate) fn update_storage_quota(&self, max_storage_bytes: Option<u64>) {
+        if let Some(guard) = &self.metrics_registration {
+            guard.update_storage_quota(max_storage_bytes);
+        }
+    }
+
     /// Signals background tasks to stop, awaits one final bounded OTLP/HTTP push,
     /// and writes one final post-drain flight-recorder snapshot.
     pub(crate) async fn shutdown_async(&mut self) {
@@ -758,6 +819,22 @@ fn append_multi_database_prometheus_metrics(
         let _ = writeln!(
             output,
             "riffdb_database_commits_total{{database=\"{alias}\"}} {commits}"
+        );
+    }
+
+    if let Some((cap_key_id, idem_key_id)) = active_digest_key_ids() {
+        let _ = writeln!(
+            output,
+            "# HELP riffdb_digest_active_key_id Non-secret active signing digest key ID per namespace."
+        );
+        let _ = writeln!(output, "# TYPE riffdb_digest_active_key_id gauge");
+        let _ = writeln!(
+            output,
+            "riffdb_digest_active_key_id{{namespace=\"capability\"}} {cap_key_id}"
+        );
+        let _ = writeln!(
+            output,
+            "riffdb_digest_active_key_id{{namespace=\"idempotency\"}} {idem_key_id}"
         );
     }
 }

@@ -55,6 +55,7 @@ mod http_ingress;
 mod identifiers;
 mod installation_adapter;
 mod inventory_reload;
+mod key_reload;
 mod lifecycle;
 mod lifecycle_service;
 mod maintenance_adapter;

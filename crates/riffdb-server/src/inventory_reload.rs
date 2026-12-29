@@ -166,6 +166,12 @@ impl ReloadableDatabaseInventory {
         event_sender: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
         recovery: MaintenanceRecoveryController,
     ) {
+        let cap_path = current_config.capability_key_path().to_path_buf();
+        let idem_path = current_config.idempotency_key_path().to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::key_reload::poll_digest_keys_for_paths(&cap_path, &idem_path);
+        })
+        .await;
         let Ok(observed) = transport_file_identity(&self.config_path, false) else {
             if !self.unavailable_reported {
                 crate::operational_logging::emit(
@@ -306,6 +312,7 @@ pub(crate) async fn reconcile_multi_database_inventory(
         .collect();
 
     if added_configs.is_empty() && removed_aliases.is_empty() {
+        apply_retained_soft_limit_updates(&current_by_alias, &candidate_by_alias, graphs);
         *current_config = candidate_config;
         return Ok(InventoryReconciliationSummary::default());
     }
@@ -421,6 +428,7 @@ pub(crate) async fn reconcile_multi_database_inventory(
     }
 
     // The added databases are installed: they hold their directories now.
+    apply_retained_soft_limit_updates(&current_by_alias, &candidate_by_alias, graphs);
     claims.keep();
     *current_config = candidate_config;
     if let Some(err) = deprovision_error {
@@ -516,6 +524,28 @@ fn validate_reload_compatibility(
     Ok(())
 }
 
+fn apply_retained_soft_limit_updates(
+    current_by_alias: &BTreeMap<&DatabaseAlias, &DatabaseConfig>,
+    candidate_by_alias: &BTreeMap<&DatabaseAlias, &DatabaseConfig>,
+    graphs: &[MultiDatabaseGraph],
+) {
+    for (alias, candidate_db) in candidate_by_alias {
+        let Some(existing_db) = current_by_alias.get(alias) else {
+            continue;
+        };
+        if existing_db.limits() == candidate_db.limits() {
+            continue;
+        }
+        if let Some(entry) = graphs
+            .iter()
+            .find(|g| !g.deprovisioned && &g.alias == *alias)
+            && let Some(running) = entry.graph.as_ref()
+        {
+            running.update_soft_limits(candidate_db.limits());
+        }
+    }
+}
+
 fn retained_database_compatible(existing: &DatabaseConfig, candidate: &DatabaseConfig) -> bool {
     existing.database_path() == candidate.database_path()
         && existing.backup_root() == candidate.backup_root()
@@ -524,7 +554,7 @@ fn retained_database_compatible(existing: &DatabaseConfig, candidate: &DatabaseC
         && existing.projections() == candidate.projections()
         && existing.outbox() == candidate.outbox()
         && existing.archives() == candidate.archives()
-        && existing.limits() == candidate.limits()
+        && existing.limits().immutable_fields_equal(candidate.limits())
         && existing.replication().control_plane == candidate.replication().control_plane
         && existing.follower().is_none()
         && candidate.follower().is_none()

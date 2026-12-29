@@ -229,6 +229,7 @@ fn p1_coordinator_workload_capacity() -> u16 {
 pub(crate) struct ProductionDigestKeys {
     capability: Arc<CapabilityDigestKeyProvider>,
     idempotency: Arc<IdempotencyDigestKeyProvider>,
+    key_watcher: Option<Arc<crate::key_reload::LiveDigestKeyWatcher>>,
 }
 
 impl ProductionDigestKeys {
@@ -238,7 +239,16 @@ impl ProductionDigestKeys {
         Self {
             capability: Arc::new(capability),
             idempotency: Arc::new(idempotency),
+            key_watcher: None,
         }
+    }
+
+    pub(crate) fn with_watcher(
+        mut self,
+        watcher: Arc<crate::key_reload::LiveDigestKeyWatcher>,
+    ) -> Self {
+        self.key_watcher = Some(watcher);
+        self
     }
 
     /// Borrows capability keys for startup inventory construction.
@@ -254,6 +264,11 @@ impl ProductionDigestKeys {
     /// Shares capability keys with the private staged-authorization driver.
     pub(crate) fn shared_capability(&self) -> Arc<CapabilityDigestKeyProvider> {
         Arc::clone(&self.capability)
+    }
+
+    /// Shares idempotency keys with live telemetry or readers.
+    pub(crate) fn shared_idempotency(&self) -> Arc<IdempotencyDigestKeyProvider> {
+        Arc::clone(&self.idempotency)
     }
 
     fn into_parts(
@@ -693,9 +708,10 @@ impl ProductionGraphBuilder {
         let query_modules: Arc<dyn QueryModuleReadPort> = catalog_adapter.clone();
         let reactive_modules: Arc<dyn ReactiveModuleReadPort> = catalog_adapter.clone();
         let authoritative: Arc<dyn AuthoritativeReadPort> =
-            Arc::new(ServerAuthoritativeReadPort::new(
+            Arc::new(ServerAuthoritativeReadPort::with_live_idempotency_keys(
                 catalog_adapter.as_ref(),
                 Arc::clone(&idempotency_digests),
+                Some(Arc::clone(&idempotency_keys)),
                 readable_idempotency_digests,
                 database_id,
                 environment.clone(),
@@ -1198,13 +1214,12 @@ impl ProductionGraphBuilder {
                 .and_then(|outbox| outbox.directory().map(std::path::Path::to_path_buf)),
             Some(backup_root.clone()),
         );
-        let providers = if limits.has_admission_governor() {
-            providers.with_resource_admission(Arc::new(
-                crate::config::ServerDatabaseResourceGovernor::new(limits, disk_paths.clone()),
-            ))
-        } else {
-            providers
-        };
+        let resource_governor = Arc::new(crate::config::ServerDatabaseResourceGovernor::new(
+            limits,
+            disk_paths.clone(),
+        ));
+        let providers = providers.with_resource_admission(Arc::clone(&resource_governor)
+            as Arc<dyn riffdb_service::DatabaseResourceAdmissionPort>);
         let identity = ServiceIdentity::new(
             database_id,
             environment.clone(),
@@ -1780,6 +1795,7 @@ impl ProductionGraphBuilder {
             retention_lane,
             source_worker,
             outbox_worker,
+            resource_governor,
             telemetry_exporter,
             exact_worker: Some(exact_worker),
             columnar_worker: Some(columnar_worker),
@@ -1889,6 +1905,7 @@ pub(crate) struct RunningProductionGraph {
     retention_lane: crate::retention_worker::RunningRetentionLane,
     source_worker: crate::source_worker::RunningSourceWorker,
     outbox_worker: Option<crate::outbox_worker::RunningLocalOutbox>,
+    resource_governor: Arc<crate::config::ServerDatabaseResourceGovernor>,
     telemetry_exporter: crate::telemetry_exporter::RunningTelemetryExporter,
     exact_worker: Option<RunningExactTextWorker>,
     columnar_worker: Option<RunningColumnarWorker>,
@@ -1969,6 +1986,14 @@ impl Drop for RunningProductionGraph {
 }
 
 impl RunningProductionGraph {
+    /// Atomically updates soft per-database quotas and rate limits online
+    /// (`ADR-0445` Decision 2).
+    pub(crate) fn update_soft_limits(&self, limits: crate::config::DatabaseLimitsConfig) {
+        self.resource_governor.update_soft_limits(limits);
+        self.telemetry_exporter
+            .update_storage_quota(limits.max_storage_bytes().map(std::num::NonZeroU64::get));
+    }
+
     /// Exact successful command-completion groups by size, with no business labels.
     pub(crate) fn write_completion_group_snapshot(
         &self,

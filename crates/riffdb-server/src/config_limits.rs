@@ -3,7 +3,7 @@
 use super::*;
 use std::fs;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use riffdb_errors::PublicError;
@@ -137,8 +137,16 @@ impl DatabaseLimitsConfig {
         self.idle_hibernate
     }
 
-    pub(crate) const fn has_admission_governor(self) -> bool {
-        self.max_storage_bytes.is_some() || self.write_rate.is_some() || self.read_rate.is_some()
+    /// Returns true when all immutable (non-hot-reloadable) limit fields match.
+    ///
+    /// Soft fields (`max_storage_bytes`, `write_rate`, `read_rate`) may be
+    /// updated online without restarting (`ADR-0445` Decision 2).
+    pub(crate) fn immutable_fields_equal(self, other: Self) -> bool {
+        self.max_blocking_operations == other.max_blocking_operations
+            && self.blocking_worker_threads == other.blocking_worker_threads
+            && self.max_coordinator_capacity == other.max_coordinator_capacity
+            && self.extent_profile == other.extent_profile
+            && self.idle_hibernate == other.idle_hibernate
     }
 }
 
@@ -503,12 +511,18 @@ fn directory_tree_bytes(root: &Path) -> u64 {
     total
 }
 
-/// Server-owned runtime enforcer for per-database rate and storage quotas.
-pub(crate) struct ServerDatabaseResourceGovernor {
-    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+struct SoftLimitState {
     storage_quota: Option<StorageQuotaPaths>,
     write_bucket: Option<TokenBucket>,
     read_bucket: Option<TokenBucket>,
+}
+
+/// Server-owned runtime enforcer for per-database rate and storage quotas.
+/// Supports O(1) atomic online updates of soft limits (`ADR-0445` Decision 2).
+pub(crate) struct ServerDatabaseResourceGovernor {
+    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    disk_paths: DatabaseDiskPaths,
+    state: RwLock<SoftLimitState>,
 }
 
 impl ServerDatabaseResourceGovernor {
@@ -522,16 +536,39 @@ impl ServerDatabaseResourceGovernor {
         clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     ) -> Self {
         let now = clock();
+        let state = build_soft_limit_state(limits, &disk_paths, now);
         Self {
             clock,
-            storage_quota: limits
-                .max_storage_bytes
-                .map(|max_storage_bytes| StorageQuotaPaths::new(max_storage_bytes, disk_paths)),
-            write_bucket: limits
-                .write_rate
-                .map(|config| TokenBucket::new(config, now)),
-            read_bucket: limits.read_rate.map(|config| TokenBucket::new(config, now)),
+            disk_paths,
+            state: RwLock::new(state),
         }
+    }
+
+    /// Atomically replaces soft per-database quotas and token buckets online.
+    pub(crate) fn update_soft_limits(&self, limits: DatabaseLimitsConfig) {
+        let now = (self.clock)();
+        let next = build_soft_limit_state(limits, &self.disk_paths, now);
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = next;
+    }
+}
+
+fn build_soft_limit_state(
+    limits: DatabaseLimitsConfig,
+    disk_paths: &DatabaseDiskPaths,
+    now: Instant,
+) -> SoftLimitState {
+    SoftLimitState {
+        storage_quota: limits
+            .max_storage_bytes
+            .map(|max_storage_bytes| StorageQuotaPaths::new(max_storage_bytes, disk_paths.clone())),
+        write_bucket: limits
+            .write_rate
+            .map(|config| TokenBucket::new(config, now)),
+        read_bucket: limits.read_rate.map(|config| TokenBucket::new(config, now)),
     }
 }
 
@@ -540,20 +577,30 @@ impl DatabaseResourceAdmissionPort for ServerDatabaseResourceGovernor {
         if operation_is_exempt_from_resource_limits(operation) {
             return Ok(());
         }
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.storage_quota.is_none()
+            && state.write_bucket.is_none()
+            && state.read_bucket.is_none()
+        {
+            return Ok(());
+        }
         let now = (self.clock)();
         if operation_grows_authoritative_storage(operation)
-            && let Some(storage_quota) = &self.storage_quota
+            && let Some(storage_quota) = &state.storage_quota
             && !storage_quota.is_within_quota(now)
         {
             return Err(PublicError::overloaded());
         }
         if operation_uses_write_rate_bucket(operation) {
-            if let Some(bucket) = &self.write_bucket
+            if let Some(bucket) = &state.write_bucket
                 && !bucket.try_acquire(now)
             {
                 return Err(PublicError::overloaded());
             }
-        } else if let Some(bucket) = &self.read_bucket
+        } else if let Some(bucket) = &state.read_bucket
             && !bucket.try_acquire(now)
         {
             return Err(PublicError::overloaded());

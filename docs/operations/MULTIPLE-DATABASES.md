@@ -50,13 +50,33 @@ active peer aliases:
   the alias from gRPC and hosted MCP routing, drains its per-database workers, writes
   `CleanCloseState::Clean`, and releases its `redb` file lock while leaving its durable
   file on disk.
+- **Online soft-limit updates:** Updating soft per-database quotas in
+  `[databases.<alias>.limits]` (`max_storage_bytes`, `max_write_rps`,
+  `write_burst`, `max_read_rps`, `read_burst`) takes effect atomically online
+  without restarting the process or interrupting sibling databases, and
+  refreshes `riffdb_database_storage_quota_bytes` on `/metrics`. Immutable
+  fields (`path`, `backup_root`, `projections_root`, `environment`,
+  `[databases.<alias>.outbox]`, `extent_profile`, `max_blocking_operations`,
+  `blocking_worker_threads`, `max_coordinator_capacity`,
+  `idle_hibernate_seconds`, and control-plane topology) remain strictly
+  fail-closed (`retained_database_changed`) and require a restart.
+- **Online digest-key rotation:** Updating `capability_keys` or
+  `idempotency_keys` on disk (atomically replacing a mode-`0600` regular file
+  with a new active signing key ID prepended while retaining every previously
+  loaded verifying key ID with unchanged bytes and cross-namespace disjointness)
+  promotes the new active signing key online without restarting and updates
+  `riffdb_digest_active_key_id{namespace="capability|idempotency"}` on
+  `/metrics`. World-readable files, malformed documents, cross-namespace key
+  reuse, key-material mutation, or dropping a currently loaded key ID fail
+  closed while leaving the active key rings intact.
 - **Fail-closed validation:** If a modified configuration file is malformed, exceeds
-  512 databases (`512 KiB` configuration document bound), mutates an existing
-  `[databases.<alias>]` entry (`retained_database_changed` — such as changing its
-  `path`, `projections_root`, or `[databases.<alias>.outbox]` after the alias is
-  opened), or mutates process-wide listener, TLS, authentication, or resource
-  settings, the reload is rejected with a warning diagnostic (`config reload rejected`)
-  and the previously active database inventory remains unchanged. An added
+  512 databases (`512 KiB` configuration document bound), mutates an immutable
+  field of an existing `[databases.<alias>]` entry (`retained_database_changed` —
+  such as changing its `path`, `projections_root`, `extent_profile`, or
+  `[databases.<alias>.outbox]` after the alias is opened), or mutates
+  process-wide listener, TLS, authentication, or resource settings, the reload
+  is rejected with a warning diagnostic (`config reload rejected`) and the
+  previously active database inventory remains unchanged. An added
   database whose data directory another `riffdbd` owns is rejected with
   `data_directory_in_use`, and one beside a role state written for another store
   with `role_state_of_another_store` or `role_state_without_store` (see

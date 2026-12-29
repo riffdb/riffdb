@@ -49367,6 +49367,13 @@ work_packages:
     interface_safety: Reload never weakens 0600 file permission checks, never drops an active verifying key ID prematurely, and never mutates immutable database paths, outbox, or cluster listener TLS online.
     scale: Key inventories remain strictly bounded in key count and file size; soft-limit swaps are O(1) atomic updates per alias.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-29'
+    decisions_taken:
+    - Used RwLock-backed rings inside CapabilityDigestKeyProvider and IdempotencyDigestKeyProvider with atomic cross-namespace pair validation (try_reload_digest_key_pair) so every primary, follower, and read port observes rotations simultaneously without dropping active key IDs.
+    - Exported non-secret active key IDs on riffdb_digest_active_key_id{namespace="capability|idempotency"} for operator observability and boundary proof.
+    - Kept ServerDatabaseResourceGovernor installed on every primary graph with an RwLock-backed SoftLimitState so adding or adjusting soft limits online is an O(1) atomic swap without restarts.
 
 - id: WP-1056
   name: Operator multi-tenant quotas, compact extents, mTLS clientCa, HTTP/MCP listeners, strict NetworkPolicies, and PVC expansion
