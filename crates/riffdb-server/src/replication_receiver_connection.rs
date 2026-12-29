@@ -204,6 +204,7 @@ impl BootstrapReceiverJobs {
                 stated: Some(stated),
                 commit_profile: self.commit_profile,
                 extent_profile: self.extent_profile,
+                cache_profile: self.cache_profile,
             }),
             stream: Some(stream),
             stated,

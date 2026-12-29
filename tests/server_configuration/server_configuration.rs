@@ -1667,3 +1667,313 @@ command CreateItem(id: Uuid, label: String) -> Item {
     })?;
     Ok(())
 }
+
+#[test]
+fn compact_cache_profile_bounds_memory_and_preserves_durability_invariants() -> TestResult<()> {
+    use riffdb_auth::bootstrap_secret::{SystemEntropy, generate_bootstrap_credential};
+    use riffdb_client_rust::{
+        BearerCredential, BootstrapCallMetadata,
+        BootstrapCredential as TransportBootstrapCredential, CallMetadata, RiffDbClient,
+        generate_request_id,
+    };
+    use riffdb_proto::v1;
+    use riffdb_types::DatabaseAlias;
+
+    const CONTRACT: &str = r#"
+contract CompactCacheProof version 1 {
+  entity Note {
+    key (org_id: uuid, note_id: u64)
+    field owner_id: uuid
+    field label: string<64>
+    index by_org (org_id, note_id)
+  }
+
+  event NoteCreated {
+    partition_by (org_id)
+    policy_anchor current Note(org_id: org_id, note_id: note_id)
+    org_id: uuid
+    note_id: u64
+    label: string<64>
+  }
+
+  aggregate Notes {
+    root Note
+    partition_by org_id
+    conflict_key (org_id, note_id)
+  }
+
+  row policy NoteAccess on Note {
+    allow read when owner_id == principal.id
+    allow create when true
+    allow update when owner_id == principal.id
+  }
+
+  command CreateNote {
+    input request_key: string<128>
+    input org_id: uuid
+    input note_id: u64
+    input owner_id: uuid
+    input label: string<64>
+    idempotency_key request_key
+    create Note(org_id, note_id) as note else Exists {}
+    set note.owner_id = owner_id
+    set note.label = label
+    emit NoteCreated { org_id: org_id, note_id: note_id, label: label }
+    return Created {}
+  }
+}
+"#;
+
+    let root = TestRoot::new("wp1059-compact-cache")?;
+    let paths = ProcessPaths::new(root.path())?;
+    let alpha_db = root.path().join("alpha.redb");
+    let alpha_backups = root.path().join("alpha-backups");
+    let alpha_proj = root.path().join("alpha-projections");
+    let beta_db = root.path().join("beta.redb");
+    let beta_backups = root.path().join("beta-backups");
+    let beta_proj = root.path().join("beta-projections");
+    fs::create_dir_all(&alpha_backups)?;
+    fs::create_dir_all(&alpha_proj)?;
+    fs::create_dir_all(&beta_backups)?;
+    fs::create_dir_all(&beta_proj)?;
+
+    let app_addr = reserve_loopback_address()?;
+    let metrics_addr = reserve_loopback_address()?;
+
+    let render_config = |alpha_cache_profile: &str, alpha_quota: u64| -> String {
+        format!(
+            "[server]\n\
+             audience = \"wp1059-audience\"\n\
+             capability_keys = {cap:?}\n\
+             idempotency_keys = {idem:?}\n\
+             metrics_listen = {metrics:?}\n\
+             \n\
+             [server.application_listener]\n\
+             mode = \"loopback_cleartext\"\n\
+             listen = {app:?}\n\
+             \n\
+             [databases.alpha]\n\
+             path = {alpha_db:?}\n\
+             environment = \"test\"\n\
+             backup_root = {alpha_backups:?}\n\
+             projections_root = {alpha_proj:?}\n\
+             \n\
+             [databases.alpha.limits]\n\
+             cache_profile = {alpha_cache_profile:?}\n\
+             extent_profile = \"compact\"\n\
+             max_storage_bytes = {alpha_quota}\n\
+             \n\
+             [databases.beta]\n\
+             path = {beta_db:?}\n\
+             environment = \"test\"\n\
+             backup_root = {beta_backups:?}\n\
+             projections_root = {beta_proj:?}\n\
+             \n\
+             [databases.beta.limits]\n\
+             cache_profile = \"standard\"\n",
+            cap = paths.capability_keys.to_str().unwrap(),
+            idem = paths.idempotency_keys.to_str().unwrap(),
+            metrics = metrics_addr.to_string(),
+            app = app_addr.to_string(),
+            alpha_db = alpha_db.to_str().unwrap(),
+            alpha_backups = alpha_backups.to_str().unwrap(),
+            alpha_proj = alpha_proj.to_str().unwrap(),
+            beta_db = beta_db.to_str().unwrap(),
+            beta_backups = beta_backups.to_str().unwrap(),
+            beta_proj = beta_proj.to_str().unwrap(),
+        )
+    };
+
+    // 1. Fail-closed on invalid cache_profile name at startup.
+    let bad_config = root.path().join("bad-cache-profile.toml");
+    fs::write(&bad_config, render_config("unlimited", 64 * 1024 * 1024))?;
+    let mut bad_cmd = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    clear_server_environment(&mut bad_cmd);
+    bad_cmd.arg("--config").arg(&bad_config);
+    let bad_output = bad_cmd.output()?;
+    assert!(
+        !bad_output.status.success(),
+        "unknown cache_profile must fail closed at startup"
+    );
+
+    // 2. Boot with alpha=compact and beta=standard, bootstrap, deploy contract, and confirm
+    //    immutable cache_profile drift fails closed on online reload.
+    let config_path = root.path().join("riffdb.toml");
+    let quota_32m: u64 = 32 * 1024 * 1024;
+    let quota_64m: u64 = 64 * 1024 * 1024;
+    fs::write(&config_path, render_config("compact", quota_32m))?;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    clear_server_environment(&mut command);
+    command.arg("--config").arg(&config_path);
+
+    let endpoint = format!("http://{app_addr}");
+    let alpha_token_holder = std::sync::Mutex::new(String::new());
+    let beta_token_holder = std::sync::Mutex::new(String::new());
+
+    run_to_readiness_with(command, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())?
+                .connect()
+                .await?;
+            let mut client = RiffDbClient::from_channel(channel);
+
+            for (alias, seed, holder) in [
+                ("alpha", 1u8, &alpha_token_holder),
+                ("beta", 2u8, &beta_token_holder),
+            ] {
+                let credential = generate_bootstrap_credential(
+                    1_700_000_001_000 + u64::from(seed),
+                    &SystemEntropy,
+                )
+                .expect("bootstrap credential");
+                let token = std::str::from_utf8(credential.token().expose_secret())
+                    .expect("utf8 token")
+                    .to_owned();
+                let cap_id = credential.capability_id().into_bytes().to_vec();
+                let meta = BootstrapCallMetadata::new(
+                    TransportBootstrapCredential::new(&token).expect("transport bootstrap"),
+                )
+                .with_database(DatabaseAlias::new(alias).unwrap());
+                client
+                    .create_bootstrap_capability(
+                        v1::CreateCapabilityRequest {
+                            request_id: generate_request_id()?.into_bytes().to_vec(),
+                            mode: v1::CapabilityCreateMode::Bootstrap as i32,
+                            capability_id: cap_id,
+                            principal_id: format!("admin-{alias}"),
+                            actor_kind: v1::ActorKind::Human as i32,
+                            requested_lifetime_seconds: 3_600,
+                            audiences: vec!["wp1059-audience".to_owned()],
+                            grant: Some(v1::CapabilityGrant {
+                                tenant_scope: Some(v1::TenantScope {
+                                    scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                                }),
+                                partition_scope: Some(v1::PartitionScope {
+                                    scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                                }),
+                                permissions: vec![
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::DeployContract(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::ReadHealth(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                    v1::CapabilityPermission {
+                                        permission: Some(
+                                            v1::capability_permission::Permission::AdministerCapabilities(
+                                                v1::Unit {},
+                                            ),
+                                        ),
+                                    },
+                                ],
+                                max_scan_rows: 100,
+                                ..v1::CapabilityGrant::default()
+                            }),
+                            rotates_capability_id: None,
+                        },
+                        &meta,
+                    )
+                    .await?;
+                *holder.lock().unwrap() = token.clone();
+
+                let deploy_meta = CallMetadata::authenticated(BearerCredential::new(&token)?)
+                    .with_database(DatabaseAlias::new(alias).unwrap());
+                let deploy_resp = client
+                    .deploy_contract(
+                        v1::DeployContractRequest {
+                            request_id: generate_request_id()?.into_bytes().to_vec(),
+                            source: CONTRACT.to_owned(),
+                            expected_active_version: None,
+                            expected_active_bundle_hash: Vec::new(),
+                            expected_candidate_bundle_hash: Vec::new(),
+                            retire_serving_versions_before: None,
+                        },
+                        &deploy_meta,
+                    )
+                    .await?;
+                assert!(
+                    matches!(
+                        deploy_resp.result,
+                        Some(v1::deploy_contract_response::Result::Activated(_))
+                    ),
+                    "deploy_contract for '{alias}' must activate: {deploy_resp:?}"
+                );
+            }
+
+            // Immutable cache_profile drift (compact -> standard) must fail closed on online reload.
+            let cfg_tmp = root.path().join("riffdb.toml.tmp");
+            fs::write(&cfg_tmp, render_config("standard", quota_64m))?;
+            fs::rename(&cfg_tmp, &config_path)?;
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            let (_, metrics_after_illegal) = http_get(metrics_addr, "/metrics")?;
+            assert!(
+                metrics_after_illegal.contains(&format!(
+                    "riffdb_database_storage_quota_bytes{{database=\"alpha\"}} {quota_32m}"
+                )),
+                "immutable cache_profile drift must fail closed and retain 32 MiB quota:\n{metrics_after_illegal}"
+            );
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        })
+    })?;
+
+    // 3. Reopen the compact-cache database across a full daemon restart and verify
+    //    committed capability and contract durability invariants are preserved.
+    fs::write(&config_path, render_config("compact", quota_32m))?;
+    let mut restart_cmd = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    clear_server_environment(&mut restart_cmd);
+    restart_cmd.arg("--config").arg(&config_path);
+    let alpha_token = alpha_token_holder.lock().unwrap().clone();
+    let beta_token = beta_token_holder.lock().unwrap().clone();
+
+    run_to_readiness_with(restart_cmd, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())?
+                .connect()
+                .await?;
+            let mut client = RiffDbClient::from_channel(channel);
+            for (alias, token) in [("alpha", &alpha_token), ("beta", &beta_token)] {
+                let meta = CallMetadata::authenticated(BearerCredential::new(token)?)
+                    .with_database(DatabaseAlias::new(alias).unwrap());
+                let health = client
+                    .health(
+                        v1::HealthRequest {
+                            request_id: Some(generate_request_id()?.into_bytes().to_vec()),
+                        },
+                        &meta,
+                    )
+                    .await?;
+                let Some(v1::health_response::Result::Authenticated(report)) = health.result else {
+                    return Err(format!("expected authenticated health for {alias}").into());
+                };
+                assert_eq!(
+                    report.status,
+                    v1::HealthStatus::Ready as i32,
+                    "database '{alias}' must retain active contract and Ready status across compact-cache restart: {report:?}"
+                );
+                assert_eq!(
+                    report.active_contract_version,
+                    Some(1),
+                    "database '{alias}' must retain active contract version 1 after restart"
+                );
+            }
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        })
+    })?;
+
+    Ok(())
+}

@@ -103,6 +103,14 @@ pub fn immutable_database_fingerprint(db: &RiffDBDatabaseSpec) -> String {
             .as_bytes(),
     );
     hasher.update(b"|");
+    hasher.update(
+        db.limits
+            .cache_profile
+            .unwrap_or_default()
+            .as_toml_str()
+            .as_bytes(),
+    );
+    hasher.update(b"|");
     hasher.update(db.limits.max_blocking_operations.unwrap_or(0).to_be_bytes());
     hasher.update(b"|");
     hasher.update(db.limits.blocking_worker_threads.unwrap_or(0).to_be_bytes());
@@ -480,6 +488,9 @@ fn append_database_limits(toml: &mut String, alias: &str, limits: &crate::crd::D
     let _ = writeln!(toml, "[databases.{alias}.limits]");
     if let Some(profile) = limits.extent_profile {
         let _ = writeln!(toml, "extent_profile = {:?}", profile.as_toml_str());
+    }
+    if let Some(profile) = limits.cache_profile {
+        let _ = writeln!(toml, "cache_profile = {:?}", profile.as_toml_str());
     }
     if let Some(bytes) = limits.max_storage_bytes {
         let _ = writeln!(toml, "max_storage_bytes = {bytes}");

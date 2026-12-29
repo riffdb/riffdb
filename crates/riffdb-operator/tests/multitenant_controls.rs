@@ -628,6 +628,7 @@ fn tenant_database(cluster_name: &str, alias: &str) -> RiffDBDatabase {
             outbox: DatabaseOutboxSpec::default(),
             limits: DatabaseLimitsSpec {
                 extent_profile: Some(JournalExtentProfileSpec::Compact),
+                cache_profile: Some(riffdb_operator::crd::RedbCacheProfileSpec::Compact),
                 max_storage_bytes: Some(536_870_912),
                 max_write_rps: Some(25),
                 write_burst: Some(50),
@@ -709,6 +710,7 @@ async fn operator_reconciles_multitenant_quotas_mtls_network_policy_and_pvc_expa
         "mcp_origins = [\"https://console.example.com\"]",
         "[databases.tenant_a.limits]",
         "extent_profile = \"compact\"",
+        "cache_profile = \"compact\"",
         "max_storage_bytes = 536870912",
         "max_write_rps = 25",
         "write_burst = 50",
@@ -815,6 +817,18 @@ async fn operator_reconciles_multitenant_quotas_mtls_network_policy_and_pvc_expa
         .await
         .expect_err("immutable extent_profile drift must fail closed");
     assert!(matches!(drift_err, StandaloneReconcileError::Config(_)));
+
+    // Immutable cache_profile change also fails closed!
+    let mut bad_cache_db = db.clone();
+    bad_cache_db.spec.limits.cache_profile =
+        Some(riffdb_operator::crd::RedbCacheProfileSpec::Standard);
+    let cache_drift_err = reconcile_standalone_cluster(&store, &clock, &cluster, &[bad_cache_db])
+        .await
+        .expect_err("immutable cache_profile drift must fail closed");
+    assert!(matches!(
+        cache_drift_err,
+        StandaloneReconcileError::Config(_)
+    ));
 
     // 4. Suspended database withdraws public EndpointSlice addresses while preserving data.
     let backend = EndpointBackend {

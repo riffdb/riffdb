@@ -28,7 +28,7 @@ use crate::maintenance_lifecycle::MaintenanceLifecycle;
 use crate::maintenance_recovery_controller::MaintenanceRecoveryController;
 use crate::process_graph::ProductionGraphBuilder;
 use crate::runtime_support::RuntimeRoutingState;
-use crate::startup::open_redb_startup_with_extent_profile;
+use crate::startup::open_redb_startup_with_profiles;
 
 /// Closed failure reason for a rejected online multi-database inventory reload.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -637,12 +637,12 @@ pub(crate) fn build_provisioned_database_graph(
 
     let startup = match promoted_startup.take() {
         Some(startup) => startup,
-        None => open_redb_startup_with_extent_profile(
+        None => open_redb_startup_with_profiles(
             database.database_path(),
             prepared.startup_inputs,
             &prepared.identifiers.database_ids(),
             config.redb_commit_profile(),
-            database.limits().extent_profile(),
+            database.limits().storage_profiles(),
         )
         .map_err(DaemonError::Startup)?,
     };
@@ -1241,12 +1241,15 @@ extent_profile = "compact"
         // Verify that deprovisioned `beta` released its redb lock and reopens
         // through bounded startup.
         let prepared = GenerationInputs::load(&current_config).expect("load generation inputs");
-        let reopened_beta = open_redb_startup_with_extent_profile(
+        let reopened_beta = open_redb_startup_with_profiles(
             &beta_path,
             prepared.startup_inputs,
             &prepared.identifiers.database_ids(),
             current_config.redb_commit_profile(),
-            riffdb_storage_redb::JournalExtentProfile::Compact,
+            crate::config::DatabaseStorageProfiles {
+                extent_profile: riffdb_storage_redb::JournalExtentProfile::Compact,
+                cache_profile: riffdb_storage_redb::RedbCacheProfile::Standard,
+            },
         )
         .expect("reopen deprovisioned beta database immediately without lock contention");
         let (_id, _retained, _history, _lifecycle, _capacity, ports) = reopened_beta.into_parts();

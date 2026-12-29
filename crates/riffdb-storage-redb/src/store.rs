@@ -210,19 +210,12 @@ use crate::layout::{
 };
 use crate::media::{DynStorageBackend, JournalMedia, RealJournalMedia, RedbStorageMedia};
 
-/// Fixed redb page-cache budget for the derived sidecar.
-///
-/// redb's ambient default is 1 GiB and grows with pages touched. Keeping the
-/// adapter's cache explicit prevents a clean reopen from acquiring
-/// population-sized process-owned memory while retaining one bounded cache for
-/// reads and writes. This is an internal performance bound; it does not alter
-/// the durable format or transaction semantics.
-pub(crate) const REDB_CACHE_SIZE_BYTES: usize = 4 * 1024 * 1024;
-
-/// The authoritative checkpoint needs its own bounded point-read cache while
-/// command history is retained in the journal. Keep the derived sidecar at the
-/// smaller budget above; both remain subject to the existing lifecycle gates.
-pub(crate) const PRIMARY_REDB_CACHE_SIZE_BYTES: usize = 12 * 1024 * 1024;
+/// Fixed derived sidecar `redb` cache budget (`ADR-0446` Standard default).
+pub(crate) const REDB_CACHE_SIZE_BYTES: usize =
+    crate::cache_profile::STANDARD_DERIVED_REDB_CACHE_BYTES;
+/// Fixed primary checkpoint `redb` cache budget (`ADR-0446` Standard default).
+pub(crate) const PRIMARY_REDB_CACHE_SIZE_BYTES: usize =
+    crate::cache_profile::STANDARD_PRIMARY_REDB_CACHE_BYTES;
 
 /// Sibling file that holds rebuildable derived state for a primary redb path.
 pub(crate) fn derived_store_path(path: &Path) -> PathBuf {
@@ -559,6 +552,7 @@ pub(crate) struct SharedRedb {
     application_commit_profile: RedbCommitProfile,
     saga_journal_reader_fenced: AtomicBool,
     pub(crate) extent_profile: crate::journal::JournalExtentProfile,
+    pub(crate) cache_profile: crate::RedbCacheProfile,
     pub(crate) mutation_gate: ExclusiveGate,
     pub(crate) write_fenced: AtomicBool,
     /// Set with `write_fenced` when the fence was caused by exhausted
@@ -825,7 +819,12 @@ impl SharedRedb {
             return Ok(database);
         }
         let mut pairing = self.database.begin_ordinary_derived_construction()?;
-        let opened = RedbStore::open_derived_database(&self.path, self.derived_in_memory)?;
+        let cache_bytes = self.cache_profile.derived_redb_cache_bytes();
+        let opened = RedbStore::open_derived_database_with_cache(
+            &self.path,
+            self.derived_in_memory,
+            cache_bytes,
+        )?;
         if owns_sidecar
             && !self.derived_in_memory
             && let Some(binding) = crate::derived::binding::read_primary_binding(&self.database)?
@@ -833,9 +832,7 @@ impl SharedRedb {
             crate::derived::binding::ensure_sidecar_binding_written(&opened, binding)?;
             self.derived_binding_written.store(true, Ordering::Release);
         }
-        let _ = self
-            .derived
-            .set(pairing.bind(opened, REDB_CACHE_SIZE_BYTES)?);
+        let _ = self.derived.set(pairing.bind(opened, cache_bytes)?);
         self.derived
             .get()
             .map(|owner| owner.database())
@@ -875,8 +872,13 @@ impl SharedRedb {
             self.derived_absent.store(true, Ordering::Release);
             if self.empty_derived.get().is_none() {
                 let mut pairing = self.database.begin_ordinary_derived_construction()?;
-                let database = RedbStore::open_derived_database(Path::new("empty-derived"), true)?;
-                let owner = pairing.bind(database, REDB_CACHE_SIZE_BYTES)?;
+                let cache_bytes = self.cache_profile.derived_redb_cache_bytes();
+                let database = RedbStore::open_derived_database_with_cache(
+                    Path::new("empty-derived"),
+                    true,
+                    cache_bytes,
+                )?;
+                let owner = pairing.bind(database, cache_bytes)?;
                 let _ = self.empty_derived.set(owner);
             }
             self.empty_derived
@@ -885,7 +887,12 @@ impl SharedRedb {
                 .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
         } else {
             let mut pairing = self.database.begin_ordinary_derived_construction()?;
-            let database = RedbStore::open_derived_database(&self.path, self.derived_in_memory)?;
+            let cache_bytes = self.cache_profile.derived_redb_cache_bytes();
+            let database = RedbStore::open_derived_database_with_cache(
+                &self.path,
+                self.derived_in_memory,
+                cache_bytes,
+            )?;
             if (self.is_source_mode() || self.is_follower_mode())
                 && !self.derived_in_memory
                 && !self.derived_binding_written.load(Ordering::Acquire)
@@ -895,7 +902,7 @@ impl SharedRedb {
                 crate::derived::binding::ensure_sidecar_binding_written(&database, binding)?;
                 self.derived_binding_written.store(true, Ordering::Release);
             }
-            let owner = pairing.bind(database, REDB_CACHE_SIZE_BYTES)?;
+            let owner = pairing.bind(database, cache_bytes)?;
             let _ = self.derived.set(owner.clone());
             owner
         };
@@ -2874,8 +2881,15 @@ impl RedbStore {
         path: &Path,
         memory: bool,
     ) -> Result<Database, StorageError> {
+        Self::open_derived_database_with_cache(path, memory, REDB_CACHE_SIZE_BYTES)
+    }
+
+    pub(crate) fn open_derived_database_with_cache(
+        path: &Path,
+        memory: bool,
+        sidecar_cache: usize,
+    ) -> Result<Database, StorageError> {
         let mut sidecar_builder = Builder::new();
-        let sidecar_cache = REDB_CACHE_SIZE_BYTES;
         sidecar_builder.set_cache_size(sidecar_cache);
         let database = if memory {
             sidecar_builder.create_with_backend(redb::backends::InMemoryBackend::new())
@@ -7431,9 +7445,8 @@ impl Drop for SharedRedb {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take(),
         );
-        // The sealer holds only the media port and paths, but a store that
-        // outlived its sealing work would leave the next open to finish it.
         self.join_journal_sealer();
+        crate::command_locator_read::release_cache_scope(self.locator_cache_scope);
     }
 }
 

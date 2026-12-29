@@ -39,7 +39,7 @@ use crate::process_graph::{
 };
 use crate::runtime_support::RuntimeRoutingState;
 use crate::server_generation::SERVER_GENERATION_BYTES;
-use crate::startup::open_redb_startup_with_extent_profile;
+use crate::startup::open_redb_startup_with_profiles;
 
 /// Active per-generation transport handles held while a database is awake.
 #[derive(Clone)]
@@ -522,12 +522,12 @@ pub(crate) fn wake_production_database(
     demotion: Option<Arc<crate::demotion_admission::DemotionController>>,
 ) -> Result<(ActiveGenerationRoutes, AwakenedDatabaseGeneration), DaemonError> {
     let prepared = GenerationInputs::load(config)?;
-    let startup = open_redb_startup_with_extent_profile(
+    let startup = open_redb_startup_with_profiles(
         database.database_path(),
         prepared.startup_inputs,
         &prepared.identifiers.database_ids(),
         config.redb_commit_profile(),
-        database.limits().extent_profile(),
+        database.limits().storage_profiles(),
     )
     .map_err(DaemonError::Startup)?;
     let (initializing, activator, issuer) = RiffDbService::begin_initialization();
@@ -1020,12 +1020,12 @@ idle_hibernate_seconds = 10
         assert!(!hibernatable.is_hibernated());
 
         // While active, the exclusive redb lock is held by RunningProductionGraph.
-        let lock_probe = open_redb_startup_with_extent_profile(
+        let lock_probe = open_redb_startup_with_profiles(
             database.database_path(),
             prepared.startup_inputs.clone(),
             &prepared.identifiers.database_ids(),
             config.redb_commit_profile(),
-            database.limits().extent_profile(),
+            database.limits().storage_profiles(),
         );
         assert!(
             lock_probe.is_err(),
@@ -1051,12 +1051,12 @@ idle_hibernate_seconds = 10
 
         // Prove that hibernation released the exclusive redb file lock and
         // that the database reopens through bounded startup.
-        let reopened = open_redb_startup_with_extent_profile(
+        let reopened = open_redb_startup_with_profiles(
             database.database_path(),
             prepared.startup_inputs.clone(),
             &prepared.identifiers.database_ids(),
             config.redb_commit_profile(),
-            database.limits().extent_profile(),
+            database.limits().storage_profiles(),
         )
         .expect("hibernated database must release the exclusive redb lock cleanly");
         let (_id, _retained, _history, _lifecycle, _capacity, ports) = reopened.into_parts();

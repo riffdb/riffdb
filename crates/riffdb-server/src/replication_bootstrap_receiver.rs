@@ -39,6 +39,7 @@ pub struct BootstrapReceiverJobs {
     repository: Option<RedbBootstrapReceiverRepository>,
     commit_profile: riffdb_storage_redb::RedbCommitProfile,
     extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    cache_profile: riffdb_storage_redb::RedbCacheProfile,
 }
 impl Default for BootstrapReceiverJobs {
     fn default() -> Self {
@@ -62,6 +63,7 @@ impl BootstrapReceiverJobs {
             repository: None,
             commit_profile: riffdb_storage_redb::RedbCommitProfile::Standard,
             extent_profile: riffdb_storage_redb::JournalExtentProfile::Standard,
+            cache_profile: riffdb_storage_redb::RedbCacheProfile::Standard,
         }
     }
 
@@ -74,6 +76,7 @@ impl BootstrapReceiverJobs {
             repository: Some(repository),
             commit_profile: riffdb_storage_redb::RedbCommitProfile::Standard,
             extent_profile: riffdb_storage_redb::JournalExtentProfile::Standard,
+            cache_profile: riffdb_storage_redb::RedbCacheProfile::Standard,
         }
     }
 
@@ -87,6 +90,16 @@ impl BootstrapReceiverJobs {
     ) -> Self {
         self.commit_profile = commit_profile;
         self.extent_profile = extent_profile;
+        self
+    }
+
+    /// Configures the follower's `redb` and locator cache sizing profile (`ADR-0446` Decision 1).
+    #[must_use]
+    pub const fn with_cache_profile(
+        mut self,
+        cache_profile: riffdb_storage_redb::RedbCacheProfile,
+    ) -> Self {
+        self.cache_profile = cache_profile;
         self
     }
 
@@ -139,6 +152,7 @@ impl BootstrapReceiverJobs {
             stated: None,
             commit_profile: self.commit_profile,
             extent_profile: self.extent_profile,
+            cache_profile: self.cache_profile,
         })
     }
 }
@@ -207,6 +221,7 @@ pub struct BootstrapReceiverTransferJob {
     stated: Option<riffdb_storage_api::ChangelogLineageV3>,
     commit_profile: riffdb_storage_redb::RedbCommitProfile,
     extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    cache_profile: riffdb_storage_redb::RedbCacheProfile,
 }
 impl BootstrapReceiverTransferJob {
     /// Last durable page boundary, never a source acknowledgement.
@@ -284,6 +299,7 @@ impl BootstrapReceiverTransferJob {
             rebuilding_primary: false,
             commit_profile: self.commit_profile,
             extent_profile: self.extent_profile,
+            cache_profile: self.cache_profile,
         })
     }
     /// Transfers complete durable pages into a private physical candidate. Resume
@@ -322,6 +338,7 @@ impl BootstrapReceiverTransferJob {
             rebuilding_primary: false,
             commit_profile: self.commit_profile,
             extent_profile: self.extent_profile,
+            cache_profile: self.cache_profile,
         })
     }
 }
@@ -358,6 +375,7 @@ pub struct BootstrapReceiverBuildJob {
     )>,
     commit_profile: riffdb_storage_redb::RedbCommitProfile,
     extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    cache_profile: riffdb_storage_redb::RedbCacheProfile,
 }
 
 /// Whether a store whose history is `old`, past the fork point of `new`'s
@@ -569,6 +587,7 @@ impl BootstrapReceiverBuildJob {
         let stated = self.stated;
         let commit_profile = self.commit_profile;
         let extent_profile = self.extent_profile;
+        let cache_profile = self.cache_profile;
         let returned = run_step(owner, move |state, cancellation| {
             let Build::Ready(candidate) = state else {
                 return Err(StorageError::new(StorageErrorKind::CorruptData, None));
@@ -636,10 +655,11 @@ impl BootstrapReceiverBuildJob {
                 }
             };
             check_cancel(cancellation)?;
-            let applier = published.activate_with_profiles_cancellable(
+            let applier = published.activate_with_all_profiles_cancellable(
                 inputs,
                 commit_profile,
                 extent_profile,
+                cache_profile,
                 Arc::clone(cancellation),
             )?;
             Ok((applier, manifest))

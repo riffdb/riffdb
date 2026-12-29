@@ -22,7 +22,8 @@ pub use cluster::{
 pub use database::{
     ClusterReference, CredentialRotationSpec, DatabaseArchiveSpec, DatabaseBootstrapMode,
     DatabaseBootstrapSpec, DatabaseLimitsSpec, DatabaseOutboxSpec, DeprovisionPolicy,
-    FromBackupSeedSpec, RiffDBDatabase, RiffDBDatabaseSpec, RiffDBDatabaseStatus,
+    FromBackupSeedSpec, JournalExtentProfileSpec, RedbCacheProfileSpec, RiffDBDatabase,
+    RiffDBDatabaseSpec, RiffDBDatabaseStatus,
 };
 pub use restore::{
     RestorePhase, RestoreSourceSpec, RestoreTargetMode, RestoreTargetSpec, RiffDBRestore,

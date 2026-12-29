@@ -51,8 +51,10 @@ mod application_export;
 mod application_export_ledger;
 mod application_installation;
 mod backup;
+mod cache_profile;
 #[doc(hidden)]
 pub use backup::RedbPrivateRestoreAuthorization;
+pub use cache_profile::RedbCacheProfile;
 #[cfg(feature = "benchmark-support")]
 #[doc(hidden)]
 pub mod benchmark_support;

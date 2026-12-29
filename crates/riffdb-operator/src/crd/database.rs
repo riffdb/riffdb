@@ -69,14 +69,39 @@ impl JournalExtentProfileSpec {
     }
 }
 
-/// Per-database storage, request-rate, concurrency, extent, and hibernation bounds
-/// (`ADR-0445` Decision 3).
+/// Per-database `redb` and locator cache sizing profile (`ADR-0446` Decision 1).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RedbCacheProfileSpec {
+    /// Default cache budgets (`12 MiB` primary, `4 MiB` derived, `16 MiB` locator ceiling).
+    #[default]
+    Standard,
+    /// Compact multi-tenant cache budgets (`2 MiB` primary, `512 KiB` derived, `1 MiB` locator ceiling).
+    Compact,
+}
+
+impl RedbCacheProfileSpec {
+    /// Returns the exact TOML literal expected by `riffdbd`.
+    #[must_use]
+    pub const fn as_toml_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Compact => "compact",
+        }
+    }
+}
+
+/// Per-database storage, request-rate, concurrency, extent, cache, and hibernation bounds
+/// (`ADR-0445` Decision 3, `ADR-0446` Decision 1).
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseLimitsSpec {
     /// Journal extent profile (`standard` or `compact`; immutable once opened).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extent_profile: Option<JournalExtentProfileSpec>,
+    /// Redb and locator cache profile (`standard` or `compact`; immutable once opened).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_profile: Option<RedbCacheProfileSpec>,
     /// Total per-database storage quota in bytes (`>= 65536`; hot-reloadable online).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_storage_bytes: Option<u64>,
@@ -111,6 +136,7 @@ impl DatabaseLimitsSpec {
     #[must_use]
     pub const fn is_configured(&self) -> bool {
         self.extent_profile.is_some()
+            || self.cache_profile.is_some()
             || self.max_storage_bytes.is_some()
             || self.max_write_rps.is_some()
             || self.write_burst.is_some()

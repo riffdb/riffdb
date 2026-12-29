@@ -137,6 +137,7 @@ impl BootstrapReceiverJobs {
         let receiver_inputs = inputs.clone();
         let commit_profile = self.commit_profile;
         let extent_profile = self.extent_profile;
+        let cache_profile = self.cache_profile;
         let owner = run_step(owner, move |(), cancellation| {
             // A bootstrap installs the source's current state, which may be
             // the configured lineage after epoch steps (ADR-0403 decision
@@ -152,11 +153,12 @@ impl BootstrapReceiverJobs {
             // follower's stage before crashing prior to rename, finish the
             // rename now (retaining the prepared marker -> silent-at-`C`).
             crate::follower_online_migration::resolve_follower_prepared_cutover_at_startup(&path)?;
-            let checked = crate::startup::open_redb_follower_startup_with_profiles_cancellable(
+            let checked = crate::startup::open_redb_follower_startup_with_all_profiles_cancellable(
                 &path,
                 inputs,
                 commit_profile,
                 extent_profile,
+                cache_profile,
                 Arc::clone(cancellation),
             )
             .map_err(|error| match error {

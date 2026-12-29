@@ -21,7 +21,10 @@ pub(crate) use retention::{RetentionConfig, RetentionTarget};
 use retention::{RetentionDocument, parse_retention};
 #[path = "config_limits.rs"]
 mod limits;
-pub(crate) use limits::{DatabaseDiskPaths, DatabaseLimitsConfig, ServerDatabaseResourceGovernor};
+pub(crate) use limits::{
+    DatabaseDiskPaths, DatabaseLimitsConfig, DatabaseStorageProfiles,
+    ServerDatabaseResourceGovernor,
+};
 use limits::{LimitsDocument, parse_limits};
 #[path = "config_follower.rs"]
 mod follower;

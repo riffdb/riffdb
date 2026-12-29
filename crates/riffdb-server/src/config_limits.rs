@@ -45,6 +45,7 @@ pub(super) struct LimitsDocument {
     blocking_worker_threads: Option<u16>,
     max_coordinator_capacity: Option<u16>,
     extent_profile: Option<String>,
+    cache_profile: Option<String>,
     idle_hibernate_seconds: Option<u64>,
 }
 
@@ -72,6 +73,13 @@ impl RateBucketConfig {
     }
 }
 
+/// Paired immutable storage allocation and cache sizing profiles for a database.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DatabaseStorageProfiles {
+    pub(crate) extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    pub(crate) cache_profile: riffdb_storage_redb::RedbCacheProfile,
+}
+
 /// Validated per-database storage, request-rate, and concurrency bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DatabaseLimitsConfig {
@@ -82,6 +90,7 @@ pub(crate) struct DatabaseLimitsConfig {
     blocking_worker_threads: NonZeroU16,
     max_coordinator_capacity: Option<NonZeroU16>,
     extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    cache_profile: riffdb_storage_redb::RedbCacheProfile,
     idle_hibernate: Option<Duration>,
 }
 
@@ -97,6 +106,7 @@ impl Default for DatabaseLimitsConfig {
                 .unwrap_or(NonZeroU16::MIN),
             max_coordinator_capacity: None,
             extent_profile: riffdb_storage_redb::JournalExtentProfile::Standard,
+            cache_profile: riffdb_storage_redb::RedbCacheProfile::Standard,
             idle_hibernate: None,
         }
     }
@@ -133,6 +143,17 @@ impl DatabaseLimitsConfig {
         self.extent_profile
     }
 
+    pub(crate) const fn cache_profile(self) -> riffdb_storage_redb::RedbCacheProfile {
+        self.cache_profile
+    }
+
+    pub(crate) const fn storage_profiles(self) -> DatabaseStorageProfiles {
+        DatabaseStorageProfiles {
+            extent_profile: self.extent_profile,
+            cache_profile: self.cache_profile,
+        }
+    }
+
     pub(crate) const fn idle_hibernate(self) -> Option<Duration> {
         self.idle_hibernate
     }
@@ -146,6 +167,7 @@ impl DatabaseLimitsConfig {
             && self.blocking_worker_threads == other.blocking_worker_threads
             && self.max_coordinator_capacity == other.max_coordinator_capacity
             && self.extent_profile == other.extent_profile
+            && self.cache_profile == other.cache_profile
             && self.idle_hibernate == other.idle_hibernate
     }
 }
@@ -212,6 +234,11 @@ pub(super) fn parse_limits(
         Some("compact") => riffdb_storage_redb::JournalExtentProfile::Compact,
         Some(_) => return Err(ServerConfigError::InvalidLimitsConfiguration),
     };
+    let cache_profile = match document.cache_profile.as_deref() {
+        None => riffdb_storage_redb::RedbCacheProfile::Standard,
+        Some(raw) => riffdb_storage_redb::RedbCacheProfile::from_name(raw)
+            .ok_or(ServerConfigError::InvalidLimitsConfiguration)?,
+    };
     let idle_hibernate = match document.idle_hibernate_seconds {
         Some(seconds) => {
             let nonzero =
@@ -231,6 +258,7 @@ pub(super) fn parse_limits(
         blocking_worker_threads,
         max_coordinator_capacity,
         extent_profile,
+        cache_profile,
         idle_hibernate,
     })
 }
@@ -698,9 +726,14 @@ mod tests {
             blocking_worker_threads: Some(2),
             max_coordinator_capacity: Some(32),
             extent_profile: Some("compact".to_owned()),
+            cache_profile: Some("compact".to_owned()),
             idle_hibernate_seconds: Some(300),
         }))
         .unwrap();
+        assert_eq!(
+            limits.cache_profile(),
+            riffdb_storage_redb::RedbCacheProfile::Compact
+        );
         let governor = ServerDatabaseResourceGovernor::with_clock(
             limits,
             DatabaseDiskPaths::new(db_path.clone(), projections_root.clone(), None, None),

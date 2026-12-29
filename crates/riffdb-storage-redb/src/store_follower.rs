@@ -181,6 +181,22 @@ impl RedbFollowerStore {
         commit_profile: RedbCommitProfile,
         extent_profile: crate::journal::JournalExtentProfile,
     ) -> Result<Self, StorageError> {
+        Self::open_with_profiles(
+            path,
+            commit_profile,
+            extent_profile,
+            crate::RedbCacheProfile::Standard,
+        )
+    }
+
+    /// Opens an already attached follower with explicit commit, journal extent,
+    /// and cache sizing profiles (`ADR-0446` Decision 1).
+    pub fn open_with_profiles(
+        path: impl AsRef<Path>,
+        commit_profile: RedbCommitProfile,
+        extent_profile: crate::journal::JournalExtentProfile,
+        cache_profile: crate::RedbCacheProfile,
+    ) -> Result<Self, StorageError> {
         let path = path.as_ref();
         crate::complete_interrupted_follower_online_migration_cutover_if_needed(path)?;
         let preflight =
@@ -198,6 +214,7 @@ impl RedbFollowerStore {
             backend,
             commit_profile,
             extent_profile,
+            cache_profile,
             engine_open::EngineRepairPolicy::Recover,
         )
     }
@@ -262,23 +279,27 @@ impl RedbFollowerStore {
             backend,
             commit_profile,
             extent_profile,
+            crate::RedbCacheProfile::Standard,
             repair_policy,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_with_namespace_and_backend(
         path: &Path,
         namespace: crate::maintenance::FollowerNamespace,
         backend: redb::backends::FileBackend,
         commit_profile: RedbCommitProfile,
         extent_profile: crate::journal::JournalExtentProfile,
+        cache_profile: crate::RedbCacheProfile,
         repair_policy: engine_open::EngineRepairPolicy,
     ) -> Result<Self, StorageError> {
-        let store = RedbStore::open_after_format_preflight_with_source_domain_and_extent_profile(
+        let store = RedbStore::open_after_format_preflight_with_source_domain_and_profiles(
             OpenMode::Follower,
             path,
             commit_profile,
             extent_profile,
+            cache_profile,
             None,
             default_changelog_port(),
             None,
@@ -770,6 +791,12 @@ impl RedbFollowerApplier {
     #[must_use]
     pub fn extent_profile(&self) -> crate::journal::JournalExtentProfile {
         self.shared.extent_profile
+    }
+
+    /// Configured cache sizing profile of this follower applier (`Standard` or `Compact`).
+    #[must_use]
+    pub fn cache_profile(&self) -> crate::RedbCacheProfile {
+        self.shared.cache_profile
     }
 
     /// Maximum logical journal frame size admitted under this follower's profile,

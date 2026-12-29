@@ -49520,6 +49520,13 @@ work_packages:
     interface_safety: Cache profile is a closed two-variant enum (standard | compact) that never weakens commit durability, journal framing, or validated-prefix invariants.
     scale: Compact profile reduces per-database cache ceiling by ~6x (12 MiB -> 2 MiB primary, 4 MiB -> 512 KiB derived, 16 MiB -> 1 MiB locator) for 512-DB packing.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-29'
+    decisions_taken:
+    - Added RedbCacheProfile (Standard | Compact) in crates/riffdb-storage-redb/src/cache_profile.rs bounding primary redb (12 MiB -> 2 MiB), derived sidecar (4 MiB -> 512 KiB), and per-scope positive command-locator cache (16 MiB -> 1 MiB) while releasing per-scope locator entries on SharedRedb drop.
+    - Wired [databases.<alias>.limits] cache_profile = standard | compact across riffdb-server (primary startup, follower open/bootstrap, hibernation wake, inventory reload immutable-field guard) with +0 net lines in daemon.rs and -4 net lines in store.rs.
+    - Added RedbCacheProfileSpec / spec.limits.cacheProfile in riffdb-operator with immutable fingerprinting, regenerated CRD/Helm goldens, and verified compact_cache_profile_bounds_memory_and_preserves_durability_invariants.
 
 - id: WP-1060
   name: Process-wide shared bounded worker pools and lazy optional contract workers

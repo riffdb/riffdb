@@ -139,20 +139,22 @@ impl BootstrapPublishedCandidate {
         )
     }
 
-    fn activate_with_profiles_cancellable(
+    fn activate_with_all_profiles_cancellable(
         self,
         inputs: StartupValidationInputs,
         commit_profile: riffdb_storage_redb::RedbCommitProfile,
         extent_profile: riffdb_storage_redb::JournalExtentProfile,
+        cache_profile: riffdb_storage_redb::RedbCacheProfile,
         cancellation: Arc<AtomicBool>,
     ) -> Result<crate::startup::CheckedRedbFollowerStartup, StorageError> {
         check_cancel(&cancellation)?;
         let manifest = self.candidate.release_for_startup()?;
-        let checked = crate::startup::open_redb_follower_startup_with_profiles_cancellable(
+        let checked = crate::startup::open_redb_follower_startup_with_all_profiles_cancellable(
             &self.path,
             inputs,
             commit_profile,
             extent_profile,
+            cache_profile,
             Arc::clone(&cancellation),
         )
         .map_err(|error| match error {
@@ -166,6 +168,22 @@ impl BootstrapPublishedCandidate {
             return Err(corrupt());
         }
         Ok(checked)
+    }
+
+    fn activate_with_profiles_cancellable(
+        self,
+        inputs: StartupValidationInputs,
+        commit_profile: riffdb_storage_redb::RedbCommitProfile,
+        extent_profile: riffdb_storage_redb::JournalExtentProfile,
+        cancellation: Arc<AtomicBool>,
+    ) -> Result<crate::startup::CheckedRedbFollowerStartup, StorageError> {
+        self.activate_with_all_profiles_cancellable(
+            inputs,
+            commit_profile,
+            extent_profile,
+            riffdb_storage_redb::RedbCacheProfile::Standard,
+            cancellation,
+        )
     }
 
     /// Releases physical publication exclusion for unchanged follower startup.

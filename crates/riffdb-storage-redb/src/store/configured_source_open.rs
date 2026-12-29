@@ -28,6 +28,31 @@ pub(super) fn open_with_repair_policy_and_extent_profile(
     repair_policy: engine_open::EngineRepairPolicy,
     source_domain: Option<crate::source_working_domain::SourceWorkingDomain>,
 ) -> Result<RedbStore, StorageError> {
+    open_with_repair_policy_and_profiles(
+        path,
+        application_commit_profile,
+        extent_profile,
+        crate::RedbCacheProfile::Standard,
+        test_controller,
+        changelog_port,
+        media,
+        repair_policy,
+        source_domain,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_with_repair_policy_and_profiles(
+    path: &Path,
+    application_commit_profile: RedbCommitProfile,
+    extent_profile: crate::journal::JournalExtentProfile,
+    cache_profile: crate::RedbCacheProfile,
+    test_controller: Option<RedbTestController>,
+    changelog_port: Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
+    media: Option<RedbStorageMedia>,
+    repair_policy: engine_open::EngineRepairPolicy,
+    source_domain: Option<crate::source_working_domain::SourceWorkingDomain>,
+) -> Result<RedbStore, StorageError> {
     let path = path.to_path_buf();
     let (engine_backend, journal_media) = match media {
         Some(media) => (Some(media.engine), media.journal),
@@ -46,11 +71,12 @@ pub(super) fn open_with_repair_policy_and_extent_profile(
             riffdb_storage_api::FormatRefusalCause::EarlierRelease,
         ));
     }
-    RedbStore::open_after_format_preflight_with_source_domain_and_extent_profile(
+    RedbStore::open_after_format_preflight_with_source_domain_and_profiles(
         OpenMode::Source,
         &path,
         application_commit_profile,
         extent_profile,
+        cache_profile,
         test_controller,
         changelog_port,
         (format_preflight == RedbDurableFormatPreflight::InitializeCurrent)

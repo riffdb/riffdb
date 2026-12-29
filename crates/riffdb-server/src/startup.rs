@@ -400,13 +400,35 @@ pub(crate) fn open_redb_startup_with_extent_profile(
     application_commit_profile: RedbCommitProfile,
     extent_profile: riffdb_storage_redb::JournalExtentProfile,
 ) -> Result<CheckedRedbStartup, RedbStartupError> {
+    open_redb_startup_with_profiles(
+        path,
+        inputs,
+        database_ids,
+        application_commit_profile,
+        crate::config::DatabaseStorageProfiles {
+            extent_profile,
+            cache_profile: riffdb_storage_redb::RedbCacheProfile::Standard,
+        },
+    )
+}
+
+/// Opens and validates one database under the selected application, journal
+/// extent, and cache sizing profiles (`ADR-0446` Decision 1).
+pub(crate) fn open_redb_startup_with_profiles(
+    path: &Path,
+    inputs: StartupValidationInputs,
+    database_ids: &DatabaseIdCandidateSource,
+    application_commit_profile: RedbCommitProfile,
+    profiles: crate::config::DatabaseStorageProfiles,
+) -> Result<CheckedRedbStartup, RedbStartupError> {
     let (publication, reader) = crate::replication_publication::ReplicationPublication::channel();
     let store = timed(StartupStage::StoreOpen, || {
         preflight_redb_startup_format(path)?;
         open_redb_store(
             path,
             application_commit_profile,
-            extent_profile,
+            profiles.extent_profile,
+            profiles.cache_profile,
             publication.clone(),
         )
     })?;
@@ -498,12 +520,14 @@ fn open_redb_store(
     path: &Path,
     application_commit_profile: RedbCommitProfile,
     extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    cache_profile: riffdb_storage_redb::RedbCacheProfile,
     publication: std::sync::Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
 ) -> Result<RedbStore, RedbStartupError> {
-    RedbStore::open_with_extent_profile(
+    RedbStore::open_with_commit_profile_and_changelog_port_profiles(
         path,
         application_commit_profile,
         extent_profile,
+        cache_profile,
         publication,
     )
     .map_err(RedbStartupError::from)
@@ -514,13 +538,15 @@ fn open_redb_store(
     path: &Path,
     application_commit_profile: RedbCommitProfile,
     extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    cache_profile: riffdb_storage_redb::RedbCacheProfile,
     publication: std::sync::Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
 ) -> Result<RedbStore, RedbStartupError> {
     let Some(marker) = std::env::var_os(EXTERNAL_KILL_BARRIER_ENV) else {
-        return RedbStore::open_with_extent_profile(
+        return RedbStore::open_with_commit_profile_and_changelog_port_profiles(
             path,
             application_commit_profile,
             extent_profile,
+            cache_profile,
             publication,
         )
         .map_err(RedbStartupError::from);
@@ -848,12 +874,31 @@ pub(crate) fn open_redb_follower_startup_with_profiles_cancellable(
     extent_profile: riffdb_storage_redb::JournalExtentProfile,
     cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<CheckedRedbFollowerStartup, RedbStartupError> {
+    open_redb_follower_startup_with_all_profiles_cancellable(
+        path,
+        inputs,
+        commit_profile,
+        extent_profile,
+        riffdb_storage_redb::RedbCacheProfile::Standard,
+        cancellation,
+    )
+}
+
+pub(crate) fn open_redb_follower_startup_with_all_profiles_cancellable(
+    path: &Path,
+    inputs: StartupValidationInputs,
+    commit_profile: RedbCommitProfile,
+    extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    cache_profile: riffdb_storage_redb::RedbCacheProfile,
+    cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<CheckedRedbFollowerStartup, RedbStartupError> {
     crate::replication_bootstrap::check_cancel(&cancellation)?;
     let store = crate::replication_bootstrap::recover_follower_projections(
-        riffdb_storage_redb::RedbFollowerStore::open_with_profile_and_extent_profile(
+        riffdb_storage_redb::RedbFollowerStore::open_with_profiles(
             path,
             commit_profile,
             extent_profile,
+            cache_profile,
         )?,
         inputs.clone(),
         std::sync::Arc::clone(&cancellation),

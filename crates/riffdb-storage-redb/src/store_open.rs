@@ -36,16 +36,24 @@ impl OwnedEngineOpen {
         backend: crate::maintenance::RestoreEngineBackend,
     ) -> Result<Self, StorageError> {
         let binding = backend.integrity_binding()?;
-        let mut engine = Self::create(EngineMedium::Backend(Box::new(backend)), true)?;
+        let mut engine = Self::create(
+            EngineMedium::Backend(Box::new(backend)),
+            true,
+            crate::RedbCacheProfile::Standard,
+        )?;
         engine.restore_integrity = Some(binding);
         Ok(engine)
     }
 
-    fn create(medium: EngineMedium<'_>, refuse_repair: bool) -> Result<Self, StorageError> {
+    fn create(
+        medium: EngineMedium<'_>,
+        refuse_repair: bool,
+        cache_profile: crate::RedbCacheProfile,
+    ) -> Result<Self, StorageError> {
         let repair_observed = Arc::new(AtomicBool::new(false));
         let repair_observed_callback = Arc::clone(&repair_observed);
         let mut builder = Builder::new();
-        builder.set_cache_size(PRIMARY_REDB_CACHE_SIZE_BYTES);
+        builder.set_cache_size(cache_profile.primary_redb_cache_bytes());
         builder.set_repair_callback(move |session| {
             repair_observed_callback.store(true, Ordering::Release);
             if refuse_repair {
@@ -521,12 +529,79 @@ impl RedbStore {
         )
     }
 
+    /// Opens a primary store with explicit commit, journal extent, cache profile,
+    /// and changelog publication port (`ADR-0446` Decision 1).
+    pub fn open_with_commit_profile_and_changelog_port_profiles(
+        path: impl AsRef<Path>,
+        application_commit_profile: RedbCommitProfile,
+        extent_profile: crate::journal::JournalExtentProfile,
+        cache_profile: crate::RedbCacheProfile,
+        changelog_port: Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
+    ) -> Result<Self, StorageError> {
+        configured_source_open::open_with_repair_policy_and_profiles(
+            path.as_ref(),
+            application_commit_profile,
+            extent_profile,
+            cache_profile,
+            None,
+            changelog_port,
+            None,
+            engine_open::EngineRepairPolicy::Recover,
+            None,
+        )
+    }
+
+    /// Configured cache sizing profile of this store (`Standard` or `Compact`).
+    #[must_use]
+    pub fn cache_profile(&self) -> crate::RedbCacheProfile {
+        self.shared.cache_profile
+    }
+
+    /// Bytes currently charged in the positive locator cache for this store's scope.
+    #[must_use]
+    pub fn locator_cache_charged_bytes(&self) -> usize {
+        crate::command_locator_read::locator_cache_scope_charged_bytes(
+            self.shared.locator_cache_scope,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_after_format_preflight_with_source_domain_and_extent_profile(
         open_mode: OpenMode,
         path: &Path,
         application_commit_profile: RedbCommitProfile,
         extent_profile: crate::journal::JournalExtentProfile,
+        test_controller: Option<RedbTestController>,
+        changelog_port: Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
+        initialize_marker_witness: Option<RedbDurableFormatPreflight>,
+        engine_backend: Option<Box<dyn redb::StorageBackend>>,
+        journal_media: Arc<dyn JournalMedia>,
+        repair_policy: EngineRepairPolicy,
+        source_working_domain: Option<crate::source_working_domain::SourceWorkingDomain>,
+    ) -> Result<Self, StorageError> {
+        Self::open_after_format_preflight_with_source_domain_and_profiles(
+            open_mode,
+            path,
+            application_commit_profile,
+            extent_profile,
+            crate::RedbCacheProfile::Standard,
+            test_controller,
+            changelog_port,
+            initialize_marker_witness,
+            engine_backend,
+            journal_media,
+            repair_policy,
+            source_working_domain,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_after_format_preflight_with_source_domain_and_profiles(
+        open_mode: OpenMode,
+        path: &Path,
+        application_commit_profile: RedbCommitProfile,
+        extent_profile: crate::journal::JournalExtentProfile,
+        cache_profile: crate::RedbCacheProfile,
         test_controller: Option<RedbTestController>,
         changelog_port: Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
         initialize_marker_witness: Option<RedbDurableFormatPreflight>,
@@ -545,13 +620,14 @@ impl RedbStore {
             Some(backend) => EngineMedium::Backend(backend),
             None => EngineMedium::File(path),
         };
-        let mut engine = OwnedEngineOpen::create(medium, refuse_repair)?;
+        let mut engine = OwnedEngineOpen::create(medium, refuse_repair, cache_profile)?;
         engine.source_working_domain = source_working_domain;
-        Self::finish_owned_engine_open_with_extent_profile(
+        Self::finish_owned_engine_open_with_profiles(
             open_mode,
             path,
             application_commit_profile,
             extent_profile,
+            cache_profile,
             test_controller,
             changelog_port,
             initialize_marker_witness,
@@ -573,12 +649,17 @@ impl RedbStore {
     ) -> Result<Self, StorageError> {
         let refuse_repair =
             open_mode.is_private_validation() || repair_policy == EngineRepairPolicy::Refuse;
-        let engine = OwnedEngineOpen::create(EngineMedium::PinnedFile(file), refuse_repair)?;
-        Self::finish_owned_engine_open_with_extent_profile(
+        let engine = OwnedEngineOpen::create(
+            EngineMedium::PinnedFile(file),
+            refuse_repair,
+            crate::RedbCacheProfile::Standard,
+        )?;
+        Self::finish_owned_engine_open_with_profiles(
             open_mode,
             path,
             application_commit_profile,
             extent_profile,
+            crate::RedbCacheProfile::Standard,
             None,
             changelog_port,
             None,
@@ -598,11 +679,12 @@ impl RedbStore {
         journal_media: Arc<dyn JournalMedia>,
         engine: OwnedEngineOpen,
     ) -> Result<Self, StorageError> {
-        Self::finish_owned_engine_open_with_extent_profile(
+        Self::finish_owned_engine_open_with_profiles(
             open_mode,
             path,
             application_commit_profile,
             crate::journal::JournalExtentProfile::Standard,
+            crate::RedbCacheProfile::Standard,
             test_controller,
             changelog_port,
             initialize_marker_witness,
@@ -612,11 +694,12 @@ impl RedbStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_owned_engine_open_with_extent_profile(
+    fn finish_owned_engine_open_with_profiles(
         open_mode: OpenMode,
         path: &Path,
         application_commit_profile: RedbCommitProfile,
         extent_profile: crate::journal::JournalExtentProfile,
+        cache_profile: crate::RedbCacheProfile,
         test_controller: Option<RedbTestController>,
         changelog_port: Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
         initialize_marker_witness: Option<RedbDurableFormatPreflight>,
@@ -693,22 +776,23 @@ impl RedbStore {
             )
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
         let extent_roots = RootTracking::new();
+        let primary_cache_bytes = cache_profile.primary_redb_cache_bytes();
         let store = Self {
             shared: Arc::new(SharedRedb {
                 extent_roots,
-                locator_cache_scope: crate::command_locator_read::next_cache_scope(),
+                locator_cache_scope: crate::command_locator_read::next_cache_scope_with_profile(
+                    cache_profile,
+                ),
                 extent_scrubs: std::sync::atomic::AtomicUsize::new(0),
                 extent_cursor: Mutex::new(crate::store::extent_reclamation::Cursor::default()),
                 derived_source_pins: Arc::default(),
                 open_mode: open_mode.clone(),
                 follower_namespace: Mutex::new(None),
                 database: match source_working_domain {
-                    Some(domain) => EngineOwner::try_new_configured(
-                        database,
-                        PRIMARY_REDB_CACHE_SIZE_BYTES,
-                        domain,
-                    )?,
-                    None => EngineOwner::try_new(database, PRIMARY_REDB_CACHE_SIZE_BYTES)?,
+                    Some(domain) => {
+                        EngineOwner::try_new_configured(database, primary_cache_bytes, domain)?
+                    }
+                    None => EngineOwner::try_new(database, primary_cache_bytes)?,
                 },
                 checkpoint_rewrite,
                 evidence,
@@ -731,6 +815,7 @@ impl RedbStore {
                 application_commit_profile,
                 saga_journal_reader_fenced: AtomicBool::new(false),
                 extent_profile,
+                cache_profile,
                 mutation_gate: ExclusiveGate::default(),
                 write_fenced: AtomicBool::new(open_mode.is_private_validation()),
                 write_fenced_for_capacity: AtomicBool::new(false),

@@ -116,7 +116,7 @@ use crate::restore_retry_host::{
     RestoreRetryHostShutdownError, RestoreRetryHostStartError, RunningRestoreRetryHost,
 };
 use crate::runtime_support::{RuntimeRoutingState, RuntimeStopReason};
-use crate::startup::{RedbStartupError, open_redb_startup_with_extent_profile};
+use crate::startup::{RedbStartupError, open_redb_startup_with_profiles};
 
 /// Bounded public-service scheduler width. Blocking storage ports retain their
 /// separate eight-thread admission bound.
@@ -997,12 +997,12 @@ async fn run_server(
         match initial_action {
             InitialDatabaseAction::OpenCurrent => {
                 match promoted_startup.take().map(Ok).unwrap_or_else(|| {
-                    open_redb_startup_with_extent_profile(
+                    open_redb_startup_with_profiles(
                         config.database_path(),
                         startup_inputs.clone(),
                         &database_ids,
                         config.redb_commit_profile(),
-                        config.limits().extent_profile(),
+                        config.limits().storage_profiles(),
                     )
                 }) {
                     Ok(startup) => startup,
@@ -1043,12 +1043,12 @@ async fn run_server(
                 let mut retained_target_history_incarnation = None;
                 if validate_current_source {
                     let current = match promoted_startup.take().map(Ok).unwrap_or_else(|| {
-                        open_redb_startup_with_extent_profile(
+                        open_redb_startup_with_profiles(
                             config.database_path(),
                             startup_inputs.clone(),
                             &database_ids,
                             config.redb_commit_profile(),
-                            config.limits().extent_profile(),
+                            config.limits().storage_profiles(),
                         )
                     }) {
                         Ok(current) => current,
@@ -1162,12 +1162,12 @@ async fn run_server(
                     .take()
                     .map(Ok)
                     .unwrap_or_else(|| {
-                        open_redb_startup_with_extent_profile(
+                        open_redb_startup_with_profiles(
                             config.database_path(),
                             startup_inputs.clone(),
                             &database_ids,
                             config.redb_commit_profile(),
-                            config.limits().extent_profile(),
+                            config.limits().storage_profiles(),
                         )
                     })
                     .map_err(DaemonError::Startup)?;
@@ -1965,12 +1965,12 @@ async fn run_multi_database_server(
             match initial_action {
                 InitialDatabaseAction::OpenCurrent => {
                     match promoted_startup.take().map(Ok).unwrap_or_else(|| {
-                        open_redb_startup_with_extent_profile(
+                        open_redb_startup_with_profiles(
                             database.database_path(),
                             startup_inputs.clone(),
                             &pending.identifiers.database_ids(),
                             config.redb_commit_profile(),
-                            database.limits().extent_profile(),
+                            database.limits().storage_profiles(),
                         )
                     }) {
                         Ok(startup) => startup,
@@ -1992,12 +1992,12 @@ async fn run_multi_database_server(
                             .take()
                             .map(Ok)
                             .unwrap_or_else(|| {
-                                open_redb_startup_with_extent_profile(
+                                open_redb_startup_with_profiles(
                                     database.database_path(),
                                     startup_inputs.clone(),
                                     &pending.identifiers.database_ids(),
                                     config.redb_commit_profile(),
-                                    database.limits().extent_profile(),
+                                    database.limits().storage_profiles(),
                                 )
                             })
                             .map_err(DaemonError::Startup)?;
@@ -2087,12 +2087,12 @@ async fn run_multi_database_server(
                         .take()
                         .map(Ok)
                         .unwrap_or_else(|| {
-                            open_redb_startup_with_extent_profile(
+                            open_redb_startup_with_profiles(
                                 database.database_path(),
                                 startup_inputs.clone(),
                                 &pending.identifiers.database_ids(),
                                 config.redb_commit_profile(),
-                                database.limits().extent_profile(),
+                                database.limits().storage_profiles(),
                             )
                         })
                         .map_err(DaemonError::Startup)?;
@@ -8663,7 +8663,7 @@ mod tests {
             .0;
         let listener = production.find("HostedGrpc::bind(").expect("listener bind");
         let startup = production
-            .find("open_redb_startup_with_extent_profile(")
+            .find("open_redb_startup_with_profiles(")
             .expect("startup proof");
         let readiness = production.find("publish_readiness(").expect("readiness");
         assert!(listener < startup);

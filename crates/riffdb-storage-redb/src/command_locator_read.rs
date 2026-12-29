@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use riffdb_storage_api::{
     CommandDerivedIndexKindV1, CommandDerivedMemberV1, CommandSegmentMemberLookupV1,
@@ -69,6 +69,28 @@ fn corrupt() -> StorageError {
 pub(crate) fn next_cache_scope() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Allocates a cache scope and binds any stricter per-scope locator ceiling
+/// required by `cache_profile` (`ADR-0446` Decision 1).
+pub(crate) fn next_cache_scope_with_profile(cache_profile: crate::RedbCacheProfile) -> u64 {
+    let scope = next_cache_scope();
+    if cache_profile == crate::RedbCacheProfile::Compact {
+        locator_cache().set_scope_ceiling(scope, cache_profile.locator_cache_ceiling_bytes());
+    }
+    scope
+}
+
+/// Evicts retained positive locator entries for a closed store scope and
+/// removes its per-scope ceiling metadata.
+pub(crate) fn release_cache_scope(scope: u64) {
+    locator_cache().clear_scope(scope);
+    locator_cache().remove_scope_ceiling(scope);
+}
+
+/// Bytes currently charged in the positive locator cache for `scope`.
+pub(crate) fn locator_cache_scope_charged_bytes(scope: u64) -> usize {
+    locator_cache().scope_charged_bytes(scope)
 }
 
 /// One immutable view a locator read resolves through.
@@ -627,6 +649,7 @@ struct LocatorShard {
     entries: HashMap<CacheKey, (CommandDerivedLocator, u64)>,
     recency: BTreeMap<u64, CacheKey>,
     bytes: usize,
+    scope_bytes: HashMap<u64, usize>,
     tick: u64,
 }
 
@@ -635,10 +658,41 @@ impl LocatorShard {
         key.len() + crate::command_locators::LOCATOR_VALUE_BYTES + LOCATOR_ENTRY_OVERHEAD
     }
 
+    fn scope_charged(&self, scope: u64) -> usize {
+        self.scope_bytes.get(&scope).copied().unwrap_or(0)
+    }
+
+    fn subtract_scope_bytes(&mut self, scope: u64, amount: usize) {
+        if let Some(current) = self.scope_bytes.get_mut(&scope) {
+            let next = current.saturating_sub(amount);
+            if next == 0 {
+                self.scope_bytes.remove(&scope);
+            } else {
+                *current = next;
+            }
+        }
+    }
+
     fn remove(&mut self, key: &CacheKey) {
         if let Some((_, tick)) = self.entries.remove(key) {
             self.recency.remove(&tick);
-            self.bytes = self.bytes.saturating_sub(Self::charge(&key.1));
+            let charge = Self::charge(&key.1);
+            self.bytes = self.bytes.saturating_sub(charge);
+            self.subtract_scope_bytes(key.0, charge);
+        }
+    }
+
+    fn evict_oldest_for_scope(&mut self, scope: u64) -> bool {
+        let oldest_key = self
+            .recency
+            .iter()
+            .find(|(_, key)| key.0 == scope)
+            .map(|(_, key)| key.clone());
+        if let Some(key) = oldest_key {
+            self.remove(&key);
+            true
+        } else {
+            false
         }
     }
 }
@@ -648,6 +702,7 @@ impl LocatorShard {
 pub(crate) struct LocatorCache {
     shards: Vec<Mutex<LocatorShard>>,
     shard_bytes: usize,
+    scope_shard_ceilings: RwLock<HashMap<u64, usize>>,
 }
 
 impl LocatorCache {
@@ -657,7 +712,28 @@ impl LocatorCache {
                 .map(|_| Mutex::new(LocatorShard::default()))
                 .collect(),
             shard_bytes: total_bytes / LOCATOR_CACHE_SHARDS,
+            scope_shard_ceilings: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn set_scope_ceiling(&self, scope: u64, total_scope_bytes: usize) {
+        let per_shard = (total_scope_bytes / LOCATOR_CACHE_SHARDS).max(1);
+        if let Ok(mut guard) = self.scope_shard_ceilings.write() {
+            guard.insert(scope, per_shard);
+        }
+    }
+
+    fn remove_scope_ceiling(&self, scope: u64) {
+        if let Ok(mut guard) = self.scope_shard_ceilings.write() {
+            guard.remove(&scope);
+        }
+    }
+
+    fn scope_shard_limit(&self, scope: u64) -> Option<usize> {
+        self.scope_shard_ceilings
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&scope).copied())
     }
 
     /// The compiled bound actually enforced: whole shards.
@@ -690,7 +766,8 @@ impl LocatorCache {
 
     fn insert(&self, scope: u64, key: Vec<u8>, locator: CommandDerivedLocator) {
         let charge = LocatorShard::charge(&key);
-        if charge > self.shard_bytes {
+        let scope_limit = self.scope_shard_limit(scope);
+        if charge > self.shard_bytes || scope_limit.is_some_and(|limit| charge > limit) {
             return;
         }
         let Some(mut shard) = self.shard(scope, &key) else {
@@ -698,12 +775,21 @@ impl LocatorCache {
         };
         let key: CacheKey = (scope, Arc::from(key));
         shard.remove(&key);
+        if let Some(limit) = scope_limit {
+            while shard.scope_charged(scope) + charge > limit {
+                if !shard.evict_oldest_for_scope(scope) {
+                    break;
+                }
+            }
+        }
         while shard.bytes + charge > self.shard_bytes {
             let Some((_, oldest)) = shard.recency.pop_first() else {
                 break;
             };
             if shard.entries.remove(&oldest).is_some() {
-                shard.bytes = shard.bytes.saturating_sub(LocatorShard::charge(&oldest.1));
+                let evicted_charge = LocatorShard::charge(&oldest.1);
+                shard.bytes = shard.bytes.saturating_sub(evicted_charge);
+                shard.subtract_scope_bytes(oldest.0, evicted_charge);
             }
         }
         shard.tick += 1;
@@ -711,10 +797,10 @@ impl LocatorCache {
         shard.recency.insert(tick, key.clone());
         shard.entries.insert(key, (locator, tick));
         shard.bytes += charge;
+        *shard.scope_bytes.entry(scope).or_insert(0) += charge;
     }
 
     /// Drops every entry of one database incarnation.
-    #[cfg(feature = "test-fixtures")]
     fn clear_scope(&self, scope: u64) {
         for shard in &self.shards {
             if let Ok(mut shard) = shard.lock() {
@@ -729,6 +815,13 @@ impl LocatorCache {
                 }
             }
         }
+    }
+
+    fn scope_charged_bytes(&self, scope: u64) -> usize {
+        self.shards
+            .iter()
+            .filter_map(|shard| shard.lock().ok().map(|s| s.scope_charged(scope)))
+            .sum()
     }
 
     fn discard(&self, scope: u64, key: &[u8]) {
@@ -1025,6 +1118,51 @@ fn value_charge(value: &riffdb_types::CanonicalValue) -> Option<usize> {
         | V::Date(_)
         | V::Uuid(_)
         | V::Enum { .. } => Some(0),
+    }
+}
+
+#[cfg(test)]
+mod compact_cache_tests {
+    use super::*;
+
+    #[test]
+    fn compact_locator_cache_scope_enforces_one_mib_ceiling_and_releases_on_close() {
+        let compact_scope = next_cache_scope_with_profile(crate::RedbCacheProfile::Compact);
+        let standard_scope = next_cache_scope_with_profile(crate::RedbCacheProfile::Standard);
+        let dummy = CommandDerivedLocator {
+            segment_first: CommitSequence::new(1).unwrap(),
+            command_ordinal: 0,
+            member: riffdb_storage_api::CommandDerivedMemberV1::Command,
+            member_ordinal: 0,
+        };
+        let ceiling = crate::RedbCacheProfile::Compact.locator_cache_ceiling_bytes();
+        // Insert ~2 MiB of keys into both scopes.
+        for i in 0..8_000u32 {
+            let mut key = vec![0u8; 160];
+            key[..4].copy_from_slice(&i.to_be_bytes());
+            locator_cache().insert(compact_scope, key.clone(), dummy);
+            locator_cache().insert(standard_scope, key, dummy);
+        }
+        let compact_charged = locator_cache_scope_charged_bytes(compact_scope);
+        let standard_charged = locator_cache_scope_charged_bytes(standard_scope);
+        assert!(
+            compact_charged > 0 && compact_charged <= ceiling,
+            "compact scope charged {compact_charged} bytes must stay within 1 MiB ({ceiling}) ceiling"
+        );
+        assert!(
+            standard_charged > ceiling,
+            "standard scope charged {standard_charged} bytes must exceed compact ceiling ({ceiling})"
+        );
+
+        release_cache_scope(compact_scope);
+        assert_eq!(locator_cache_scope_charged_bytes(compact_scope), 0);
+        // Releasing compact_scope must not evict sibling standard_scope entries.
+        assert_eq!(
+            locator_cache_scope_charged_bytes(standard_scope),
+            standard_charged
+        );
+        release_cache_scope(standard_scope);
+        assert_eq!(locator_cache_scope_charged_bytes(standard_scope), 0);
     }
 }
 

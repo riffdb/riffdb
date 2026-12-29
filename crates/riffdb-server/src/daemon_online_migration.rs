@@ -14,6 +14,7 @@ use crate::online_migration_driver::{
     OnlineMigrationBackgroundOutcome, PreparedOnlineMigrationCutover, RunningOnlineMigrationWorker,
     StageProposalTimings, propose_online_stage_under_cutover_hold,
 };
+use crate::startup::open_redb_startup_with_extent_profile;
 
 /// How an attempt ended.
 #[derive(Clone, Copy)]

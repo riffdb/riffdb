@@ -319,7 +319,8 @@ async fn start_inner(
                 .with_storage_profiles(
                     config.redb_commit_profile(),
                     database.limits().extent_profile(),
-                );
+                )
+                .with_cache_profile(database.limits().cache_profile());
             let opening = open_managed_with_maintenance(
                 &jobs,
                 repository,
