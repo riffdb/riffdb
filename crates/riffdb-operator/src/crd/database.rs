@@ -127,6 +127,7 @@ pub struct DatabaseLimitsSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_coordinator_capacity: Option<u16>,
     /// Idle hibernation threshold in seconds (`1..=86400`; immutable once opened).
+    /// On Raft clusters, enables storage-only hibernation while keeping OpenRaft and control storage resident (`ADR-0446` Decision 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_hibernate_seconds: Option<u64>,
 }
@@ -559,13 +560,6 @@ impl RiffDBDatabaseSpec {
     /// Validates compatibility between this database and its parent cluster's mode.
     pub fn validate_for_cluster_mode(&self, mode: ClusterMode) -> Result<(), ValidationError> {
         let mut issues = Vec::new();
-        if mode == ClusterMode::Raft && self.limits.idle_hibernate_seconds.is_some() {
-            issues.push(ValidationIssue::new(
-                "spec.limits.idleHibernateSeconds",
-                "hibernation_not_supported_in_raft",
-                "idleHibernateSeconds is supported only on standalone pools, never on Raft clusters",
-            ));
-        }
         if mode == ClusterMode::Standalone && self.replication.is_some() {
             issues.push(ValidationIssue::new(
                 "spec.replication",
@@ -641,15 +635,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_idle_hibernation_on_raft_cluster() {
+    fn accepts_storage_only_idle_hibernation_on_raft_cluster() {
         let spec = valid_db_spec();
-        let err = spec
-            .validate_for_cluster_mode(ClusterMode::Raft)
-            .expect_err("must reject hibernation on raft");
         assert!(
-            err.issues()
-                .iter()
-                .any(|i| i.code == "hibernation_not_supported_in_raft")
+            spec.validate_for_cluster_mode(ClusterMode::Raft).is_ok(),
+            "ADR-0446 Decision 3 allows storage-only idleHibernateSeconds on Raft clusters"
         );
     }
 }

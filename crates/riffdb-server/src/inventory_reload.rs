@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use riffdb_api_grpc::{GrpcDatabaseRoutes, GrpcLifecycleRoute};
 use riffdb_service::RiffDbService;
@@ -16,7 +15,6 @@ use crate::daemon::{
     TransportFileIdentity, build_info, incomplete_contract_migration, initial_database_action,
     replication_roles, spawn_multi_runtime_monitor, transport_file_identity,
 };
-use crate::hibernation::{HibernatableDatabaseRoute, make_production_wake_fn};
 use crate::hosted_mcp::HostedMcp;
 use crate::http_ingress::HostedHttp;
 use crate::lifecycle::ProductionLifecycleRoute;
@@ -680,18 +678,14 @@ pub(crate) fn build_provisioned_database_graph(
 
     let idle_hibernate = database.limits().idle_hibernate();
     let hibernatable = idle_hibernate.map(|_| {
-        HibernatableDatabaseRoute::new(
+        crate::hibernation::make_production_hibernatable_route(
             graph.active_generation_routes(),
-            Arc::new(Instant::now),
-            tokio::runtime::Handle::current(),
-            make_production_wake_fn(
-                config.clone(),
-                database.clone(),
-                started_at,
-                Arc::clone(&maintenance_lifecycle),
-                maintenance.clone(),
-                Some(demotion.clone()),
-            ),
+            config.clone(),
+            database.clone(),
+            started_at,
+            Arc::clone(&maintenance_lifecycle),
+            maintenance.clone(),
+            Some(demotion.clone()),
         )
     });
 

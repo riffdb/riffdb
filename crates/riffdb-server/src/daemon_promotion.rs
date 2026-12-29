@@ -772,11 +772,24 @@ async fn cut_over(
         prepared.identifiers,
         prepared.clocks,
         lifecycle.clone(),
-        maintenance,
+        maintenance.clone(),
     )
     .with_demotion(Some(demotion.clone()))
     .build()
     .map_err(|_| Failure::ValidationFailed)?;
+    let idle_hibernate = database.limits().idle_hibernate();
+    generation.idle_hibernate = idle_hibernate;
+    generation.hibernatable = idle_hibernate.map(|_| {
+        crate::hibernation::make_production_hibernatable_route(
+            graph.active_generation_routes(),
+            config.clone(),
+            database.clone(),
+            started_at,
+            generation.maintenance_lifecycle.clone(),
+            maintenance,
+            Some(demotion.clone()),
+        )
+    });
     // Retain the graph before fallible public installation, so the caller's
     // quarantine path can drain it on every error.
     generation.cutover_route = generation.hibernatable.is_none().then(|| {

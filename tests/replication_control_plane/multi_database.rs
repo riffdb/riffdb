@@ -1683,3 +1683,395 @@ async fn multi_db_raft_quarantine_and_partition_do_not_fence_sibling_database() 
     stop(&mut node2);
     stop(&mut node3);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn write_multi_db_hibernating_node_config(
+    fixture: &Fixture,
+    node_idx: usize,
+    mode: &str,
+    app_port: u16,
+    cluster_port: u16,
+    certificates: &Certificates,
+    alpha_cred: Option<&Path>,
+    beta_cred: Option<&Path>,
+    alpha_join: Option<&Path>,
+    beta_join: Option<&Path>,
+    alpha_hibernate_seconds: Option<u64>,
+) -> PathBuf {
+    let cfg_path = write_multi_db_node_config(
+        fixture,
+        node_idx,
+        mode,
+        app_port,
+        cluster_port,
+        certificates,
+        alpha_cred,
+        beta_cred,
+        alpha_join,
+        beta_join,
+    );
+    if let Some(secs) = alpha_hibernate_seconds {
+        let mut doc = std::fs::read_to_string(&cfg_path).unwrap();
+        doc.push_str(&format!(
+            "\n[databases.alpha.limits]\n\
+             cache_profile = \"compact\"\n\
+             extent_profile = \"compact\"\n\
+             idle_hibernate_seconds = {secs}\n"
+        ));
+        std::fs::write(&cfg_path, doc).unwrap();
+    }
+    cfg_path
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_db_raft_storage_hibernation_wakes_and_fails_over_without_loss() {
+    let fixture = Fixture::with_peers(&["peer"]);
+    let root = fixture.root().to_path_buf();
+    let certificates = issue(&fixture);
+    let app_ca = root.join("ca.crt");
+    let binary = riffdb_binary();
+    let deadline = Instant::now() + Duration::from_secs(120);
+
+    let app_ports = [
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+    ];
+    let cluster_ports = [
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+    ];
+    let endpoints: Vec<String> = app_ports
+        .iter()
+        .map(|p| format!("https://127.0.0.1:{p}"))
+        .collect();
+
+    // 1. Initialize empty stores for alpha and beta on Node 1 without control plane,
+    //    seed offline admin capabilities, and mint per-DB replication credentials.
+    let n1_plain_cfg = write_multi_db_node_config(
+        &fixture,
+        1,
+        "primary",
+        app_ports[0],
+        cluster_ports[0],
+        &certificates,
+        None,
+        None,
+        None,
+        None,
+    );
+    let mut node1 = spawn_multi_node(&root, 1, &n1_plain_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+    stop(&mut node1);
+
+    let alpha_db_path = root.join("multi-node-1").join("alpha.redb");
+    let beta_db_path = root.join("multi-node-1").join("beta.redb");
+    let (_, alpha_admin_meta, alpha_admin_token) = seed_primary(&alpha_db_path);
+    let (_, beta_admin_meta, beta_admin_token) = seed_primary(&beta_db_path);
+    let alpha_admin_meta = alpha_admin_meta.with_database(DatabaseAlias::new("alpha").unwrap());
+    let beta_admin_meta = beta_admin_meta.with_database(DatabaseAlias::new("beta").unwrap());
+    let alpha_admin_file =
+        fixture.write_protected("alpha-admin.token", alpha_admin_token.as_bytes());
+    let beta_admin_file = fixture.write_protected("beta-admin.token", beta_admin_token.as_bytes());
+
+    let mut node1 = spawn_multi_node(&root, 1, &n1_plain_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+    let mut client = RiffDbClient::connect_https(&endpoints[0], Some(&app_ca), Some("127.0.0.1"))
+        .await
+        .expect("connect node 1");
+    let alpha_repl = create_replication_capability(&mut client, &alpha_admin_meta).await;
+    let beta_repl = create_replication_capability(&mut client, &beta_admin_meta).await;
+    drop(client);
+    stop(&mut node1);
+
+    let alpha_repl_cred = fixture.write_protected("alpha-repl.token", alpha_repl.as_bytes());
+    let beta_repl_cred = fixture.write_protected("beta-repl.token", beta_repl.as_bytes());
+
+    // 2. Restart Node 1 with control planes enabled + idle_hibernate_seconds = 2 on `alpha`.
+    let n1_cfg = write_multi_db_hibernating_node_config(
+        &fixture,
+        1,
+        "primary",
+        app_ports[0],
+        cluster_ports[0],
+        &certificates,
+        Some(&alpha_repl_cred),
+        Some(&beta_repl_cred),
+        None,
+        None,
+        Some(2),
+    );
+    let mut node1 = spawn_multi_node(&root, 1, &n1_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+
+    let make_cli = |node_idx: usize, db: &str| MultiDbCli {
+        binary: binary.clone(),
+        endpoint: endpoints[node_idx - 1].clone(),
+        trust_root: app_ca.clone(),
+        credential: if db == "alpha" {
+            alpha_admin_file.clone()
+        } else {
+            beta_admin_file.clone()
+        },
+        database: db.to_owned(),
+    };
+
+    let n1_alpha = make_cli(1, "alpha");
+    let n1_beta = make_cli(1, "beta");
+
+    let alpha_init = n1_alpha.run(&["init"]).expect("alpha cluster init");
+    let beta_init = n1_beta.run(&["init"]).expect("beta cluster init");
+    let alpha_n1_id = alpha_init["node_id"].as_u64().unwrap();
+    let beta_n1_id = beta_init["node_id"].as_u64().unwrap();
+
+    stop(&mut node1);
+    let mut node1 = spawn_multi_node(&root, 1, &n1_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+
+    for (cli, expected_id) in [(&n1_alpha, alpha_n1_id), (&n1_beta, beta_n1_id)] {
+        loop {
+            let st = cli.settled(&["status"], deadline).expect("status");
+            if st["designated_node_id"] == expected_id {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for N1 designation: {st}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // 3. Add Nodes 2 & 3 to both Raft groups and enable quorum + auto_failover.
+    let n2_alpha_join = root.join("node2-alpha-join.json");
+    let n2_beta_join = root.join("node2-beta-join.json");
+    let n3_alpha_join = root.join("node3-alpha-join.json");
+    let n3_beta_join = root.join("node3-beta-join.json");
+
+    let add_member = |cli: &MultiDbCli, node_idx: usize, join_path: &Path| -> u64 {
+        let ep = format!("https://127.0.0.1:{}", cluster_ports[node_idx - 1]);
+        let tls_id = identity(u64::try_from(node_idx).unwrap());
+        let added = cli
+            .settled(
+                &[
+                    "member",
+                    "add",
+                    "--member-endpoint",
+                    &ep,
+                    "--tls-identity",
+                    &tls_id,
+                    "--join-file",
+                    join_path.to_str().unwrap(),
+                ],
+                deadline,
+            )
+            .expect("member add");
+        added["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tls_identity"].as_str() == Some(tls_id.as_str()))
+            .expect("added member record")["node_id"]
+            .as_u64()
+            .unwrap()
+    };
+
+    let alpha_n2_id = add_member(&n1_alpha, 2, &n2_alpha_join);
+    let beta_n2_id = add_member(&n1_beta, 2, &n2_beta_join);
+    let alpha_n3_id = add_member(&n1_alpha, 3, &n3_alpha_join);
+    let beta_n3_id = add_member(&n1_beta, 3, &n3_beta_join);
+
+    let n2_cfg = write_multi_db_hibernating_node_config(
+        &fixture,
+        2,
+        "follower",
+        app_ports[1],
+        cluster_ports[1],
+        &certificates,
+        Some(&alpha_repl_cred),
+        Some(&beta_repl_cred),
+        Some(&n2_alpha_join),
+        Some(&n2_beta_join),
+        Some(2),
+    );
+    let n3_cfg = write_multi_db_hibernating_node_config(
+        &fixture,
+        3,
+        "follower",
+        app_ports[2],
+        cluster_ports[2],
+        &certificates,
+        Some(&alpha_repl_cred),
+        Some(&beta_repl_cred),
+        Some(&n3_alpha_join),
+        Some(&n3_beta_join),
+        Some(2),
+    );
+
+    let mut node2 = spawn_multi_node(&root, 2, &n2_cfg);
+    let mut node3 = spawn_multi_node(&root, 3, &n3_cfg);
+    expect_line(&node2, "riffdbd-ready-v1\t", deadline);
+    expect_line(&node3, "riffdbd-ready-v1\t", deadline);
+
+    for (cli, n2_id, n3_id) in [
+        (&n1_alpha, alpha_n2_id, alpha_n3_id),
+        (&n1_beta, beta_n2_id, beta_n3_id),
+    ] {
+        let n2_str = n2_id.to_string();
+        let n3_str = n3_id.to_string();
+        cli.settled(&["member", "promote", "--node-id", &n2_str], deadline)
+            .expect("promote n2");
+        cli.settled(&["member", "promote", "--node-id", &n3_str], deadline)
+            .expect("promote n3");
+        cli.settled(
+            &[
+                "policy",
+                "--mode",
+                "quorum",
+                "--acknowledgement-count",
+                "1",
+                "--auto-failover",
+            ],
+            deadline,
+        )
+        .expect("set quorum policy");
+    }
+
+    // 4. Switchover `alpha` to Node 3 so `alpha` enters a `quorum + auto_failover`
+    //    designation epoch (`ADR-0387` annex 4.8) AND verify that a promoted
+    //    Raft primary also supports storage-only hibernation.
+    let alpha_n3_str = alpha_n3_id.to_string();
+    let sw_alpha = n1_alpha
+        .settled(&["switchover", "--target", &alpha_n3_str], deadline)
+        .expect("switchover alpha to node 3");
+    assert_eq!(sw_alpha["designated_node_id"], alpha_n3_id);
+    let n3_alpha = make_cli(3, "alpha");
+    let alpha_st = n3_alpha
+        .settled(&["status"], deadline)
+        .expect("alpha status on promoted Node 3");
+    assert_eq!(alpha_st["designated_node_id"], alpha_n3_id);
+
+    // Commit an initial quorum write on alpha (Node 3) and beta (Node 1).
+    write_capability_roundtrip(
+        &endpoints[2],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        "alpha-before-storage-hibernate",
+        0x71,
+    )
+    .await
+    .expect("alpha write before hibernation");
+    write_capability_roundtrip(
+        &endpoints[0],
+        &app_ca,
+        "beta",
+        &beta_admin_token,
+        "beta-before-storage-hibernate",
+        0x72,
+    )
+    .await
+    .expect("beta write before hibernation");
+
+    // 5. Wait for alpha's data storage on Node 3 to hibernate (> 2s idle).
+    //    Prove at the OS boundary that:
+    //    - node3/alpha.redb releases its exclusive redb lock (can be opened cleanly!)
+    //    - OpenRaft + alpha.control.redb remain resident across > lease_duration_ms
+    //      with ZERO spurious failover!
+    let n3_alpha_db = root.join("multi-node-3").join("alpha.redb");
+    let hibernate_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(probe) = riffdb_storage_redb::RedbStore::open_with_commit_profile(
+            &n3_alpha_db,
+            riffdb_storage_redb::RedbCommitProfile::Standard,
+        ) {
+            drop(probe);
+            break;
+        }
+        assert!(
+            Instant::now() < hibernate_deadline,
+            "timed out waiting for Raft primary alpha on Node 3 to release data redb lock via storage-only hibernation"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Hold idle for another 2.5s (> lease_duration_ms = 2000ms) while hibernated and confirm:
+    // - node3/alpha.redb is STILL unlocked (no spurious wake from follower reconnects), AND
+    // - Nodes 1 and 2 remain in follower_mode (OpenRaft heartbeats stayed live with ZERO failover!).
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    {
+        let probe = riffdb_storage_redb::RedbStore::open_with_commit_profile(
+            &n3_alpha_db,
+            riffdb_storage_redb::RedbCommitProfile::Standard,
+        )
+        .expect("node3 alpha.redb must remain hibernated and unlocked across idle lease window");
+        drop(probe);
+    }
+    for follower_idx in [1usize, 2usize] {
+        let follower_cli = make_cli(follower_idx, "alpha");
+        let status = follower_cli.once(&["status"]);
+        assert_eq!(
+            status,
+            Err("follower_mode".to_owned()),
+            "node {follower_idx} must remain a follower while node 3 is storage-hibernated (no spurious failover)"
+        );
+    }
+
+    // 6. Send a new client write to storage-hibernated alpha on Node 3 -> single-flight wake
+    //    reopens alpha.redb and commits with quorum ack while retaining Node 3's designation!
+    write_capability_roundtrip(
+        &endpoints[2],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        "alpha-after-storage-wake",
+        0x73,
+    )
+    .await
+    .expect("alpha write must single-flight wake storage-hibernated Raft primary");
+    let status_after_wake = n3_alpha
+        .settled(&["status"], deadline)
+        .expect("node3 alpha status after wake");
+    assert_eq!(
+        status_after_wake["designated_node_id"].as_u64(),
+        Some(alpha_n3_id),
+        "Node 3 must remain designated primary after waking from storage-only hibernation: {status_after_wake}"
+    );
+
+    // 7. Stop Node 3 and verify automatic failover promotes a surviving voter (Node 1 or Node 2)
+    //    and commits a new write with zero lost history!
+    stop(&mut node3);
+    let mut new_alpha_primary_idx = None;
+    let failover_deadline = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < failover_deadline {
+        for (idx, expected_id) in [(1usize, alpha_n1_id), (2usize, alpha_n2_id)] {
+            let cli = make_cli(idx, "alpha");
+            if let Ok(st) = cli.once(&["status"])
+                && st["designated_node_id"] == expected_id
+            {
+                new_alpha_primary_idx = Some(idx);
+                break;
+            }
+        }
+        if new_alpha_primary_idx.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let winner_idx = new_alpha_primary_idx
+        .expect("surviving voters must automatically fail over alpha after Node 3 stops");
+    write_capability_roundtrip(
+        &endpoints[winner_idx - 1],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        "alpha-after-failover-post-hibernation",
+        0x74,
+    )
+    .await
+    .expect("new alpha primary must accept writes cleanly after failover");
+
+    stop(&mut node1);
+    stop(&mut node2);
+}

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::promotion_admission::PromotionController;
 
-use riffdb_storage_api::ChangelogHistoryStateV3;
+use riffdb_storage_api::{ChangelogHistoryStateV3, ChangelogLineageV3};
 
 use super::{
     EpochStepper, HandoffReader, HistoryReader, PreparedCutoverDrainer, PreparedCutoverReader,
@@ -51,6 +51,10 @@ pub(crate) struct GraphCell {
     /// before `CutoverPending` (ADR-0405 decision 4): while set the plane
     /// this cell serves reports no frontier.
     reports_frozen: AtomicBool,
+    /// Lineage snapshot retained while a Raft primary is in storage-only
+    /// hibernation (`ADR-0446` Decision 3) so deposition can still transition
+    /// directly to follower restart while the data store is closed.
+    hibernated_primary_lineage: Mutex<Option<ChangelogLineageV3>>,
 }
 
 impl GraphCell {
@@ -77,6 +81,10 @@ impl GraphCell {
             prepared_cutover,
             prepared_drainer,
         });
+        *self
+            .hibernated_primary_lineage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.tell_plane(true);
         drop(bound);
         binding
@@ -173,6 +181,35 @@ impl GraphCell {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .and_then(|bound| bound.stepper.clone())
+    }
+
+    /// Records or clears the primary lineage snapshot held while this
+    /// database is in Raft storage-only hibernation (`ADR-0446` Decision 3).
+    pub(crate) fn set_hibernated_primary_lineage(&self, lineage: Option<ChangelogLineageV3>) {
+        *self
+            .hibernated_primary_lineage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = lineage;
+    }
+
+    /// Returns the primary's changelog lineage when either an awake primary
+    /// graph is bound or a primary is in storage-only hibernation; `None` for
+    /// a follower or unbound non-hibernated node.
+    pub(crate) fn primary_lineage(&self) -> Option<ChangelogLineageV3> {
+        let reader = {
+            let bound = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
+            bound
+                .as_ref()
+                .filter(|bound| bound.stepper.is_some())
+                .map(|bound| bound.history.clone())
+        };
+        if let Some(reader) = reader {
+            return reader().map(|history| history.lineage());
+        }
+        *self
+            .hibernated_primary_lineage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether this cell's reports are frozen (ADR-0405 decision 4).

@@ -1834,7 +1834,7 @@ async fn run_multi_database_server(
                 generation: 0,
                 hibernatable: None,
                 cutover_route: None,
-                idle_hibernate: None,
+                idle_hibernate: database.limits().idle_hibernate(),
                 deprovisioned: false,
                 follower_restart_in_flight: false,
             });
@@ -2315,18 +2315,14 @@ async fn run_multi_database_server(
         }
         let idle_hibernate = database.limits().idle_hibernate();
         let hibernatable = idle_hibernate.map(|_| {
-            crate::hibernation::HibernatableDatabaseRoute::new(
+            crate::hibernation::make_production_hibernatable_route(
                 graph.active_generation_routes(),
-                Arc::new(std::time::Instant::now),
-                tokio::runtime::Handle::current(),
-                crate::hibernation::make_production_wake_fn(
-                    config.clone(),
-                    database.clone(),
-                    started_at,
-                    Arc::clone(&pending.maintenance_lifecycle),
-                    maintenance.clone(),
-                    Some(demotion.clone()),
-                ),
+                config.clone(),
+                database.clone(),
+                started_at,
+                Arc::clone(&pending.maintenance_lifecycle),
+                maintenance.clone(),
+                Some(demotion.clone()),
             )
         });
         let cutover_route = hibernatable.is_none().then(|| {

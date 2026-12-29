@@ -2395,7 +2395,7 @@ pub(super) fn close_deposed_primary(
         return;
     };
     if graph.deprovisioned
-        || graph.graph.is_none()
+        || (graph.graph.is_none() && graph.hibernatable.is_none())
         || graph.follower.is_some()
         || crate::control_plane_host::deposed_restart_pending()
     {
@@ -2408,6 +2408,9 @@ pub(super) fn close_deposed_primary(
     else {
         return;
     };
+    if let Some(hibernatable) = graph.hibernatable.as_ref() {
+        hibernatable.stop();
+    }
     database.set_follower_override(Some(source));
     crate::control_plane_host::deposed_closed();
     riffdb_service::ServiceHealthHooks::fail_authoritative_readiness(

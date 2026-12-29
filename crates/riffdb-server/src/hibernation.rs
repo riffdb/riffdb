@@ -21,7 +21,8 @@ use riffdb_service::{
     RestoreRetryOfflineMaintenanceApplication, RiffDbService, ServiceFuture, ServiceTelemetry,
 };
 use riffdb_types::{
-    OfflineMaintenanceInputHash, OfflineMaintenanceOperationId, ServiceOperationV1, Timestamp,
+    DatabaseAlias, OfflineMaintenanceInputHash, OfflineMaintenanceOperationId, ServiceOperationV1,
+    Timestamp,
 };
 use tokio::task::JoinHandle as TokioJoinHandle;
 
@@ -73,11 +74,13 @@ struct HibernationState {
     last_activity: Instant,
     wake_epoch: u64,
     waking_waiters: usize,
+    raft_hibernation_guard: Option<riffdb_replication::OfflineMaintenanceGuard>,
 }
 
 /// Transport-facing route wrapper that hibernates idle databases and wakes them
 /// transparently in a single flight on the next gRPC or MCP request.
 pub(crate) struct HibernatableDatabaseRoute {
+    alias: Option<DatabaseAlias>,
     state: Mutex<HibernationState>,
     wake_condvar: Condvar,
     clock: HibernationClock,
@@ -105,7 +108,18 @@ impl Drop for WakeResetGuard<'_> {
 }
 
 impl HibernatableDatabaseRoute {
+    #[cfg(test)]
     pub(crate) fn new(
+        active: ActiveGenerationRoutes,
+        clock: HibernationClock,
+        runtime_handle: tokio::runtime::Handle,
+        wake_fn: WakeDatabaseFn,
+    ) -> Arc<Self> {
+        Self::new_for_database(None, active, clock, runtime_handle, wake_fn)
+    }
+
+    pub(crate) fn new_for_database(
+        alias: Option<DatabaseAlias>,
         active: ActiveGenerationRoutes,
         clock: HibernationClock,
         runtime_handle: tokio::runtime::Handle,
@@ -113,11 +127,13 @@ impl HibernatableDatabaseRoute {
     ) -> Arc<Self> {
         let now = (clock)();
         Arc::new(Self {
+            alias,
             state: Mutex::new(HibernationState {
                 slot: HibernationSlot::Active(active),
                 last_activity: now,
                 wake_epoch: 0,
                 waking_waiters: 0,
+                raft_hibernation_guard: None,
             }),
             wake_condvar: Condvar::new(),
             clock,
@@ -125,6 +141,28 @@ impl HibernatableDatabaseRoute {
             wake_fn,
             awakened_generation: Mutex::new(None),
         })
+    }
+
+    fn is_raft_hosted(&self) -> bool {
+        self.alias
+            .as_ref()
+            .is_some_and(crate::control_plane_host::multi::is_raft_hosted)
+    }
+
+    /// Installs the Raft hibernation guard that suppresses voluntary
+    /// `hand_over_unserved` transfers while data storage is closed
+    /// (`ADR-0446` Decision 3).
+    pub(crate) fn set_raft_hibernation_guard(
+        &self,
+        guard: Option<riffdb_replication::OfflineMaintenanceGuard>,
+    ) {
+        let mut state = self.lock_state();
+        if matches!(
+            state.slot,
+            HibernationSlot::Hibernating | HibernationSlot::Hibernated | HibernationSlot::Waking
+        ) {
+            state.raft_hibernation_guard = guard;
+        }
     }
 
     #[cfg(test)]
@@ -179,7 +217,12 @@ impl HibernatableDatabaseRoute {
         }
         state.wake_epoch = state.wake_epoch.wrapping_add(1);
         state.slot = HibernationSlot::Stopped;
+        let _guard = state.raft_hibernation_guard.take();
         self.wake_condvar.notify_all();
+        drop(state);
+        if let Some(alias) = &self.alias {
+            crate::control_plane_host::multi::clear_raft_storage_hibernation(alias);
+        }
     }
 
     /// Installs a freshly constructed active generation after offline maintenance.
@@ -188,6 +231,7 @@ impl HibernatableDatabaseRoute {
         state.last_activity = (self.clock)();
         state.wake_epoch = state.wake_epoch.wrapping_add(1);
         state.slot = HibernationSlot::Active(active);
+        let _guard = state.raft_hibernation_guard.take();
         self.wake_condvar.notify_all();
     }
 
@@ -278,6 +322,7 @@ impl HibernatableDatabaseRoute {
                             state.last_activity = (self.clock)();
                             state.wake_epoch = state.wake_epoch.wrapping_add(1);
                             state.slot = HibernationSlot::Active(active.clone());
+                            let _guard = state.raft_hibernation_guard.take();
                             reset_guard.armed = false;
                             self.wake_condvar.notify_all();
                             return Some(active);
@@ -335,6 +380,13 @@ impl CredentialAuthenticator for HibernatableDatabaseRoute {
 
 impl GrpcLifecycleRoute for HibernatableDatabaseRoute {
     fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+        if self.is_raft_hosted() {
+            let state = self.lock_state();
+            return match &state.slot {
+                HibernationSlot::Active(active) => active.lifecycle.serving_security_context(),
+                _ => None,
+            };
+        }
         self.ensure_active()?.lifecycle.serving_security_context()
     }
 
@@ -349,10 +401,51 @@ impl GrpcLifecycleRoute for HibernatableDatabaseRoute {
     }
 
     fn admit_replication(&self) -> Option<Arc<dyn ReplicationApplication>> {
+        if let Some(alias) = self
+            .alias
+            .as_ref()
+            .filter(|alias| crate::control_plane_host::multi::is_raft_hosted(alias))
+        {
+            let active = {
+                let mut state = self.lock_state();
+                match &state.slot {
+                    HibernationSlot::Active(active) => {
+                        let routes = active.clone();
+                        state.last_activity = (self.clock)();
+                        Some(routes)
+                    }
+                    HibernationSlot::Hibernated => None,
+                    _ => return None,
+                }
+            };
+            if let Some(active) = active {
+                return active.lifecycle.admit_replication();
+            }
+            if !crate::control_plane_host::multi::any_raft_member_behind_hibernated_tail(alias) {
+                return None;
+            }
+        }
         self.ensure_active()?.lifecycle.admit_replication()
     }
 
     fn admit_control_plane(&self) -> Option<Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>> {
+        if let Some(alias) = self
+            .alias
+            .as_ref()
+            .filter(|alias| crate::control_plane_host::multi::is_raft_hosted(alias))
+        {
+            let active = {
+                let state = self.lock_state();
+                match &state.slot {
+                    HibernationSlot::Active(active) => Some(active.clone()),
+                    _ => None,
+                }
+            };
+            if let Some(active) = active {
+                return active.lifecycle.admit_control_plane();
+            }
+            return crate::control_plane_host::multi::control_plane_handler(alias);
+        }
         self.ensure_active()?.lifecycle.admit_control_plane()
     }
 
@@ -490,6 +583,34 @@ where
     }
 }
 
+/// Builds a production [`HibernatableDatabaseRoute`] bound to `database`'s
+/// alias and wake-on-request closure.
+pub(crate) fn make_production_hibernatable_route(
+    active: ActiveGenerationRoutes,
+    config: ServerConfig,
+    database: DatabaseConfig,
+    started_at: Timestamp,
+    maintenance_lifecycle: Arc<MaintenanceLifecycle>,
+    maintenance: MaintenanceController,
+    demotion: Option<Arc<crate::demotion_admission::DemotionController>>,
+) -> Arc<HibernatableDatabaseRoute> {
+    let alias = database.alias().clone();
+    HibernatableDatabaseRoute::new_for_database(
+        Some(alias),
+        active,
+        Arc::new(Instant::now),
+        tokio::runtime::Handle::current(),
+        make_production_wake_fn(
+            config,
+            database,
+            started_at,
+            maintenance_lifecycle,
+            maintenance,
+            demotion,
+        ),
+    )
+}
+
 /// Builds the production wake closure that re-opens and validates the `redb`
 /// database and starts a fresh `RunningProductionGraph` generation on demand.
 pub(crate) fn make_production_wake_fn(
@@ -521,6 +642,10 @@ pub(crate) fn wake_production_database(
     maintenance: &MaintenanceController,
     demotion: Option<Arc<crate::demotion_admission::DemotionController>>,
 ) -> Result<(ActiveGenerationRoutes, AwakenedDatabaseGeneration), DaemonError> {
+    let _scope = crate::seam_node_state::enter_database(database.alias().clone());
+    if !crate::control_plane_host::multi::verify_raft_primary_wake_allowed(database.alias()) {
+        return Err(DaemonError::RuntimeStopped);
+    }
     let prepared = GenerationInputs::load(config)?;
     let startup = open_redb_startup_with_profiles(
         database.database_path(),
@@ -649,30 +774,50 @@ pub(crate) async fn try_hibernate_if_idle(
     {
         return Ok(false);
     }
+    // `ADR-0446` decision 3: Raft-hosted databases enter storage-only
+    // hibernation only when leadership/membership is settled and every active
+    // voter has acknowledged the durable tail.
+    if !crate::control_plane_host::multi::can_hibernate_raft_storage(&generation.alias) {
+        return Ok(false);
+    }
     if !hibernatable.try_begin_hibernation(idle_timeout) {
         return Ok(false);
     }
     let hibernatable = Arc::clone(hibernatable);
+    let raft_guard =
+        crate::control_plane_host::multi::begin_raft_storage_hibernation(&generation.alias);
+    hibernatable.set_raft_hibernation_guard(raft_guard);
     generation.generation = generation
         .generation
         .checked_add(1)
         .ok_or(DaemonError::MaintenanceDriver)?;
     generation.lifecycle.stop();
+    let offline_routing = RuntimeRoutingState::new();
     let (offline_service, _offline_activator, offline_issuer) =
         RiffDbService::begin_initialization();
     let offline_lifecycle = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
         offline_service,
         offline_issuer,
-        RuntimeRoutingState::new(),
+        offline_routing.clone(),
         Arc::clone(&generation.maintenance_lifecycle),
     ));
     generation.lifecycle = offline_lifecycle;
+    generation.routing = offline_routing.clone();
+    monitors.push(spawn_multi_runtime_monitor(
+        database_index,
+        generation.generation,
+        offline_routing,
+        event_sender.clone(),
+    ));
     let Some(graph) = generation.graph.take() else {
         hibernatable.finish_hibernation();
         return Ok(false);
     };
     let notify_result = graph.begin_transport_shutdown();
-    let shutdown_result = graph.shutdown().await;
+    let shutdown_result = {
+        let alias = generation.alias.clone();
+        crate::seam_node_state::scope_database(alias, graph.shutdown()).await
+    };
     hibernatable.finish_hibernation();
     notify_result.map_err(|_| DaemonError::NotificationShutdown)?;
     shutdown_result.map_err(DaemonError::GraphShutdown)?;

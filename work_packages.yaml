@@ -49604,6 +49604,15 @@ work_packages:
     interface_safety: Control store and OpenRaft never hibernate; a primary deposed while storage-hibernated wakes strictly as follower under persisted vote fencing and never admits writes at a stale epoch.
     scale: Single-flight wake bounds concurrent waiters per database and releases file descriptors and redb caches for idle Raft databases across 512-DB clusters.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-29'
+    decisions_taken:
+    - Removed ADR-0444 Decision 4 refusal of idle_hibernate_seconds on Raft databases across riffdb-server (config.rs, control_plane_host/multi.rs) and riffdb-operator (crd/database.rs), regenerating CRD and Helm goldens.
+    - Implemented storage-only Raft hibernation in crates/riffdb-server/src/hibernation.rs and control_plane_host/multi.rs: requires settled non-joint membership with zero learners and all active voters caught up to the primary durable tail before closing data redb, acquires OfflineMaintenanceGuard to suppress voluntary hand_over_unserved transfers while keeping OpenRaft, <alias>.control.redb, vote cell, and AppendBatch heartbeats resident, and retains primary lineage on GraphCell so deposition while hibernated transitions directly to follower restart via close_deposed_primary.
+    - Wired single-flight role-verified wake (verify_raft_primary_wake_allowed) checking deposed state, applied designation, and persisted ControlVoteCell before reopening data storage, while keeping active/hibernated control-plane routing and replication admission thrash-free for caught-up voters; wired promoted Raft primaries to retain hibernatable routing and restored followers to clear hibernatable routing.
+    - Fixed a multi-DB vote-fence isolation bug in control_plane_host::multi::install_vote_fence so databases resolve DatabaseId from their local data store history lineage on first restart after cluster init before ClusterInit is applied, preventing cross-database vote-fence leakage when a sibling database switches over.
+    - Verified GREEN: multi_db_raft_storage_hibernation_wakes_and_fails_over_without_loss, multi_db_seam_simulation_raft_storage_hibernation_and_deposition_fencing (deterministic trace digest identity), hibernation::tests, server_configuration::control_plane::, all 38 riffdb-operator tests, clippy -D warnings, file-size guard (daemon.rs -4, control_plane_host.rs -16), dead-code-allowances, CRD/Helm goldens, and check-allowed-paths --wp WP-1061.
 
 - id: WP-1062
   name: End-to-end packed multi-tenant kind + RustFS acceptance and handbook updates

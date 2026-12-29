@@ -436,6 +436,7 @@ pub(crate) fn install_restored_follower(
     hosted_http: &Option<HostedHttp>,
 ) -> Result<(), DaemonError> {
     generation.generation = generation.generation.saturating_add(1);
+    generation.hibernatable = None;
     generation.follower = Some(restored.started);
     generation._promotion = Some(restored.promotion);
     generation.promotion_receiver = Some(restored.promotion_receiver);

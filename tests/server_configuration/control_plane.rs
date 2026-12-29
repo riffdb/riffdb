@@ -648,13 +648,14 @@ fn multi_db_raft_refuses_mismatched_listener_and_exceeding_ceiling() -> TestResu
         "expected ControlPlaneListenerMismatch remedy, got: {mismatch_err}"
     );
 
-    // 2. Hibernation configured on a Raft database -> refused fail-closed.
+    // 2. Out-of-bounds idle_hibernate_seconds = 0 on a Raft database -> refused fail-closed
+    //    (positive idle_hibernate_seconds is valid storage-only hibernation per ADR-0446 Decision 3).
     let mut hibernate = render_header();
-    hibernate.push_str(&render_db("alpha", Some(cluster_a), Some(60)));
-    let hibernate_err = run_refusal("raft-hibernation", hibernate)?;
+    hibernate.push_str(&render_db("alpha", Some(cluster_a), Some(0)));
+    let hibernate_err = run_refusal("raft-hibernation-zero", hibernate)?;
     assert!(
-        hibernate_err.contains("cannot hibernate"),
-        "expected ControlPlaneWithHibernation remedy, got: {hibernate_err}"
+        hibernate_err.contains("limits") || hibernate_err.contains("out of bounds"),
+        "expected invalid limits refusal for idle_hibernate_seconds = 0, got: {hibernate_err}"
     );
 
     // 3. Standalone sibling database with orphan `<alias>.control.redb` beside Raft DB -> refused.

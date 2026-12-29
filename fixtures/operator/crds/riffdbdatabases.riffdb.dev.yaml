@@ -168,7 +168,9 @@ spec:
                       nullable: true
                       type: string
                     idleHibernateSeconds:
-                      description: Idle hibernation threshold in seconds (`1..=86400`; immutable once opened).
+                      description: |-
+                        Idle hibernation threshold in seconds (`1..=86400`; immutable once opened).
+                        On Raft clusters, enables storage-only hibernation while keeping OpenRaft and control storage resident (`ADR-0446` Decision 3).
                       format: uint64
                       minimum: 0.0
                       nullable: true

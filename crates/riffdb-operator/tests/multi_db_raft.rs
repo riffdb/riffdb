@@ -1049,19 +1049,31 @@ async fn operator_reconciles_multiple_databases_on_one_raft_cluster() {
         vec!["10.244.1.12"]
     );
 
-    // Negative safety check 1: Raft database with idle hibernation is refused fail-closed.
-    let mut hibernating_db = make_db("shared-ha", "gamma");
-    hibernating_db.spec.limits.idle_hibernate_seconds = Some(60);
+    // Storage-only hibernation check (`ADR-0446` Decision 3): positive
+    // `idle_hibernate_seconds` is accepted on Raft clusters while `0` is still
+    // refused fail-closed.
+    let mut invalid_hibernating_db = make_db("shared-ha", "gamma");
+    invalid_hibernating_db.spec.limits.idle_hibernate_seconds = Some(0);
     let err = reconcile_raft_cluster(
         &store,
         &admin,
         &clock,
         &cluster,
-        &[db_alpha.clone(), hibernating_db],
+        &[db_alpha.clone(), invalid_hibernating_db],
     )
     .await
-    .expect_err("must refuse hibernation on Raft database");
+    .expect_err("must refuse out-of-bounds idle_hibernate_seconds = 0 on Raft database");
     assert!(matches!(err, RaftReconcileError::Validation(_)));
+
+    let mut valid_hibernating_db = make_db("shared-ha", "gamma");
+    valid_hibernating_db.spec.limits.idle_hibernate_seconds = Some(60);
+    assert!(
+        valid_hibernating_db
+            .spec
+            .validate_for_cluster_mode(ClusterMode::Raft)
+            .is_ok(),
+        "positive idleHibernateSeconds must be accepted for storage-only Raft hibernation"
+    );
 
     // Negative safety check 2: Exceeding MAX_RAFT_DATABASES (512) is refused fail-closed.
     let too_many: Vec<RiffDBDatabase> = (0..513)

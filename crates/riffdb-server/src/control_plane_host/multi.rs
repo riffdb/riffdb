@@ -143,15 +143,6 @@ pub(super) fn configure_all(config: &ServerConfig) -> Result<(), ServerConfigErr
         return Err(ServerConfigError::TooManyControlPlaneDatabases);
     }
 
-    // Refuse hibernation on any Raft-enabled database (`ADR-0444` Decision 4).
-    for (database, _) in &planes {
-        if database.limits().idle_hibernate().is_some() {
-            return Err(ServerConfigError::ControlPlaneWithHibernation {
-                alias: database.alias().clone(),
-            });
-        }
-    }
-
     // Validate every Raft-enabled database declares identical node-level listener material.
     let first_material = ClusterListenerMaterial::from_config(planes[0].1);
     for (_, plane) in planes.iter().skip(1) {
@@ -215,16 +206,12 @@ pub(super) fn configure_all(config: &ServerConfig) -> Result<(), ServerConfigErr
 }
 
 /// Validates and registers a single online-added Raft-enabled database during
-/// config reload (`ADR-0444` Decision 4). Refuses listener drift or hibernation.
+/// config reload (`ADR-0444` Decision 4, amended by `ADR-0446` Decision 3 for
+/// storage-only hibernation). Refuses listener drift or capacity overflow.
 pub(crate) fn configure_online_added(database: &DatabaseConfig) -> Result<bool, ServerConfigError> {
     let Some(plane) = database.replication().control_plane.as_ref() else {
         return Ok(false);
     };
-    if database.limits().idle_hibernate().is_some() {
-        return Err(ServerConfigError::ControlPlaneWithHibernation {
-            alias: database.alias().clone(),
-        });
-    }
     let node = crate::seam_node_state::current();
     if node.database_count() >= MAX_DATABASES_PER_PROCESS {
         return Err(ServerConfigError::TooManyControlPlaneDatabases);
@@ -393,6 +380,256 @@ pub(crate) async fn retire_online_removed(alias: &riffdb_types::DatabaseAlias) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         hold.routes = None;
+    }
+}
+
+/// Returns true iff `alias` is hosted by a Raft control plane on this node.
+pub(crate) fn is_raft_hosted(alias: &riffdb_types::DatabaseAlias) -> bool {
+    let node = crate::seam_node_state::current();
+    node.get_database(alias)
+        .is_some_and(|db_state| db_state.control_plane.settings.get().is_some())
+}
+
+/// Returns the resident control-plane RPC handler for `alias` without waking
+/// a storage-hibernated data graph (`ADR-0446` Decision 3).
+pub(crate) fn control_plane_handler(
+    alias: &riffdb_types::DatabaseAlias,
+) -> Option<Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>> {
+    let node = crate::seam_node_state::current();
+    let db_state = node.get_database(alias)?;
+    let proxy = db_state
+        .control_plane
+        .endpoint_proxy
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()?;
+    Some(proxy)
+}
+
+/// Returns true iff `alias` is eligible for storage-only hibernation
+/// (`ADR-0446` Decision 3). Standalone databases always return `true`.
+///
+/// For Raft-hosted databases, fails closed (`false`) unless:
+/// - the resident `ControlPlane` is running and this node is not deposed;
+/// - membership is settled (not in a joint configuration);
+/// - this node is the current leader and latest applied designee;
+/// - all Raft members are caught up in the control log; and
+/// - every other active voter has acknowledged the primary's durable changelog
+///   tail under the current leadership epoch.
+pub(crate) fn can_hibernate_raft_storage(alias: &riffdb_types::DatabaseAlias) -> bool {
+    if !is_raft_hosted(alias) {
+        return true;
+    }
+    let _scope = crate::seam_node_state::enter_database(alias.clone());
+    if super::is_deposed() {
+        return false;
+    }
+    let Some(plane) = super::running() else {
+        return false;
+    };
+    if !plane.is_leader() {
+        return false;
+    }
+    let Ok(membership) = plane.membership() else {
+        return false;
+    };
+    if membership.is_joint()
+        || !membership.learners().is_empty()
+        || !all_members_caught_up(&plane, &membership)
+    {
+        return false;
+    }
+    let applied = plane.applied();
+    let own_id = plane.node_id();
+    if !applied
+        .designation
+        .is_some_and(|designation| designation.node_id == own_id)
+    {
+        return false;
+    }
+    let other_voters: Vec<_> = membership
+        .voters()
+        .into_iter()
+        .filter(|id| *id != own_id)
+        .collect();
+    if other_voters.is_empty() {
+        return true;
+    }
+    let Some(progress) = super::current_primary_progress() else {
+        return false;
+    };
+    let mut voter_holds = Vec::with_capacity(other_voters.len());
+    for voter in &other_voters {
+        let Some(hold) = applied
+            .membership
+            .members()
+            .get(voter)
+            .and_then(|member| member.registration_hold)
+            .and_then(riffdb_storage_api::ReplicationSourceHoldIdV1::new)
+        else {
+            return false;
+        };
+        voter_holds.push(hold);
+    }
+    let counted = progress.points.counted();
+    let Ok(release) = progress
+        .storage
+        .shared_read_ports()
+        .observe_replication_source_release_progress_v3(Some(&voter_holds), &counted)
+    else {
+        return false;
+    };
+    let tail_epoch = release.history().lineage().leadership_epoch();
+    let tail_seq = release.history().tail().sequence();
+    voter_holds.iter().all(|hold| {
+        counted.iter().any(|(counted_hold, lineage, point)| {
+            counted_hold == hold
+                && lineage.leadership_epoch() == tail_epoch
+                && point.sequence() >= tail_seq
+        })
+    })
+}
+
+/// Captures the primary's lineage snapshot and acquires a resident
+/// `OfflineMaintenanceGuard` before closing the data `redb` graph for Raft
+/// storage-only hibernation (`ADR-0446` Decision 3).
+///
+/// Holding the guard keeps `hand_over_unserved` suppressed while the data
+/// store is intentionally hibernated, while `ControlPlane` heartbeats,
+/// elections, and deposition remain 100% active.
+pub(crate) fn begin_raft_storage_hibernation(
+    alias: &riffdb_types::DatabaseAlias,
+) -> Option<riffdb_replication::OfflineMaintenanceGuard> {
+    if !is_raft_hosted(alias) {
+        return None;
+    }
+    let _scope = crate::seam_node_state::enter_database(alias.clone());
+    let state = super::host();
+    let lineage = state.control_plane.graph.primary_lineage();
+    state
+        .control_plane
+        .graph
+        .set_hibernated_primary_lineage(lineage);
+    super::begin_offline_maintenance()
+}
+
+/// Clears any hibernated-primary lineage snapshot when the hibernatable route
+/// is stopped or replaced.
+pub(crate) fn clear_raft_storage_hibernation(alias: &riffdb_types::DatabaseAlias) {
+    if !is_raft_hosted(alias) {
+        return;
+    }
+    let node = crate::seam_node_state::current();
+    if let Some(db_state) = node.get_database(alias) {
+        db_state
+            .control_plane
+            .graph
+            .set_hibernated_primary_lineage(None);
+    }
+}
+
+fn all_members_caught_up(
+    plane: &riffdb_replication::ControlPlane,
+    membership: &riffdb_replication::ControlMembershipView,
+) -> bool {
+    let own = plane.node_id();
+    membership
+        .members()
+        .keys()
+        .all(|node| *node == own || plane.member_caught_up(*node))
+}
+
+/// Returns true iff a Raft member is behind the control log while this
+/// database is storage-hibernated, justifying a wake on `admit_replication`.
+pub(crate) fn any_raft_member_behind_hibernated_tail(alias: &riffdb_types::DatabaseAlias) -> bool {
+    if !is_raft_hosted(alias) {
+        return false;
+    }
+    let _scope = crate::seam_node_state::enter_database(alias.clone());
+    super::running().is_some_and(|plane| {
+        plane.membership().is_ok_and(|membership| {
+            !membership.learners().is_empty() || !all_members_caught_up(&plane, &membership)
+        })
+    })
+}
+
+/// Verifies under the resident `ControlPlane` and persisted `ControlVoteCell`
+/// that waking a storage-hibernated Raft primary is still authorized
+/// (`ADR-0446` Decision 3). Fails closed if this node was deposed or voted at
+/// a higher epoch while its data store was closed.
+pub(crate) fn verify_raft_primary_wake_allowed(alias: &riffdb_types::DatabaseAlias) -> bool {
+    if !is_raft_hosted(alias) {
+        return true;
+    }
+    let _scope = crate::seam_node_state::enter_database(alias.clone());
+    if super::is_deposed() {
+        return false;
+    }
+    let Some(plane) = super::running() else {
+        return false;
+    };
+    let applied = plane.applied();
+    if let Some(designation) = applied.designation {
+        if designation.node_id != plane.node_id() {
+            super::depose(designation.epoch);
+            return false;
+        }
+        let vote_epoch = super::host()
+            .control_plane
+            .cells
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|cells| cells.vote.epoch());
+        if let Some(vote_epoch) = vote_epoch
+            && vote_epoch > designation.epoch
+        {
+            super::depose(vote_epoch);
+            return false;
+        }
+    }
+    true
+}
+
+/// Installs the per-database persisted-vote fence (`ADR-0444`), resolving
+/// `DatabaseId` from the applied control state machine, seed/join config, or
+/// the local data store's history lineage so sibling databases sharing a
+/// process never fall back to a shared global vote fence even on first restart
+/// right after `cluster init` before `ClusterInit` is applied.
+pub(super) fn install_vote_fence(
+    owner: &riffdb_storage_redb::RedbMaintenanceStorage,
+    store: &dyn riffdb_storage_api::control_store::ControlStorePort,
+    settings: &ControlPlaneSettings,
+    fence_source: Arc<dyn Fn() -> Option<riffdb_types::LeadershipEpochV1> + Send + Sync>,
+) {
+    let database_id = store
+        .read_state_machine()
+        .ok()
+        .and_then(|sm| sm.cluster_init.map(|init| init.database_id))
+        .or_else(|| settings.seed.as_ref().map(|(init, _)| init.database_id))
+        .or_else(|| {
+            settings
+                .first_bootstrap
+                .and_then(|fb| riffdb_types::DatabaseId::from_bytes(fb.database_id).ok())
+        })
+        .or_else(|| {
+            owner
+                .read_attached_follower_history_state()
+                .ok()
+                .flatten()
+                .map(|history| history.lineage().database_id())
+        })
+        .or_else(|| {
+            owner
+                .recover_primary_history_state()
+                .ok()
+                .flatten()
+                .map(|history| history.lineage().database_id())
+        });
+    if let Some(database_id) = database_id {
+        riffdb_storage_redb::install_vote_epoch_source_for_database(database_id, fence_source);
+    } else {
+        riffdb_storage_redb::install_vote_epoch_source(fence_source);
     }
 }
 

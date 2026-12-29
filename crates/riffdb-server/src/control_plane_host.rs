@@ -2059,10 +2059,8 @@ pub(crate) fn deposed_source(
     let applied = plane.applied();
     let me = plane.node_id();
     let designation = deposing_designation(&applied, me)?;
-    // Only a primary graph steps; a follower's has no stepper.
-    host().control_plane.graph.stepper()?;
+    let lineage = host().control_plane.graph.primary_lineage()?;
     depose(designation.epoch);
-    let history = host().control_plane.graph.history()?;
     let hold = applied
         .membership
         .members()
@@ -2076,7 +2074,7 @@ pub(crate) fn deposed_source(
             credential: riffdb_config::ProtectedFilePath::new(settings.credential_file.clone())
                 .ok()?,
             database: alias.clone(),
-            lineage: history.lineage(),
+            lineage,
             hold,
         },
         designation.epoch,
@@ -2597,21 +2595,7 @@ pub(crate) fn open_store(
             );
             fence_vote.epoch().max(deposed)
         });
-    let fence_database_id = store
-        .read_state_machine()
-        .ok()
-        .and_then(|sm| sm.cluster_init.map(|init| init.database_id))
-        .or_else(|| settings.seed.as_ref().map(|(init, _)| init.database_id))
-        .or_else(|| {
-            settings
-                .first_bootstrap
-                .and_then(|fb| riffdb_types::DatabaseId::from_bytes(fb.database_id).ok())
-        });
-    if let Some(database_id) = fence_database_id {
-        riffdb_storage_redb::install_vote_epoch_source_for_database(database_id, fence_source);
-    } else {
-        riffdb_storage_redb::install_vote_epoch_source(fence_source);
-    }
+    multi::install_vote_fence(owner, &store, &settings, fence_source);
     // The join step: checked against this node's configuration, replacing
     // any stored one, and a no-op once a membership recording the node is
     // applied.

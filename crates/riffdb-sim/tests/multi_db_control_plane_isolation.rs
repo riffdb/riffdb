@@ -286,6 +286,14 @@ impl DbNetwork {
         }
     }
 
+    fn heal(&self, node_id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for other in 1..=3u64 {
+            inner.blocked_links.remove(&(node_id, other));
+            inner.blocked_links.remove(&(other, node_id));
+        }
+    }
+
     fn transport_for(&self, from_node: u64) -> Arc<DbTransport> {
         Arc::new(DbTransport {
             from_node,
@@ -347,6 +355,7 @@ impl ControlPeerTransport for DbTransport {
 struct DbGroup {
     planes: BTreeMap<u64, Arc<ControlPlane>>,
     admissions: BTreeMap<u64, Arc<ControlAdmission>>,
+    votes: BTreeMap<u64, Arc<riffdb_commit::ControlVoteCell>>,
     net: DbNetwork,
 }
 
@@ -426,6 +435,7 @@ fn build_database_group(
     };
     let mut planes = BTreeMap::new();
     let mut admissions = BTreeMap::new();
+    let mut votes = BTreeMap::new();
 
     for id in 1..=3u64 {
         let node_id = ControlNodeIdV1::new(id).unwrap();
@@ -518,6 +528,7 @@ fn build_database_group(
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .unwrap();
+        let vote = Arc::clone(&cells.vote);
         let adm = Arc::new(ControlAdmission::new(
             cells.authority,
             cells.vote,
@@ -527,6 +538,7 @@ fn build_database_group(
         net.register(id, sim_key, Arc::clone(&plane));
         planes.insert(id, plane);
         admissions.insert(id, adm);
+        votes.insert(id, vote);
     }
 
     // Wait for seed (Node 1) to lead, then add and promote Nodes 2 & 3 to form a 3-voter quorum.
@@ -591,6 +603,7 @@ fn build_database_group(
     DbGroup {
         planes,
         admissions,
+        votes,
         net,
     }
 }
@@ -778,5 +791,189 @@ fn multi_db_seam_simulation_isolates_partition_and_rollback_quarantine() {
     assert_eq!(
         first, second,
         "deterministic multi-DB seam simulation must reproduce identical trace digest"
+    );
+}
+
+fn run_raft_storage_hibernation_and_deposition_scenario(seed: u64) -> u64 {
+    use riffdb_server::seam_sim_bridge::bind_sim_graph;
+    use riffdb_storage_api::{
+        AuthoritativeStateCatalogV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3,
+        ChangelogLineageV3, ChangelogTransactionSequence,
+    };
+    use riffdb_types::DualFrontier;
+
+    let exec = SimExecutor::new(seed);
+    let shared_nodes = [
+        Arc::new(SeamNodeState::new()),
+        Arc::new(SeamNodeState::new()),
+        Arc::new(SeamNodeState::new()),
+    ];
+    let alpha_alias = DatabaseAlias::new("alpha").unwrap();
+    let alpha = build_database_group(&exec, &alpha_alias, 1, seed, &shared_nodes, 0xC3);
+
+    // Bind a simulated primary/follower graph into each node's `GraphCell` so
+    // `StoreDesignee` completes initial designation before entering storage-only
+    // hibernation (`ADR-0446` Decision 3).
+    let database_id = DatabaseId::from_bytes(uuid_v7(0xC3, 1)).unwrap();
+    let lineage = ChangelogLineageV3::new_with_catalog(
+        database_id,
+        1,
+        LeadershipEpochV1::new(1).unwrap(),
+        AuthoritativeStateCatalogV3.digest(),
+    )
+    .unwrap();
+    let point = ChangelogHistoryPointV3::new(
+        ChangelogTransactionSequence::new(1).unwrap(),
+        [0x11; 32],
+        DualFrontier::INITIAL,
+    );
+    let history = ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point, point, point)
+        .expect("sim history");
+    let mut graph_bindings = BTreeMap::new();
+    for id in 1..=3u64 {
+        let bound_slot = Arc::new(Mutex::new(None));
+        let slot_clone = Arc::clone(&bound_slot);
+        let stepper: riffdb_server::seam_sim_bridge::SimEpochStepper =
+            Arc::new(|req| Box::pin(async move { Some(req.to_epoch) }));
+        let (_, aborted, finished) = SeamAbortHandle::new();
+        let _ = exec.spawn_for_node(
+            10 + id,
+            Box::pin(async move {
+                let binding =
+                    bind_sim_graph(Arc::new(move || Some(history)), Some(stepper), None, None);
+                *slot_clone.lock().unwrap_or_else(PoisonError::into_inner) = Some(binding);
+            }),
+            aborted,
+            finished,
+        );
+        assert!(drive_until(&exec, 1_000, || {
+            bound_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        }));
+        graph_bindings.insert(
+            id,
+            bound_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .unwrap(),
+        );
+    }
+
+    assert!(
+        drive_until(&exec, 8_000, || {
+            alpha.leader_id().is_some_and(|leader| {
+                alpha.planes[&leader]
+                    .applied()
+                    .designation
+                    .is_some_and(|d| d.node_id.get() == leader)
+            })
+        }),
+        "alpha must elect and designate an initial primary"
+    );
+    let initial_leader = alpha.leader_id().unwrap();
+    let initial_designation = alpha.planes[&initial_leader]
+        .applied()
+        .designation
+        .expect("initial designation");
+    let initial_vote_epoch = alpha.votes[&initial_leader]
+        .epoch()
+        .map_or(0, LeadershipEpochV1::get)
+        .max(initial_designation.epoch.get());
+
+    // 1. Simulate storage-only hibernation on the designated leader (ADR-0446 Decision 3):
+    //    acquire `OfflineMaintenanceGuard` before dropping the leader's
+    //    `ControlGraphBinding` (which unbinds `GraphCell` and marks generation
+    //    unserved), proving `hand_over_unserved` stays suppressed while
+    //    OpenRaft heartbeats remain resident well past 3x lease_duration (160ms).
+    let hibernation_guard = alpha.planes[&initial_leader].begin_offline_maintenance();
+    {
+        let binding = graph_bindings.remove(&initial_leader);
+        let done = Arc::new(Mutex::new(false));
+        let done_clone = Arc::clone(&done);
+        let (_, aborted, finished) = SeamAbortHandle::new();
+        let _ = exec.spawn_for_node(
+            10 + initial_leader,
+            Box::pin(async move {
+                drop(binding);
+                *done_clone.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            }),
+            aborted,
+            finished,
+        );
+        assert!(drive_until(&exec, 1_000, || {
+            *done.lock().unwrap_or_else(PoisonError::into_inner)
+        }));
+    }
+    let hold_until_nanos = exec.node_monotonic_nanos(10 + initial_leader) + 600_000_000;
+    assert!(
+        drive_until(&exec, 4_000, || {
+            exec.node_monotonic_nanos(10 + initial_leader) >= hold_until_nanos
+        }),
+        "virtual time must advance past 3x lease_duration"
+    );
+    assert_eq!(
+        alpha.leader_id(),
+        Some(initial_leader),
+        "storage-hibernated leader must retain leadership while OpenRaft heartbeats stay resident"
+    );
+
+    // 2. Partition the storage-hibernated leader so the majority elects a
+    //    successor at a higher term/epoch while the leader's data store is closed.
+    alpha.net.isolate(initial_leader);
+    assert!(
+        drive_until(&exec, 8_000, || {
+            alpha
+                .planes
+                .iter()
+                .any(|(id, plane)| *id != initial_leader && plane.is_leader())
+        }),
+        "majority must elect a successor leader while the hibernated leader is partitioned"
+    );
+    assert!(
+        drive_until(&exec, 6_000, || {
+            alpha.admissions[&initial_leader].admit().is_err()
+        }),
+        "partitioned storage-hibernated leader must fail closed on stale-epoch admission"
+    );
+
+    // 3. Heal the partition while the former leader is still hibernated:
+    //    its resident ControlPlane receives the higher-term Append and advances
+    //    its persisted ControlVoteCell above its stale epoch so it can NEVER
+    //    wake back up as primary at the stale epoch.
+    alpha.net.heal(initial_leader);
+    assert!(
+        drive_until(&exec, 6_000, || {
+            !alpha.planes[&initial_leader].is_leader()
+                && alpha.votes[&initial_leader]
+                    .epoch()
+                    .is_some_and(|epoch| epoch.get() > initial_vote_epoch)
+        }),
+        "healed storage-hibernated former leader must observe higher-epoch vote fence"
+    );
+    assert!(
+        alpha.admissions[&initial_leader].admit().is_err(),
+        "deposed storage-hibernated primary must remain permanently fenced at its stale epoch"
+    );
+    drop(hibernation_guard);
+    drop(graph_bindings);
+
+    exec.trace_digest()
+}
+
+/// ADR-0446 (`WP-1061`): deterministic seam simulation proves a Raft primary
+/// in storage-only hibernation retains leadership across multiple lease
+/// intervals without spurious `hand_over_unserved`, and when deposed while
+/// hibernated fails closed under persisted vote fencing so it never admits
+/// writes at a stale epoch.
+#[test]
+fn multi_db_seam_simulation_raft_storage_hibernation_and_deposition_fencing() {
+    let first = run_raft_storage_hibernation_and_deposition_scenario(0x0446_1061);
+    let second = run_raft_storage_hibernation_and_deposition_scenario(0x0446_1061);
+    assert_eq!(
+        first, second,
+        "deterministic Raft storage hibernation seam simulation must reproduce identical trace digest"
     );
 }

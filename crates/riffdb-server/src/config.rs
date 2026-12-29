@@ -2256,11 +2256,6 @@ pub(crate) enum ServerConfigError {
     /// More than `MAX_DATABASES_PER_PROCESS` databases configured a Raft
     /// control plane (`ADR-0444`).
     TooManyControlPlaneDatabases,
-    /// A Raft-enabled database configured `idle_hibernate_seconds`, which is
-    /// forbidden because Raft voters must stay resident (`ADR-0444`).
-    ControlPlaneWithHibernation {
-        alias: DatabaseAlias,
-    },
 }
 
 impl ServerConfigError {
@@ -2283,7 +2278,6 @@ impl ServerConfigError {
             }
             Self::ControlPlaneListenerMismatch => Some("control_plane_listener_mismatch"),
             Self::TooManyControlPlaneDatabases => Some("too_many_control_plane_databases"),
-            Self::ControlPlaneWithHibernation { .. } => Some("control_plane_with_hibernation"),
             _ => None,
         }
     }
@@ -2400,12 +2394,6 @@ impl fmt::Display for ServerConfigError {
             }
             Self::TooManyControlPlaneDatabases => {
                 "at most MAX_DATABASES_PER_PROCESS (512) databases may enable a Raft control plane on one node"
-            }
-            Self::ControlPlaneWithHibernation { alias } => {
-                return write!(
-                    formatter,
-                    "database '{alias}' enables both [databases.replication.control_plane] and idle_hibernate_seconds; Raft control-plane members must remain resident and cannot hibernate"
-                );
             }
         })
     }
