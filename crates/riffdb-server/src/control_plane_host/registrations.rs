@@ -99,14 +99,44 @@ pub(super) fn tenure_anchor(
 }
 
 /// The running plane's authority over its own registrations.
-pub(super) struct PlaneRegistrations;
+pub(super) struct PlaneRegistrations {
+    state: Arc<crate::seam_node_state::DatabaseSeamState>,
+}
+
+impl PlaneRegistrations {
+    pub(super) fn for_current() -> Self {
+        Self {
+            state: crate::seam_node_state::current_database(),
+        }
+    }
+
+    fn running(&self) -> Option<Arc<super::ControlPlane>> {
+        self.state
+            .control_plane
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
+    fn vote_cell(&self) -> Option<Arc<riffdb_commit::ControlVoteCell>> {
+        self.state
+            .control_plane
+            .cells
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|cells| Arc::clone(&cells.vote))
+    }
+}
 
 impl ControlRegistrationAuthority for PlaneRegistrations {
     /// Amendment 1 decision 2: under the report lock, the latest applied
     /// designation names this node at `epoch`, the vote maps to `epoch`, and
     /// the applied membership records `hold` for another member or learner.
     fn authorizes(&self, epoch: LeadershipEpochV1, hold: ReplicationSourceHoldIdV1) -> bool {
-        let (Some(plane), Some(vote)) = (super::running(), super::vote_cell()) else {
+        let (Some(plane), Some(vote)) = (self.running(), self.vote_cell()) else {
             return false;
         };
         let me = plane.node_id();
@@ -126,7 +156,7 @@ impl ControlRegistrationAuthority for PlaneRegistrations {
     /// applied designation names this node at `epoch` and the vote maps to
     /// `epoch`.
     fn authorizes_handoff(&self, epoch: LeadershipEpochV1) -> bool {
-        let (Some(plane), Some(vote)) = (super::running(), super::vote_cell()) else {
+        let (Some(plane), Some(vote)) = (self.running(), self.vote_cell()) else {
             return false;
         };
         let me = plane.node_id();
@@ -145,7 +175,7 @@ impl ControlRegistrationAuthority for PlaneRegistrations {
     /// reads its durable vote term first, so it precedes this check, which
     /// then refuses, or follows the revert and states no hand-off.
     fn authorizes_handoff_revert(&self, epoch: LeadershipEpochV1) -> bool {
-        let (Some(plane), Some(vote)) = (super::running(), super::vote_cell()) else {
+        let (Some(plane), Some(vote)) = (self.running(), self.vote_cell()) else {
             return false;
         };
         let me = plane.node_id();
@@ -159,7 +189,7 @@ impl ControlRegistrationAuthority for PlaneRegistrations {
     }
 
     fn is_member_hold(&self, hold: ReplicationSourceHoldIdV1) -> bool {
-        super::running().is_some_and(|plane| {
+        self.running().is_some_and(|plane| {
             plane
                 .applied()
                 .membership
@@ -204,7 +234,7 @@ impl State {
 /// at `epoch` (ADR-0410 decision 4), as a `Fork` designee's readiness
 /// requires (Amendment 5 decision 1).
 pub(crate) fn registered_at(epoch: LeadershipEpochV1) -> bool {
-    crate::seam_node_state::current()
+    crate::seam_node_state::current_database()
         .registrations
         .registered_epoch
         .load(std::sync::atomic::Ordering::SeqCst)
@@ -213,7 +243,7 @@ pub(crate) fn registered_at(epoch: LeadershipEpochV1) -> bool {
 
 #[cfg(feature = "test-fixtures")]
 pub(crate) fn set_registered_epoch_for_sim(epoch: u64) {
-    crate::seam_node_state::current()
+    crate::seam_node_state::current_database()
         .registrations
         .registered_epoch
         .store(epoch, std::sync::atomic::Ordering::SeqCst);
@@ -222,7 +252,7 @@ pub(crate) fn set_registered_epoch_for_sim(epoch: u64) {
 /// Waits, at most `timeout`, until the registrar has registered `hold` at
 /// this node's current epoch. Wakes it first.
 pub(crate) async fn registered(hold: ReplicationSourceHoldIdV1, timeout: Duration) -> bool {
-    let state = crate::seam_node_state::current();
+    let state = crate::seam_node_state::current_database();
     let mut rounds = state.registrations.round.subscribe();
     state.registrations.wake.notify_one();
     riffdb_commit::seam_ports::timeout(timeout, async move {
@@ -254,7 +284,7 @@ pub(crate) struct Registrar {
 
 /// Runs `registrar` until its graph's binding drops the task.
 pub(super) async fn run(registrar: Registrar) {
-    let state = crate::seam_node_state::current();
+    let state = crate::seam_node_state::current_database();
     loop {
         round(&registrar).await;
         state
@@ -291,7 +321,7 @@ async fn round(registrar: &Registrar) {
         return;
     }
     let pending = {
-        let state = crate::seam_node_state::current();
+        let state = crate::seam_node_state::current_database();
         let mut confirmed = state
             .registrations
             .confirmed
@@ -329,7 +359,7 @@ async fn round(registrar: &Registrar) {
                 ControlRegistrationOutcomeV1::Registered(_)
                 | ControlRegistrationOutcomeV1::AlreadyRegistered,
             ) => {
-                let state = crate::seam_node_state::current();
+                let state = crate::seam_node_state::current_database();
                 let mut confirmed = state
                     .registrations
                     .confirmed
@@ -362,7 +392,7 @@ async fn round(registrar: &Registrar) {
     }
     if complete && first {
         registrar.admission.mark_registered(epoch);
-        crate::seam_node_state::current()
+        crate::seam_node_state::current_database()
             .registrations
             .registered_epoch
             .store(epoch.get(), std::sync::atomic::Ordering::SeqCst);

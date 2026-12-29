@@ -2246,6 +2246,18 @@ pub(crate) enum ServerConfigError {
     ControlStoreWithoutControlPlane {
         alias: DatabaseAlias,
     },
+    /// Two Raft-enabled databases on one node disagree on shared node-level
+    /// cluster listener settings (`listen`, `endpoint`, `tls_identity`,
+    /// `member_ca`, `member_crl`, `certificate_chain`, `private_key`) (`ADR-0444`).
+    ControlPlaneListenerMismatch,
+    /// More than `MAX_DATABASES_PER_PROCESS` databases configured a Raft
+    /// control plane (`ADR-0444`).
+    TooManyControlPlaneDatabases,
+    /// A Raft-enabled database configured `idle_hibernate_seconds`, which is
+    /// forbidden because Raft voters must stay resident (`ADR-0444`).
+    ControlPlaneWithHibernation {
+        alias: DatabaseAlias,
+    },
 }
 
 impl ServerConfigError {
@@ -2266,6 +2278,9 @@ impl ServerConfigError {
             Self::ControlStoreWithoutControlPlane { .. } => {
                 Some("control_store_without_control_plane")
             }
+            Self::ControlPlaneListenerMismatch => Some("control_plane_listener_mismatch"),
+            Self::TooManyControlPlaneDatabases => Some("too_many_control_plane_databases"),
+            Self::ControlPlaneWithHibernation { .. } => Some("control_plane_with_hibernation"),
             _ => None,
         }
     }
@@ -2375,6 +2390,18 @@ impl fmt::Display for ServerConfigError {
                 return write!(
                     formatter,
                     "a control store is beside database '{alias}' but no control plane is configured; the database is a control-plane cluster member, which this release can neither configure nor remove from its cluster: start it with the release that created its control store, and do not delete the control store"
+                );
+            }
+            Self::ControlPlaneListenerMismatch => {
+                "all control-plane-enabled databases on one node must declare identical cluster listener settings (listen, endpoint, tls_identity, member_ca, member_crl, certificate_chain, and private_key)"
+            }
+            Self::TooManyControlPlaneDatabases => {
+                "at most MAX_DATABASES_PER_PROCESS (512) databases may enable a Raft control plane on one node"
+            }
+            Self::ControlPlaneWithHibernation { alias } => {
+                return write!(
+                    formatter,
+                    "database '{alias}' enables both [databases.replication.control_plane] and idle_hibernate_seconds; Raft control-plane members must remain resident and cannot hibernate"
                 );
             }
         })

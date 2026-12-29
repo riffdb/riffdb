@@ -488,6 +488,19 @@ fn validate_reload_compatibility(
 
     for existing_db in current.databases() {
         if !candidate_aliases.contains(existing_db.alias()) {
+            // ADR-0444 Decision 4: refuse online removal of any database that
+            // still has an active Raft control plane or `<alias>.control.redb`.
+            if existing_db.replication().control_plane.is_some()
+                || crate::control_plane_host::hosted_for(existing_db.alias())
+                || !matches!(
+                    std::fs::symlink_metadata(riffdb_storage_redb::control_store_path(
+                        existing_db.database_path()
+                    )),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+            {
+                return Err(InventoryReloadError::DeprovisionBusy);
+            }
             let Some(graph) = graphs
                 .iter()
                 .find(|g| !g.deprovisioned && &g.alias == existing_db.alias())
@@ -512,6 +525,7 @@ fn retained_database_compatible(existing: &DatabaseConfig, candidate: &DatabaseC
         && existing.outbox() == candidate.outbox()
         && existing.archives() == candidate.archives()
         && existing.limits() == candidate.limits()
+        && existing.replication().control_plane == candidate.replication().control_plane
         && existing.follower().is_none()
         && candidate.follower().is_none()
 }
@@ -523,6 +537,10 @@ pub(crate) fn build_provisioned_database_graph(
     migration_exclusion: &Arc<MigrationProcessExclusion>,
     recovery: MaintenanceRecoveryController,
 ) -> Result<MultiDatabaseGraph, DaemonError> {
+    let _db_scope = crate::seam_node_state::enter_database(database.alias().clone());
+    if database.replication().control_plane.is_some() {
+        crate::control_plane_host::configure_online_added(database).map_err(DaemonError::Config)?;
+    }
     let prepared = GenerationInputs::load(config)?;
     let replication_roles::PreparedMaintenanceStartup {
         owner: mut maintenance_storage,

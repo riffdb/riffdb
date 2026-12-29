@@ -49,7 +49,10 @@ pub(crate) struct PreparedCutoverHoldGuard {
 
 impl PreparedCutoverHoldGuard {
     pub(crate) fn spawn(inputs: PreparedCutoverHoldInputs) -> Self {
-        let task = tokio::spawn(run_hold_waiter(inputs));
+        let alias = crate::seam_node_state::active_database_alias();
+        let task = tokio::spawn(async move {
+            crate::seam_node_state::scope_optional_database(alias, run_hold_waiter(inputs)).await;
+        });
         Self { task }
     }
 }

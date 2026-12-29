@@ -450,6 +450,7 @@ impl ProductionGraphBuilder {
             telemetry_flight_interval,
             telemetry_push,
         } = self;
+        let _db_scope = crate::seam_node_state::enter_database(database_alias.clone());
 
         let server_generation = server_generation
             .next_generation()

@@ -473,7 +473,7 @@ impl RunningFollowerService {
         // `cluster promote` may host only a follower graph.
         let providers = if crate::control_plane_host::hosted() {
             providers.with_cluster_administration(Arc::new(
-                crate::cluster_administration::FollowerClusterAdministration,
+                crate::cluster_administration::FollowerClusterAdministration::new(),
             ))
         } else {
             providers

@@ -68,14 +68,16 @@ mod join;
 
 mod material;
 mod member_tls;
+mod multi;
 pub(crate) mod registrations;
 mod state;
 
+pub(crate) use multi::{ClusterListenerMaterial, SharedTransportPool, configure_online_added};
 pub(crate) use registrations::{Registrar, registered};
 pub(crate) use state::HostState;
 
-fn host() -> Arc<crate::seam_node_state::SeamNodeState> {
-    crate::seam_node_state::current()
+fn host() -> Arc<crate::seam_node_state::DatabaseSeamState> {
+    crate::seam_node_state::current_database()
 }
 
 /// Concurrent inbound control RPCs one endpoint decodes at once.
@@ -162,36 +164,32 @@ fn active() -> Option<Arc<ControlPlaneSettings>> {
 /// do not form a listener, which refuses to start the daemon.
 pub(crate) fn cluster_listener()
 -> Option<Result<riffdb_config::DirectTlsListenerConfig, riffdb_config::RemoteConfigError>> {
-    use riffdb_config::{
-        CanonicalHttpsEndpoint, DirectTlsListenerConfig, ListenerBounds, ProtectedFilePath,
-        ServerTlsFiles,
-    };
-    let state = host();
-    let settings = state.control_plane.settings.get()?;
-    Some((|| {
-        let public = CanonicalHttpsEndpoint::parse(&format!(
-            "https://{}:{}",
-            settings.own.tls_identity,
-            settings.listen.port()
-        ))?;
-        let files = ServerTlsFiles::new(
-            ProtectedFilePath::new(settings.certificate_chain.clone())?,
-            ProtectedFilePath::new(settings.private_key.clone())?,
-        )?
-        .with_client_ca(ProtectedFilePath::new(settings.trust_root.clone())?)?;
-        DirectTlsListenerConfig::new(
-            settings.listen,
-            public,
-            files,
-            ListenerBounds::alpha_default(),
-        )
-    })())
+    let node = crate::seam_node_state::current();
+    if let Some(material) = node
+        .cluster_listener
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        return Some(material.direct_tls_listener());
+    }
+    let settings = host().control_plane.settings.get().cloned()?;
+    Some(ClusterListenerMaterial::from_settings(&settings).direct_tls_listener())
 }
 
 /// The member CA's revocation list the cluster listener checks client
 /// leaves against, when the configured control plane names one (ADR-0393
 /// decision 10).
 pub(crate) fn cluster_revocation_list() -> Option<PathBuf> {
+    let node = crate::seam_node_state::current();
+    if let Some(material) = node
+        .cluster_listener
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        return material.revocation_list.clone();
+    }
     host().control_plane.settings.get()?.revocation_list.clone()
 }
 
@@ -477,7 +475,7 @@ pub(crate) fn admission(
     // registered at it (ADR-0410 decision 4, CPC-012).
     let admission = Arc::new(
         riffdb_commit::ControlAdmission::new(cells.authority, cells.vote, cells.clock, data_epoch)
-            .with_registration(Arc::new(registrations::PlaneRegistrations)),
+            .with_registration(Arc::new(registrations::PlaneRegistrations::for_current())),
     );
     *host()
         .control_plane
@@ -532,7 +530,7 @@ pub(crate) struct PrimaryReleaseProgress {
 /// across deposition, hibernation, or offline maintenance.
 pub(crate) struct PrimaryProgressGuard {
     id: u64,
-    state: Arc<crate::seam_node_state::SeamNodeState>,
+    state: Arc<crate::seam_node_state::DatabaseSeamState>,
 }
 
 impl Drop for PrimaryProgressGuard {
@@ -619,14 +617,21 @@ pub(crate) fn mint_member(membership: &ControlMembershipV1) -> Option<(ControlNo
 
 /// The running plane's read-index confirmation: a node with no running plane
 /// confirms nothing.
-pub(super) struct PlaneRound;
+pub(super) struct PlaneRound(pub(super) Option<riffdb_types::DatabaseAlias>);
 
 impl riffdb_commit::ControlConfirmationRound for PlaneRound {
     fn confirm(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        let alias = self.0.clone();
         Box::pin(async move {
             #[cfg(feature = "test-fixtures")]
             fixture::hold_round().await;
-            let plane = running();
+            let plane = match alias {
+                Some(alias) => {
+                    let _scope = crate::seam_node_state::enter_database(alias);
+                    running()
+                }
+                None => running(),
+            };
             match plane {
                 Some(plane) => plane.confirm_read_index().await,
                 None => false,
@@ -758,7 +763,7 @@ pub(crate) fn end_barrier() {
 
 /// RAII guard marking a voter-membership change in flight.
 #[must_use = "the membership-change guard ends when dropped"]
-pub(crate) struct MembershipVoterChangeGuard(Arc<crate::seam_node_state::SeamNodeState>);
+pub(crate) struct MembershipVoterChangeGuard(Arc<crate::seam_node_state::DatabaseSeamState>);
 
 impl Drop for MembershipVoterChangeGuard {
     fn drop(&mut self) {
@@ -924,22 +929,33 @@ pub(crate) fn designation_policy() -> Option<DesignationPolicy> {
 }
 
 /// Refuses, before any control store is opened, created or seeded, a
-/// configuration the control plane cannot govern (ADR-0387 decision 11):
-/// with a control plane, anything but exactly the one database it names;
-/// without one, a database with a control store beside it, whose member
-/// would otherwise admit writes with no lease and no vote fence. A store
-/// whose presence cannot be read is refused as present.
+/// configuration the control plane cannot govern (`ADR-0387` decision 11,
+/// `ADR-0444` decisions 1 and 4): every configured control plane must name a
+/// database present in `databases`, and any database without a control plane
+/// must have no `<alias>.control.redb` beside it. A store whose presence
+/// cannot be read is refused as present.
 pub(crate) fn check_startup(
     databases: &[crate::config::DatabaseConfig],
 ) -> Result<(), crate::config::ServerConfigError> {
     use crate::config::ServerConfigError;
-    if let Some(settings) = host().control_plane.settings.get().cloned() {
-        return match databases {
-            [database] if database.alias().as_str() == settings.database => Ok(()),
-            _ => Err(ServerConfigError::ControlPlaneDatabase),
-        };
+    let node = crate::seam_node_state::current();
+    let configured = node.all_databases();
+    let mut configured_aliases = std::collections::BTreeSet::new();
+    for (alias, db_state) in configured {
+        if let Some(settings) = db_state.control_plane.settings.get() {
+            if !databases
+                .iter()
+                .any(|database| database.alias().as_str() == settings.database)
+            {
+                return Err(ServerConfigError::ControlPlaneDatabase);
+            }
+            configured_aliases.insert(alias);
+        }
     }
     for database in databases {
+        if configured_aliases.contains(database.alias()) {
+            continue;
+        }
         let path = riffdb_storage_redb::control_store_path(database.database_path());
         if !matches!(
             std::fs::symlink_metadata(&path),
@@ -953,10 +969,19 @@ pub(crate) fn check_startup(
     Ok(())
 }
 
-/// Whether a control plane is configured for this node, running or
-/// awaiting `cluster init`: the cluster operator surface is served.
+/// Whether at least one control plane is configured on this node, running or
+/// awaiting `cluster init`: the cluster listener and operator surface are served.
 pub(crate) fn hosted() -> bool {
-    host().control_plane.settings.get().is_some()
+    let node = crate::seam_node_state::current();
+    node.all_databases()
+        .iter()
+        .any(|(_, db_state)| db_state.control_plane.settings.get().is_some())
+}
+
+/// Whether a control plane is configured specifically for `alias`.
+pub(crate) fn hosted_for(alias: &riffdb_types::DatabaseAlias) -> bool {
+    crate::seam_node_state::get_database(alias)
+        .is_some_and(|db_state| db_state.control_plane.settings.get().is_some())
 }
 
 /// Why no epoch can be designated for a promotion of this node.
@@ -1250,104 +1275,7 @@ fn application_tls(config: &crate::config::ServerConfig) -> material::Applicatio
 pub(crate) fn configure(
     config: &crate::config::ServerConfig,
 ) -> Result<(), crate::config::ServerConfigError> {
-    use crate::config::ServerConfigError;
-    let mut planes = config.databases().iter().filter_map(|database| {
-        database
-            .replication()
-            .control_plane
-            .as_ref()
-            .map(|plane| (database, plane))
-    });
-    let Some((database, plane)) = planes.next() else {
-        return Ok(());
-    };
-    if planes.next().is_some() {
-        return Err(ServerConfigError::ControlPlaneDatabase);
-    }
-    let other_listeners = [
-        match config.application_listener() {
-            riffdb_config::ApplicationListenerConfig::DirectTls(listener) => {
-                Some(listener.listen_address())
-            }
-            riffdb_config::ApplicationListenerConfig::LoopbackCleartext(listener) => {
-                Some(listener.listen_address())
-            }
-            riffdb_config::ApplicationListenerConfig::LocalSocket(_) => None,
-        },
-        config
-            .mcp_listener()
-            .map(|listener| listener.listen_address()),
-        config
-            .http_listener()
-            .map(|listener| listener.listen_address()),
-        config.metrics_listen_address(),
-    ];
-    if other_listeners.contains(&Some(plane.listen)) {
-        return Err(ServerConfigError::InvalidListenAddress);
-    }
-    material::check(
-        plane.member_ca.as_path(),
-        plane
-            .member_crl
-            .as_ref()
-            .map(riffdb_config::ProtectedFilePath::as_path),
-        plane.certificate_chain.as_path(),
-        plane.private_key.as_path(),
-        &plane.tls_identity.as_str(),
-        &application_tls(config),
-    )
-    .map_err(ServerConfigError::ControlPlaneMaterial)?;
-    // ADR-0414 decision 4(a): a joiner finds itself in its join file, which
-    // gives its node id, cluster and hold. A file that cannot be read is
-    // refused at start unless the node's store already governs.
-    let endpoint = plane.endpoint.as_str().to_owned();
-    let tls_identity = plane.tls_identity.as_str();
-    let (join, join_refusal) = match &plane.join_file {
-        None => (None, None),
-        Some(path) => match join::read(path, &endpoint, &tls_identity) {
-            Ok(join) => (Some(join), None),
-            Err(refusal) => (None, Some(refusal)),
-        },
-    };
-    let settings = ControlPlaneSettings {
-        node_entropy: join
-            .as_ref()
-            .map(|join| ControlNodeEntropyV1::from_bytes(join.node_id.get().to_le_bytes())),
-        cluster_id: join.as_ref().map(|join| join.initial.cluster_id),
-        seed: None,
-        initial: join.as_ref().map(|join| join.initial.clone()),
-        trust_root: plane.member_ca.as_path().to_path_buf(),
-        revocation_list: plane
-            .member_crl
-            .as_ref()
-            .map(|path| path.as_path().to_path_buf()),
-        listen: plane.listen,
-        own: ControlMemberV1 {
-            endpoint,
-            tls_identity,
-            registration_hold: join.as_ref().map(|join| join.hold),
-        },
-        credential_file: plane.credential_file.as_path().to_path_buf(),
-        certificate_chain: plane.certificate_chain.as_path().to_path_buf(),
-        private_key: plane.private_key.as_path().to_path_buf(),
-        database: database.alias().as_str().to_owned(),
-        config: plane.timing,
-        #[cfg(feature = "test-fixtures")]
-        driver: None,
-        joins_from_file: plane.join_file.is_some(),
-        join_refusal,
-        first_bootstrap: join.as_ref().map(|join| FirstBootstrap {
-            designee: join.designee,
-            database_id: join.database_id,
-            history_incarnation: join.history_incarnation,
-        }),
-    };
-    // A plane the fixture environment configured is not configured twice.
-    host()
-        .control_plane
-        .settings
-        .set(Arc::new(settings))
-        .map_err(|_| ServerConfigError::InvalidControlPlaneConfiguration)
+    multi::configure_all(config)
 }
 
 /// Why a control-plane node's follower source could not be bound at start.
@@ -1483,10 +1411,25 @@ fn holds_attached_follower(
 pub(crate) fn bind_member_source(
     config: &mut crate::config::ServerConfig,
 ) -> Result<(), MemberSourceError> {
+    let node = crate::seam_node_state::current();
+    let databases = node.all_databases();
+    let is_single_database = config.databases().len() == 1;
+    for (alias, db_state) in databases {
+        let Some(settings) = db_state.control_plane.settings.get().cloned() else {
+            continue;
+        };
+        let _scope = crate::seam_node_state::enter_database(alias);
+        bind_member_source_for_database(config, &settings, is_single_database)?;
+    }
+    Ok(())
+}
+
+fn bind_member_source_for_database(
+    config: &mut crate::config::ServerConfig,
+    settings: &ControlPlaneSettings,
+    is_single_database: bool,
+) -> Result<(), MemberSourceError> {
     use crate::config::{ControlPlaneJoinRefusal as Refusal, ServerConfigError, ServerMode};
-    let Some(settings) = host().control_plane.settings.get().cloned() else {
-        return Ok(());
-    };
     let follower_mode = config.mode() == ServerMode::Follower;
     // The plane's settings name its database, whether its configuration
     // came from the document or, in a fixture, from the environment.
@@ -1498,17 +1441,20 @@ pub(crate) fn bind_member_source(
         return Ok(());
     };
     // An attached-follower role state (a demotion) already names the store's
-    // lineage and hold; otherwise only a follower start binds a source.
+    // lineage and hold; otherwise only a follower start (or a per-database
+    // join_file in multi-database mode) binds a source.
     let bound = database
         .follower()
         .map(|source| (source.lineage, source.hold));
-    if bound.is_none() && !follower_mode {
+    if bound.is_none() && !follower_mode && (is_single_database || !settings.joins_from_file) {
         // A primary store a `Fork` of another node deposed starts no
         // primary: its follower start probes that designee over the closed
         // store (ADR-0410 Amendment 9 decision 1, Amendment 10 decision 1).
-        if let Some(source) = deposed_at_start(&settings, database)? {
+        if let Some(source) = deposed_at_start(settings, database)? {
             database.set_follower_override(Some(source));
-            config.set_mode_override(ServerMode::Follower);
+            if is_single_database {
+                config.set_mode_override(ServerMode::Follower);
+            }
             return Ok(());
         }
         // The store a deposed primary was converted or rebuilt into is an
@@ -1697,7 +1643,9 @@ pub(crate) fn bind_member_source(
         hold,
     };
     database.set_follower_override(Some(source));
-    config.set_mode_override(ServerMode::Follower);
+    if is_single_database {
+        config.set_mode_override(ServerMode::Follower);
+    }
     Ok(())
 }
 
@@ -1886,16 +1834,6 @@ pub(crate) fn depose(epoch: riffdb_types::LeadershipEpochV1) {
         .control_plane
         .deposed_epoch
         .fetch_max(epoch.get(), std::sync::atomic::Ordering::SeqCst);
-}
-
-/// The fence epoch [`depose`] set, if any.
-fn deposed_epoch() -> Option<riffdb_types::LeadershipEpochV1> {
-    riffdb_types::LeadershipEpochV1::new(
-        host()
-            .control_plane
-            .deposed_epoch
-            .load(std::sync::atomic::Ordering::SeqCst),
-    )
 }
 
 /// Records that a deposed primary's graph is closing for its follower start.
@@ -2429,18 +2367,37 @@ fn check_join(
     Ok(())
 }
 
-/// Configures this node's control plane; only the first call takes effect.
+/// Configures this node's control plane; only the first call for that database takes effect.
 #[cfg(feature = "test-fixtures")]
 pub(crate) fn install(settings: ControlPlaneSettings) -> bool {
-    host()
+    let listener = ClusterListenerMaterial::from_settings(&settings);
+    let node = crate::seam_node_state::current();
+    {
+        let mut slot = node
+            .cluster_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(Arc::new(listener));
+        }
+    }
+    let db_state = match riffdb_types::DatabaseAlias::new(settings.database.clone()) {
+        Ok(alias) => node.for_database(&alias),
+        Err(_) => host(),
+    };
+    db_state
         .control_plane
         .settings
         .set(Arc::new(settings))
         .is_ok()
 }
 
-fn advance_external_acked_tail(epoch: u64, sequence: u64) {
-    let writer = host()
+fn advance_external_acked_tail_for(
+    state: &crate::seam_node_state::DatabaseSeamState,
+    epoch: u64,
+    sequence: u64,
+) {
+    let writer = state
         .control_plane
         .rollback_writer
         .lock()
@@ -2451,10 +2408,11 @@ fn advance_external_acked_tail(epoch: u64, sequence: u64) {
     }
 }
 
-fn write_external_quarantine(
+fn write_external_quarantine_for(
+    state: &crate::seam_node_state::DatabaseSeamState,
     quarantine: riffdb_storage_api::control_store::ControlRollbackQuarantineV1,
 ) {
-    let writer = host()
+    let writer = state
         .control_plane
         .rollback_writer
         .lock()
@@ -2590,9 +2548,32 @@ pub(crate) fn open_store(
     // A primary store a `Fork` of another node deposed is fenced the same
     // way at that designation's epoch (ADR-0410 Amendment 10 decision 1).
     let fence_vote = Arc::clone(&vote);
-    riffdb_storage_redb::install_vote_epoch_source(Arc::new(move || {
-        fence_vote.epoch().max(deposed_epoch())
-    }));
+    let fence_state = Arc::clone(&state);
+    let fence_source: Arc<dyn Fn() -> Option<riffdb_types::LeadershipEpochV1> + Send + Sync> =
+        Arc::new(move || {
+            let deposed = riffdb_types::LeadershipEpochV1::new(
+                fence_state
+                    .control_plane
+                    .deposed_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            fence_vote.epoch().max(deposed)
+        });
+    let fence_database_id = store
+        .read_state_machine()
+        .ok()
+        .and_then(|sm| sm.cluster_init.map(|init| init.database_id))
+        .or_else(|| settings.seed.as_ref().map(|(init, _)| init.database_id))
+        .or_else(|| {
+            settings
+                .first_bootstrap
+                .and_then(|fb| riffdb_types::DatabaseId::from_bytes(fb.database_id).ok())
+        });
+    if let Some(database_id) = fence_database_id {
+        riffdb_storage_redb::install_vote_epoch_source_for_database(database_id, fence_source);
+    } else {
+        riffdb_storage_redb::install_vote_epoch_source(fence_source);
+    }
     // The join step: checked against this node's configuration, replacing
     // any stored one, and a no-op once a membership recording the node is
     // applied.
@@ -2851,12 +2832,14 @@ enum ControlEndpointPhase {
 }
 
 struct ControlEndpointProxy {
+    alias: riffdb_types::DatabaseAlias,
     phase: std::sync::RwLock<ControlEndpointPhase>,
 }
 
 impl ControlEndpointProxy {
-    fn new(phase: ControlEndpointPhase) -> Self {
+    fn new(alias: riffdb_types::DatabaseAlias, phase: ControlEndpointPhase) -> Self {
         Self {
+            alias,
             phase: std::sync::RwLock::new(phase),
         }
     }
@@ -2868,6 +2851,7 @@ impl ControlEndpointProxy {
 
 impl ControlPlaneRpcHandler for ControlEndpointProxy {
     fn peer_valid_now(&self, peer: &VerifiedPeerCertificate) -> bool {
+        let _scope = crate::seam_node_state::enter_database(self.alias.clone());
         let guard = self.phase.read().unwrap_or_else(PoisonError::into_inner);
         match &*guard {
             ControlEndpointPhase::PreParticipation { tls, .. } => {
@@ -2884,6 +2868,7 @@ impl ControlPlaneRpcHandler for ControlEndpointProxy {
         hold: Option<[u8; 16]>,
         peer: Option<&VerifiedPeerCertificate>,
     ) -> MemberStreamBinding {
+        let _scope = crate::seam_node_state::enter_database(self.alias.clone());
         let guard = self.phase.read().unwrap_or_else(PoisonError::into_inner);
         match &*guard {
             ControlEndpointPhase::Running(endpoint) => {
@@ -2896,6 +2881,7 @@ impl ControlPlaneRpcHandler for ControlEndpointProxy {
     }
 
     fn designee_standing(&self) -> DesigneeStanding {
+        let _scope = crate::seam_node_state::enter_database(self.alias.clone());
         let guard = self.phase.read().unwrap_or_else(PoisonError::into_inner);
         match &*guard {
             ControlEndpointPhase::Running(endpoint) => endpoint.designee_standing(),
@@ -2932,7 +2918,8 @@ impl ControlPlaneRpcHandler for ControlEndpointProxy {
                 ControlEndpointPhase::Stopped => Dispatch::Stopped,
             }
         };
-        Box::pin(async move {
+        let alias = self.alias.clone();
+        Box::pin(crate::seam_node_state::scope_database(alias, async move {
             let refuse = |refusal| wire::encode_reply(method, &Err(refusal));
             match dispatch {
                 Dispatch::Running(endpoint) => {
@@ -2956,7 +2943,7 @@ impl ControlPlaneRpcHandler for ControlEndpointProxy {
                 }
                 Dispatch::Stopped => refuse(ControlRpcRefusal::Unavailable),
             }
-        })
+        }))
     }
 }
 
@@ -2972,15 +2959,22 @@ fn install_endpoint_proxy(
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(existing) = slot.as_ref() {
         existing.set_phase(phase);
-        let hold = state
+        let mut hold = state
             .control_plane
             .endpoint_hold
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if hold.routes.is_none() {
+            hold.routes = crate::seam_node_state::current()
+                .routes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+        }
         hold.register();
         return Arc::clone(existing);
     }
-    let proxy = Arc::new(ControlEndpointProxy::new(phase));
+    let proxy = Arc::new(ControlEndpointProxy::new(alias.clone(), phase));
     *slot = Some(Arc::clone(&proxy));
     drop(slot);
     let mut hold = state
@@ -2988,6 +2982,13 @@ fn install_endpoint_proxy(
         .endpoint_hold
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    if hold.routes.is_none() {
+        hold.routes = crate::seam_node_state::current()
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+    }
     hold.endpoint = Some((
         alias,
         Arc::clone(&proxy) as Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>,
@@ -3037,14 +3038,17 @@ fn current_lifecycle_route() -> Option<Arc<dyn riffdb_api_grpc::GrpcLifecycleRou
 /// host: the plane's endpoint is registered there, now if the plane already
 /// started, else when it starts.
 pub(crate) fn serve_on(routes: &Arc<riffdb_api_grpc::GrpcDatabaseRoutes>) {
-    let state = host();
-    let mut hold = state
-        .control_plane
-        .endpoint_hold
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    hold.routes = Some(Arc::downgrade(routes));
-    hold.register();
+    let node = crate::seam_node_state::current();
+    *node.routes.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(routes));
+    for (_, db_state) in node.all_databases() {
+        let mut hold = db_state
+            .control_plane
+            .endpoint_hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        hold.routes = Some(Arc::downgrade(routes));
+        hold.register();
+    }
 }
 
 /// The latest graph's lifecycle and policy, and, once the plane runs, what
@@ -3065,8 +3069,10 @@ impl EndpointInstaller {
         let (lifecycle, policy) = self.lifecycle.as_ref()?;
         let (plane, cluster_id, tls) = self.running.as_ref()?;
         let plane = plane.upgrade()?;
+        let alias = crate::seam_node_state::active_database_alias();
         lifecycle
             .install_control_plane(Arc::new(ControlPlaneEndpoint {
+                alias,
                 plane,
                 cluster_id: *cluster_id,
                 tls: Arc::clone(tls),
@@ -3104,8 +3110,9 @@ pub(crate) fn attach(
     let state = host();
     // A primary graph registers every member and learner before it admits
     // anything (ADR-0410 decision 4); its registrar stops with the graph.
-    let registrations = registrar
-        .and_then(|registrar| riffdb_commit::seam_ports::try_spawn(registrations::run(registrar)));
+    let registrations = registrar.and_then(|registrar| {
+        crate::seam_node_state::try_spawn_inheriting_database(registrations::run(registrar))
+    });
     let binding = ControlGraphBinding {
         binding: state.control_plane.graph.bind(
             history,
@@ -3162,7 +3169,8 @@ pub(crate) fn start_held() {
     if state.control_plane.started.set(()).is_err() {
         return;
     }
-    let _ = riffdb_commit::seam_ports::try_spawn(async move {
+    let alias = riffdb_types::DatabaseAlias::new(settings.database.clone()).ok();
+    let fut = async move {
         let started = start(Arc::clone(&settings), store).await;
         #[cfg(feature = "test-fixtures")]
         if let Some(driver) = &settings.driver {
@@ -3170,7 +3178,11 @@ pub(crate) fn start_held() {
             return;
         }
         drop(started);
-    });
+    };
+    let _ = match alias {
+        Some(alias) => crate::seam_node_state::try_spawn_in_database(alias, fut),
+        None => riffdb_commit::seam_ports::try_spawn(fut),
+    };
 }
 
 /// One graph's binding to the control plane, held by that graph. Dropping
@@ -3184,7 +3196,7 @@ pub(crate) struct ControlGraphBinding {
     lifecycle: std::sync::Weak<ProductionLifecycleRoute>,
     /// The primary graph's registrar task.
     registrations: Option<riffdb_commit::seam_ports::SeamJoinHandle<()>>,
-    state: Arc<crate::seam_node_state::SeamNodeState>,
+    state: Arc<crate::seam_node_state::DatabaseSeamState>,
 }
 
 impl Drop for ControlGraphBinding {
@@ -3195,7 +3207,8 @@ impl Drop for ControlGraphBinding {
             .graph
             .history_handoff_and_prepared()
         {
-            advance_external_acked_tail(
+            advance_external_acked_tail_for(
+                &self.state,
                 history.lineage().leadership_epoch().get(),
                 history.tail().sequence().get(),
             );
@@ -3268,6 +3281,7 @@ async fn start(
     let frontier = Arc::new(HistoryFrontier {
         graph: Arc::clone(&graph),
         vote,
+        state: Arc::clone(&state),
     });
     plane.attach_frontier_source(frontier.clone());
     // Elections follow the graph's binding from now on (ADR-0393 Amendment
@@ -3278,8 +3292,9 @@ async fn start(
     // the lifecycle routes (Amendment 1 decision 1).
     let alias = riffdb_types::DatabaseAlias::new(settings.database.as_str()).ok()?;
     install_endpoint_proxy(
-        alias,
+        alias.clone(),
         ControlEndpointPhase::Running(Arc::new(ControlPlaneEndpoint {
+            alias: Some(alias.clone()),
             plane: Arc::clone(&plane),
             cluster_id,
             tls: Arc::clone(&tls),
@@ -3309,7 +3324,7 @@ async fn start(
     let mut rollback_rx = plane.rollback_watch();
     let quarantine_plane = Arc::clone(&plane);
     let quarantine_state = Arc::clone(&state);
-    riffdb_commit::seam_ports::spawn(async move {
+    crate::seam_node_state::spawn_in_database(alias, async move {
         loop {
             let detected = *rollback_rx.borrow_and_update();
             if let Some(quarantine) = detected {
@@ -3322,7 +3337,7 @@ async fn start(
                 {
                     proxy.set_phase(ControlEndpointPhase::Stopped);
                 }
-                write_external_quarantine(quarantine);
+                write_external_quarantine_for(&quarantine_state, quarantine);
                 quarantine_plane.halt_for_quarantine().await;
                 break;
             }
@@ -3343,6 +3358,7 @@ async fn start(
 struct HistoryFrontier {
     graph: Arc<graph::GraphCell>,
     vote: Arc<ControlVoteCell>,
+    state: Arc<crate::seam_node_state::DatabaseSeamState>,
 }
 
 impl ControlFrontierSource for HistoryFrontier {
@@ -3355,7 +3371,11 @@ impl ControlFrontierSource for HistoryFrontier {
         })?;
         let lineage = history.lineage();
         let tail = history.tail();
-        advance_external_acked_tail(lineage.leadership_epoch().get(), tail.sequence().get());
+        advance_external_acked_tail_for(
+            &self.state,
+            lineage.leadership_epoch().get(),
+            tail.sequence().get(),
+        );
         #[cfg(feature = "test-fixtures")]
         fixture::observe_frontier_report(
             tail.frontier().application().map_or(0, |head| head.get()),
@@ -3480,6 +3500,7 @@ impl riffdb_replication::ControlDesignee for StoreDesignee {
 /// its policy, for the member streams that graph serves, which keep their
 /// credential checks.
 struct ControlPlaneEndpoint {
+    alias: Option<riffdb_types::DatabaseAlias>,
     plane: Arc<ControlPlane>,
     cluster_id: ControlClusterIdV1,
     tls: Arc<MemberTlsSource>,
@@ -3548,6 +3569,7 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
             return MemberStreamBinding::Unavailable;
         }
         let stream = MemberStream {
+            alias: self.alias.clone(),
             plane: Arc::clone(&self.plane),
             tls: Arc::clone(&self.tls),
             node,
@@ -3694,6 +3716,7 @@ impl ControlPlaneEndpoint {
 /// CPC-024), rechecked at each acknowledgement against the plane's applied
 /// membership as it then stands.
 struct MemberStream {
+    alias: Option<riffdb_types::DatabaseAlias>,
     plane: Arc<ControlPlane>,
     tls: Arc<MemberTlsSource>,
     node: ControlNodeIdV1,
@@ -3735,12 +3758,20 @@ impl MemberStreamGuard for MemberStream {
     }
 
     fn established(&self, phase: riffdb_api_grpc::MemberStreamPhase) {
+        let _scope = self
+            .alias
+            .clone()
+            .map(crate::seam_node_state::enter_database);
         *self.registered() = crate::member_streams::established(self.node.get(), phase);
         #[cfg(feature = "test-fixtures")]
         fixture::observe(&format!("member-stream-established\t{}", self.node.get()));
     }
 
     fn ended(&self, end: riffdb_api_grpc::MemberStreamEnd) {
+        let _scope = self
+            .alias
+            .clone()
+            .map(crate::seam_node_state::enter_database);
         if let Some(registered) = self.registered().take() {
             crate::member_streams::ended(registered, end);
             #[cfg(feature = "test-fixtures")]
@@ -3780,6 +3811,10 @@ impl MemberStreamGuard for MemberStream {
 
 impl Drop for MemberStream {
     fn drop(&mut self) {
+        let _scope = self
+            .alias
+            .clone()
+            .map(crate::seam_node_state::enter_database);
         if let Some(registered) = self.registered().take() {
             crate::member_streams::ended(registered, riffdb_api_grpc::MemberStreamEnd::Transport);
         }
@@ -4061,11 +4096,11 @@ fn recorded_members() -> Option<Vec<(ControlNodeIdV1, ControlMemberV1)>> {
 impl GrpcControlTransport {
     async fn load(settings: Arc<ControlPlaneSettings>) -> Option<Self> {
         let database = Arc::from(settings.database.as_str());
-        let tls = MemberTlsSource::load(settings).await?;
+        let pool = SharedTransportPool::get_or_load(settings).await?;
         Some(Self {
-            tls: Arc::new(tls),
+            tls: Arc::clone(&pool.tls),
             database,
-            clients: Arc::new(Mutex::new((None, 0, BTreeMap::new()))),
+            clients: Arc::clone(&pool.clients),
         })
     }
 
@@ -4483,11 +4518,11 @@ pub(crate) mod fixture {
     /// Whether this fixture process's environment-installed control plane
     /// hosts database `alias`.
     pub(crate) fn hosts(alias: &str) -> bool {
-        super::host()
-            .control_plane
-            .settings
-            .get()
-            .is_some_and(|settings| settings.database == alias)
+        let Ok(parsed) = riffdb_types::DatabaseAlias::new(alias) else {
+            return false;
+        };
+        crate::seam_node_state::get_database(&parsed)
+            .is_some_and(|db_state| db_state.control_plane.settings.get().is_some())
     }
 
     static OBSERVE: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
@@ -5341,7 +5376,7 @@ pub(crate) mod sim_support {
     /// RAII handle releasing a simulated graph binding on drop.
     pub struct SimGraphBinding {
         binding: u64,
-        state: Arc<crate::seam_node_state::SeamNodeState>,
+        state: Arc<crate::seam_node_state::DatabaseSeamState>,
         promoter_task: Option<riffdb_commit::seam_ports::SeamJoinHandle<()>>,
     }
 
@@ -5386,6 +5421,7 @@ pub(crate) mod sim_support {
         let frontier = Arc::new(HistoryFrontier {
             graph: Arc::clone(&graph),
             vote,
+            state: Arc::clone(&state),
         });
         plane.attach_frontier_source(frontier.clone());
         graph.serve_plane(&plane);
@@ -5457,14 +5493,14 @@ pub(crate) mod sim_support {
         hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
     ) -> bool {
         use riffdb_commit::ControlRegistrationAuthority;
-        registrations::PlaneRegistrations.authorizes(epoch, hold)
+        registrations::PlaneRegistrations::for_current().authorizes(epoch, hold)
     }
 
     /// Returns whether `PlaneRegistrations::authorizes_handoff` permits
     /// recording a hand-off or accepted-loss permission at `epoch`.
     pub(crate) fn registrations_authorize_handoff(epoch: riffdb_types::LeadershipEpochV1) -> bool {
         use riffdb_commit::ControlRegistrationAuthority;
-        registrations::PlaneRegistrations.authorizes_handoff(epoch)
+        registrations::PlaneRegistrations::for_current().authorizes_handoff(epoch)
     }
 }
 
@@ -5984,6 +6020,7 @@ mod tests {
         cutover_route.gate().begin_proposal();
 
         let endpoint = Arc::new(super::ControlPlaneEndpoint {
+            alias: None,
             plane: Arc::clone(&plane),
             cluster_id: cluster,
             tls,

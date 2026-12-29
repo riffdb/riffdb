@@ -31,6 +31,36 @@ pub(super) async fn run(
     graphs: &mut [MultiDatabaseGraph],
     recovery: &MaintenanceRecoveryController,
 ) -> Result<bool, DaemonError> {
+    let alias = graphs[database_index].alias.clone();
+    crate::seam_node_state::scope_database(
+        alias,
+        run_scoped(
+            config,
+            started_at,
+            database_index,
+            trigger,
+            routes,
+            hosted_mcp,
+            hosted_http,
+            graphs,
+            recovery,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_scoped(
+    config: &ServerConfig,
+    started_at: riffdb_types::Timestamp,
+    database_index: usize,
+    trigger: PromotionTrigger,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+    graphs: &mut [MultiDatabaseGraph],
+    recovery: &MaintenanceRecoveryController,
+) -> Result<bool, DaemonError> {
     let trigger = match trigger {
         PromotionTrigger::Designated {
             designated,
@@ -749,10 +779,12 @@ async fn cut_over(
     .map_err(|_| Failure::ValidationFailed)?;
     // Retain the graph before fallible public installation, so the caller's
     // quarantine path can drain it on every error.
-    generation.cutover_route = generation
-        .hibernatable
-        .is_none()
-        .then(|| crate::cutover_hold_gate::CutoverHoldRoute::new(graph.active_generation_routes()));
+    generation.cutover_route = generation.hibernatable.is_none().then(|| {
+        let route =
+            crate::cutover_hold_gate::CutoverHoldRoute::new(graph.active_generation_routes());
+        crate::control_plane_host::hold_cutover_route(&route);
+        route
+    });
     generation.graph = Some(graph);
     generation._demotion = Some(demotion);
     generation.demotion_receiver = Some(demotion_receiver);

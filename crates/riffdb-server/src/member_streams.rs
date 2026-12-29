@@ -121,7 +121,7 @@ const fn refusal_name(failure: ReplicationFailure) -> &'static str {
 }
 
 fn with_streams<R>(f: impl FnOnce(&mut Streams) -> R) -> R {
-    let state = crate::seam_node_state::current();
+    let state = crate::seam_node_state::current_database();
     let mut guard = state
         .member_streams
         .streams
@@ -158,7 +158,7 @@ pub(crate) fn established(node: u64, phase: MemberStreamPhase) -> Option<Registe
             })
         }
     });
-    let state = crate::seam_node_state::current();
+    let state = crate::seam_node_state::current_database();
     if let Some(suppressed) = admit(
         &state.member_streams.written,
         node,
@@ -182,7 +182,7 @@ pub(crate) fn ended(stream: Registered, end: MemberStreamEnd) {
         streams.open.remove(&stream.id);
     });
     let reason = end_name(end);
-    let state = crate::seam_node_state::current();
+    let state = crate::seam_node_state::current_database();
     if let Some(suppressed) = admit(
         &state.member_streams.written,
         stream.node,

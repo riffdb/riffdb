@@ -49153,6 +49153,15 @@ work_packages:
     interface_safety: Refuses mismatched node-level cluster listener settings, hibernation on Raft databases, online removal of active Raft control stores, and databases with orphan control stores.
     scale: Hard ceiling MAX_DATABASES_PER_PROCESS (512) and O(members) pooled peer HTTP/2 channels.
   human_review_triggers: *id001
+  closure:
+    completed_at: '2026-12-29'
+    summary: Keyed SeamNodeState and control_plane_host per DatabaseAlias, added shared mTLS cluster listener validation and O(members) pooled HTTP/2 transport up to MAX_DATABASES_PER_PROCESS (512), enforced online reload guards, and proved independent multi-DB split primaries, concurrent writes, switchover, and automatic failover across three real riffdbd processes.
+    checks:
+    - cargo test --test server_configuration
+    - cargo test --test replication_control_plane --features test-fixtures multi_db_raft_databases_elect_and_fail_over_independently
+    - cargo test --test replication_control_plane --features test-fixtures a_switchover_hands_over_without_loss_and_the_former_primary_attaches
+    - cargo clippy -p riffdb-storage-redb -p riffdb-server --all-targets --all-features -- -D warnings
+    - ./scripts/check-file-size-guard && ./scripts/check-production-prints && ./scripts/check-dead-code-allowances && ./scripts/check-panic-allowances
 - id: WP-1051
   name: Transport-level AppendBatch heartbeat coalescing and UNIMPLEMENTED fallback
   tier: guarantee

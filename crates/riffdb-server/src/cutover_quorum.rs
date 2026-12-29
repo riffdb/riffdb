@@ -232,10 +232,13 @@ impl CutoverCountingSets for RegisteredFollowerCountingSets {
 /// primary's epoch (one configuration, each half of a joint one, and from the
 /// start of a voter-removal barrier the current and proposed ones), each
 /// excluding the primary; learners never count (`ADR-0380` decision 1).
-pub(crate) struct ControlPlaneCountingSets;
+pub(crate) struct ControlPlaneCountingSets {
+    database: Option<riffdb_types::DatabaseAlias>,
+}
 
 impl CutoverCountingSets for ControlPlaneCountingSets {
     fn counting_sets(&self) -> Option<Vec<CountingSet>> {
+        let _scope = crate::seam_node_state::enter_optional_database(self.database.clone());
         let specs = crate::control_plane_host::cutover_counting_sets()?;
         Some(
             specs
@@ -368,6 +371,7 @@ pub(crate) struct CutoverQuorum {
     /// True while this primary is under a new-epoch unheld-`C` activation hold
     /// (`ADR-0380` decision 14) and has not yet announced `CutoverHeld`.
     unheld_cutover_active: std::sync::atomic::AtomicBool,
+    database: Option<riffdb_types::DatabaseAlias>,
 }
 
 impl std::fmt::Debug for CutoverQuorum {
@@ -403,6 +407,7 @@ impl CutoverQuorum {
             acknowledged_points: std::sync::OnceLock::new(),
             designation_policy: std::sync::OnceLock::new(),
             unheld_cutover_active: std::sync::atomic::AtomicBool::new(false),
+            database: crate::seam_node_state::active_database_alias(),
         })
     }
 
@@ -432,7 +437,9 @@ impl CutoverQuorum {
         voters: Option<crate::control_plane_host::VoterPopulation>,
     ) -> Box<dyn CutoverCountingSets> {
         if crate::control_plane_host::hosted() {
-            Box::new(ControlPlaneCountingSets)
+            Box::new(ControlPlaneCountingSets {
+                database: crate::seam_node_state::active_database_alias(),
+            })
         } else {
             Box::new(RegisteredFollowerCountingSets::new(ports, voters))
         }
@@ -663,10 +670,11 @@ impl CutoverQuorum {
         // ADR-0380 decisions 2 and 13: a proposal starts only when membership
         // is a single configuration with no barrier, joint phase, or voter
         // change in flight.
-        if self.designation_policy.get().is_some()
-            && crate::control_plane_host::membership_change_in_flight()
-        {
-            return false;
+        if self.designation_policy.get().is_some() {
+            let _scope = crate::seam_node_state::enter_optional_database(self.database.clone());
+            if crate::control_plane_host::membership_change_in_flight() {
+                return false;
+            }
         }
         let (k, sets) = match self.epoch_mode(epoch) {
             EpochCutoverMode::Local => return true,

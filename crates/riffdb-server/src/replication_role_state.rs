@@ -948,7 +948,7 @@ pub(crate) fn apply_persisted_role_overrides(
                     // earlier role state may record (ADR-0393 decision 8):
                     // the configured source's endpoint and TLS govern, and
                     // the role state keeps the lineage and hold it attached.
-                    if crate::control_plane_host::hosted()
+                    if crate::control_plane_host::hosted_for(db.alias())
                         && let Some(configured) = db.follower()
                     {
                         source_cfg.tls = configured.tls.clone();

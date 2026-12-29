@@ -521,29 +521,33 @@ pub(crate) fn spawn_follower_restart(
     let maintenance = graph.maintenance.clone();
     let maintenance_lifecycle = Arc::clone(&graph.maintenance_lifecycle);
     let sender = event_sender.clone();
-    monitors.push(tokio::spawn(async move {
-        let outcome = match (database, maintenance) {
-            (Some(database), Some(maintenance)) => {
-                build_restored_follower(&config, &database, maintenance, maintenance_lifecycle)
-                    .await
+    let alias = graph.alias.clone();
+    monitors.push(tokio::spawn(crate::seam_node_state::scope_database(
+        alias,
+        async move {
+            let outcome = match (database, maintenance) {
+                (Some(database), Some(maintenance)) => {
+                    build_restored_follower(&config, &database, maintenance, maintenance_lifecycle)
+                        .await
+                }
+                _ => Err(DaemonError::MaintenanceDriver),
+            };
+            if let Err(tokio::sync::mpsc::error::SendError(
+                MultiDatabaseEvent::FollowerRestartCompleted { outcome, .. },
+            )) = sender
+                .send(MultiDatabaseEvent::FollowerRestartCompleted {
+                    database_index,
+                    generation,
+                    attempt,
+                    outcome: Box::new(outcome),
+                })
+                .await
+                && let Ok(restored) = *outcome
+            {
+                let _ = restored.shutdown().await;
             }
-            _ => Err(DaemonError::MaintenanceDriver),
-        };
-        if let Err(tokio::sync::mpsc::error::SendError(
-            MultiDatabaseEvent::FollowerRestartCompleted { outcome, .. },
-        )) = sender
-            .send(MultiDatabaseEvent::FollowerRestartCompleted {
-                database_index,
-                generation,
-                attempt,
-                outcome: Box::new(outcome),
-            })
-            .await
-            && let Ok(restored) = *outcome
-        {
-            let _ = restored.shutdown().await;
-        }
-    }));
+        },
+    )));
 }
 
 #[allow(clippy::too_many_arguments)]

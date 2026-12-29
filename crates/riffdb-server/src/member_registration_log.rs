@@ -114,7 +114,7 @@ fn admit(last: &Mutex<Written>, node_id: u64, reason: Refusal, now: Instant) -> 
 /// Records that the registrar's registration of member `node_id`'s hold
 /// was refused for `reason`.
 pub(crate) fn refused(node_id: u64, reason: Refusal) {
-    let state = crate::seam_node_state::current();
+    let state = crate::seam_node_state::current_database();
     if admit(
         &state.member_registration_log.last,
         node_id,

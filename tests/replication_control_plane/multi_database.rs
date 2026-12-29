@@ -1,0 +1,584 @@
+//! Public-boundary multi-database Raft control-plane tests (`ADR-0444`, `WP-1050`).
+//!
+//! Spins up 3 real `riffdbd` processes each hosting TWO independent Raft-enabled
+//! databases (`alpha` and `beta`) sharing ONE mTLS cluster listener per node,
+//! proving:
+//! - Independent `cluster init`, `member add --join-file`, `member promote`, and
+//!   replicated `quorum` + `auto_failover` policy convergence.
+//! - Simultaneous distinct designated primaries (`alpha` on Node 1, `beta` on
+//!   Node 2) with concurrent application writes on both databases.
+//! - Independent automatic failover of `alpha` when Node 1 stops while `beta`
+//!   keeps serving writes on Node 2 without interruption.
+
+use super::cluster_cli::riffdb_binary;
+use super::*;
+use riffdb_client_rust::{BearerCredential, CallMetadata, RiffDbClient};
+use riffdb_types::DatabaseAlias;
+use serde_json::Value;
+use std::path::Path;
+use std::process::Command;
+
+struct MultiDbCli {
+    binary: PathBuf,
+    endpoint: String,
+    trust_root: PathBuf,
+    credential: PathBuf,
+    database: String,
+}
+
+impl MultiDbCli {
+    fn run(&self, args: &[&str]) -> Result<Value, String> {
+        let deadline = Instant::now() + GROUP_TIMEOUT;
+        loop {
+            match self.once(args) {
+                Err(code) if code == "storage_unavailable" && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    fn settled(&self, args: &[&str], deadline: Instant) -> Result<Value, String> {
+        loop {
+            match self.run(args) {
+                Err(code)
+                    if Instant::now() < deadline
+                        && matches!(
+                            code.as_str(),
+                            "cluster_not_configured"
+                                | "cluster_not_leader"
+                                | "cluster_learner_behind"
+                                | "cluster_in_progress"
+                                | "cluster_target_behind"
+                        ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(75));
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    fn once(&self, args: &[&str]) -> Result<Value, String> {
+        let output = Command::new(&self.binary)
+            .env_clear()
+            .arg("--output")
+            .arg("json")
+            .arg("--endpoint")
+            .arg(&self.endpoint)
+            .arg("--tls-trust-root")
+            .arg(&self.trust_root)
+            .arg("--tls-server-name")
+            .arg("127.0.0.1")
+            .arg("--database")
+            .arg(&self.database)
+            .arg("--credential-file")
+            .arg(&self.credential)
+            .arg("cluster")
+            .args(args)
+            .output()
+            .expect("the CLI runs");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!(
+                "db={} args={args:?}: stdout={} stderr={}",
+                self.database,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        if output.status.success() {
+            Ok(value["result"].clone())
+        } else {
+            Err(value["error"]["code"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{args:?}: an error code in {value}"))
+                .to_owned())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_multi_db_node_config(
+    fixture: &Fixture,
+    node_idx: usize,
+    mode: &str,
+    app_port: u16,
+    cluster_port: u16,
+    certificates: &Certificates,
+    alpha_cred: Option<&Path>,
+    beta_cred: Option<&Path>,
+    alpha_join: Option<&Path>,
+    beta_join: Option<&Path>,
+) -> PathBuf {
+    let root = fixture.root();
+    let node_dir = root.join(format!("multi-node-{node_idx}"));
+    std::fs::create_dir_all(&node_dir).unwrap();
+    let app_cert = root.join("tls.crt");
+    let app_key = root.join("tls.key");
+    let cap_keys = root.join("capability.keys");
+    let idem_keys = root.join("idempotency.keys");
+    let leaf = &certificates.nodes[node_idx - 1];
+    let tls_id = identity(u64::try_from(node_idx).unwrap());
+
+    let mut doc = format!(
+        "[server]\n\
+         mode = {mode:?}\n\
+         audience = {AUDIENCE:?}\n\
+         capability_keys = {cap_keys:?}\n\
+         idempotency_keys = {idem_keys:?}\n\
+         \n\
+         [server.application_listener]\n\
+         mode = \"direct_tls\"\n\
+         listen = \"127.0.0.1:{app_port}\"\n\
+         public_endpoint = \"https://127.0.0.1:{app_port}\"\n\
+         certificate_chain = {app_cert:?}\n\
+         private_key = {app_key:?}\n",
+        cap_keys = cap_keys.to_str().unwrap(),
+        idem_keys = idem_keys.to_str().unwrap(),
+        app_cert = app_cert.to_str().unwrap(),
+        app_key = app_key.to_str().unwrap(),
+    );
+
+    for (alias, cred_opt, join_file) in [
+        ("alpha", alpha_cred, alpha_join),
+        ("beta", beta_cred, beta_join),
+    ] {
+        let db_path = node_dir.join(format!("{alias}.redb"));
+        let backup_root = node_dir.join(format!("{alias}-backups"));
+        let proj_root = node_dir.join(format!("{alias}-projections"));
+        doc.push_str(&format!(
+            "\n[databases.{alias}]\n\
+             path = {db_path:?}\n\
+             environment = \"replication-test\"\n\
+             backup_root = {backup_root:?}\n\
+             projections_root = {proj_root:?}\n",
+            db_path = db_path.to_str().unwrap(),
+            backup_root = backup_root.to_str().unwrap(),
+            proj_root = proj_root.to_str().unwrap(),
+        ));
+        if let Some(cred) = cred_opt {
+            let join_line = join_file
+                .map(|p| format!("join_file = {:?}\n", p.to_str().unwrap()))
+                .unwrap_or_default();
+            doc.push_str(&format!(
+                "\n[databases.{alias}.replication.control_plane]\n\
+                 listen = \"127.0.0.1:{cluster_port}\"\n\
+                 endpoint = \"https://127.0.0.1:{cluster_port}\"\n\
+                 tls_identity = {tls_id:?}\n\
+                 member_ca = {member_ca:?}\n\
+                 certificate_chain = {member_cert:?}\n\
+                 private_key = {member_key:?}\n\
+                 credential_file = {cred:?}\n\
+                 lease_duration_ms = 2000\n\
+                 {join_line}",
+                member_ca = certificates.ca.to_str().unwrap(),
+                member_cert = leaf.certificate.to_str().unwrap(),
+                member_key = leaf.key.to_str().unwrap(),
+                cred = cred.to_str().unwrap(),
+            ));
+        }
+    }
+
+    let cfg_path = node_dir.join("riffdbd.toml");
+    std::fs::write(&cfg_path, doc).unwrap();
+    cfg_path
+}
+
+fn spawn_multi_node(root: &Path, node_idx: usize, cfg_path: &Path) -> ChildProcessController {
+    let spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))
+        .unwrap()
+        .clear_environment()
+        .stderr_log(root.join(format!("multi-node-{node_idx}.stderr.log")))
+        .arg("--config")
+        .unwrap()
+        .arg(cfg_path)
+        .unwrap()
+        .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
+        .unwrap();
+    ChildProcessController::spawn(&spec).unwrap()
+}
+
+async fn write_capability_roundtrip(
+    endpoint: &str,
+    ca_path: &Path,
+    alias: &str,
+    admin_token: &str,
+    principal: &str,
+    cap_byte: u8,
+) -> Result<(), String> {
+    let mut client = RiffDbClient::connect_https(endpoint, Some(ca_path), Some("127.0.0.1"))
+        .await
+        .map_err(|e| e.to_string())?;
+    let meta = CallMetadata::authenticated(BearerCredential::new(admin_token).unwrap())
+        .with_database(DatabaseAlias::new(alias).unwrap())
+        .with_request_deadline(Instant::now() + Duration::from_secs(5));
+    let resp = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: fresh_request_id(),
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: capability_id(cap_byte).into_bytes().to_vec(),
+                principal_id: principal.to_owned(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3_600,
+                audiences: vec![AUDIENCE.to_owned()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions: vec![v1::CapabilityPermission {
+                        permission: Some(v1::capability_permission::Permission::ReadHealth(
+                            v1::Unit {},
+                        )),
+                    }],
+                    max_scan_rows: 100,
+                    ..v1::CapabilityGrant::default()
+                }),
+                rotates_capability_id: None,
+            },
+            &meta,
+        )
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    match resp.result {
+        Some(v1::create_capability_response::Result::Normal(normal))
+            if matches!(
+                normal.result,
+                Some(v1::normal_create_capability_result::Result::Created(_))
+            ) =>
+        {
+            Ok(())
+        }
+        other => Err(format!("unexpected write response: {other:?}")),
+    }
+}
+
+/// ADR-0444 Decision 1 & 2 (`WP-1050` obligation proof):
+/// Three real `riffdbd` processes host two independent Raft databases (`alpha`
+/// and `beta`) sharing one mTLS cluster listener per node. `beta` switches over
+/// to Node 2 while `alpha` stays primary on Node 1; both accept concurrent
+/// writes; stopping Node 1 leaves `beta` serving uninterrupted on Node 2 while
+/// `alpha` automatically fails over to a surviving voter and accepts writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_db_raft_databases_elect_and_fail_over_independently() {
+    let fixture = Fixture::with_peers(&["peer"]);
+    let root = fixture.root().to_path_buf();
+    let certificates = issue(&fixture);
+    let app_ca = root.join("ca.crt");
+
+    let app_ports = [
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+    ];
+    let cluster_ports = [
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+    ];
+    let endpoints: Vec<String> = app_ports
+        .iter()
+        .map(|p| format!("https://127.0.0.1:{p}"))
+        .collect();
+
+    // 1. Initialize empty stores for alpha and beta on Node 1 without control plane,
+    //    seed offline admin capabilities, and mint per-DB replication credentials.
+    let n1_plain_cfg = write_multi_db_node_config(
+        &fixture,
+        1,
+        "primary",
+        app_ports[0],
+        cluster_ports[0],
+        &certificates,
+        None,
+        None,
+        None,
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut node1 = spawn_multi_node(&root, 1, &n1_plain_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+    stop(&mut node1);
+
+    let alpha_db_path = root.join("multi-node-1").join("alpha.redb");
+    let beta_db_path = root.join("multi-node-1").join("beta.redb");
+    let (_, alpha_admin_meta, alpha_admin_token) = seed_primary(&alpha_db_path);
+    let (_, beta_admin_meta, beta_admin_token) = seed_primary(&beta_db_path);
+    let alpha_admin_meta = alpha_admin_meta.with_database(DatabaseAlias::new("alpha").unwrap());
+    let beta_admin_meta = beta_admin_meta.with_database(DatabaseAlias::new("beta").unwrap());
+    let alpha_admin_file =
+        fixture.write_protected("alpha-admin.token", alpha_admin_token.as_bytes());
+    let beta_admin_file = fixture.write_protected("beta-admin.token", beta_admin_token.as_bytes());
+
+    let mut node1 = spawn_multi_node(&root, 1, &n1_plain_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+    let mut client = RiffDbClient::connect_https(&endpoints[0], Some(&app_ca), Some("127.0.0.1"))
+        .await
+        .expect("connect node 1");
+    let alpha_repl = create_replication_capability(&mut client, &alpha_admin_meta).await;
+    let beta_repl = create_replication_capability(&mut client, &beta_admin_meta).await;
+    drop(client);
+    stop(&mut node1);
+
+    let alpha_repl_cred = fixture.write_protected("alpha-repl.token", alpha_repl.as_bytes());
+    let beta_repl_cred = fixture.write_protected("beta-repl.token", beta_repl.as_bytes());
+
+    // 2. Start Node 1 with BOTH alpha and beta sharing one cluster listener,
+    //    run `cluster init` on each, and restart Node 1.
+    let n1_cfg = write_multi_db_node_config(
+        &fixture,
+        1,
+        "primary",
+        app_ports[0],
+        cluster_ports[0],
+        &certificates,
+        Some(&alpha_repl_cred),
+        Some(&beta_repl_cred),
+        None,
+        None,
+    );
+    let mut node1 = spawn_multi_node(&root, 1, &n1_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+
+    let cli_bin = riffdb_binary();
+    let make_cli = |node_idx: usize, db: &str| MultiDbCli {
+        binary: cli_bin.clone(),
+        endpoint: endpoints[node_idx - 1].clone(),
+        trust_root: app_ca.clone(),
+        credential: if db == "alpha" {
+            alpha_admin_file.clone()
+        } else {
+            beta_admin_file.clone()
+        },
+        database: db.to_owned(),
+    };
+
+    let n1_alpha = make_cli(1, "alpha");
+    let n1_beta = make_cli(1, "beta");
+
+    let alpha_init = n1_alpha.run(&["init"]).expect("alpha cluster init");
+    let beta_init = n1_beta.run(&["init"]).expect("beta cluster init");
+    let alpha_cluster_id = alpha_init["cluster_id"].as_str().unwrap().to_owned();
+    let beta_cluster_id = beta_init["cluster_id"].as_str().unwrap().to_owned();
+    assert_ne!(
+        alpha_cluster_id, beta_cluster_id,
+        "alpha and beta must have strictly distinct ControlClusterIdV1 values"
+    );
+    let alpha_n1_id = alpha_init["node_id"].as_u64().unwrap();
+    let beta_n1_id = beta_init["node_id"].as_u64().unwrap();
+
+    stop(&mut node1);
+    let mut node1 = spawn_multi_node(&root, 1, &n1_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+
+    for (cli, expected_id) in [(&n1_alpha, alpha_n1_id), (&n1_beta, beta_n1_id)] {
+        loop {
+            let st = cli.settled(&["status"], deadline).expect("status");
+            if st["designated_node_id"] == expected_id {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Node 1 designation: {st}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // 3. Add Nodes 2 and 3 to BOTH alpha and beta with per-database join files.
+    let n2_alpha_join = root.join("node2-alpha-join.json");
+    let n2_beta_join = root.join("node2-beta-join.json");
+    let n3_alpha_join = root.join("node3-alpha-join.json");
+    let n3_beta_join = root.join("node3-beta-join.json");
+
+    let add_member = |cli: &MultiDbCli, node_idx: usize, join_path: &Path| -> u64 {
+        let ep = format!("https://127.0.0.1:{}", cluster_ports[node_idx - 1]);
+        let tls_id = identity(u64::try_from(node_idx).unwrap());
+        let added = cli
+            .settled(
+                &[
+                    "member",
+                    "add",
+                    "--member-endpoint",
+                    &ep,
+                    "--tls-identity",
+                    &tls_id,
+                    "--join-file",
+                    join_path.to_str().unwrap(),
+                ],
+                deadline,
+            )
+            .expect("member add");
+        added["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tls_identity"].as_str() == Some(tls_id.as_str()))
+            .expect("added member record")["node_id"]
+            .as_u64()
+            .unwrap()
+    };
+
+    let alpha_n2_id = add_member(&n1_alpha, 2, &n2_alpha_join);
+    let beta_n2_id = add_member(&n1_beta, 2, &n2_beta_join);
+    let alpha_n3_id = add_member(&n1_alpha, 3, &n3_alpha_join);
+    let beta_n3_id = add_member(&n1_beta, 3, &n3_beta_join);
+
+    let n2_cfg = write_multi_db_node_config(
+        &fixture,
+        2,
+        "follower",
+        app_ports[1],
+        cluster_ports[1],
+        &certificates,
+        Some(&alpha_repl_cred),
+        Some(&beta_repl_cred),
+        Some(&n2_alpha_join),
+        Some(&n2_beta_join),
+    );
+    let n3_cfg = write_multi_db_node_config(
+        &fixture,
+        3,
+        "follower",
+        app_ports[2],
+        cluster_ports[2],
+        &certificates,
+        Some(&alpha_repl_cred),
+        Some(&beta_repl_cred),
+        Some(&n3_alpha_join),
+        Some(&n3_beta_join),
+    );
+
+    let mut node2 = spawn_multi_node(&root, 2, &n2_cfg);
+    let mut node3 = spawn_multi_node(&root, 3, &n3_cfg);
+    expect_line(&node2, "riffdbd-ready-v1\t", deadline);
+    expect_line(&node3, "riffdbd-ready-v1\t", deadline);
+
+    // Promote Node 2 & Node 3 to voters and enable quorum + auto_failover on BOTH databases.
+    for (cli, n2_id, n3_id) in [
+        (&n1_alpha, alpha_n2_id, alpha_n3_id),
+        (&n1_beta, beta_n2_id, beta_n3_id),
+    ] {
+        let n2_str = n2_id.to_string();
+        let n3_str = n3_id.to_string();
+        cli.settled(&["member", "promote", "--node-id", &n2_str], deadline)
+            .expect("promote n2");
+        cli.settled(&["member", "promote", "--node-id", &n3_str], deadline)
+            .expect("promote n3");
+        cli.settled(
+            &[
+                "policy",
+                "--mode",
+                "quorum",
+                "--acknowledgement-count",
+                "1",
+                "--auto-failover",
+            ],
+            deadline,
+        )
+        .expect("set quorum policy");
+    }
+
+    // 4. Switchover `alpha` to Node 3 and `beta` to Node 2 -> BOTH databases
+    //    enter quorum + auto_failover epochs (ADR-0387 annex 4.8) AND run with
+    //    simultaneous split primary placement across the shared cluster listener!
+    let alpha_n3_str = alpha_n3_id.to_string();
+    let sw_alpha = n1_alpha
+        .settled(&["switchover", "--target", &alpha_n3_str], deadline)
+        .expect("switchover alpha to node 3");
+    assert_eq!(sw_alpha["designated_node_id"], alpha_n3_id);
+
+    let beta_n2_str = beta_n2_id.to_string();
+    let sw_beta = n1_beta
+        .settled(&["switchover", "--target", &beta_n2_str], deadline)
+        .expect("switchover beta to node 2");
+    assert_eq!(sw_beta["designated_node_id"], beta_n2_id);
+
+    // Verify alpha primary is Node 3 while beta primary is Node 2!
+    let n3_alpha = make_cli(3, "alpha");
+    let n2_beta = make_cli(2, "beta");
+    let alpha_st = n3_alpha
+        .settled(&["status"], deadline)
+        .expect("alpha status");
+    let beta_st = n2_beta.settled(&["status"], deadline).expect("beta status");
+    assert_eq!(alpha_st["designated_node_id"], alpha_n3_id);
+    assert_eq!(beta_st["designated_node_id"], beta_n2_id);
+
+    // Verify simultaneous live writes to alpha on Node 3 AND beta on Node 2!
+    write_capability_roundtrip(
+        &endpoints[2],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        "writer-alpha-1",
+        0x41,
+    )
+    .await
+    .expect("write to alpha on Node 3");
+    write_capability_roundtrip(
+        &endpoints[1],
+        &app_ca,
+        "beta",
+        &beta_admin_token,
+        "writer-beta-1",
+        0x42,
+    )
+    .await
+    .expect("write to beta on Node 2");
+
+    // 5. Stop Node 3 (alpha's primary, beta's follower).
+    stop(&mut node3);
+
+    // beta on Node 2 must continue accepting writes immediately with zero failover!
+    write_capability_roundtrip(
+        &endpoints[1],
+        &app_ca,
+        "beta",
+        &beta_admin_token,
+        "writer-beta-after-n3-stop",
+        0x43,
+    )
+    .await
+    .expect("beta must keep serving writes on Node 2 after Node 3 stops");
+
+    // alpha must automatically fail over to Node 1 or Node 2 and accept writes!
+    let n2_alpha = make_cli(2, "alpha");
+    let failover_deadline = Instant::now() + Duration::from_secs(30);
+    let mut new_alpha_node_idx = None;
+    while new_alpha_node_idx.is_none() {
+        assert!(
+            Instant::now() < failover_deadline,
+            "alpha did not automatically fail over to Node 1 or Node 2"
+        );
+        for (idx, cli, expected_id) in [
+            (1usize, &n1_alpha, alpha_n1_id),
+            (2usize, &n2_alpha, alpha_n2_id),
+        ] {
+            if let Ok(st) = cli.once(&["status"])
+                && st["designated_node_id"] == expected_id
+                && write_capability_roundtrip(
+                    &endpoints[idx - 1],
+                    &app_ca,
+                    "alpha",
+                    &alpha_admin_token,
+                    "writer-alpha-after-failover",
+                    0x44,
+                )
+                .await
+                .is_ok()
+            {
+                new_alpha_node_idx = Some(idx);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(matches!(new_alpha_node_idx, Some(1 | 2)));
+
+    stop(&mut node1);
+    stop(&mut node2);
+}

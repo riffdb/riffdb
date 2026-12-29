@@ -279,7 +279,7 @@ impl SourceRefusalMonitor {
             },
         );
         if reason == SourceRefusalReason::BehindForkAnchor {
-            let state = crate::seam_node_state::current();
+            let state = crate::seam_node_state::current_database();
             *state
                 .follower_refusal
                 .rebuilding_since
@@ -293,7 +293,7 @@ impl SourceRefusalMonitor {
     /// this process reported its store behind a `Fork` anchor, writes
     /// `RDB-LOG-0310` once for it (ADR-0410 Amendment 5 decision 3).
     pub(crate) fn reattached() {
-        let state = crate::seam_node_state::current();
+        let state = crate::seam_node_state::current_database();
         let rebuilt = state
             .follower_refusal
             .rebuilding_since

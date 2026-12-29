@@ -46,6 +46,8 @@ mod hold_persistence;
 mod member_streams;
 #[path = "replication_control_plane/membership.rs"]
 mod membership;
+#[path = "replication_control_plane/multi_database.rs"]
+mod multi_database;
 #[path = "replication_control_plane/online_cutover.rs"]
 mod online_cutover;
 #[allow(dead_code)]

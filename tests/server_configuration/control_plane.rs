@@ -538,3 +538,148 @@ fn a_member_leaf_outside_decision_2_is_refused() -> TestResult<()> {
     }
     Ok(())
 }
+
+/// ADR-0444 Decisions 2 and 4 (`WP-1050`): multi-database Raft startup refuses
+/// mismatched node-level cluster listener settings, hibernation on a Raft
+/// database, orphan `<alias>.control.redb` on a coexisting standalone database,
+/// and exceeding `MAX_DATABASES_PER_PROCESS` (512).
+#[test]
+fn multi_db_raft_refuses_mismatched_listener_and_exceeding_ceiling() -> TestResult<()> {
+    let temp = tempfile::tempdir()?;
+    let paths = ProcessPaths::new(temp.path())?;
+    let tls_dir = paths.root.join("tls");
+    fs::create_dir_all(&tls_dir)?;
+    let material = Material::issue(&tls_dir)?;
+    let credential = material.write("replication.token", "opaque-replication-credential\n")?;
+    let app_listen = reserve_loopback_address()?;
+    let cluster_a = reserve_loopback_address()?;
+    let cluster_b = reserve_loopback_address()?;
+
+    let render_header = || {
+        format!(
+            "[server]\n\
+             audience = \"riffdb-multi-db-raft-config\"\n\
+             capability_keys = {capability_keys:?}\n\
+             idempotency_keys = {idempotency_keys:?}\n\
+             \n\
+             [server.application_listener]\n\
+             mode = \"direct_tls\"\n\
+             listen = \"{app_listen}\"\n\
+             public_endpoint = \"https://127.0.0.1:{app_port}\"\n\
+             certificate_chain = {app_cert:?}\n\
+             private_key = {app_key:?}\n\
+             client_ca_certificate = {app_ca:?}\n",
+            capability_keys = path(&paths.capability_keys),
+            idempotency_keys = path(&paths.idempotency_keys),
+            app_port = app_listen.port(),
+            app_cert = path(&material.application_certificate),
+            app_key = path(&material.application_key),
+            app_ca = path(&material.application_ca),
+        )
+    };
+    let render_db = |alias: &str, cluster: Option<SocketAddr>, hibernate: Option<u64>| {
+        let db_path = paths.root.join(format!("{alias}.redb"));
+        let backup_root = paths.root.join(format!("{alias}-backups"));
+        let proj_root = paths.root.join(format!("{alias}-projections"));
+        let mut s = format!(
+            "\n[databases.{alias}]\n\
+             path = {db_path:?}\n\
+             environment = \"control-plane\"\n\
+             backup_root = {backup_root:?}\n\
+             projections_root = {proj_root:?}\n",
+            db_path = path(&db_path),
+            backup_root = path(&backup_root),
+            proj_root = path(&proj_root),
+        );
+        if let Some(secs) = hibernate {
+            s.push_str(&format!(
+                "\n[databases.{alias}.limits]\nidle_hibernate_seconds = {secs}\n"
+            ));
+        }
+        if let Some(addr) = cluster {
+            s.push_str(&format!(
+                "\n[databases.{alias}.replication.control_plane]\n\
+                 listen = \"{addr}\"\n\
+                 endpoint = \"https://127.0.0.1:{port}\"\n\
+                 tls_identity = {IDENTITY:?}\n\
+                 member_ca = {member_ca:?}\n\
+                 certificate_chain = {member_cert:?}\n\
+                 private_key = {member_key:?}\n\
+                 credential_file = {cred:?}\n",
+                port = addr.port(),
+                member_ca = path(&material.member_ca),
+                member_cert = path(&material.member_certificate),
+                member_key = path(&material.member_key),
+                cred = path(&credential),
+            ));
+        }
+        s
+    };
+
+    let run_refusal = |name: &str, toml_body: String| -> TestResult<String> {
+        let cfg_path = paths.root.join(format!("multi-{name}.toml"));
+        fs::write(&cfg_path, toml_body)?;
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_riffdbd"))
+            .env_clear()
+            .arg("--config")
+            .arg(&cfg_path)
+            .output()?;
+        assert!(
+            !output.status.success(),
+            "expected refusal for {name}, but riffdbd exited cleanly"
+        );
+        let stderr = String::from_utf8(output.stderr)?;
+        let line = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .to_owned();
+        Ok(line)
+    };
+
+    // 1. Mismatched node-level cluster listener across two Raft databases -> refused fail-closed.
+    let mut mismatch = render_header();
+    mismatch.push_str(&render_db("alpha", Some(cluster_a), None));
+    mismatch.push_str(&render_db("beta", Some(cluster_b), None));
+    let mismatch_err = run_refusal("listener-mismatch", mismatch)?;
+    assert!(
+        mismatch_err.contains("identical cluster listener settings"),
+        "expected ControlPlaneListenerMismatch remedy, got: {mismatch_err}"
+    );
+
+    // 2. Hibernation configured on a Raft database -> refused fail-closed.
+    let mut hibernate = render_header();
+    hibernate.push_str(&render_db("alpha", Some(cluster_a), Some(60)));
+    let hibernate_err = run_refusal("raft-hibernation", hibernate)?;
+    assert!(
+        hibernate_err.contains("cannot hibernate"),
+        "expected ControlPlaneWithHibernation remedy, got: {hibernate_err}"
+    );
+
+    // 3. Standalone sibling database with orphan `<alias>.control.redb` beside Raft DB -> refused.
+    let orphan_db = paths.root.join("orphan.redb");
+    let orphan_ctrl = riffdb_storage_redb::control_store_path(&orphan_db);
+    fs::write(&orphan_ctrl, b"orphan-control-store")?;
+    let mut orphan = render_header();
+    orphan.push_str(&render_db("alpha", Some(cluster_a), None));
+    orphan.push_str(&render_db("orphan", None, None));
+    let orphan_err = run_refusal("orphan-control-store", orphan)?;
+    assert!(
+        orphan_err.contains("a control store is beside database 'orphan'"),
+        "expected ControlStoreWithoutControlPlane remedy, got: {orphan_err}"
+    );
+    let _ = fs::remove_file(&orphan_ctrl);
+
+    // 4. Exceeding MAX_DATABASES_PER_PROCESS (513 databases) -> refused fail-closed.
+    let mut too_many = render_header();
+    for idx in 0..=riffdb_types::MAX_DATABASES_PER_PROCESS {
+        too_many.push_str(&render_db(&format!("db_{idx:03}"), Some(cluster_a), None));
+    }
+    let too_many_err = run_refusal("too-many-dbs", too_many)?;
+    assert!(
+        !too_many_err.is_empty(),
+        "expected refusal for > 512 databases"
+    );
+    Ok(())
+}

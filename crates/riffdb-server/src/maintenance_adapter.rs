@@ -905,7 +905,11 @@ impl MaintenanceController {
         storage: SharedRedbOperationalPorts,
     ) -> crate::cluster_administration::CutoverSettler {
         let controller = self.clone();
-        Arc::new(move |mode| controller.settle_membership_cutover(&storage, mode))
+        let alias = crate::seam_node_state::active_database_alias();
+        Arc::new(move |mode| {
+            let _scope = alias.clone().map(crate::seam_node_state::enter_database);
+            controller.settle_membership_cutover(&storage, mode)
+        })
     }
 
     /// Runs `cluster init` on this node's exclusive maintenance owner over
@@ -917,7 +921,9 @@ impl MaintenanceController {
         storage: SharedRedbOperationalPorts,
     ) -> crate::cluster_administration::ControlInitialiser {
         let controller = self.clone();
+        let alias = crate::seam_node_state::active_database_alias();
         Arc::new(move |policy| {
+            let _scope = alias.clone().map(crate::seam_node_state::enter_database);
             let history = storage
                 .shared_read_ports()
                 .observe_replication_source_progress_v3()

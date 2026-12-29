@@ -18,6 +18,7 @@ const OPEN_RETRY_MAXIMUM: Duration = Duration::from_secs(2);
 /// A follower generation belongs to the same per-database daemon owner as a source.
 /// Transport admission closes before this value drains the applier and readers.
 pub(super) struct RunningFollowerGeneration {
+    alias: riffdb_types::DatabaseAlias,
     worker: RunningFollowerReceiver,
     service: crate::process_graph::RunningFollowerService,
 }
@@ -37,29 +38,34 @@ impl RunningFollowerGeneration {
         self.service.active_generation_routes()
     }
     pub(super) async fn shutdown(self) -> Result<(), DaemonError> {
-        #[cfg(feature = "test-fixtures")]
-        crate::control_plane_host::fixture::release_crossing_at_stop();
-        let worker = match self.worker.shutdown().await {
-            // A receiver that ended to cross its designee's anchor in place,
-            // or to rebuild under it, kept its store and asked its generation
-            // to restart. A stop that wins over that restart is clean: the
-            // next start opens at the same point and is answered the same
-            // way (ADR-0410 decision 2, Amendment 5 decision 3).
-            Err(
-                ReplicationFailure::Source(
-                    riffdb_service::ReplicationStreamErrorV3::ForeignLineage,
-                )
-                | ReplicationFailure::BehindForkAnchor
-                | ReplicationFailure::TruncateSuffix,
-            ) if crate::control_plane_host::fork_crossing_requested() => Ok(()),
-            ended => ended.map_err(DaemonError::Replication),
-        };
-        let service = self
-            .service
-            .shutdown()
-            .await
-            .map_err(|error| DaemonError::Replication(storage(error)));
-        worker.and(service)
+        let alias = self.alias;
+        let worker = self.worker;
+        let service = self.service;
+        crate::seam_node_state::scope_database(alias, async move {
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::release_crossing_at_stop();
+            let worker = match worker.shutdown().await {
+                // A receiver that ended to cross its designee's anchor in place,
+                // or to rebuild under it, kept its store and asked its generation
+                // to restart. A stop that wins over that restart is clean: the
+                // next start opens at the same point and is answered the same
+                // way (ADR-0410 decision 2, Amendment 5 decision 3).
+                Err(
+                    ReplicationFailure::Source(
+                        riffdb_service::ReplicationStreamErrorV3::ForeignLineage,
+                    )
+                    | ReplicationFailure::BehindForkAnchor
+                    | ReplicationFailure::TruncateSuffix,
+                ) if crate::control_plane_host::fork_crossing_requested() => Ok(()),
+                ended => ended.map_err(DaemonError::Replication),
+            };
+            let service = service
+                .shutdown()
+                .await
+                .map_err(|error| DaemonError::Replication(storage(error)));
+            worker.and(service)
+        })
+        .await
     }
 }
 
@@ -78,19 +84,22 @@ pub(super) async fn start(
     promotion: Arc<crate::promotion_admission::PromotionController>,
     maintenance_storage: crate::maintenance_adapter::SharedMaintenanceStorage,
 ) -> Result<Option<RunningFollowerGeneration>, DaemonError> {
-    start_inner(
-        config,
-        database,
-        inputs,
-        keys,
-        clocks,
-        activator,
-        lifecycle,
-        Some(signal),
-        promotion,
-        maintenance_storage,
-        (None, ProbeRounds::UntilDecided),
-        None,
+    crate::seam_node_state::scope_database(
+        database.alias().clone(),
+        start_inner(
+            config,
+            database,
+            inputs,
+            keys,
+            clocks,
+            activator,
+            lifecycle,
+            Some(signal),
+            promotion,
+            maintenance_storage,
+            (None, ProbeRounds::UntilDecided),
+            None,
+        ),
     )
     .await
 }
@@ -125,41 +134,44 @@ pub(super) async fn start_online(
     maintenance_storage: crate::maintenance_adapter::SharedMaintenanceStorage,
     retry_policy: OnlineStartRetry,
 ) -> Result<RunningFollowerGeneration, DaemonError> {
-    // A deposed primary's probe is bounded on its own, by one probe, and
-    // never by a short wall-clock cutoff: an undecided probe is `Unavailable`,
-    // which the caller retries at its own bounded backoff without failing the
-    // generation (ADR-0410 Amendment 9 decision 2).
-    let source = database.follower().ok_or(DaemonError::Config(
-        ServerConfigError::InvalidFollowerConfiguration,
-    ))?;
-    let settled = if fs::symlink_metadata(database.database_path()).is_ok_and(|m| m.is_file()) {
-        settle_deposed_primary(
-            &maintenance_storage,
-            database.database_path(),
-            source,
-            ProbeRounds::Once,
+    crate::seam_node_state::scope_database(database.alias().clone(), async move {
+        // A deposed primary's probe is bounded on its own, by one probe, and
+        // never by a short wall-clock cutoff: an undecided probe is `Unavailable`,
+        // which the caller retries at its own bounded backoff without failing the
+        // generation (ADR-0410 Amendment 9 decision 2).
+        let source = database.follower().ok_or(DaemonError::Config(
+            ServerConfigError::InvalidFollowerConfiguration,
+        ))?;
+        let settled = if fs::symlink_metadata(database.database_path()).is_ok_and(|m| m.is_file()) {
+            settle_deposed_primary(
+                &maintenance_storage,
+                database.database_path(),
+                source,
+                ProbeRounds::Once,
+            )
+            .await
+            .map_err(DaemonError::Replication)?
+        } else {
+            None
+        };
+        start_inner(
+            config,
+            database,
+            inputs,
+            keys,
+            clocks,
+            activator,
+            lifecycle,
+            None,
+            promotion,
+            maintenance_storage,
+            (settled, ProbeRounds::Once),
+            Some(retry_policy),
         )
         .await
-        .map_err(DaemonError::Replication)?
-    } else {
-        None
-    };
-    start_inner(
-        config,
-        database,
-        inputs,
-        keys,
-        clocks,
-        activator,
-        lifecycle,
-        None,
-        promotion,
-        maintenance_storage,
-        (settled, ProbeRounds::Once),
-        Some(retry_policy),
-    )
+        .and_then(|opt| opt.ok_or(DaemonError::Replication(ReplicationFailure::Unavailable)))
+    })
     .await
-    .and_then(|opt| opt.ok_or(DaemonError::Replication(ReplicationFailure::Unavailable)))
 }
 
 /// Whether a follower generation's runtime start that failed with `failure`
@@ -495,7 +507,11 @@ async fn start_inner(
         }
     };
     match RunningFollowerReceiver::start_with_routing(receiver, peer, routing) {
-        Ok(worker) => Ok(Some(RunningFollowerGeneration { worker, service })),
+        Ok(worker) => Ok(Some(RunningFollowerGeneration {
+            alias: database.alias().clone(),
+            worker,
+            service,
+        })),
         Err(error) => {
             service
                 .shutdown()
@@ -2267,35 +2283,40 @@ pub(super) fn spawn_deposed_probe(
     alias: &DatabaseAlias,
     events: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
 ) -> Option<riffdb_commit::seam_ports::SeamJoinHandle<()>> {
-    if !crate::control_plane_host::hosted() {
+    if !crate::control_plane_host::hosted_for(alias) {
         return None;
     }
     let (alias, events) = (alias.clone(), events.clone());
-    Some(riffdb_commit::seam_ports::spawn(async move {
-        let mut last_sent_epoch: Option<riffdb_types::LeadershipEpochV1> = None;
-        loop {
-            riffdb_commit::seam_ports::sleep(DEPOSED_PROBE_INITIAL).await;
-            let Some((source, epoch)) = crate::control_plane_host::deposed_source(&alias) else {
-                continue;
-            };
-            if last_sent_epoch == Some(epoch) {
-                continue;
+    let scope_alias = alias.clone();
+    Some(crate::seam_node_state::spawn_in_database(
+        scope_alias,
+        async move {
+            let mut last_sent_epoch: Option<riffdb_types::LeadershipEpochV1> = None;
+            loop {
+                riffdb_commit::seam_ports::sleep(DEPOSED_PROBE_INITIAL).await;
+                let Some((source, epoch)) = crate::control_plane_host::deposed_source(&alias)
+                else {
+                    continue;
+                };
+                if last_sent_epoch == Some(epoch) {
+                    continue;
+                }
+                last_sent_epoch = Some(epoch);
+                #[cfg(feature = "test-fixtures")]
+                crate::control_plane_host::fixture::observe("deposed-at-runtime");
+                if events
+                    .send(MultiDatabaseEvent::Deposed(
+                        database_index,
+                        Box::new(DeposedRestart { source }),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
-            last_sent_epoch = Some(epoch);
-            #[cfg(feature = "test-fixtures")]
-            crate::control_plane_host::fixture::observe("deposed-at-runtime");
-            if events
-                .send(MultiDatabaseEvent::Deposed(
-                    database_index,
-                    Box::new(DeposedRestart { source }),
-                ))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-    }))
+        },
+    ))
 }
 
 /// The member source a deposed primary's follower runtime starts over

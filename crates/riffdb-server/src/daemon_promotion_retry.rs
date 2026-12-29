@@ -45,6 +45,27 @@ impl Completion {
 pub(super) async fn await_retry(
     config: &ServerConfig,
     database: &DatabaseConfig,
+    pending: replication_roles::PendingPromotionStartup,
+    inputs: StartupValidationInputs,
+    keys: &ProductionDigestKeys,
+    clocks: &ProductionWallClocks,
+    routes: &GrpcDatabaseRoutes,
+    transport: &mut HostedGrpc,
+    signal: &mut ProductionShutdownSignal,
+) -> Result<Option<(replication_roles::PreparedMaintenanceStartup, Completion)>, DaemonError> {
+    crate::seam_node_state::scope_database(
+        database.alias().clone(),
+        await_retry_scoped(
+            config, database, pending, inputs, keys, clocks, routes, transport, signal,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn await_retry_scoped(
+    config: &ServerConfig,
+    database: &DatabaseConfig,
     mut pending: replication_roles::PendingPromotionStartup,
     inputs: StartupValidationInputs,
     keys: &ProductionDigestKeys,

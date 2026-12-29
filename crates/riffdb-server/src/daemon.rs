@@ -1765,12 +1765,15 @@ async fn run_multi_database_server(
                 shutdown_multi_before_ready(&mut transport, graphs).await?;
                 return Err(DaemonError::MaintenanceDriver);
             }
-            if let Err(error) = crate::control_plane_host::prepare_multi_control_plane(
-                &maintenance_storage,
-                database.replication(),
-                true,
-                None,
-                || bind_transport(&mut transport),
+            if let Err(error) = crate::seam_node_state::scope_database(
+                database.alias().clone(),
+                crate::control_plane_host::prepare_multi_control_plane(
+                    &maintenance_storage,
+                    database.replication(),
+                    true,
+                    None,
+                    || bind_transport(&mut transport),
+                ),
             )
             .await
             {
@@ -1839,15 +1842,20 @@ async fn run_multi_database_server(
                 Some(receipt) => {
                     drop(promoted_startup.take());
                     let database_ids = pending.identifiers.database_ids();
-                    match crate::offline_cutover_hold::drive_startup_offline_migration(
-                        &maintenance_storage,
-                        receipt,
-                        startup_inputs.clone(),
-                        &database_ids,
-                        config.redb_commit_profile(),
-                        database.replication(),
-                        &pending.maintenance_lifecycle,
-                    ) {
+                    let migration_result = {
+                        let _scope =
+                            crate::seam_node_state::enter_database(database.alias().clone());
+                        crate::offline_cutover_hold::drive_startup_offline_migration(
+                            &maintenance_storage,
+                            receipt,
+                            startup_inputs.clone(),
+                            &database_ids,
+                            config.redb_commit_profile(),
+                            database.replication(),
+                            &pending.maintenance_lifecycle,
+                        )
+                    };
+                    match migration_result {
                         Ok((startup, held)) => (Some(startup), held),
                         Err(()) => {
                             shutdown_multi_before_ready(&mut transport, graphs).await?;
@@ -1878,15 +1886,18 @@ async fn run_multi_database_server(
         pending.maintenance_lifecycle.set_online_execution_enabled(
             !recovery.is_armed() && !maintenance_storage.has_test_controller(),
         );
-        if let Err(error) = crate::control_plane_host::prepare_multi_control_plane(
-            &maintenance_storage,
-            database.replication(),
-            false,
-            promoted_startup
-                .as_ref()
-                .or(migration_startup.as_ref())
-                .and_then(crate::startup::CheckedRedbStartup::durable_history_tail),
-            || bind_transport(&mut transport),
+        if let Err(error) = crate::seam_node_state::scope_database(
+            database.alias().clone(),
+            crate::control_plane_host::prepare_multi_control_plane(
+                &maintenance_storage,
+                database.replication(),
+                false,
+                promoted_startup
+                    .as_ref()
+                    .or(migration_startup.as_ref())
+                    .and_then(crate::startup::CheckedRedbStartup::durable_history_tail),
+                || bind_transport(&mut transport),
+            ),
         )
         .await
         {
@@ -1895,18 +1906,26 @@ async fn run_multi_database_server(
         }
         #[cfg(feature = "test-fixtures")]
         if std::env::var_os("RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED").is_some()
-            && crate::control_plane_host::hosted()
+            && crate::control_plane_host::hosted_for(database.alias())
         {
             if let Err(source) = bind_transport(&mut transport) {
                 shutdown_multi_before_ready(&mut transport, graphs).await?;
                 return Err(source);
             }
-            crate::control_plane_host::hold_primary_open_until_deposed().await;
+            crate::seam_node_state::scope_database(
+                database.alias().clone(),
+                crate::control_plane_host::hold_primary_open_until_deposed(),
+            )
+            .await;
         }
-        if let Err(error) = online_migration::resolve_activating_cutover_at_startup(
-            &maintenance_storage,
-            config.redb_commit_profile(),
-        ) {
+        let startup_cutover = {
+            let _scope = crate::seam_node_state::enter_database(database.alias().clone());
+            online_migration::resolve_activating_cutover_at_startup(
+                &maintenance_storage,
+                config.redb_commit_profile(),
+            )
+        };
+        if let Err(error) = startup_cutover {
             shutdown_multi_before_ready(&mut transport, graphs).await?;
             return Err(error);
         }
@@ -2428,9 +2447,12 @@ async fn run_multi_database_server(
             let build = contract_migration_backup_build_metadata()
                 .map_err(|_| DaemonError::MaintenanceDriver)?;
             let shared_ports = graph.shared_read_ports();
-            let reconciled = maintenance
-                .reconcile_online_migration_after_reopen(&shared_ports, &build)
-                .map_err(DaemonError::MaintenanceStorage)?;
+            let reconciled = {
+                let _scope = crate::seam_node_state::enter_database(graph_entry.alias.clone());
+                maintenance
+                    .reconcile_online_migration_after_reopen(&shared_ports, &build)
+                    .map_err(DaemonError::MaintenanceStorage)?
+            };
             if let Some(receipt) = reconciled {
                 match receipt.current_phase() {
                     riffdb_storage_api::OnlineMigrationPhaseV1::Snapshotting
@@ -2634,8 +2656,12 @@ async fn run_multi_database_server(
                             .get(database_index)
                             .is_some_and(|graph| graph.generation == generation)
                         {
-                            let crossing =
-                                follower::restarts_as_follower(&graphs[database_index]);
+                            let crossing = {
+                                let _scope = crate::seam_node_state::enter_database(
+                                    graphs[database_index].alias.clone(),
+                                );
+                                follower::restarts_as_follower(&graphs[database_index])
+                            };
                             quarantine_multi_database_generation(
                                 database_index,
                                 &routes,
@@ -2708,7 +2734,11 @@ async fn run_multi_database_server(
                         continue;
                     }
                     MultiDatabaseEvent::Deposed(index, restart) => {
-                        follower::close_deposed_primary(&mut config, graphs.get(index), *restart);
+                        if let Some(graph) = graphs.get(index) {
+                            let _scope =
+                                crate::seam_node_state::enter_database(graph.alias.clone());
+                            follower::close_deposed_primary(&mut config, Some(graph), *restart);
+                        }
                         continue;
                     }
                     MultiDatabaseEvent::MaintenanceClosed { database_index } => {
@@ -3850,7 +3880,10 @@ async fn replace_multi_database_generation(
             }
         }
     }
-    let _offline_maintenance = crate::control_plane_host::begin_offline_maintenance();
+    let _offline_maintenance = {
+        let _scope = crate::seam_node_state::enter_database(generation.alias.clone());
+        crate::control_plane_host::begin_offline_maintenance()
+    };
     crate::hibernation::prepare_for_offline_or_shutdown(generation);
     generation.generation = generation
         .generation

@@ -389,6 +389,7 @@ pub(crate) type ControlInitialiser = Arc<
 /// The control plane's operator surface: the running plane's, or `cluster
 /// init` on a node that awaits it.
 pub(crate) struct ClusterAdministration {
+    alias: Option<riffdb_types::DatabaseAlias>,
     barrier: Arc<ReleaseBarrier>,
     initialiser: ControlInitialiser,
     executor: riffdb_commit::ControlPlaneExecutor,
@@ -401,6 +402,7 @@ impl ClusterAdministration {
         executor: riffdb_commit::ControlPlaneExecutor,
     ) -> Self {
         Self {
+            alias: crate::seam_node_state::active_database_alias(),
             barrier: Arc::new(barrier),
             initialiser,
             executor,
@@ -825,7 +827,7 @@ async fn caught_up(
 /// Whether admission reopened from a reverted hold less than `lease`
 /// before `now`, so no switchover may close it again yet.
 fn reopened_within(lease: Duration, now: riffdb_commit::seam_ports::SeamInstant) -> bool {
-    crate::seam_node_state::current()
+    crate::seam_node_state::current_database()
         .cluster_admin
         .reopened
         .lock()
@@ -850,7 +852,7 @@ async fn revert_handoff(executor: &riffdb_commit::ControlPlaneExecutor) -> bool 
     control_plane_host::fixture::observe(&format!("switchover-revert\t{outcome:?}"));
     let reopened = matches!(outcome, Some(Outcome::Reverted | Outcome::Active));
     if reopened {
-        *crate::seam_node_state::current()
+        *crate::seam_node_state::current_database()
             .cluster_admin
             .reopened
             .lock()
@@ -882,7 +884,7 @@ async fn switchover(
     target: NonZeroU64,
 ) -> Result<ClusterResult, ClusterAdministrationPortError> {
     let refused = |refusal| Ok(ClusterResult::Refused(refusal));
-    let node_state = crate::seam_node_state::current();
+    let node_state = crate::seam_node_state::current_database();
     let Ok(_serial) = node_state.cluster_admin.switchover.try_lock() else {
         return refused(ClusterRefusal::InProgress);
     };
@@ -1208,7 +1210,9 @@ async fn change(
 
 impl ClusterAdministrationPort for ClusterAdministration {
     fn status(&self) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError> {
+        let alias = self.alias.clone();
         Box::pin(async move {
+            let _scope = alias.map(crate::seam_node_state::enter_database);
             let Some(plane) = control_plane_host::running() else {
                 return Ok(ClusterResult::Refused(ClusterRefusal::NotConfigured));
             };
@@ -1224,6 +1228,8 @@ impl ClusterAdministrationPort for ClusterAdministration {
         request: ClusterChange,
         operator: ClusterOperator,
     ) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError> {
+        let alias = self.alias.clone();
+        let _scope = alias.map(crate::seam_node_state::enter_database);
         // `cluster init` acts on a node that awaits it, which runs no plane;
         // on a node running one it is refused as already initialised.
         if let ClusterChange::Initialize(policy) = request {
@@ -1232,8 +1238,10 @@ impl ClusterAdministrationPort for ClusterAdministration {
                     Ok(ClusterResult::Refused(ClusterRefusal::AlreadyInitialised))
                 });
             }
-            let task =
-                riffdb_commit::seam_ports::spawn(initialise(Arc::clone(&self.initialiser), policy));
+            let task = crate::seam_node_state::spawn_inheriting_database(initialise(
+                Arc::clone(&self.initialiser),
+                policy,
+            ));
             return Box::pin(async move {
                 task.await
                     .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
@@ -1245,7 +1253,7 @@ impl ClusterAdministrationPort for ClusterAdministration {
         // The change runs to completion on its own task: dropping the
         // caller's wait never leaves a barrier open or a phase half-walked.
         if let ClusterChange::SwitchoverTo(target) = request {
-            let task = riffdb_commit::seam_ports::spawn(switchover(
+            let task = crate::seam_node_state::spawn_inheriting_database(switchover(
                 plane,
                 Arc::clone(&self.barrier),
                 self.executor.clone(),
@@ -1257,7 +1265,7 @@ impl ClusterAdministrationPort for ClusterAdministration {
             });
         }
         if let ClusterChange::RebootstrapMember(node_id) = request {
-            let task = riffdb_commit::seam_ports::spawn(rebootstrap(
+            let task = crate::seam_node_state::spawn_inheriting_database(rebootstrap(
                 plane,
                 self.executor.clone(),
                 node_id,
@@ -1268,7 +1276,7 @@ impl ClusterAdministrationPort for ClusterAdministration {
                     .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
             });
         }
-        let task = riffdb_commit::seam_ports::spawn(change(
+        let task = crate::seam_node_state::spawn_inheriting_database(change(
             plane,
             Arc::clone(&self.barrier),
             request,
@@ -1286,7 +1294,17 @@ impl ClusterAdministrationPort for ClusterAdministration {
 /// Amendment 3 item 6): the leader that serves it hosts no primary store.
 /// Every other arm, and status, never reaches it and is refused here as not
 /// configured, should it.
-pub(crate) struct FollowerClusterAdministration;
+pub(crate) struct FollowerClusterAdministration {
+    alias: Option<riffdb_types::DatabaseAlias>,
+}
+
+impl FollowerClusterAdministration {
+    pub(crate) fn new() -> Self {
+        Self {
+            alias: crate::seam_node_state::active_database_alias(),
+        }
+    }
+}
 
 impl ClusterAdministrationPort for FollowerClusterAdministration {
     fn status(&self) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError> {
@@ -1298,6 +1316,8 @@ impl ClusterAdministrationPort for FollowerClusterAdministration {
         request: ClusterChange,
         operator: ClusterOperator,
     ) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError> {
+        let alias = self.alias.clone();
+        let _scope = alias.clone().map(crate::seam_node_state::enter_database);
         // ADR-0387 Amendment 2 item 10: the designated primary, the leader,
         // serves `switchover`; a follower refuses it.
         if matches!(request, ClusterChange::SwitchoverTo(_)) {
@@ -1314,7 +1334,13 @@ impl ClusterAdministrationPort for FollowerClusterAdministration {
             return Box::pin(async { Ok(ClusterResult::Refused(ClusterRefusal::NotConfigured)) });
         };
         // Run to completion on its own task, as on a primary.
-        let task = riffdb_commit::seam_ports::spawn(promote(plane, target, accept_loss, operator));
+        let task = match alias {
+            Some(db) => crate::seam_node_state::spawn_in_database(
+                db,
+                promote(plane, target, accept_loss, operator),
+            ),
+            None => riffdb_commit::seam_ports::spawn(promote(plane, target, accept_loss, operator)),
+        };
         Box::pin(async move {
             task.await
                 .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?

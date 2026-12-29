@@ -13,6 +13,7 @@ use riffdb_replication::{ControlPlane, ControlPlaneCells};
 use riffdb_storage_api::control_store::{
     ControlClusterIdV1, ControlNodeIdV1, ControlStoreIdentityV1, ControlStorePort,
 };
+use riffdb_types::DatabaseAlias;
 
 use super::{
     ControlEndpointProxy, ControlPlaneSettings, EndpointHold, EndpointInstaller, ForkCrossing,
@@ -53,7 +54,7 @@ pub(crate) struct HostState {
 }
 
 impl HostState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new_for(alias: Option<DatabaseAlias>) -> Self {
         Self {
             settings: OnceLock::new(),
             active: OnceLock::new(),
@@ -64,7 +65,7 @@ impl HostState {
             cutover: Mutex::new(None),
             primary_progress_next_id: AtomicU64::new(1),
             primary_progress: Mutex::new(None),
-            gate: riffdb_commit::ControlReleaseGate::new(Arc::new(PlaneRound)),
+            gate: riffdb_commit::ControlReleaseGate::new(Arc::new(PlaneRound(alias))),
             running: Mutex::new(None),
             barrier: Mutex::new(None),
             membership_voter_changes_in_flight: AtomicUsize::new(0),

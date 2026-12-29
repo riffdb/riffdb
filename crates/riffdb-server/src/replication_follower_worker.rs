@@ -46,7 +46,7 @@ impl RunningFollowerReceiver {
         let capacity = Arc::clone(receiver.owner.as_ref().ok_or_else(busy)?.permit.semaphore());
         let (stop, stopped) = oneshot::channel();
         let guard = ReceiverRoutingGuard(routing);
-        let task = seam_ports::spawn(async move {
+        let task = crate::seam_node_state::spawn_inheriting_database(async move {
             let _guard = guard;
             run(receiver, peer, stopped, capacity).await
         });

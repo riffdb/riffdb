@@ -269,6 +269,7 @@ mod tests {
         let frontier = Arc::new(super::super::HistoryFrontier {
             graph: Arc::clone(&graph),
             vote,
+            state: crate::seam_node_state::current_database(),
         });
         let designee = super::super::StoreDesignee {
             frontier: Arc::clone(&frontier),
@@ -320,6 +321,7 @@ mod tests {
         let frontier = super::super::HistoryFrontier {
             graph: Arc::clone(&graph),
             vote: Arc::clone(&vote),
+            state: crate::seam_node_state::current_database(),
         };
         let epoch = LeadershipEpochV1::new(5).unwrap();
         assert_eq!(

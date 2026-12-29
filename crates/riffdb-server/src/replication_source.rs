@@ -127,12 +127,14 @@ pub(crate) struct AcknowledgedPoints {
     points: PointsMutex<
         std::collections::BTreeMap<HoldId, (ChangelogLineageV3, ChangelogHistoryPointV3)>,
     >,
+    database: Option<riffdb_types::DatabaseAlias>,
 }
 
 impl Default for AcknowledgedPoints {
     fn default() -> Self {
         Self {
             points: PointsMutex::new(std::collections::BTreeMap::new()),
+            database: crate::seam_node_state::active_database_alias(),
         }
     }
 }
@@ -153,6 +155,7 @@ impl AcknowledgedPoints {
         let changed = merge_point(&mut points, hold, received_under, point);
         if changed {
             fixture_counted_points(&points);
+            let _scope = crate::seam_node_state::enter_optional_database(self.database.clone());
             crate::control_plane_host::record_hold_ack(
                 hold,
                 received_under.leadership_epoch().get(),
@@ -645,6 +648,9 @@ pub(crate) struct PublishedReplicationSource {
     /// Reads the latest held contract-migration cutover (`RDBOMHV1`, ADR-0380
     /// decision 15) for `PrimaryFenceSourceEvidenceV2`.
     latest_held_cutover: Option<Arc<dyn Fn() -> Option<HeldCutoverV1> + Send + Sync>>,
+    /// Bound database scope so incoming gRPC replication stream opens execute
+    /// against this database's isolated control plane (`ADR-0444`).
+    database: Option<riffdb_types::DatabaseAlias>,
 }
 
 impl PublishedReplicationSource {
@@ -705,6 +711,7 @@ impl PublishedReplicationSource {
             cutover_quorum: None,
             hold_rows,
             latest_held_cutover: None,
+            database: crate::seam_node_state::active_database_alias(),
         }
     }
 
@@ -879,346 +886,357 @@ impl ReplicationSourcePort for PublishedReplicationSource {
         &self,
         request: ReplicationRequest,
     ) -> ReplicationFuture<'_, Box<dyn ReplicationItemSource>> {
-        Box::pin(async move {
-            let invalid = || {
-                ReplicationFailure::Source(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition)
-            };
-            let lineage = request_lineage(&request)?;
-            // ADR-0410 Amendment 5 decision 1: a `Fork` designee answers
-            // every member stream `UNAVAILABLE` until it is ready, writing
-            // nothing; it never answers a lineage before then.
-            let ready_at = crate::control_plane_host::fork_designee_readiness()
-                .map_err(|()| ReplicationFailure::Unavailable)?;
-            let permit = Arc::new(
-                Arc::clone(&self.capacity)
-                    .try_acquire_owned()
-                    .map_err(|_| ReplicationFailure::Unavailable)?,
-            );
-            // ADR-0410 Amendment 3 decision 6 (CPC-024): a stream naming a
-            // hold the applied membership records for another member, with
-            // no registration row for it at this source, is no member's
-            // yet. Refused before anything is written: a bootstrap hold
-            // written first would sit behind the registration point and
-            // refuse every later bootstrap of that member.
-            if matches!(
-                request.phase,
-                riffdb_service::ReplicationPhase::Bootstrap { .. }
-                    | riffdb_service::ReplicationPhase::Follower { .. }
-                    | riffdb_service::ReplicationPhase::Attach { .. }
-            ) && let Some(hold) = request
-                .named_hold()
-                .filter(|hold| crate::control_plane_host::records_member_hold(*hold))
-            {
-                let registered =
-                    bounded_read(Arc::clone(&permit), self.bootstrap.registration_check(hold))
-                        .await
-                        .map_err(|_| ReplicationFailure::Unavailable)?
-                        .map_err(|error| {
-                            ReplicationFailure::Source(
-                                riffdb_storage_api::ChangelogCursorErrorV3::Storage(error).into(),
-                            )
-                        })?;
-                if !registered {
-                    return Err(ReplicationFailure::NotMember);
-                }
-            }
-            let expires = riffdb_commit::seam_ports::now() + LIFETIME_LIMIT;
-            if matches!(
-                request.phase,
-                riffdb_service::ReplicationPhase::Bootstrap { .. }
-            ) {
-                return self.open_bootstrap(request, lineage, permit, expires).await;
-            }
-            let after = ChangelogHistoryPointV3::new(
-                ChangelogTransactionSequence::new(request.after_sequence).ok_or_else(invalid)?,
-                request.after_hash,
-                request.after_frontier,
-            );
-            let handshake = bootstrap::handshake(&request, lineage, after)?;
-            let mut publications = self.publications.clone();
-            let pin = publications
-                .latest()
-                .map_err(ReplicationFailure::Source)?
-                .ok_or(ReplicationFailure::Unavailable)?;
-            if let riffdb_service::ReplicationPhase::FenceEvidence { request: selected } =
-                request.phase
-            {
-                let latest_held_cutover = self.latest_held_cutover.clone();
-                let evidence = bounded_read(Arc::clone(&permit), move || {
-                    ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
-                    let v1 = pin
-                        .primary_fence_source_evidence_v1(selected, after)
-                        .map_err(riffdb_errors::ReplicationStreamErrorV3::from)?
-                        .ok_or(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition)?;
-                    let held = latest_held_cutover.as_ref().and_then(|reader| reader());
-                    PrimaryFenceSourceEvidenceV2::new(v1, held)
-                        .map_err(|_| riffdb_errors::ReplicationStreamErrorV3::CorruptHistory)
-                })
-                .await
-                .map_err(|_| ReplicationFailure::Unavailable)?
-                .map_err(ReplicationFailure::Source)?;
-                return Ok(Box::new(FenceItems {
-                    evidence: Some(evidence),
-                    publications,
-                    expires,
-                    _permit: permit,
-                }) as Box<dyn ReplicationItemSource>);
-            }
-            // An acknowledging phase's points are counted under the source
-            // lineage of the pin it opened on, read once here rather than on
-            // every acknowledgement (`ADR-0413` Amendment 1 decision 1). After
-            // an epoch step that lineage is no longer the store's, so no
-            // point counted under it is released; the stream then ends.
-            let acknowledging = matches!(
-                request.phase,
-                riffdb_service::ReplicationPhase::Follower { .. }
-                    | riffdb_service::ReplicationPhase::Attach { .. }
-            );
-            // A tail or follower open of another incarnation is answered
-            // from the designee's own retained state (ADR-0410 Amendment 5
-            // decision 2). Only a control plane designates a `Fork`
-            // designee: a primary promoted without one answers every other
-            // incarnation `FOREIGN_LINEAGE` (CPC-029, ADR-0410 decision 13).
-            let answerable = crate::control_plane_host::hosted()
-                && matches!(
-                    request.phase,
-                    riffdb_service::ReplicationPhase::Tail
-                        | riffdb_service::ReplicationPhase::Follower { .. }
-                );
-            let anchor_pin = answerable.then(|| pin.clone());
-            let opened = bounded_read(Arc::clone(&permit), move || {
-                let cursor = ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
-                let received_under = if acknowledging {
-                    Some(
-                        pin.changelog_receipts_v3(lineage, after)
-                            .map(|receipts| receipts.history().lineage())
-                            .map_err(riffdb_errors::ReplicationStreamErrorV3::from)?,
+        let database = self.database.clone();
+        Box::pin(crate::seam_node_state::scope_optional_database(
+            database,
+            async move {
+                let invalid = || {
+                    ReplicationFailure::Source(
+                        riffdb_errors::ReplicationStreamErrorV3::InvalidPosition,
                     )
-                } else {
-                    None
                 };
-                Ok::<_, riffdb_errors::ReplicationStreamErrorV3>((cursor, received_under))
-            })
-            .await
-            .map_err(|_| ReplicationFailure::Unavailable)?;
-            let (cursor, received_under) = match (opened, anchor_pin) {
-                (Ok(opened), _) => opened,
-                // ADR-0410 Amendment 5 decision 2: a receiver on the
-                // predecessor lineage this history's minting fact names is
-                // sent the `Fork` anchor alone exactly at that fact's tail,
-                // with no acknowledgement half, and is answered
-                // `BEHIND_FORK_ANCHOR` below it; any other incarnation is
-                // `FOREIGN_LINEAGE`. Nothing is written, and the answer comes
-                // before any hold check. A snapshot that cannot answer yet,
-                // or that a ready designee has not yet published at its
-                // designated epoch, answers `UNAVAILABLE`.
-                //
-                // A history that starts at a lossless switchover anchor
-                // answers an open of its own incarnation below its epoch the
-                // same way (ADR-0387 Amendment 2 item 6, ADR-0410 decision
-                // 2): the anchor alone exactly at the former primary's
-                // `S_handoff`, behind it below that sequence, and diverged
-                // past it, since the former primary admits no frame at its
-                // epoch after the hand-off. Any other stale-epoch open keeps
-                // its refusal.
-                (
-                    Err(
-                        error @ (riffdb_errors::ReplicationStreamErrorV3::ForeignLineage
-                        | riffdb_errors::ReplicationStreamErrorV3::StaleEpoch),
-                    ),
-                    Some(pin),
-                ) => {
-                    use riffdb_storage_api::ForkOpenAnswerV3 as Answer;
-                    let (published, answer) = bounded_read(Arc::clone(&permit), move || {
-                        pin.fork_answer_v3(lineage, after)
+                let lineage = request_lineage(&request)?;
+                // ADR-0410 Amendment 5 decision 1: a `Fork` designee answers
+                // every member stream `UNAVAILABLE` until it is ready, writing
+                // nothing; it never answers a lineage before then.
+                let ready_at = crate::control_plane_host::fork_designee_readiness()
+                    .map_err(|()| ReplicationFailure::Unavailable)?;
+                let permit = Arc::new(
+                    Arc::clone(&self.capacity)
+                        .try_acquire_owned()
+                        .map_err(|_| ReplicationFailure::Unavailable)?,
+                );
+                // ADR-0410 Amendment 3 decision 6 (CPC-024): a stream naming a
+                // hold the applied membership records for another member, with
+                // no registration row for it at this source, is no member's
+                // yet. Refused before anything is written: a bootstrap hold
+                // written first would sit behind the registration point and
+                // refuse every later bootstrap of that member.
+                if matches!(
+                    request.phase,
+                    riffdb_service::ReplicationPhase::Bootstrap { .. }
+                        | riffdb_service::ReplicationPhase::Follower { .. }
+                        | riffdb_service::ReplicationPhase::Attach { .. }
+                ) && let Some(hold) = request
+                    .named_hold()
+                    .filter(|hold| crate::control_plane_host::records_member_hold(*hold))
+                {
+                    let registered =
+                        bounded_read(Arc::clone(&permit), self.bootstrap.registration_check(hold))
+                            .await
+                            .map_err(|_| ReplicationFailure::Unavailable)?
+                            .map_err(|error| {
+                                ReplicationFailure::Source(
+                                    riffdb_storage_api::ChangelogCursorErrorV3::Storage(error)
+                                        .into(),
+                                )
+                            })?;
+                    if !registered {
+                        return Err(ReplicationFailure::NotMember);
+                    }
+                }
+                let expires = riffdb_commit::seam_ports::now() + LIFETIME_LIMIT;
+                if matches!(
+                    request.phase,
+                    riffdb_service::ReplicationPhase::Bootstrap { .. }
+                ) {
+                    return self.open_bootstrap(request, lineage, permit, expires).await;
+                }
+                let after = ChangelogHistoryPointV3::new(
+                    ChangelogTransactionSequence::new(request.after_sequence)
+                        .ok_or_else(invalid)?,
+                    request.after_hash,
+                    request.after_frontier,
+                );
+                let handshake = bootstrap::handshake(&request, lineage, after)?;
+                let mut publications = self.publications.clone();
+                let pin = publications
+                    .latest()
+                    .map_err(ReplicationFailure::Source)?
+                    .ok_or(ReplicationFailure::Unavailable)?;
+                if let riffdb_service::ReplicationPhase::FenceEvidence { request: selected } =
+                    request.phase
+                {
+                    let latest_held_cutover = self.latest_held_cutover.clone();
+                    let evidence = bounded_read(Arc::clone(&permit), move || {
+                        ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
+                        let v1 = pin
+                            .primary_fence_source_evidence_v1(selected, after)
+                            .map_err(riffdb_errors::ReplicationStreamErrorV3::from)?
+                            .ok_or(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition)?;
+                        let held = latest_held_cutover.as_ref().and_then(|reader| reader());
+                        PrimaryFenceSourceEvidenceV2::new(v1, held)
+                            .map_err(|_| riffdb_errors::ReplicationStreamErrorV3::CorruptHistory)
                     })
                     .await
                     .map_err(|_| ReplicationFailure::Unavailable)?
-                    .map_err(|_| ReplicationFailure::Unavailable)?;
-                    if matches!(answer, Answer::NotAnchored) {
-                        return Err(ReplicationFailure::Source(error));
-                    }
-                    #[cfg(feature = "test-fixtures")]
-                    crate::control_plane_host::fixture::observe(&format!(
-                        "fork-answer\t{}",
-                        match &answer {
-                            Answer::Anchor(_) => "anchor",
-                            Answer::BehindAnchor => "behind",
-                            Answer::PastForkPoint { .. } => "past",
-                            Answer::Diverged => "diverged",
-                            Answer::Foreign => "foreign",
-                            Answer::Unreadable => "unreadable",
-                            Answer::NotAnchored => "not-anchored",
-                        }
-                    ));
-                    if ready_at.is_some_and(|epoch| published.leadership_epoch() != epoch) {
-                        return Err(ReplicationFailure::Unavailable);
-                    }
-                    // A test's foreign answer to every such open.
-                    #[cfg(feature = "test-fixtures")]
-                    let answer = if crate::control_plane_host::fixture::fork_answers_foreign() {
-                        Answer::Foreign
+                    .map_err(ReplicationFailure::Source)?;
+                    return Ok(Box::new(FenceItems {
+                        evidence: Some(evidence),
+                        publications,
+                        expires,
+                        _permit: permit,
+                    }) as Box<dyn ReplicationItemSource>);
+                }
+                // An acknowledging phase's points are counted under the source
+                // lineage of the pin it opened on, read once here rather than on
+                // every acknowledgement (`ADR-0413` Amendment 1 decision 1). After
+                // an epoch step that lineage is no longer the store's, so no
+                // point counted under it is released; the stream then ends.
+                let acknowledging = matches!(
+                    request.phase,
+                    riffdb_service::ReplicationPhase::Follower { .. }
+                        | riffdb_service::ReplicationPhase::Attach { .. }
+                );
+                // A tail or follower open of another incarnation is answered
+                // from the designee's own retained state (ADR-0410 Amendment 5
+                // decision 2). Only a control plane designates a `Fork`
+                // designee: a primary promoted without one answers every other
+                // incarnation `FOREIGN_LINEAGE` (CPC-029, ADR-0410 decision 13).
+                let answerable = crate::control_plane_host::hosted()
+                    && matches!(
+                        request.phase,
+                        riffdb_service::ReplicationPhase::Tail
+                            | riffdb_service::ReplicationPhase::Follower { .. }
+                    );
+                let anchor_pin = answerable.then(|| pin.clone());
+                let opened = bounded_read(Arc::clone(&permit), move || {
+                    let cursor = ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
+                    let received_under = if acknowledging {
+                        Some(
+                            pin.changelog_receipts_v3(lineage, after)
+                                .map(|receipts| receipts.history().lineage())
+                                .map_err(riffdb_errors::ReplicationStreamErrorV3::from)?,
+                        )
                     } else {
-                        answer
+                        None
                     };
-                    return match answer {
-                        Answer::Anchor(anchor) => {
-                            fork_anchor_items((published, anchor), publications, expires, permit)
+                    Ok::<_, riffdb_errors::ReplicationStreamErrorV3>((cursor, received_under))
+                })
+                .await
+                .map_err(|_| ReplicationFailure::Unavailable)?;
+                let (cursor, received_under) = match (opened, anchor_pin) {
+                    (Ok(opened), _) => opened,
+                    // ADR-0410 Amendment 5 decision 2: a receiver on the
+                    // predecessor lineage this history's minting fact names is
+                    // sent the `Fork` anchor alone exactly at that fact's tail,
+                    // with no acknowledgement half, and is answered
+                    // `BEHIND_FORK_ANCHOR` below it; any other incarnation is
+                    // `FOREIGN_LINEAGE`. Nothing is written, and the answer comes
+                    // before any hold check. A snapshot that cannot answer yet,
+                    // or that a ready designee has not yet published at its
+                    // designated epoch, answers `UNAVAILABLE`.
+                    //
+                    // A history that starts at a lossless switchover anchor
+                    // answers an open of its own incarnation below its epoch the
+                    // same way (ADR-0387 Amendment 2 item 6, ADR-0410 decision
+                    // 2): the anchor alone exactly at the former primary's
+                    // `S_handoff`, behind it below that sequence, and diverged
+                    // past it, since the former primary admits no frame at its
+                    // epoch after the hand-off. Any other stale-epoch open keeps
+                    // its refusal.
+                    (
+                        Err(
+                            error @ (riffdb_errors::ReplicationStreamErrorV3::ForeignLineage
+                            | riffdb_errors::ReplicationStreamErrorV3::StaleEpoch),
+                        ),
+                        Some(pin),
+                    ) => {
+                        use riffdb_storage_api::ForkOpenAnswerV3 as Answer;
+                        let (published, answer) = bounded_read(Arc::clone(&permit), move || {
+                            pin.fork_answer_v3(lineage, after)
+                        })
+                        .await
+                        .map_err(|_| ReplicationFailure::Unavailable)?
+                        .map_err(|_| ReplicationFailure::Unavailable)?;
+                        if matches!(answer, Answer::NotAnchored) {
+                            return Err(ReplicationFailure::Source(error));
                         }
-                        Answer::BehindAnchor => Err(ReplicationFailure::BehindForkAnchor),
-                        // ADR-0410 Amendment 8 decisions 2 to 4: after the
-                        // member binding and the quorum check, the receipt is
-                        // committed and only then is the open answered
-                        // `TRUNCATE_SUFFIX`; anything else past the fork point
-                        // is `HISTORY_DIVERGED`.
-                        Answer::PastForkPoint {
-                            predecessor,
-                            fork_point,
-                        } => Err(self
-                            .past_fork_point(
-                                &request.phase,
-                                lineage,
-                                after,
+                        #[cfg(feature = "test-fixtures")]
+                        crate::control_plane_host::fixture::observe(&format!(
+                            "fork-answer\t{}",
+                            match &answer {
+                                Answer::Anchor(_) => "anchor",
+                                Answer::BehindAnchor => "behind",
+                                Answer::PastForkPoint { .. } => "past",
+                                Answer::Diverged => "diverged",
+                                Answer::Foreign => "foreign",
+                                Answer::Unreadable => "unreadable",
+                                Answer::NotAnchored => "not-anchored",
+                            }
+                        ));
+                        if ready_at.is_some_and(|epoch| published.leadership_epoch() != epoch) {
+                            return Err(ReplicationFailure::Unavailable);
+                        }
+                        // A test's foreign answer to every such open.
+                        #[cfg(feature = "test-fixtures")]
+                        let answer = if crate::control_plane_host::fixture::fork_answers_foreign() {
+                            Answer::Foreign
+                        } else {
+                            answer
+                        };
+                        return match answer {
+                            Answer::Anchor(anchor) => fork_anchor_items(
+                                (published, anchor),
+                                publications,
+                                expires,
+                                permit,
+                            ),
+                            Answer::BehindAnchor => Err(ReplicationFailure::BehindForkAnchor),
+                            // ADR-0410 Amendment 8 decisions 2 to 4: after the
+                            // member binding and the quorum check, the receipt is
+                            // committed and only then is the open answered
+                            // `TRUNCATE_SUFFIX`; anything else past the fork point
+                            // is `HISTORY_DIVERGED`.
+                            Answer::PastForkPoint {
                                 predecessor,
                                 fork_point,
-                            )
-                            .await),
-                        Answer::Diverged => Err(ReplicationFailure::HistoryDiverged),
-                        Answer::Foreign => Err(ReplicationFailure::Source(
-                            riffdb_errors::ReplicationStreamErrorV3::ForeignLineage,
-                        )),
-                        Answer::Unreadable => Err(ReplicationFailure::Unavailable),
-                        Answer::NotAnchored => Err(ReplicationFailure::Source(error)),
-                    };
-                }
-                (Err(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition), _)
-                    if self
-                        .cutover_quorum
-                        .as_ref()
-                        .is_some_and(|quorum| quorum.is_announced_held_cutover_point(after)) =>
-                {
-                    return Err(ReplicationFailure::Unavailable);
-                }
-                (Err(error), _) => return Err(ReplicationFailure::Source(error)),
-            };
-            let mut acknowledged_hold = None;
-            let mut opening = None;
-            if let riffdb_service::ReplicationPhase::Follower { hold_id } = request.phase {
-                let id = riffdb_storage_api::ReplicationSourceHoldIdV1::new(hold_id)
-                    .ok_or_else(invalid)?;
-                // ADR-0416 decision 2: only read-only checks precede the
-                // stream. The open's point is the stream's first pending
-                // acknowledgement, applied while frames flow; its cutover
-                // reports are recorded when it is applied.
-                // The check runs under this stream's own permit, never a
-                // job permit that paced acknowledgement turns hold.
-                bounded_read(
-                    Arc::clone(&permit),
-                    self.bootstrap.follower_open_check(id, lineage, after),
-                )
-                .await
-                .map_err(|_| ReplicationFailure::Unavailable)?
-                .map_err(bootstrap::storage_failure)?;
-                acknowledged_hold = Some(id);
-                opening = Some(OpeningAcknowledgement {
-                    point: after,
-                    reports: request.cutover_reports,
-                    opened: self
-                        .cutover_quorum
-                        .as_ref()
-                        .map(|quorum| quorum.stamp_open()),
-                });
-            }
-            if let riffdb_service::ReplicationPhase::Attach { manifest } = &request.phase {
-                let manifest = riffdb_storage_api::ReplicationBootstrapManifestV1::decode(manifest)
-                    .map_err(|_| invalid())?;
-                // The receiver attaches at its durable tail: the manifest's
-                // fence, or a later point of this history the fence leads
-                // to, reached by tailing across an epoch step while its vote
-                // fenced the fence's epoch (ADR-0403 decision 6). The cursor
-                // above has placed `after` on the published history; the
-                // attachment refuses a point before the fence.
-                let fence = manifest.fence().history();
-                if !fence.lineage().continues_into(lineage)
-                    || !(after.sequence() > fence.tail().sequence() || after == fence.tail())
-                {
-                    return Err(invalid());
-                }
-                self.bootstrap
-                    .attach_at(manifest, lineage, after)
+                            } => Err(self
+                                .past_fork_point(
+                                    &request.phase,
+                                    lineage,
+                                    after,
+                                    predecessor,
+                                    fork_point,
+                                )
+                                .await),
+                            Answer::Diverged => Err(ReplicationFailure::HistoryDiverged),
+                            Answer::Foreign => Err(ReplicationFailure::Source(
+                                riffdb_errors::ReplicationStreamErrorV3::ForeignLineage,
+                            )),
+                            Answer::Unreadable => Err(ReplicationFailure::Unavailable),
+                            Answer::NotAnchored => Err(ReplicationFailure::Source(error)),
+                        };
+                    }
+                    (Err(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition), _)
+                        if self.cutover_quorum.as_ref().is_some_and(|quorum| {
+                            quorum.is_announced_held_cutover_point(after)
+                        }) =>
+                    {
+                        return Err(ReplicationFailure::Unavailable);
+                    }
+                    (Err(error), _) => return Err(ReplicationFailure::Source(error)),
+                };
+                let mut acknowledged_hold = None;
+                let mut opening = None;
+                if let riffdb_service::ReplicationPhase::Follower { hold_id } = request.phase {
+                    let id = riffdb_storage_api::ReplicationSourceHoldIdV1::new(hold_id)
+                        .ok_or_else(invalid)?;
+                    // ADR-0416 decision 2: only read-only checks precede the
+                    // stream. The open's point is the stream's first pending
+                    // acknowledgement, applied while frames flow; its cutover
+                    // reports are recorded when it is applied.
+                    // The check runs under this stream's own permit, never a
+                    // job permit that paced acknowledgement turns hold.
+                    bounded_read(
+                        Arc::clone(&permit),
+                        self.bootstrap.follower_open_check(id, lineage, after),
+                    )
                     .await
+                    .map_err(|_| ReplicationFailure::Unavailable)?
                     .map_err(bootstrap::storage_failure)?;
-                acknowledged_hold = Some(manifest.fence().hold_id());
-            }
-            // ADR-0413 decision 2: an acknowledging phase carries later
-            // acknowledgements for the hold and lineage it opened with.
-            let acknowledgements = acknowledged_hold.map(|hold| PublishedAcknowledgements {
-                jobs: self.bootstrap.clone(),
-                hold,
-                lineage,
-                request: request.clone(),
-                publications: publications.clone(),
-                cutover_quorum: self.cutover_quorum.clone(),
-                hold_rows: Arc::clone(&self.hold_rows),
-                permit: Arc::clone(&permit),
-                pending: opening.as_ref().map(|opening| opening.point),
-                opening,
-                received_under,
-                #[cfg(test)]
-                gate: None,
-            });
-            let is_follower_stream = matches!(
-                request.phase,
-                riffdb_service::ReplicationPhase::Follower { .. }
-            );
-            let initial_prepared = request.cutover_reports.prepared;
-            // ADR-0380 decisions 10 & 14: when a silent-at-`C` follower opens
-            // at `after == C` naming its prepared attempt on a primary whose
-            // authoritative history already holds `C` (and which is not itself
-            // under a new-epoch unheld-`C` hold), answer with `CutoverHeld` so
-            // the follower deletes its marker, publishes reads, and acknowledges `C`.
-            let initial_held = if is_follower_stream
-                && self
-                    .cutover_quorum
-                    .as_ref()
-                    .is_none_or(|quorum| !quorum.is_unheld_cutover_active())
-            {
-                initial_prepared.filter(|attempt| {
-                    request.after_sequence == attempt.cutover_sequence.get()
-                        && request.after_hash == attempt.cutover_history_hash
-                })
-            } else {
-                None
-            };
-            Ok(Box::new(PublishedFrames {
-                publications,
-                cursor: Some(cursor),
-                read: None,
-                pending: FrameBatch::default(),
-                expires,
-                idle_limit: IDLE_LIMIT,
-                acknowledgements,
-                proposed_frame: is_follower_stream
-                    .then(|| {
-                        self.cutover_quorum
+                    acknowledged_hold = Some(id);
+                    opening = Some(OpeningAcknowledgement {
+                        point: after,
+                        reports: request.cutover_reports,
+                        opened: self
+                            .cutover_quorum
                             .as_ref()
-                            .map(|quorum| quorum.subscribe_proposed_frame())
+                            .map(|quorum| quorum.stamp_open()),
+                    });
+                }
+                if let riffdb_service::ReplicationPhase::Attach { manifest } = &request.phase {
+                    let manifest =
+                        riffdb_storage_api::ReplicationBootstrapManifestV1::decode(manifest)
+                            .map_err(|_| invalid())?;
+                    // The receiver attaches at its durable tail: the manifest's
+                    // fence, or a later point of this history the fence leads
+                    // to, reached by tailing across an epoch step while its vote
+                    // fenced the fence's epoch (ADR-0403 decision 6). The cursor
+                    // above has placed `after` on the published history; the
+                    // attachment refuses a point before the fence.
+                    let fence = manifest.fence().history();
+                    if !fence.lineage().continues_into(lineage)
+                        || !(after.sequence() > fence.tail().sequence() || after == fence.tail())
+                    {
+                        return Err(invalid());
+                    }
+                    self.bootstrap
+                        .attach_at(manifest, lineage, after)
+                        .await
+                        .map_err(bootstrap::storage_failure)?;
+                    acknowledged_hold = Some(manifest.fence().hold_id());
+                }
+                // ADR-0413 decision 2: an acknowledging phase carries later
+                // acknowledgements for the hold and lineage it opened with.
+                let acknowledgements = acknowledged_hold.map(|hold| PublishedAcknowledgements {
+                    jobs: self.bootstrap.clone(),
+                    hold,
+                    lineage,
+                    request: request.clone(),
+                    publications: publications.clone(),
+                    cutover_quorum: self.cutover_quorum.clone(),
+                    hold_rows: Arc::clone(&self.hold_rows),
+                    permit: Arc::clone(&permit),
+                    pending: opening.as_ref().map(|opening| opening.point),
+                    opening,
+                    received_under,
+                    #[cfg(test)]
+                    gate: None,
+                });
+                let is_follower_stream = matches!(
+                    request.phase,
+                    riffdb_service::ReplicationPhase::Follower { .. }
+                );
+                let initial_prepared = request.cutover_reports.prepared;
+                // ADR-0380 decisions 10 & 14: when a silent-at-`C` follower opens
+                // at `after == C` naming its prepared attempt on a primary whose
+                // authoritative history already holds `C` (and which is not itself
+                // under a new-epoch unheld-`C` hold), answer with `CutoverHeld` so
+                // the follower deletes its marker, publishes reads, and acknowledges `C`.
+                let initial_held = if is_follower_stream
+                    && self
+                        .cutover_quorum
+                        .as_ref()
+                        .is_none_or(|quorum| !quorum.is_unheld_cutover_active())
+                {
+                    initial_prepared.filter(|attempt| {
+                        request.after_sequence == attempt.cutover_sequence.get()
+                            && request.after_hash == attempt.cutover_history_hash
                     })
-                    .flatten(),
-                proposed_sent: initial_prepared,
-                initial_held,
-                held: self
-                    .cutover_quorum
-                    .as_ref()
-                    .map(|quorum| quorum.subscribe_held()),
-                held_stream: self
-                    .cutover_quorum
-                    .as_ref()
-                    .map(|quorum| quorum.track_held_stream()),
-                held_sent: false,
-                permit,
-            }) as Box<dyn ReplicationItemSource>)
-        })
+                } else {
+                    None
+                };
+                Ok(Box::new(PublishedFrames {
+                    publications,
+                    cursor: Some(cursor),
+                    read: None,
+                    pending: FrameBatch::default(),
+                    expires,
+                    idle_limit: IDLE_LIMIT,
+                    acknowledgements,
+                    proposed_frame: is_follower_stream
+                        .then(|| {
+                            self.cutover_quorum
+                                .as_ref()
+                                .map(|quorum| quorum.subscribe_proposed_frame())
+                        })
+                        .flatten(),
+                    proposed_sent: initial_prepared,
+                    initial_held,
+                    held: self
+                        .cutover_quorum
+                        .as_ref()
+                        .map(|quorum| quorum.subscribe_held()),
+                    held_stream: self
+                        .cutover_quorum
+                        .as_ref()
+                        .map(|quorum| quorum.track_held_stream()),
+                    held_sent: false,
+                    permit,
+                }) as Box<dyn ReplicationItemSource>)
+            },
+        ))
     }
 }
 
