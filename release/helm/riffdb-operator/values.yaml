@@ -1,0 +1,68 @@
+# Default values for riffdb-operator (ADR-0443).
+# Every knob maps directly to a supported riffdb-operator runtime flag or RBAC boundary.
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/riffdb/riffdb-operator
+  # Defaults to Chart.appVersion when empty; mutable "latest" tags are refused.
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Empty watches all namespaces (ClusterRole); set to a single namespace name to
+# restrict watches and RBAC to that namespace only.
+namespaceScope: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+  # Grants pods/exec strictly for RiffDBDatabase bootstrap.mode=managed.
+  # Set to false when every database uses bootstrap.mode=external Secrets.
+  allowManagedBootstrapExec: true
+  # Grants cert-manager.io Certificate reconciliation when clusters use tls.mode=certManager.
+  allowCertManager: false
+
+healthProbe:
+  port: 8081
+
+logLevel: info
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Optional starter RiffDBCluster + RiffDBDatabase created alongside the operator.
+starterCluster:
+  enabled: false
+  name: riffdb-starter
+  mode: standalone
+  voters: 1
+  riffdbImage:
+    repository: ghcr.io/riffdb/riffdb
+    tag: "0.3.0"
+    pullPolicy: IfNotPresent
+  storage:
+    dataSize: 10Gi
+    backupsSize: 10Gi
+    storageClassName: ""
+  database:
+    name: app-db
+    alias: app_db
+    bootstrapMode: managed
+    operatorSecretName: app-db-operator-cred

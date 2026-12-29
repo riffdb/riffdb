@@ -1,0 +1,17 @@
+FROM ubuntu:24.04@sha256:561618e2c15bf2397621dd04f96926663a3b5616c189cf7e38db7e82f5c538ea
+
+ARG RIFFDB_PROFILE=release
+
+RUN groupadd --gid 65532 riffdb-operator \
+    && useradd --uid 65532 --gid 65532 --no-create-home --shell /usr/sbin/nologin riffdb-operator
+
+COPY target/${RIFFDB_PROFILE}/riffdb-operator /usr/local/bin/riffdb-operator
+
+# Normalize executable permissions regardless of host build umask so the fixed
+# non-root 65532:65532 runtime identity can always execute the operator binary.
+RUN chmod 0555 /usr/local/bin/riffdb-operator
+
+USER 65532:65532
+WORKDIR /tmp
+ENTRYPOINT ["/usr/local/bin/riffdb-operator"]
+CMD ["run"]

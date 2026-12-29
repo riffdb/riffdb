@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Verifies release/helm/riffdb-operator/ (ADR-0443 Decision 5, WP-1048):
+#   1. Every CRD in release/helm/riffdb-operator/crds/ matches fixtures/operator/crds/ byte-for-byte.
+#   2. helm lint passes cleanly.
+#   3. Default render matches the committed golden manifest byte-for-byte.
+#   4. Non-root security context, least-privilege RBAC toggles (pods/exec, cert-manager,
+#      namespaced vs cluster-scoped), optional starter CRs, and fail-closed schema rejections
+#      all behave as specified.
+
+usage() {
+    echo "usage: ./scripts/check-operator-helm-render [--write]" >&2
+    exit 2
+}
+
+write=0
+case "${1:-}" in
+    "") ;;
+    --write) write=1 ;;
+    *) usage ;;
+esac
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+command -v helm >/dev/null 2>&1 || {
+    echo "check-operator-helm-render requires helm" >&2
+    exit 1
+}
+
+chart="release/helm/riffdb-operator"
+golden="release/helm/riffdb-operator/rendered/riffdb-operator-default-v1.yaml"
+fixtures_crds="fixtures/operator/crds"
+chart_crds="$chart/crds"
+
+if ((write)); then
+    mkdir -p "$chart_crds"
+    cp "$fixtures_crds"/*.yaml "$chart_crds/"
+fi
+
+# 1. CRD byte-for-byte parity with fixtures/operator/crds/.
+for fixture in "$fixtures_crds"/*.yaml; do
+    base="$(basename "$fixture")"
+    if [[ ! -f "$chart_crds/$base" ]]; then
+        echo "missing chart CRD: $chart_crds/$base (run --write to sync)" >&2
+        exit 1
+    fi
+    if ! diff -u "$fixture" "$chart_crds/$base"; then
+        echo "chart CRD differs from golden fixture: $base" >&2
+        exit 1
+    fi
+done
+for chart_crd in "$chart_crds"/*.yaml; do
+    base="$(basename "$chart_crd")"
+    if [[ ! -f "$fixtures_crds/$base" ]]; then
+        echo "unexpected extra chart CRD not in fixtures/operator/crds/: $base" >&2
+        exit 1
+    fi
+done
+
+render() {
+    helm template riffdb-operator "$chart" \
+        --namespace riffdb-system \
+        --kube-version 1.33.0 \
+        --api-versions v1 \
+        --api-versions apps/v1 \
+        --api-versions rbac.authorization.k8s.io/v1 \
+        "$@"
+}
+
+# 2. Chart lint.
+helm lint "$chart" >/dev/null
+
+# 3. Default manifest security and RBAC assertions.
+default_manifest="$(render)"
+for expected in \
+    'kind: ServiceAccount' \
+    'kind: ClusterRole' \
+    'kind: ClusterRoleBinding' \
+    'kind: Deployment' \
+    'kind: Service' \
+    'runAsNonRoot: true' \
+    'runAsUser: 65532' \
+    'readOnlyRootFilesystem: true' \
+    'allowPrivilegeEscalation: false' \
+    'type: RuntimeDefault' \
+    'pods/exec' \
+    '/healthz' \
+    '/readyz'; do
+    grep -Fq -- "$expected" <<<"$default_manifest" || {
+        echo "default operator render omitted expected line: $expected" >&2
+        exit 1
+    }
+done
+if grep -Fq 'hostNetwork: true' <<<"$default_manifest"; then
+    echo "default operator render must never enable hostNetwork" >&2
+    exit 1
+fi
+if grep -Fq 'cert-manager.io' <<<"$default_manifest"; then
+    echo "default operator render unexpectedly enabled cert-manager RBAC" >&2
+    exit 1
+fi
+if grep -Fq 'kind: RiffDBCluster' <<<"$default_manifest"; then
+    echo "default operator render unexpectedly emitted starterCluster CRs" >&2
+    exit 1
+fi
+# Operator must never have delete permission on PersistentVolumeClaims.
+if awk '/resources: \["persistentvolumeclaims"\]/{getline; if ($0 ~ /delete/) exit 1}' <<<"$default_manifest"; then
+    :
+else
+    echo "operator RBAC must never grant delete on persistentvolumeclaims" >&2
+    exit 1
+fi
+
+# 4. Optional RBAC separation: external-only mode drops pods/exec completely.
+no_exec_manifest="$(render --set rbac.allowManagedBootstrapExec=false)"
+if grep -Fq 'pods/exec' <<<"$no_exec_manifest"; then
+    echo "rbac.allowManagedBootstrapExec=false still emitted pods/exec" >&2
+    exit 1
+fi
+
+# 5. Optional cert-manager RBAC toggle.
+cm_manifest="$(render --set rbac.allowCertManager=true)"
+grep -Fq 'cert-manager.io' <<<"$cm_manifest" || {
+    echo "rbac.allowCertManager=true omitted cert-manager.io RBAC rule" >&2
+    exit 1
+}
+
+# 6. Single-namespace scope switches ClusterRole -> Role and passes --namespace.
+ns_manifest="$(render --set namespaceScope=tenant-a)"
+for expected in 'kind: Role' 'kind: RoleBinding' 'namespace: tenant-a' '--namespace=tenant-a'; do
+    grep -Fq -- "$expected" <<<"$ns_manifest" || {
+        echo "namespaced render omitted: $expected" >&2
+        exit 1
+    }
+done
+if grep -Fq 'kind: ClusterRole' <<<"$ns_manifest"; then
+    echo "namespaced render unexpectedly emitted ClusterRole" >&2
+    exit 1
+fi
+
+# 7. Optional starter cluster & database CRs (standalone and Raft).
+starter_standalone="$(render --set starterCluster.enabled=true)"
+for expected in 'kind: RiffDBCluster' 'kind: RiffDBDatabase' 'mode: standalone'; do
+    grep -Fq -- "$expected" <<<"$starter_standalone" || {
+        echo "starter standalone render omitted: $expected" >&2
+        exit 1
+    }
+done
+starter_raft="$(render --set starterCluster.enabled=true --set starterCluster.mode=raft --set starterCluster.voters=3)"
+for expected in 'kind: RiffDBCluster' 'mode: raft' 'voters: 3' 'commitAcknowledgement: quorum' 'autoFailover: true'; do
+    grep -Fq -- "$expected" <<<"$starter_raft" || {
+        echo "starter raft render omitted: $expected" >&2
+        exit 1
+    }
+done
+
+# 8. Fail-closed schema & template validation.
+for refused in \
+    'image.tag=latest' \
+    'replicaCount=0' \
+    'starterCluster.enabled=true,starterCluster.mode=raft,starterCluster.voters=1' \
+    'starterCluster.enabled=true,starterCluster.mode=standalone,starterCluster.voters=3'; do
+    if render --set "$refused" >/dev/null 2>&1; then
+        echo "operator chart unexpectedly rendered invalid values: $refused" >&2
+        exit 1
+    fi
+done
+
+if ((write)); then
+    mkdir -p "$(dirname "$golden")"
+    printf '%s\n' "$default_manifest" >"$golden"
+    echo "check-operator-helm-render-v1	wrote	$golden"
+    exit 0
+fi
+
+if [[ ! -f "$golden" ]]; then
+    echo "operator golden render is absent: $golden" >&2
+    echo "run ./scripts/check-operator-helm-render --write" >&2
+    exit 1
+fi
+
+if diff -u "$golden" <(printf '%s\n' "$default_manifest"); then
+    echo "check-operator-helm-render-v1	rendered manifest and all 5 CRDs match committed goldens"
+else
+    echo "operator chart renders differently than the committed golden" >&2
+    exit 1
+fi

@@ -1,0 +1,23 @@
+apiVersion: v2
+name: riffdb-operator
+description: First-party Rust Kubernetes Operator for RiffDB standalone pools and HA Raft clusters (ADR-0443)
+type: application
+version: 0.3.0
+appVersion: "0.3.0"
+kubeVersion: ">=1.29.0-0"
+home: https://riffdb.dev
+sources:
+  - https://github.com/riffdb/riffdb
+keywords:
+  - database
+  - operator
+  - raft
+  - contract-first
+maintainers:
+  - name: RiffDB
+annotations:
+  riffdb.dev/adr: ADR-0443
+  riffdb.dev/posture: >-
+    Deploys the riffdb-operator controller manager, riffdb.dev/v1alpha1 CRDs,
+    least-privilege RBAC, and optional starter cluster/database CRs. Does not
+    modify or replace release/helm/riffdb/ for operator-free standalone installs.

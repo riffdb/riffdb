@@ -1,0 +1,71 @@
+{{- if .Values.starterCluster.enabled }}
+{{- if and (eq .Values.starterCluster.mode "standalone") (ne (int .Values.starterCluster.voters) 1) }}
+{{- fail "starterCluster.voters must be 1 when starterCluster.mode is standalone" }}
+{{- end }}
+{{- if and (eq .Values.starterCluster.mode "raft") (not (or (eq (int .Values.starterCluster.voters) 3) (eq (int .Values.starterCluster.voters) 5))) }}
+{{- fail "starterCluster.voters must be 3 or 5 when starterCluster.mode is raft" }}
+{{- end }}
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBCluster
+metadata:
+  name: {{ .Values.starterCluster.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "riffdb-operator.labels" . | nindent 4 }}
+spec:
+  image:
+    repository: {{ .Values.starterCluster.riffdbImage.repository }}
+    tag: {{ .Values.starterCluster.riffdbImage.tag | quote }}
+    pullPolicy: {{ .Values.starterCluster.riffdbImage.pullPolicy }}
+  topology:
+    mode: {{ .Values.starterCluster.mode }}
+    voters: {{ .Values.starterCluster.voters }}
+    learners: 0
+  {{- if eq .Values.starterCluster.mode "raft" }}
+  replication:
+    commitAcknowledgement: quorum
+    quorumAckFollowers: {{ div (sub (int .Values.starterCluster.voters) 1) 2 }}
+    autoFailover: true
+  {{- end }}
+  listener:
+    port: 7443
+    clusterPort: 7444
+    audience: {{ .Values.starterCluster.name }}
+    terminationGracePeriodSeconds: 25
+  tls:
+    mode: internal
+  digestKeys:
+    mode: generated
+  storage:
+    data:
+      size: {{ .Values.starterCluster.storage.dataSize }}
+      {{- if ne .Values.starterCluster.storage.storageClassName "" }}
+      storageClassName: {{ .Values.starterCluster.storage.storageClassName }}
+      {{- end }}
+    backups:
+      size: {{ .Values.starterCluster.storage.backupsSize }}
+      {{- if ne .Values.starterCluster.storage.storageClassName "" }}
+      storageClassName: {{ .Values.starterCluster.storage.storageClassName }}
+      {{- end }}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+---
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBDatabase
+metadata:
+  name: {{ .Values.starterCluster.database.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "riffdb-operator.labels" . | nindent 4 }}
+spec:
+  clusterRef:
+    name: {{ .Values.starterCluster.name }}
+  alias: {{ .Values.starterCluster.database.alias }}
+  bootstrap:
+    mode: {{ .Values.starterCluster.database.bootstrapMode }}
+    operatorSecretName: {{ .Values.starterCluster.database.operatorSecretName }}
+{{- end }}

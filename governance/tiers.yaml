@@ -186,6 +186,8 @@ checks:           # path-triggered checks; `run` entries are executed in order; 
     run: [./scripts/check-container-startup, ./scripts/check-helm-render]
   - when: [crates/riffdb-operator/src/crd/**, crates/riffdb-operator/src/yaml.rs, fixtures/operator/crds/**, scripts/check-operator-crds]
     run: [./scripts/check-operator-crds]
+  - when: [release/helm/riffdb-operator/**, release/container/Dockerfile.operator, scripts/check-operator-helm-render]
+    run: [./scripts/check-operator-helm-render]
 always:
   - cargo fmt --all -- --check
 governance_paths:   # used by governance-cost

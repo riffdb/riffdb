@@ -49057,6 +49057,23 @@ work_packages:
     interface_safety: Chart runs non-root with dropped capabilities, readOnlyRootFilesystem, no host networking, and explicit optional RBAC separation for managed pods/exec bootstrap vs external Secrets.
     scale: Bounded operator memory/CPU requests and finite reconciliation concurrency.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-28'
+    requirements_satisfied: []
+    evidence: >-
+      Added non-root 65532:65532 readOnlyRootFilesystem Dockerfile.operator, complete Helm chart
+      release/helm/riffdb-operator/ (Chart.yaml, values.yaml, values.schema.json, synced 5 CRDs
+      from fixtures/operator/crds/, templates for ServiceAccount, least-privilege ClusterRole/Role
+      RBAC with optional pods/exec and cert-manager toggles and zero PVC delete permission,
+      hardened Deployment, Service, and optional standalone/Raft starterCluster CRs), committed
+      golden render release/helm/riffdb-operator/rendered/riffdb-operator-default-v1.yaml, and
+      scripts/check-operator-helm-render wired into governance/tiers.yaml.
+      check-operator-helm-render, check-helm-render (standalone chart untouched), and
+      check-version-topology all pass.
+    decisions_taken:
+    - Separated pods/exec RBAC behind rbac.allowManagedBootstrapExec (default true) and cert-manager.io RBAC behind rbac.allowCertManager (default false), and explicitly omitted delete verb on persistentvolumeclaims.
+    - Supported both cluster-wide (ClusterRole) and single-namespace (Role + --namespace) installation from one chart via namespaceScope.
 - id: WP-1049
   name: Real-cluster kind + RustFS E2E acceptance suite and operator handbook documentation
   tier: surface
