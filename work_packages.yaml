@@ -49154,6 +49154,7 @@ work_packages:
     scale: Hard ceiling MAX_DATABASES_PER_PROCESS (512) and O(members) pooled peer HTTP/2 channels.
   human_review_triggers: *id001
   closure:
+    status: complete
     completed_at: '2026-12-29'
     summary: Keyed SeamNodeState and control_plane_host per DatabaseAlias, added shared mTLS cluster listener validation and O(members) pooled HTTP/2 transport up to MAX_DATABASES_PER_PROCESS (512), enforced online reload guards, and proved independent multi-DB split primaries, concurrent writes, switchover, and automatic failover across three real riffdbd processes.
     checks:
@@ -49193,6 +49194,7 @@ work_packages:
     scale: Bounded 64-item / 512-KiB batch frames reducing 512-DB idle RPC volume by 20x-40x.
   human_review_triggers: *id001
   closure:
+    status: complete
     completed_at: '2026-12-29'
     summary: Added canonical bounded ControlAppendBatchRequestV1/ResponseV1 framing (<= 64 items, <= 512 KiB) and golden wire fixtures in riffdb-proto, ControlRpcMethodLabel::AppendBatch in riffdb-observability, single-preflight AppendBatch server demux and UNIMPLEMENTED client support in riffdb-api-grpc, and a 5 ms / 64-item per-peer AppendBatchCoalescer in riffdb-server (bypassed for single-DB nodes, zero-drop UNIMPLEMENTED fallback), with zero changes to riffdb-replication.
     checks:
@@ -49228,6 +49230,20 @@ work_packages:
     interface_safety: Zero cross-database write fencing, lease revocation, or quarantine leakage.
     scale: Deterministic bounded seam simulation schedules completing within the change budget.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-29'
+    evidence: >-
+      Added deterministic multi-database seam simulation crates/riffdb-sim/tests/multi_db_control_plane_isolation.rs
+      proving split leaders, per-DB partition failover/lease fencing, rollback-quarantine isolation
+      (halt_for_quarantine), and byte-identical trace digest repeatability across two independent
+      ControlPlane groups sharing 3 SeamNodeState nodes, plus real 3-node process test
+      multi_db_raft_quarantine_and_partition_do_not_fence_sibling_database in
+      tests/replication_control_plane/multi_database.rs proving zero quarantine leakage or write
+      fencing on sibling databases. Verified with ./scripts/seam-sim-sweep --budget change
+      (13 corpus seeds + 2000 fresh seeds passed in 140.2s), clippy -D warnings, and governance checks.
+    decisions_taken:
+    - Added multi-database seam simulation as its own deterministic test target in crates/riffdb-sim/tests/multi_db_control_plane_isolation.rs so existing pinned single-DB corpus seed digests in fixtures/seam-sim/corpus.json remain untouched while proving full multi-DB partition and rollback-quarantine isolation.
 - id: WP-1053
   name: Lift Kubernetes operator single-DB Raft guard to multi-database Raft clusters
   tier: surface

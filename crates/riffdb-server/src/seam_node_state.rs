@@ -220,6 +220,13 @@ pub(crate) fn get_database(alias: &DatabaseAlias) -> Option<Arc<DatabaseSeamStat
 }
 
 /// RAII guard restoring the previous synchronous [`DatabaseAlias`] scope on drop.
+#[cfg(feature = "test-fixtures")]
+pub struct DatabaseScopeGuard {
+    previous: Option<DatabaseAlias>,
+}
+
+/// RAII guard restoring the previous synchronous [`DatabaseAlias`] scope on drop.
+#[cfg(not(feature = "test-fixtures"))]
 pub(crate) struct DatabaseScopeGuard {
     previous: Option<DatabaseAlias>,
 }
@@ -339,4 +346,27 @@ impl Drop for SeamNodeStateGuard {
 pub fn enter(state: Arc<SeamNodeState>) -> SeamNodeStateGuard {
     let previous = ACTIVE_STATE.with(|slot| slot.borrow_mut().replace(state));
     SeamNodeStateGuard { previous }
+}
+
+/// Enters `alias` as the active database scope on the current thread for multi-DB simulation.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+#[must_use]
+pub fn enter_database_for_sim(alias: DatabaseAlias) -> DatabaseScopeGuard {
+    enter_database(alias)
+}
+
+/// Registers `alias` on `state` for multi-DB simulation.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn register_database_for_sim(state: &SeamNodeState, alias: &DatabaseAlias) {
+    let _ = state.for_database(alias);
+}
+
+/// Returns the number of registered databases on `state` for multi-DB simulation.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+#[must_use]
+pub fn database_count_for_sim(state: &SeamNodeState) -> usize {
+    state.database_count()
 }

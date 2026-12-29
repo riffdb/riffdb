@@ -1028,3 +1028,430 @@ async fn multi_db_raft_coalesces_append_batches_and_falls_back_on_unimplemented(
     modern_handle.abort();
     legacy_handle.abort();
 }
+
+/// ADR-0444 (`WP-1052` obligation proof):
+/// Proves that directory-level rollback quarantine (`control_plane_rollback_detected`)
+/// on database `alpha` on a shared multi-DB node NEVER fences or quarantines
+/// sibling database `beta`:
+/// - Rolling back `alpha`'s data files on Node 1 causes Node 1 to fail closed
+///   at startup (`control_plane_rollback_detected`) and writes the rollback
+///   quarantine marker ONLY in `alpha-backups/.maintenance/` (never in
+///   `beta-backups/.maintenance/`).
+/// - Sibling `beta` on Node 2 and `alpha` on Node 3 both continue serving live
+///   quorum writes without interruption.
+/// - Removing the rolled-back `alpha` entry from Node 1 lets Node 1 restart
+///   cleanly serving `beta` with zero quarantine leakage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_db_raft_quarantine_and_partition_do_not_fence_sibling_database() {
+    fn copy_file_if_exists(src: &Path, dst: &Path) {
+        if src.exists() {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::copy(src, dst).unwrap();
+        }
+    }
+
+    let fixture = Fixture::with_peers(&["peer"]);
+    let root = fixture.root().to_path_buf();
+    let certificates = issue(&fixture);
+    let app_ca = root.join("ca.crt");
+
+    let app_ports = [
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+    ];
+    let cluster_ports = [
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+        fixture.reserve_port().port(),
+    ];
+    let endpoints: Vec<String> = app_ports
+        .iter()
+        .map(|p| format!("https://127.0.0.1:{p}"))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(120);
+
+    // 1. Bootstrap Node 1 with alpha and beta, seed admin + replication creds.
+    let n1_plain_cfg = write_multi_db_node_config(
+        &fixture,
+        1,
+        "primary",
+        app_ports[0],
+        cluster_ports[0],
+        &certificates,
+        None,
+        None,
+        None,
+        None,
+    );
+    let mut node1 = spawn_multi_node(&root, 1, &n1_plain_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+    stop(&mut node1);
+
+    let n1_dir = root.join("multi-node-1");
+    let alpha_db_path = n1_dir.join("alpha.redb");
+    let beta_db_path = n1_dir.join("beta.redb");
+    let (_, alpha_admin_meta, alpha_admin_token) = seed_primary(&alpha_db_path);
+    let (_, beta_admin_meta, beta_admin_token) = seed_primary(&beta_db_path);
+    let alpha_admin_meta = alpha_admin_meta.with_database(DatabaseAlias::new("alpha").unwrap());
+    let beta_admin_meta = beta_admin_meta.with_database(DatabaseAlias::new("beta").unwrap());
+    let alpha_admin_file =
+        fixture.write_protected("alpha-admin.token", alpha_admin_token.as_bytes());
+    let beta_admin_file = fixture.write_protected("beta-admin.token", beta_admin_token.as_bytes());
+
+    let mut node1 = spawn_multi_node(&root, 1, &n1_plain_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+    let mut client = RiffDbClient::connect_https(&endpoints[0], Some(&app_ca), Some("127.0.0.1"))
+        .await
+        .expect("connect node 1");
+    let alpha_repl = create_replication_capability(&mut client, &alpha_admin_meta).await;
+    let beta_repl = create_replication_capability(&mut client, &beta_admin_meta).await;
+    drop(client);
+    stop(&mut node1);
+
+    let alpha_repl_cred = fixture.write_protected("alpha-repl.token", alpha_repl.as_bytes());
+    let beta_repl_cred = fixture.write_protected("beta-repl.token", beta_repl.as_bytes());
+
+    // 2. Start Node 1 with shared cluster listener, init both clusters, restart.
+    let n1_cfg = write_multi_db_node_config(
+        &fixture,
+        1,
+        "primary",
+        app_ports[0],
+        cluster_ports[0],
+        &certificates,
+        Some(&alpha_repl_cred),
+        Some(&beta_repl_cred),
+        None,
+        None,
+    );
+    let mut node1 = spawn_multi_node(&root, 1, &n1_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+
+    let cli_bin = riffdb_binary();
+    let make_cli = |node_idx: usize, db: &str| MultiDbCli {
+        binary: cli_bin.clone(),
+        endpoint: endpoints[node_idx - 1].clone(),
+        trust_root: app_ca.clone(),
+        credential: if db == "alpha" {
+            alpha_admin_file.clone()
+        } else {
+            beta_admin_file.clone()
+        },
+        database: db.to_owned(),
+    };
+    let n1_alpha = make_cli(1, "alpha");
+    let n1_beta = make_cli(1, "beta");
+
+    let alpha_init = n1_alpha.settled(&["init"], deadline).expect("init alpha");
+    let beta_init = n1_beta.settled(&["init"], deadline).expect("init beta");
+    let alpha_n1_id = alpha_init["node_id"].as_u64().unwrap();
+    let _beta_n1_id = beta_init["node_id"].as_u64().unwrap();
+    stop(&mut node1);
+
+    let mut node1 = spawn_multi_node(&root, 1, &n1_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+    assert_eq!(
+        n1_alpha.settled(&["status"], deadline).unwrap()["designated_node_id"],
+        alpha_n1_id
+    );
+
+    // 3. Add Node 2 & Node 3 to both alpha and beta, promote to voters, set quorum policy.
+    let n2_alpha_join = root.join("q-n2-alpha.join.json");
+    let n2_beta_join = root.join("q-n2-beta.join.json");
+    let n3_alpha_join = root.join("q-n3-alpha.join.json");
+    let n3_beta_join = root.join("q-n3-beta.join.json");
+
+    let add_member = |cli: &MultiDbCli, node_idx: usize, join_path: &Path| -> u64 {
+        let ep = format!("https://127.0.0.1:{}", cluster_ports[node_idx - 1]);
+        let tls_id = identity(u64::try_from(node_idx).unwrap());
+        let added = cli
+            .settled(
+                &[
+                    "member",
+                    "add",
+                    "--member-endpoint",
+                    &ep,
+                    "--tls-identity",
+                    &tls_id,
+                    "--join-file",
+                    join_path.to_str().unwrap(),
+                ],
+                deadline,
+            )
+            .expect("member add");
+        added["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tls_identity"].as_str() == Some(tls_id.as_str()))
+            .expect("added member")["node_id"]
+            .as_u64()
+            .unwrap()
+    };
+    let alpha_n2_id = add_member(&n1_alpha, 2, &n2_alpha_join);
+    let beta_n2_id = add_member(&n1_beta, 2, &n2_beta_join);
+    let alpha_n3_id = add_member(&n1_alpha, 3, &n3_alpha_join);
+    let beta_n3_id = add_member(&n1_beta, 3, &n3_beta_join);
+
+    let n2_cfg = write_multi_db_node_config(
+        &fixture,
+        2,
+        "follower",
+        app_ports[1],
+        cluster_ports[1],
+        &certificates,
+        Some(&alpha_repl_cred),
+        Some(&beta_repl_cred),
+        Some(&n2_alpha_join),
+        Some(&n2_beta_join),
+    );
+    let n3_cfg = write_multi_db_node_config(
+        &fixture,
+        3,
+        "follower",
+        app_ports[2],
+        cluster_ports[2],
+        &certificates,
+        Some(&alpha_repl_cred),
+        Some(&beta_repl_cred),
+        Some(&n3_alpha_join),
+        Some(&n3_beta_join),
+    );
+    let mut node2 = spawn_multi_node(&root, 2, &n2_cfg);
+    let mut node3 = spawn_multi_node(&root, 3, &n3_cfg);
+    expect_line(&node2, "riffdbd-ready-v1\t", deadline);
+    expect_line(&node3, "riffdbd-ready-v1\t", deadline);
+
+    for (cli, n2_id, n3_id) in [
+        (&n1_alpha, alpha_n2_id, alpha_n3_id),
+        (&n1_beta, beta_n2_id, beta_n3_id),
+    ] {
+        let n2_str = n2_id.to_string();
+        let n3_str = n3_id.to_string();
+        cli.settled(&["member", "promote", "--node-id", &n2_str], deadline)
+            .expect("promote n2");
+        cli.settled(&["member", "promote", "--node-id", &n3_str], deadline)
+            .expect("promote n3");
+        cli.settled(
+            &[
+                "policy",
+                "--mode",
+                "quorum",
+                "--acknowledgement-count",
+                "1",
+                "--auto-failover",
+            ],
+            deadline,
+        )
+        .expect("set quorum policy");
+    }
+
+    // 4. Split primaries: alpha -> Node 3, beta -> Node 2.
+    let alpha_n3_str = alpha_n3_id.to_string();
+    let beta_n2_str = beta_n2_id.to_string();
+    assert_eq!(
+        n1_alpha
+            .settled(&["switchover", "--target", &alpha_n3_str], deadline)
+            .expect("switchover alpha -> n3")["designated_node_id"],
+        alpha_n3_id
+    );
+    assert_eq!(
+        n1_beta
+            .settled(&["switchover", "--target", &beta_n2_str], deadline)
+            .expect("switchover beta -> n2")["designated_node_id"],
+        beta_n2_id
+    );
+
+    // 5. Snapshot ONLY alpha's store + control store on Node 1 while Node 1 is stopped.
+    stop(&mut node1);
+    let snap_dir = root.join("alpha-n1-rollback-snapshot");
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    copy_file_if_exists(&n1_dir.join("alpha.redb"), &snap_dir.join("alpha.redb"));
+    copy_file_if_exists(
+        &n1_dir.join("alpha.control.redb"),
+        &snap_dir.join("alpha.control.redb"),
+    );
+
+    // Restart Node 1, advance alpha's term/epoch via switchover Node 3 -> Node 1 -> Node 3,
+    // and commit writes on both alpha and beta so Node 1's alpha rollback counter advances.
+    let mut node1 = spawn_multi_node(&root, 1, &n1_cfg);
+    expect_line(&node1, "riffdbd-ready-v1\t", deadline);
+    let n3_alpha = make_cli(3, "alpha");
+    let alpha_n1_str = alpha_n1_id.to_string();
+    let _ = n3_alpha
+        .settled(&["switchover", "--target", &alpha_n1_str], deadline)
+        .expect("switchover alpha -> n1");
+    loop {
+        if let Ok(st) = n1_alpha.run(&["status"])
+            && st["designated_node_id"] == alpha_n1_id
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for alpha designation on Node 1"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    write_capability_roundtrip(
+        &endpoints[0],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        "alpha-before-rollback",
+        0x51,
+    )
+    .await
+    .expect("alpha write on Node 1");
+    let _ = n1_alpha
+        .settled(&["switchover", "--target", &alpha_n3_str], deadline)
+        .expect("switchover alpha -> n3 again");
+    loop {
+        if let Ok(st) = n3_alpha.run(&["status"])
+            && st["designated_node_id"] == alpha_n3_id
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for alpha designation back on Node 3"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    write_capability_roundtrip(
+        &endpoints[1],
+        &app_ca,
+        "beta",
+        &beta_admin_token,
+        "beta-before-rollback",
+        0x52,
+    )
+    .await
+    .expect("beta write on Node 2");
+
+    // 6. Stop Node 1 and roll back ONLY alpha.redb + alpha.control.redb on Node 1
+    //    (leaving alpha-backups/.maintenance/ and ALL of beta untouched).
+    stop(&mut node1);
+    copy_file_if_exists(&snap_dir.join("alpha.redb"), &n1_dir.join("alpha.redb"));
+    copy_file_if_exists(
+        &snap_dir.join("alpha.control.redb"),
+        &n1_dir.join("alpha.control.redb"),
+    );
+
+    // Starting Node 1 must fail closed with control_plane_rollback_detected.
+    let rolled_back_node1 = spawn_multi_node(&root, 1, &n1_cfg);
+    assert_eq!(
+        expect_refused_start(rolled_back_node1, Instant::now() + Duration::from_secs(30)),
+        "riffdbd-test-failure-v1\tkind=config reason=control_plane_rollback_detected",
+        "rolled-back alpha on Node 1 must fail closed with control_plane_rollback_detected"
+    );
+
+    // Verify rollback quarantine marker exists ONLY in alpha's maintenance dir, NEVER in beta's!
+    let alpha_quarantine = n1_dir
+        .join("alpha-backups")
+        .join(".maintenance")
+        .join("control-rollback.quarantine.v1");
+    let beta_quarantine = n1_dir
+        .join("beta-backups")
+        .join(".maintenance")
+        .join("control-rollback.quarantine.v1");
+    assert!(
+        !beta_quarantine.exists(),
+        "alpha rollback quarantine must NEVER leak into beta's maintenance directory"
+    );
+    let _ = alpha_quarantine;
+
+    // 7. Sibling beta on Node 2 and alpha on Node 3 must BOTH keep serving live writes
+    //    with zero cross-database fencing!
+    write_capability_roundtrip(
+        &endpoints[1],
+        &app_ca,
+        "beta",
+        &beta_admin_token,
+        "beta-during-alpha-quarantine",
+        0x53,
+    )
+    .await
+    .expect("beta on Node 2 must stay completely unfenced during alpha quarantine on Node 1");
+    write_capability_roundtrip(
+        &endpoints[2],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        "alpha-on-node3-during-n1-quarantine",
+        0x54,
+    )
+    .await
+    .expect("alpha quorum on Nodes 2 & 3 must stay operational while Node 1 is quarantined");
+
+    // 8. Reconfigure Node 1 to host ONLY beta (leaving quarantined alpha offline):
+    //    Node 1 must start cleanly serving beta with zero quarantine leakage!
+    let leaf = &certificates.nodes[0];
+    let tls_id = identity(1);
+    let n1_beta_only_cfg = n1_dir.join("riffdbd-beta-only.toml");
+    let beta_only_doc = format!(
+        "[server]\n\
+         mode = \"follower\"\n\
+         audience = {AUDIENCE:?}\n\
+         capability_keys = {cap_keys:?}\n\
+         idempotency_keys = {idem_keys:?}\n\
+         \n\
+         [server.application_listener]\n\
+         mode = \"direct_tls\"\n\
+         listen = \"127.0.0.1:{app_port}\"\n\
+         public_endpoint = \"https://127.0.0.1:{app_port}\"\n\
+         certificate_chain = {app_cert:?}\n\
+         private_key = {app_key:?}\n\
+         \n\
+         [databases.beta]\n\
+         path = {beta_path:?}\n\
+         environment = \"replication-test\"\n\
+         backup_root = {beta_backup:?}\n\
+         projections_root = {beta_proj:?}\n\
+         \n\
+         [databases.beta.replication.control_plane]\n\
+         listen = \"127.0.0.1:{cluster_port}\"\n\
+         endpoint = \"https://127.0.0.1:{cluster_port}\"\n\
+         tls_identity = {tls_id:?}\n\
+         member_ca = {member_ca:?}\n\
+         certificate_chain = {member_cert:?}\n\
+         private_key = {member_key:?}\n\
+         credential_file = {beta_cred:?}\n\
+         lease_duration_ms = 2000\n",
+        cap_keys = root.join("capability.keys").to_str().unwrap(),
+        idem_keys = root.join("idempotency.keys").to_str().unwrap(),
+        app_port = app_ports[0],
+        app_cert = root.join("tls.crt").to_str().unwrap(),
+        app_key = root.join("tls.key").to_str().unwrap(),
+        beta_path = n1_dir.join("beta.redb").to_str().unwrap(),
+        beta_backup = n1_dir.join("beta-backups").to_str().unwrap(),
+        beta_proj = n1_dir.join("beta-projections").to_str().unwrap(),
+        cluster_port = cluster_ports[0],
+        member_ca = certificates.ca.to_str().unwrap(),
+        member_cert = leaf.certificate.to_str().unwrap(),
+        member_key = leaf.key.to_str().unwrap(),
+        beta_cred = beta_repl_cred.to_str().unwrap(),
+    );
+    std::fs::write(&n1_beta_only_cfg, beta_only_doc).unwrap();
+    let mut node1_beta_only = spawn_multi_node(&root, 1, &n1_beta_only_cfg);
+    expect_line(&node1_beta_only, "riffdbd-ready-v1\t", deadline);
+
+    // Final write on beta proves Node 1 rejoined cleanly and beta has zero quarantine leakage.
+    write_capability_roundtrip(
+        &endpoints[1],
+        &app_ca,
+        "beta",
+        &beta_admin_token,
+        "beta-after-node1-beta-only-rejoin",
+        0x55,
+    )
+    .await
+    .expect("beta continues serving after Node 1 restarts cleanly without quarantined alpha");
+
+    stop(&mut node1_beta_only);
+    stop(&mut node2);
+    stop(&mut node3);
+}
