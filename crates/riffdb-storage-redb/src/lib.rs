@@ -407,6 +407,14 @@ pub fn install_vote_epoch_source(
     vote_fence::install(source)
 }
 
+/// Installs (or refreshes) the per-database persisted-vote fence (`ADR-0444`).
+pub fn install_vote_epoch_source_for_database(
+    database_id: riffdb_types::DatabaseId,
+    source: std::sync::Arc<dyn Fn() -> Option<riffdb_types::LeadershipEpochV1> + Send + Sync>,
+) {
+    vote_fence::install_for_database(database_id, source);
+}
+
 /// Enters a per-node vote-epoch source scope for single-threaded deterministic
 /// multi-node simulation (ADR-0423 decision 3). Test-fixtures only.
 #[cfg(feature = "test-fixtures")]

@@ -171,7 +171,10 @@ impl PendingPrefixRefresh {
         // lineage epoch transiently fences primary-side receipts until the
         // control plane finishes its epoch step. Yield rather than refusing
         // the online retention lane permanently.
-        if !crate::vote_fence::permits(self.history.lineage().leadership_epoch()) {
+        if !crate::vote_fence::permits_for_database(
+            self.history.lineage().database_id(),
+            self.history.lineage().leadership_epoch(),
+        ) {
             return Ok((
                 PrefixRefreshPublication::Yielded,
                 elapsed_us(start, std::time::Instant::now()),
@@ -187,7 +190,8 @@ impl PendingPrefixRefresh {
                 Ok(prepared) => prepared,
                 Err(error)
                     if error.kind() == StorageErrorKind::Unavailable
-                        && !crate::vote_fence::permits(
+                        && !crate::vote_fence::permits_for_database(
+                            self.history.lineage().database_id(),
                             self.history.lineage().leadership_epoch(),
                         ) =>
                 {

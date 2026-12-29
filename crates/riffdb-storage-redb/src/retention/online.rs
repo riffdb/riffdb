@@ -567,7 +567,10 @@ impl RedbOnlineRetentionLane {
         // the online retention lane permanently.
         if let Ok(read) = self.shared.database.begin_read()
             && let Ok(Some(history)) = crate::changelog_v3_roots::read_checkpoint_roots(&read)
-            && !crate::vote_fence::permits(history.lineage().leadership_epoch())
+            && !crate::vote_fence::permits_for_database(
+                history.lineage().database_id(),
+                history.lineage().leadership_epoch(),
+            )
         {
             return Ok((
                 OnlineRetentionStep::Held(OnlineRetentionHold::RowBoundary),
@@ -823,9 +826,16 @@ impl RedbOperationalPorts {
             .begin_read()
             .map_err(transaction_error)?;
         let derived = self.begin_derived_read()?;
-        let current_epoch = crate::changelog_v3_roots::read_checkpoint_roots(&read)?
-            .map(|history| history.lineage().leadership_epoch());
-        if current_epoch.is_some_and(|epoch| !crate::vote_fence::permits(epoch)) {
+        let current_lineage =
+            crate::changelog_v3_roots::read_checkpoint_roots(&read)?.map(|history| {
+                (
+                    history.lineage().database_id(),
+                    history.lineage().leadership_epoch(),
+                )
+            });
+        if current_lineage
+            .is_some_and(|(db_id, epoch)| !crate::vote_fence::permits_for_database(db_id, epoch))
+        {
             phases.plan_us = elapsed_us(validating, std::time::Instant::now());
             access.abort()?;
             return Ok(OnlineRetentionStep::Held(OnlineRetentionHold::RowBoundary));
@@ -929,7 +939,9 @@ impl RedbOperationalPorts {
             Ok(fence) => fence,
             Err(error)
                 if error.kind() == StorageErrorKind::Unavailable
-                    && current_epoch.is_some_and(|epoch| !crate::vote_fence::permits(epoch)) =>
+                    && current_lineage.is_some_and(|(db_id, epoch)| {
+                        !crate::vote_fence::permits_for_database(db_id, epoch)
+                    }) =>
             {
                 return Ok(OnlineRetentionStep::Held(OnlineRetentionHold::RowBoundary));
             }

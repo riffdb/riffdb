@@ -443,7 +443,10 @@ impl ReplicationSourceControl {
             drop(derived);
             return self.journaled_yield(AdmissionYield::PendingJournal);
         }
-        if !crate::vote_fence::permits(history.lineage().leadership_epoch()) {
+        if !crate::vote_fence::permits_for_database(
+            history.lineage().database_id(),
+            history.lineage().leadership_epoch(),
+        ) {
             drop(derived);
             return self.journaled_yield(AdmissionYield::BusyWriter);
         }
@@ -469,7 +472,10 @@ impl ReplicationSourceControl {
                     derived.restore(previous_derived_floor);
                 }
                 if error.kind() == StorageErrorKind::Unavailable
-                    && !crate::vote_fence::permits(history.lineage().leadership_epoch())
+                    && !crate::vote_fence::permits_for_database(
+                        history.lineage().database_id(),
+                        history.lineage().leadership_epoch(),
+                    )
                 {
                     drop(derived);
                     return self.journaled_yield(AdmissionYield::BusyWriter);

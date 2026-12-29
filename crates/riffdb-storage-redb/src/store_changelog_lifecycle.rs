@@ -40,7 +40,10 @@ pub(super) fn prepare(
     // The lifecycle receipt is deferred, not refused, once the vote maps
     // above the lineage epoch, so activation and close still advance the
     // lifecycle state (ADR-0408 decision 7).
-    if !crate::vote_fence::permits(history.lineage().leadership_epoch()) {
+    if !crate::vote_fence::permits_for_database(
+        history.lineage().database_id(),
+        history.lineage().leadership_epoch(),
+    ) {
         return Ok(None);
     }
     // Likewise once this lineage is handed off: a former primary writes no

@@ -257,7 +257,10 @@ impl RedbWriteAccess {
         // frames in the journal still drain cleanly (ADR-0387 decision 6(a)).
         if (prune.is_some() || source_cut.is_some() || transition.is_some())
             && let Some(history) = changelog_predecessor
-            && !crate::vote_fence::permits(history.lineage().leadership_epoch())
+            && !crate::vote_fence::permits_for_database(
+                history.lineage().database_id(),
+                history.lineage().leadership_epoch(),
+            )
         {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
@@ -580,7 +583,10 @@ impl RedbWriteAccess {
             // prune/receipt reservations roll back cleanly.
             if (prune.is_some() || source_cut.is_some() || transition.is_some())
                 && let Some(history) = changelog_predecessor
-                && !crate::vote_fence::permits(history.lineage().leadership_epoch())
+                && !crate::vote_fence::permits_for_database(
+                    history.lineage().database_id(),
+                    history.lineage().leadership_epoch(),
+                )
             {
                 return Err(storage_error(StorageErrorKind::Unavailable));
             }

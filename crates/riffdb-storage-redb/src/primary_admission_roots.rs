@@ -160,7 +160,8 @@ fn validate_write_receipt_fields(
     // Every receipt this node writes itself, whatever its kind, is fenced
     // here by its persisted vote (ADR-0408 decision 7), while already-durable
     // journal frames remain drainable after a vote moves (ADR-0387 decision 6(a)).
-    crate::vote_fence::require_permitted_for_origin(
+    crate::vote_fence::require_permitted_for_origin_and_database(
+        history.lineage().database_id(),
         attribution,
         history.lineage().leadership_epoch(),
         drained_journal,
