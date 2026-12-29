@@ -84,6 +84,7 @@
 - [Configuration](configuration.md)
 - [Durable Local Outbox Archive](operations/LOCAL-OUTBOX-ARCHIVE.md)
 - [Helm Operations](operations/HELM-OPERATIONS.md)
+- [Kubernetes Operator](operations/KUBERNETES-OPERATOR.md)
 - [Remote and Local Application Ingress](operations/REMOTE-INGRESS.md)
 - [Follower Registration and Retirement](operations/FOLLOWER-ADMINISTRATION.md)
 - [Control-Plane Promotion](operations/CONTROL-PLANE-PROMOTION.md)

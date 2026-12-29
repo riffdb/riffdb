@@ -1,0 +1,121 @@
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBCluster
+metadata:
+  name: pool-e2e
+  namespace: riffdb-e2e
+spec:
+  image:
+    repository: riffdb/riffdb
+    tag: "0.3.0-e2e"
+    pullPolicy: IfNotPresent
+  topology:
+    mode: standalone
+    voters: 1
+    learners: 0
+  listener:
+    port: 7443
+    clusterPort: 7444
+    audience: pool-e2e
+    terminationGracePeriodSeconds: 25
+  tls:
+    mode: internal
+  digestKeys:
+    mode: generated
+  storage:
+    data:
+      size: 2Gi
+    backups:
+      size: 2Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+---
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBDatabase
+metadata:
+  name: billing
+  namespace: riffdb-e2e
+spec:
+  clusterRef:
+    name: pool-e2e
+  alias: billing
+  bootstrap:
+    mode: managed
+    operatorSecretName: billing-operator-cred
+  hibernation:
+    idleHibernateSeconds: 300
+---
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBDatabase
+metadata:
+  name: analytics
+  namespace: riffdb-e2e
+spec:
+  clusterRef:
+    name: pool-e2e
+  alias: analytics
+  bootstrap:
+    mode: managed
+    operatorSecretName: analytics-operator-cred
+---
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBBackup
+metadata:
+  name: billing-e2e-snap-1
+  namespace: riffdb-e2e
+spec:
+  databaseRef:
+    name: billing
+  backupName: billing-e2e-snap-1
+  objectStore:
+    enabled: true
+    bucket: riffdb-e2e-backups
+    prefix: standalone/billing
+    endpoint: http://rustfs.riffdb-e2e.svc:9000
+    region: us-east-1
+    forcePathStyle: true
+    allowInsecureHttp: true
+    credentialsSecretRef: rustfs-creds
+  localRetention:
+    retireAfterUpload: true
+---
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBScheduledBackup
+metadata:
+  name: billing-nightly
+  namespace: riffdb-e2e
+spec:
+  databaseRef:
+    name: billing
+  schedule: "0 2 * * *"
+  suspend: false
+  objectStore:
+    enabled: true
+    bucket: riffdb-e2e-backups
+    prefix: standalone/billing
+    endpoint: http://rustfs.riffdb-e2e.svc:9000
+    region: us-east-1
+    forcePathStyle: true
+    allowInsecureHttp: true
+    credentialsSecretRef: rustfs-creds
+  localRetention:
+    retireAfterUpload: true
+  retention:
+    retainCount: 3
+---
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBRestore
+metadata:
+  name: billing-in-place-restore
+  namespace: riffdb-e2e
+spec:
+  source:
+    backupRef: billing-e2e-snap-1
+  target:
+    mode: inPlace
+    databaseRef:
+      name: billing
+    confirmReplaceCurrentDatabase: true

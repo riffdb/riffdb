@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Public-boundary E2E acceptance runner for riffdb-operator (ADR-0443, WP-1049).
+#   ./scripts/check-operator-e2e --self-test  : offline CRD, manifest, and loopback SigV4 sync E2E
+#   ./scripts/check-operator-e2e              : full ephemeral kind + RustFS E2E acceptance
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+exec python3 tests/kubernetes_operator/e2e_harness.py "$@"

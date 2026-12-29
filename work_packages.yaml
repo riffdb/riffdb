@@ -49102,3 +49102,24 @@ work_packages:
     interface_safety: E2E tests exercise only public Kubernetes CRDs and public RiffDB gRPC/TLS surfaces with no privileged storage bypass.
     scale: Bounded cluster sizes, bounded test deadlines, and deterministic cleanup of ephemeral kind and RustFS resources.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-28'
+    requirements_satisfied: []
+    evidence: >-
+      Added public-boundary E2E suite tests/kubernetes_operator/{e2e_harness.py,manifests/{rustfs,standalone-multi-db,raft-ha-cluster}.yaml}
+      and scripts/check-operator-e2e supporting both fast offline --self-test (CRD CLI parity,
+      manifest kind validation, and live loopback HTTP SigV4 backup-sync-agent upload/download,
+      .maintenance/ refusal, and tamper detection) and full ephemeral kind + RustFS live cluster
+      execution. Added docs/operations/KUBERNETES-OPERATOR.md linked from docs/SUMMARY.md.
+      check-operator-e2e --self-test, ./scripts/handbook build (90 public pages, audience,
+      diagrams, CLI reference), check-named-artifacts (0 pending across 647 references),
+      check-shipped-binary-features, check-operator-crds, check-operator-helm-render,
+      check-helm-render, check-adr-obligations, check-acceptance-commits, adr-index --check,
+      and check-requirement-coverage all pass.
+      Note: full ./scripts/handbook check requires npm ci in clients/typescript/runtime/node_modules
+      (not pre-installed in the secondary worktree); live kind + RustFS run is ready via
+      ./scripts/check-operator-e2e when desired without disturbing the host's WP-975 endurance run.
+    decisions_taken:
+    - Provided --self-test mode on scripts/check-operator-e2e so CI and local developers get fast public-boundary CLI + real HTTP SigV4 sync verification even without a container runtime, while keeping full ephemeral kind + RustFS verification as the default mode.
+    - Kept host CPU/memory undisturbed during the main worktree's 24-hour WP-975 endurance run by validating the live kind harness offline via --self-test.

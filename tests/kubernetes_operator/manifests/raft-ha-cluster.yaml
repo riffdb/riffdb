@@ -1,0 +1,86 @@
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBCluster
+metadata:
+  name: ha-e2e
+  namespace: riffdb-e2e
+spec:
+  image:
+    repository: riffdb/riffdb
+    tag: "0.3.0-e2e"
+    pullPolicy: IfNotPresent
+  topology:
+    mode: raft
+    voters: 3
+    learners: 0
+  replication:
+    commitAcknowledgement: quorum
+    quorumAckFollowers: 1
+    autoFailover: true
+  listener:
+    port: 7443
+    clusterPort: 7444
+    audience: ha-e2e
+    terminationGracePeriodSeconds: 25
+  tls:
+    mode: internal
+  digestKeys:
+    mode: generated
+  storage:
+    data:
+      size: 2Gi
+    backups:
+      size: 2Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+---
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBDatabase
+metadata:
+  name: ledger
+  namespace: riffdb-e2e
+spec:
+  clusterRef:
+    name: ha-e2e
+  alias: ledger
+  bootstrap:
+    mode: managed
+    operatorSecretName: ledger-operator-cred
+---
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBBackup
+metadata:
+  name: ledger-e2e-snap-1
+  namespace: riffdb-e2e
+spec:
+  databaseRef:
+    name: ledger
+  backupName: ledger-e2e-snap-1
+  objectStore:
+    enabled: true
+    bucket: riffdb-e2e-backups
+    prefix: raft/ledger
+    endpoint: http://rustfs.riffdb-e2e.svc:9000
+    region: us-east-1
+    forcePathStyle: true
+    allowInsecureHttp: true
+    credentialsSecretRef: rustfs-creds
+  localRetention:
+    retireAfterUpload: true
+---
+apiVersion: riffdb.dev/v1alpha1
+kind: RiffDBRestore
+metadata:
+  name: ledger-dr-restore
+  namespace: riffdb-e2e
+spec:
+  source:
+    backupRef: ledger-e2e-snap-1
+  target:
+    mode: newCluster
+    clusterRef:
+      name: ha-e2e-dr
+    confirmReplaceCurrentDatabase: false
