@@ -392,6 +392,47 @@ spec:
                     - memoryLimit
                     - memoryRequest
                   type: object
+                security:
+                  default:
+                    keyRotation:
+                      enabled: false
+                      maxCapabilityLifetimeSeconds: 2592000
+                      retireGraceHours: 24
+                      rotateEveryHours: 720
+                  description: Cluster-wide security automation (for example automated digest-key rotation).
+                  properties:
+                    keyRotation:
+                      default:
+                        enabled: false
+                        maxCapabilityLifetimeSeconds: 2592000
+                        retireGraceHours: 24
+                        rotateEveryHours: 720
+                      description: Opt-in automated rotation of capability and idempotency digest keys.
+                      properties:
+                        enabled:
+                          default: false
+                          description: Enables automated rotation of `capability.keys` and `idempotency.keys` without pod restarts.
+                          type: boolean
+                        maxCapabilityLifetimeSeconds:
+                          default: 2592000
+                          description: Maximum capability lifetime in seconds used to guard retirement (`3600..=2592000`, default 30 days).
+                          format: uint64
+                          minimum: 0.0
+                          type: integer
+                        retireGraceHours:
+                          default: 24
+                          description: Additional grace hours after `maxCapabilityLifetimeSeconds` before retiring an inactive verifying key (`1..=720`, default `24`).
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        rotateEveryHours:
+                          default: 720
+                          description: Rotation cadence in hours (`24..=8760`, default `720` = 30 days).
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                      type: object
+                  type: object
                 storage:
                   description: Per-instance persistent storage specs.
                   properties:

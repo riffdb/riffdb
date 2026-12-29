@@ -99,6 +99,7 @@ fn base_cluster(name: &str) -> RiffDBCluster {
             upgrade: UpgradeSpec::default(),
             maintenance: MaintenanceSpec::default(),
             network: crate::crd::cluster::ClusterNetworkSpec::default(),
+            security: crate::crd::cluster::ClusterSecuritySpec::default(),
         },
         status: None,
     }

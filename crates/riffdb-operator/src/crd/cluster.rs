@@ -8,12 +8,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::validation::{
-    MAX_CLOCK_RATE_ERROR_PPM, MAX_CLUSTER_LEARNERS, MAX_LEASE_DURATION_MS,
-    MAX_MEMBER_CERT_DURATION_HOURS, MAX_NETWORK_POLICY_PEERS, MAX_OPERATOR_HTTP2_STREAMS,
-    MAX_OPERATOR_LISTENER_CONNECTIONS, MIN_CLOCK_RATE_ERROR_PPM, MIN_LEASE_DURATION_MS,
-    ValidationError, ValidationIssue, is_forbidden_link_local_cidr, parse_positive_hours_duration,
-    parse_storage_quantity_bytes, validate_database_alias, validate_immutable_image,
-    validate_k8s_object_name,
+    MAX_CLOCK_RATE_ERROR_PPM, MAX_CLUSTER_LEARNERS, MAX_CREDENTIAL_LIFETIME_SECONDS,
+    MAX_LEASE_DURATION_MS, MAX_MEMBER_CERT_DURATION_HOURS, MAX_NETWORK_POLICY_PEERS,
+    MAX_OPERATOR_HTTP2_STREAMS, MAX_OPERATOR_LISTENER_CONNECTIONS, MIN_CLOCK_RATE_ERROR_PPM,
+    MIN_LEASE_DURATION_MS, ValidationError, ValidationIssue, is_forbidden_link_local_cidr,
+    parse_positive_hours_duration, parse_storage_quantity_bytes, validate_database_alias,
+    validate_immutable_image, validate_k8s_object_name,
 };
 
 /// Desired deployment mode of a `RiffDBCluster`.
@@ -653,6 +653,55 @@ impl Default for ClusterNetworkSpec {
     }
 }
 
+/// Opt-in automated zero-restart rotation of `capability.keys` and `idempotency.keys`
+/// (`ADR-0445` Decision 4).
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DigestKeyRotationSpec {
+    /// Enables automated rotation of `capability.keys` and `idempotency.keys` without pod restarts.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Rotation cadence in hours (`24..=8760`, default `720` = 30 days).
+    #[serde(default = "default_key_rotation_interval_hours")]
+    pub rotate_every_hours: u32,
+    /// Maximum capability lifetime in seconds used to guard retirement (`3600..=2592000`, default 30 days).
+    #[serde(default = "default_max_capability_lifetime_seconds")]
+    pub max_capability_lifetime_seconds: u64,
+    /// Additional grace hours after `maxCapabilityLifetimeSeconds` before retiring an inactive verifying key (`1..=720`, default `24`).
+    #[serde(default = "default_key_retire_grace_hours")]
+    pub retire_grace_hours: u32,
+}
+
+impl Default for DigestKeyRotationSpec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rotate_every_hours: default_key_rotation_interval_hours(),
+            max_capability_lifetime_seconds: default_max_capability_lifetime_seconds(),
+            retire_grace_hours: default_key_retire_grace_hours(),
+        }
+    }
+}
+
+const fn default_key_rotation_interval_hours() -> u32 {
+    720
+}
+const fn default_max_capability_lifetime_seconds() -> u64 {
+    2_592_000
+}
+const fn default_key_retire_grace_hours() -> u32 {
+    24
+}
+
+/// Cluster-wide security automation settings (`ADR-0445` Decision 4).
+#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterSecuritySpec {
+    /// Opt-in automated rotation of capability and idempotency digest keys.
+    #[serde(default)]
+    pub key_rotation: DigestKeyRotationSpec,
+}
+
 /// Specification of a `RiffDBCluster` custom resource (`riffdb.dev/v1alpha1`).
 #[derive(CustomResource, Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[kube(
@@ -704,6 +753,9 @@ pub struct RiffDBClusterSpec {
     /// Strict Ingress and default-deny Egress `NetworkPolicy` controls.
     #[serde(default)]
     pub network: ClusterNetworkSpec,
+    /// Cluster-wide security automation (for example automated digest-key rotation).
+    #[serde(default)]
+    pub security: ClusterSecuritySpec,
 }
 
 /// Observed status of one managed `riffdbd` instance (`Pod` + `PVC` pair).
@@ -998,6 +1050,38 @@ impl RiffDBClusterSpec {
             }
         }
         self.validate_network_policy(issues);
+        self.validate_security(issues);
+    }
+
+    fn validate_security(&self, issues: &mut Vec<ValidationIssue>) {
+        let kr = &self.security.key_rotation;
+        if kr.enabled {
+            if !(24..=8_760).contains(&kr.rotate_every_hours) {
+                issues.push(ValidationIssue::new(
+                    "spec.security.keyRotation.rotateEveryHours",
+                    "key_rotation_interval_out_of_range",
+                    "rotateEveryHours must be within 24..=8760",
+                ));
+            }
+            if !(3_600..=MAX_CREDENTIAL_LIFETIME_SECONDS)
+                .contains(&kr.max_capability_lifetime_seconds)
+            {
+                issues.push(ValidationIssue::new(
+                    "spec.security.keyRotation.maxCapabilityLifetimeSeconds",
+                    "key_rotation_lifetime_out_of_range",
+                    format!(
+                        "maxCapabilityLifetimeSeconds must be within 3600..={MAX_CREDENTIAL_LIFETIME_SECONDS}"
+                    ),
+                ));
+            }
+            if !(1..=720).contains(&kr.retire_grace_hours) {
+                issues.push(ValidationIssue::new(
+                    "spec.security.keyRotation.retireGraceHours",
+                    "key_rotation_grace_out_of_range",
+                    "retireGraceHours must be within 1..=720",
+                ));
+            }
+        }
     }
 
     fn validate_network_policy(&self, issues: &mut Vec<ValidationIssue>) {
@@ -1338,6 +1422,7 @@ mod tests {
             upgrade: UpgradeSpec::default(),
             maintenance: MaintenanceSpec::default(),
             network: ClusterNetworkSpec::default(),
+            security: ClusterSecuritySpec::default(),
         }
     }
 

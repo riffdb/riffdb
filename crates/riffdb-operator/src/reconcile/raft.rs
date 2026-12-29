@@ -40,8 +40,9 @@ use crate::reconcile::network::{
     reconcile_raft_network,
 };
 use crate::reconcile::standalone::{
-    CONTAINER_RIFFDBD, KEY_CLIENT_CA_CERT, RIFFDB_UID_GID, backups_pvc_name, data_pvc_name,
-    format_image_ref, instance_name_for_sequence, pod_is_ready, reconcile_rwo_pvc,
+    CONTAINER_RIFFDBD, KEY_CLIENT_CA_CERT, RIFFDB_UID_GID, backups_pvc_name,
+    build_bootstrap_agent_container, data_pvc_name, format_image_ref, instance_name_for_sequence,
+    pod_is_ready, reconcile_rwo_pvc,
 };
 use crate::tls::{
     KEY_APP_CA_CERT, KEY_CAPABILITY_KEYS, KEY_IDEMPOTENCY_KEYS, KEY_MEMBER_CA_CERT,
@@ -286,8 +287,8 @@ pub async fn reconcile_raft_cluster(
         ));
     }
 
-    // 1. Reconcile cluster-wide digest keys Secret.
-    reconcile_digest_keys(store, namespace, cluster_name, &cluster.spec).await?;
+    // 1. Reconcile cluster-wide digest keys Secret (auto-rotates when spec.security.keyRotation.enabled).
+    let _ = reconcile_digest_keys(store, clock, namespace, cluster_name, &cluster.spec).await?;
 
     let mut status = cluster.status.clone().unwrap_or_default();
     status.observed_generation = observed_gen;
@@ -1390,6 +1391,9 @@ pub async fn ensure_member_resources_multi(
     .map_err(RaftReconcileError::Validation)?;
 
     if store.get_pod(namespace, instance_name).await?.is_none() {
+        let enable_init_agent = dbs
+            .iter()
+            .any(|db| db.spec.bootstrap.mode == crate::crd::DatabaseBootstrapMode::InitAgent);
         let pod = build_raft_member_pod(
             namespace,
             cluster_name,
@@ -1402,6 +1406,7 @@ pub async fn ensure_member_resources_multi(
             &join_mounts,
             &data_pvc,
             &backups_pvc,
+            enable_init_agent,
         );
         store.create_pod(namespace, pod).await?;
     }
@@ -1762,6 +1767,7 @@ fn build_raft_member_pod(
     join_mounts: &[(String, String, bool)],
     data_pvc: &str,
     backups_pvc: &str,
+    enable_init_agent: bool,
 ) -> Pod {
     let image_ref = format_image_ref(&spec.image);
     let mut labels = cluster_labels(cluster_name, "server");
@@ -2039,7 +2045,7 @@ fn build_raft_member_pod(
             .backup_sync
             .image
             .as_ref()
-            .map_or_else(|| image_ref, format_image_ref);
+            .map_or_else(|| image_ref.clone(), format_image_ref);
         containers.push(Container {
             name: "backup-sync-agent".to_owned(),
             image: Some(sync_image),
@@ -2069,6 +2075,9 @@ fn build_raft_member_pod(
             }]),
             ..Container::default()
         });
+    }
+    if enable_init_agent {
+        containers.push(build_bootstrap_agent_container(spec, &image_ref));
     }
 
     Pod {

@@ -45,6 +45,12 @@ pub const KEY_MEMBER_KEY: &str = "member-key.pem";
 pub const KEY_CAPABILITY_KEYS: &str = "capability.keys";
 /// Canonical secret key for idempotency digest keys.
 pub const KEY_IDEMPOTENCY_KEYS: &str = "idempotency.keys";
+/// Non-secret JSON metadata key recording key version creation/demotion timestamps for safe retirement (`ADR-0445` Decision 4).
+pub const KEY_DIGEST_KEY_METADATA: &str = "key-rotation-metadata.json";
+
+const CAPABILITY_KEYS_HEADER: &str = "riffdb-capability-digest-keys-v1";
+const IDEMPOTENCY_KEYS_HEADER: &str = "riffdb-idempotency-digest-keys-v1";
+const MAX_DIGEST_KEY_RING_LEN: usize = 8;
 
 /// Ten-year validity in seconds for internal root CAs.
 const INTERNAL_CA_VALIDITY_SECONDS: u64 = 3_650 * 86_400;
@@ -153,24 +159,58 @@ pub fn instance_member_tls_secret_name(instance_name: &str) -> String {
     format!("{instance_name}-member-tls")
 }
 
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KeyVersionTimestamps {
+    created_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    demoted_at_unix: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DigestKeyRotationMetadata {
+    #[serde(default)]
+    capability: BTreeMap<u32, KeyVersionTimestamps>,
+    #[serde(default)]
+    idempotency: BTreeMap<u32, KeyVersionTimestamps>,
+}
+
+/// Non-secret summary of one `reconcile_digest_keys` pass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DigestKeyReconcileOutcome {
+    /// Active capability digest key ID after reconciliation.
+    pub active_capability_key_id: u32,
+    /// Active idempotency digest key ID after reconciliation.
+    pub active_idempotency_key_id: u32,
+    /// Whether a new key version was promoted during this pass.
+    pub rotated: bool,
+    /// Number of expired verifying keys retired across both namespaces during this pass.
+    pub retired_count: usize,
+}
+
 /// Reconciles `<spec.digestKeys.secretRef>` (`capability.keys` and `idempotency.keys`).
 ///
-/// Never overwrites an existing Secret. Generates two strictly distinct 32-byte
-/// random hex keys via `ring::rand::SystemRandom` when `autoGenerate: true`.
+/// Never overwrites an existing Secret unless `spec.security.keyRotation.enabled` is true.
+/// When automated rotation is enabled (`ADR-0445` Decision 4), prepends fresh strictly
+/// distinct key versions once `rotateEveryHours` elapses and retires inactive verifying
+/// keys only after `demotedAt + maxCapabilityLifetimeSeconds + retireGraceHours` elapses,
+/// never dropping an un-expired verifying key or exceeding 8 keys per ring.
 pub async fn reconcile_digest_keys(
     store: &dyn KubeStore,
+    clock: &dyn Clock,
     namespace: &str,
     cluster_name: &str,
     spec: &RiffDBClusterSpec,
-) -> Result<(), TlsReconcileError> {
+) -> Result<DigestKeyReconcileOutcome, TlsReconcileError> {
     let secret_name = &spec.digest_keys.secret_ref;
+    let now = clock.now_unix_seconds();
+
     if let Some(existing) = store.get_secret(namespace, secret_name).await? {
         let cap = read_secret_utf8(&existing, KEY_CAPABILITY_KEYS);
         let idem = read_secret_utf8(&existing, KEY_IDEMPOTENCY_KEYS);
-        match (cap, idem) {
-            (Some(c), Some(i)) if !c.trim().is_empty() && !i.trim().is_empty() && c != i => {
-                return Ok(());
-            }
+        let (cap_doc, idem_doc) = match (cap, idem) {
+            (Some(c), Some(i)) if !c.trim().is_empty() && !i.trim().is_empty() && c != i => (c, i),
             _ => {
                 return Err(TlsReconcileError::MissingSecret {
                     secret_name: secret_name.clone(),
@@ -178,7 +218,163 @@ pub async fn reconcile_digest_keys(
                         .to_owned(),
                 });
             }
+        };
+
+        let mut cap_entries = parse_digest_key_doc(&cap_doc, CAPABILITY_KEYS_HEADER, secret_name)?;
+        let mut idem_entries =
+            parse_digest_key_doc(&idem_doc, IDEMPOTENCY_KEYS_HEADER, secret_name)?;
+
+        if !spec.security.key_rotation.enabled {
+            return Ok(DigestKeyReconcileOutcome {
+                active_capability_key_id: cap_entries[0].0,
+                active_idempotency_key_id: idem_entries[0].0,
+                rotated: false,
+                retired_count: 0,
+            });
         }
+
+        let mut meta: DigestKeyRotationMetadata =
+            read_secret_utf8(&existing, KEY_DIGEST_KEY_METADATA)
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+        let mut metadata_dirty = false;
+
+        // Backfill missing timestamps conservatively at `now` so legacy keys are never retired prematurely.
+        for (idx, (id, _)) in cap_entries.iter().enumerate() {
+            meta.capability.entry(*id).or_insert_with(|| {
+                metadata_dirty = true;
+                KeyVersionTimestamps {
+                    created_at_unix: now,
+                    demoted_at_unix: (idx > 0).then_some(now),
+                }
+            });
+        }
+        for (idx, (id, _)) in idem_entries.iter().enumerate() {
+            meta.idempotency.entry(*id).or_insert_with(|| {
+                metadata_dirty = true;
+                KeyVersionTimestamps {
+                    created_at_unix: now,
+                    demoted_at_unix: (idx > 0).then_some(now),
+                }
+            });
+        }
+
+        let kr = &spec.security.key_rotation;
+        let retire_window_secs = kr
+            .max_capability_lifetime_seconds
+            .saturating_add(u64::from(kr.retire_grace_hours).saturating_mul(3_600));
+        let rotate_interval_secs = u64::from(kr.rotate_every_hours).saturating_mul(3_600);
+
+        let retired_cap = retire_expired_keys(
+            &mut cap_entries,
+            &mut meta.capability,
+            now,
+            retire_window_secs,
+        );
+        let retired_idem = retire_expired_keys(
+            &mut idem_entries,
+            &mut meta.idempotency,
+            now,
+            retire_window_secs,
+        );
+        let retired_count = retired_cap + retired_idem;
+
+        let cap_active_created = meta
+            .capability
+            .get(&cap_entries[0].0)
+            .map_or(now, |t| t.created_at_unix);
+        let idem_active_created = meta
+            .idempotency
+            .get(&idem_entries[0].0)
+            .map_or(now, |t| t.created_at_unix);
+
+        let rotation_due = now >= cap_active_created.saturating_add(rotate_interval_secs)
+            || now >= idem_active_created.saturating_add(rotate_interval_secs);
+
+        let mut rotated = false;
+        if rotation_due
+            && cap_entries.len() < MAX_DIGEST_KEY_RING_LEN
+            && idem_entries.len() < MAX_DIGEST_KEY_RING_LEN
+        {
+            let rng = SystemRandom::new();
+            let existing_materials: Vec<&str> = cap_entries
+                .iter()
+                .chain(idem_entries.iter())
+                .map(|(_, hex)| hex.as_str())
+                .collect();
+            let new_cap_hex = generate_distinct_hex(&rng, &existing_materials)?;
+            let mut all_with_cap = existing_materials;
+            all_with_cap.push(&new_cap_hex);
+            let new_idem_hex = generate_distinct_hex(&rng, &all_with_cap)?;
+
+            let prev_cap_id = cap_entries[0].0;
+            let prev_idem_id = idem_entries[0].0;
+            let next_cap_id = cap_entries
+                .iter()
+                .map(|(id, _)| *id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let next_idem_id = idem_entries
+                .iter()
+                .map(|(id, _)| *id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+
+            if let Some(prev) = meta.capability.get_mut(&prev_cap_id)
+                && prev.demoted_at_unix.is_none()
+            {
+                prev.demoted_at_unix = Some(now);
+            }
+            if let Some(prev) = meta.idempotency.get_mut(&prev_idem_id)
+                && prev.demoted_at_unix.is_none()
+            {
+                prev.demoted_at_unix = Some(now);
+            }
+
+            cap_entries.insert(0, (next_cap_id, new_cap_hex));
+            idem_entries.insert(0, (next_idem_id, new_idem_hex));
+            meta.capability.insert(
+                next_cap_id,
+                KeyVersionTimestamps {
+                    created_at_unix: now,
+                    demoted_at_unix: None,
+                },
+            );
+            meta.idempotency.insert(
+                next_idem_id,
+                KeyVersionTimestamps {
+                    created_at_unix: now,
+                    demoted_at_unix: None,
+                },
+            );
+            rotated = true;
+        }
+
+        if rotated || retired_count > 0 || metadata_dirty {
+            let next_cap_doc = render_digest_key_doc(CAPABILITY_KEYS_HEADER, &cap_entries);
+            let next_idem_doc = render_digest_key_doc(IDEMPOTENCY_KEYS_HEADER, &idem_entries);
+            let meta_json = serde_json::to_vec(&meta).unwrap_or_else(|_| b"{}".to_vec());
+            let secret = build_secret(
+                namespace,
+                secret_name,
+                cluster_labels(cluster_name, "digest-keys"),
+                BTreeMap::from([
+                    (KEY_CAPABILITY_KEYS.to_owned(), next_cap_doc.into_bytes()),
+                    (KEY_IDEMPOTENCY_KEYS.to_owned(), next_idem_doc.into_bytes()),
+                    (KEY_DIGEST_KEY_METADATA.to_owned(), meta_json),
+                ]),
+            );
+            store.upsert_secret(namespace, secret).await?;
+        }
+
+        return Ok(DigestKeyReconcileOutcome {
+            active_capability_key_id: cap_entries[0].0,
+            active_idempotency_key_id: idem_entries[0].0,
+            rotated,
+            retired_count,
+        });
     }
 
     if !spec.digest_keys.auto_generate {
@@ -190,16 +386,27 @@ pub async fn reconcile_digest_keys(
 
     let rng = SystemRandom::new();
     let cap_hex = random_hex_32(&rng)?;
-    let mut idem_hex = random_hex_32(&rng)?;
-    if idem_hex == cap_hex {
-        idem_hex = random_hex_32(&rng)?;
-    }
-    if idem_hex == cap_hex {
-        return Err(TlsReconcileError::EntropyUnavailable);
-    }
+    let idem_hex = generate_distinct_hex(&rng, &[cap_hex.as_str()])?;
 
-    let cap_doc = format!("riffdb-capability-digest-keys-v1\n1:{cap_hex}\n");
-    let idem_doc = format!("riffdb-idempotency-digest-keys-v1\n1:{idem_hex}\n");
+    let cap_doc = format!("{CAPABILITY_KEYS_HEADER}\n1:{cap_hex}\n");
+    let idem_doc = format!("{IDEMPOTENCY_KEYS_HEADER}\n1:{idem_hex}\n");
+    let meta = DigestKeyRotationMetadata {
+        capability: BTreeMap::from([(
+            1,
+            KeyVersionTimestamps {
+                created_at_unix: now,
+                demoted_at_unix: None,
+            },
+        )]),
+        idempotency: BTreeMap::from([(
+            1,
+            KeyVersionTimestamps {
+                created_at_unix: now,
+                demoted_at_unix: None,
+            },
+        )]),
+    };
+    let meta_json = serde_json::to_vec(&meta).unwrap_or_else(|_| b"{}".to_vec());
     let secret = build_secret(
         namespace,
         secret_name,
@@ -207,10 +414,115 @@ pub async fn reconcile_digest_keys(
         BTreeMap::from([
             (KEY_CAPABILITY_KEYS.to_owned(), cap_doc.into_bytes()),
             (KEY_IDEMPOTENCY_KEYS.to_owned(), idem_doc.into_bytes()),
+            (KEY_DIGEST_KEY_METADATA.to_owned(), meta_json),
         ]),
     );
     store.upsert_secret(namespace, secret).await?;
-    Ok(())
+    Ok(DigestKeyReconcileOutcome {
+        active_capability_key_id: 1,
+        active_idempotency_key_id: 1,
+        rotated: false,
+        retired_count: 0,
+    })
+}
+
+fn parse_digest_key_doc(
+    doc: &str,
+    expected_header: &str,
+    secret_name: &str,
+) -> Result<Vec<(u32, String)>, TlsReconcileError> {
+    let mut lines = doc.lines();
+    let header = lines.next().unwrap_or_default().trim();
+    if header != expected_header {
+        return Err(TlsReconcileError::MissingSecret {
+            secret_name: secret_name.to_owned(),
+            reason: format!("invalid digest key header (expected {expected_header})"),
+        });
+    }
+    let mut entries = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((id_str, hex)) = trimmed.split_once(':') else {
+            return Err(TlsReconcileError::MissingSecret {
+                secret_name: secret_name.to_owned(),
+                reason: "malformed digest key entry".to_owned(),
+            });
+        };
+        let id = id_str
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| TlsReconcileError::MissingSecret {
+                secret_name: secret_name.to_owned(),
+                reason: "invalid digest key ID".to_owned(),
+            })?;
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(TlsReconcileError::MissingSecret {
+                secret_name: secret_name.to_owned(),
+                reason: "invalid digest key hex material".to_owned(),
+            });
+        }
+        entries.push((id, hex.to_ascii_lowercase()));
+    }
+    if entries.is_empty() {
+        return Err(TlsReconcileError::MissingSecret {
+            secret_name: secret_name.to_owned(),
+            reason: "digest key document has no entries".to_owned(),
+        });
+    }
+    Ok(entries)
+}
+
+fn render_digest_key_doc(header: &str, entries: &[(u32, String)]) -> String {
+    let mut out = format!("{header}\n");
+    for (id, hex) in entries {
+        out.push_str(&format!("{id}:{hex}\n"));
+    }
+    out
+}
+
+fn retire_expired_keys(
+    entries: &mut Vec<(u32, String)>,
+    meta: &mut BTreeMap<u32, KeyVersionTimestamps>,
+    now: u64,
+    retire_window_secs: u64,
+) -> usize {
+    if entries.len() <= 1 {
+        return 0;
+    }
+    let active_id = entries[0].0;
+    let before = entries.len();
+    entries.retain(|(id, _)| {
+        if *id == active_id {
+            return true;
+        }
+        let Some(ts) = meta.get(id) else {
+            return true;
+        };
+        let Some(demoted_at) = ts.demoted_at_unix else {
+            return true;
+        };
+        now < demoted_at.saturating_add(retire_window_secs)
+    });
+    let retained_ids: Vec<u32> = entries.iter().map(|(id, _)| *id).collect();
+    meta.retain(|id, _| retained_ids.contains(id));
+    before.saturating_sub(entries.len())
+}
+
+fn generate_distinct_hex(
+    rng: &SystemRandom,
+    existing: &[&str],
+) -> Result<String, TlsReconcileError> {
+    for _ in 0..4 {
+        let candidate = random_hex_32(rng)?;
+        if !existing.contains(&candidate.as_str()) {
+            return Ok(candidate);
+        }
+    }
+    Err(TlsReconcileError::EntropyUnavailable)
 }
 
 /// Reconciles application and (for Raft) member TLS material for one managed instance.

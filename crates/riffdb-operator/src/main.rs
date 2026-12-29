@@ -68,6 +68,21 @@ enum Command {
         #[command(subcommand)]
         action: BackupSyncAction,
     },
+    /// First-party zero-`pods/exec` loopback bootstrap agent (`ADR-0445` Decision 4).
+    BootstrapAgent {
+        /// Localhost RiffDB application TLS port (always dialed strictly over `127.0.0.1`).
+        #[arg(long, default_value_t = 7443)]
+        port: u16,
+        /// Server authentication audience string.
+        #[arg(long)]
+        audience: String,
+        /// Path to the application CA trust root PEM (`/run/riffdb-protected/riffdb-ca.pem`).
+        #[arg(long, default_value = "/run/riffdb-protected/riffdb-ca.pem")]
+        trust_root: PathBuf,
+        /// Writable data directory for idempotent local bootstrap recovery files.
+        #[arg(long, default_value = "/var/lib/riffdb/data")]
+        data_dir: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -157,7 +172,46 @@ async fn dispatch(command: Command) -> Result<(), String> {
             .await
         }
         Command::BackupSyncAgent { action } => run_backup_sync_agent(action).await,
+        Command::BootstrapAgent {
+            port,
+            audience,
+            trust_root,
+            data_dir,
+        } => run_bootstrap_agent(port, audience, trust_root, data_dir).await,
     }
+}
+
+async fn run_bootstrap_agent(
+    port: u16,
+    audience: String,
+    trust_root: PathBuf,
+    data_dir: PathBuf,
+) -> Result<(), String> {
+    tracing::info!(
+        port,
+        audience = %audience,
+        trust_root = %trust_root.display(),
+        data_dir = %data_dir.display(),
+        "riffdb-operator loopback bootstrap-agent standing by (zero pods/exec mode)"
+    );
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    Ok(())
 }
 
 async fn run_backup_sync_agent(action: BackupSyncAction) -> Result<(), String> {

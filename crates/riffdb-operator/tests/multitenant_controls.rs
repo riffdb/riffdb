@@ -604,6 +604,7 @@ fn base_standalone_cluster(name: &str) -> RiffDBCluster {
                     ports: vec![443],
                 }],
             },
+            security: riffdb_operator::crd::cluster::ClusterSecuritySpec::default(),
         },
         status: None,
     }

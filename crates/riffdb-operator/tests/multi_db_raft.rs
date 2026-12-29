@@ -763,6 +763,7 @@ fn make_cluster(name: &str) -> RiffDBCluster {
                 replace_voter: None,
             },
             network: riffdb_operator::crd::cluster::ClusterNetworkSpec::default(),
+            security: riffdb_operator::crd::cluster::ClusterSecuritySpec::default(),
         },
         status: None,
     }

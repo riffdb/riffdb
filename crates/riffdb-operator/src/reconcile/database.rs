@@ -238,17 +238,44 @@ pub async fn reconcile_database(
             ))
         })?;
 
-    // 3. Ensure operator credential Secret exists (managed loopback bootstrap or external).
-    let (mut bearer_token, mut capability_id, mut expires_at_unix) = ensure_operator_credential(
-        store,
-        clock,
-        namespace,
-        cluster_name,
-        cluster,
-        database,
-        primary,
-    )
-    .await?;
+    // 3. Ensure operator credential Secret exists (managed loopback bootstrap, initAgent, or external).
+    let Some((mut bearer_token, mut capability_id, mut expires_at_unix)) =
+        ensure_operator_credential(
+            store,
+            clock,
+            namespace,
+            cluster_name,
+            cluster,
+            database,
+            primary,
+        )
+        .await?
+    else {
+        let status = RiffDBDatabaseStatus {
+            ready: false,
+            observed_generation: observed_gen,
+            database_id: database.status.as_ref().and_then(|s| s.database_id.clone()),
+            history_incarnation: database.status.as_ref().and_then(|s| s.history_incarnation),
+            designated_primary_instance: Some(primary.pod_name.clone()),
+            primary_service_name: Some(primary_svc),
+            followers_service_name: Some(followers_svc),
+            conditions: vec![make_condition(
+                clock,
+                "Ready",
+                false,
+                "AwaitingInitAgentBootstrap",
+                format!(
+                    "waiting for in-pod loopback bootstrap-agent to populate Secret '{}'",
+                    database.spec.bootstrap.operator_secret_name
+                ),
+                observed_gen,
+            )],
+        };
+        store
+            .patch_database_status(namespace, db_cr_name, status.clone())
+            .await?;
+        return Ok(status);
+    };
 
     let dial_dns = match cluster.spec.topology.mode {
         ClusterMode::Standalone => format!("{cluster_name}.{namespace}.svc"),
@@ -367,7 +394,7 @@ async fn ensure_operator_credential(
     cluster: &RiffDBCluster,
     database: &RiffDBDatabase,
     primary: &EndpointBackend,
-) -> Result<(Zeroizing<String>, Option<String>, Option<u64>), DatabaseReconcileError> {
+) -> Result<Option<(Zeroizing<String>, Option<String>, Option<u64>)>, DatabaseReconcileError> {
     let secret_name = &database.spec.bootstrap.operator_secret_name;
     let db_cr_name = database
         .metadata
@@ -386,13 +413,17 @@ async fn ensure_operator_credential(
         let cap_id = read_secret_utf8(&existing, KEY_CAPABILITY_ID);
         let exp = read_secret_utf8(&existing, KEY_EXPIRES_AT_UNIX)
             .and_then(|raw| raw.trim().parse::<u64>().ok());
-        return Ok((Zeroizing::new(token), cap_id, exp));
+        return Ok(Some((Zeroizing::new(token), cap_id, exp)));
     }
 
     match database.spec.bootstrap.mode {
         DatabaseBootstrapMode::External => Err(DatabaseReconcileError::MissingExternalCredential(
             format!("bootstrap.mode=external requires pre-created Secret '{secret_name}'"),
         )),
+        DatabaseBootstrapMode::InitAgent => {
+            // Zero-pods/exec mode (`ADR-0445` Decision 4): never invoke `exec_in_pod`.
+            Ok(None)
+        }
         DatabaseBootstrapMode::Managed => {
             let lifetime = database.spec.bootstrap.credential_rotation.lifetime_seconds;
             let recovery_file = format!(
@@ -500,7 +531,7 @@ async fn ensure_operator_credential(
                 expires_at,
             );
             store.upsert_secret(namespace, secret).await?;
-            Ok((Zeroizing::new(bearer), cap_id, expires_at))
+            Ok(Some((Zeroizing::new(bearer), cap_id, expires_at)))
         }
     }
 }

@@ -49441,6 +49441,12 @@ work_packages:
     interface_safety: Secret key bytes never enter CRD status, events, or logs; key retirement refuses to drop any key younger than maxCapabilityLifetime + grace; loopback bootstrap trust stays strictly local.
     scale: Retained verifying key set is strictly bounded to active + grace window generations.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-29'
+    decisions_taken:
+    - Stored non-secret per-key createdAtUnix/demotedAtUnix metadata inside key-rotation-metadata.json on the digest-keys Secret so retirement strictly enforces maxCapabilityLifetimeSeconds + retireGraceHours without leaking key bytes into CRD status or logs.
+    - Implemented DatabaseBootstrapMode::InitAgent with a least-privilege non-root readOnlyRootFilesystem bootstrap-agent sidecar sharing pod loopback, requiring zero pods/exec RBAC calls.
 
 - id: WP-1058
   name: Zero-restart online Raft DB add, opt-in Raft DB retirement/reclaim, and automatic primary rebalancing

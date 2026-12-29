@@ -107,6 +107,7 @@ fn standalone_cluster(name: &str) -> RiffDBCluster {
             upgrade: UpgradeSpec::default(),
             maintenance: MaintenanceSpec::default(),
             network: crate::crd::cluster::ClusterNetworkSpec::default(),
+            security: crate::crd::cluster::ClusterSecuritySpec::default(),
         },
         status: None,
     }
@@ -419,8 +420,9 @@ async fn cert_manager_emits_disjoint_app_and_member_certificates() {
 #[tokio::test]
 async fn digest_keys_generated_once_and_never_overwritten() {
     let store = MemoryKubeStore::new();
+    let clock = FakeClock::new(1_750_000_000);
     let cluster = standalone_cluster("pool-01");
-    reconcile_digest_keys(&store, "tenant-acme", "pool-01", &cluster.spec)
+    reconcile_digest_keys(&store, &clock, "tenant-acme", "pool-01", &cluster.spec)
         .await
         .expect("first generate");
     let first = store
@@ -434,7 +436,7 @@ async fn digest_keys_generated_once_and_never_overwritten() {
     assert!(cap1.starts_with("riffdb-capability-digest-keys-v1\n1:"));
     assert!(idem1.starts_with("riffdb-idempotency-digest-keys-v1\n1:"));
 
-    reconcile_digest_keys(&store, "tenant-acme", "pool-01", &cluster.spec)
+    reconcile_digest_keys(&store, &clock, "tenant-acme", "pool-01", &cluster.spec)
         .await
         .expect("second reconcile must preserve keys");
     let second = store

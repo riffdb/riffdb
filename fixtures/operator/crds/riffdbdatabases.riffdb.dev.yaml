@@ -109,6 +109,7 @@ spec:
                       enum:
                         - managed
                         - external
+                        - initAgent
                       type: string
                     operatorSecretName:
                       description: "Secret holding the database's operator bearer credential."

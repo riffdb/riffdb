@@ -143,6 +143,9 @@ pub enum DatabaseBootstrapMode {
     Managed,
     /// Operator consumes a pre-created operator credential Secret without using `pods/exec`.
     External,
+    /// Zero-`pods/exec` managed bootstrap: an in-pod non-root `bootstrap-agent` container runs
+    /// loopback bootstrap against `127.0.0.1` and writes the Secret without granting `pods/exec` RBAC (`ADR-0445` Decision 4).
+    InitAgent,
 }
 
 /// Lineage-preserving automatic capability rotation policy (`rotates_capability_id`).

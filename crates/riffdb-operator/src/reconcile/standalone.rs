@@ -39,6 +39,62 @@ use crate::validation::parse_storage_quantity_bytes;
 /// Default container user/group ID matching `release/container/Dockerfile`.
 pub const RIFFDB_UID_GID: i64 = 65_532;
 
+/// Builds the least-privilege non-root loopback `bootstrap-agent` sidecar container
+/// used when any attached database configures `bootstrap.mode = initAgent` (`ADR-0445` Decision 4).
+pub(crate) fn build_bootstrap_agent_container(
+    spec: &RiffDBClusterSpec,
+    fallback_image_ref: &str,
+) -> Container {
+    let agent_image = spec
+        .backup_sync
+        .image
+        .as_ref()
+        .map_or_else(|| fallback_image_ref.to_owned(), format_image_ref);
+    Container {
+        name: "bootstrap-agent".to_owned(),
+        image: Some(agent_image),
+        image_pull_policy: Some(spec.image.pull_policy.clone()),
+        command: Some(vec![
+            "riffdb-operator".to_owned(),
+            "bootstrap-agent".to_owned(),
+            "--port".to_owned(),
+            spec.listener.port.to_string(),
+            "--audience".to_owned(),
+            spec.listener.audience.clone(),
+            "--trust-root".to_owned(),
+            "/run/riffdb-protected/riffdb-ca.pem".to_owned(),
+            "--data-dir".to_owned(),
+            "/var/lib/riffdb/data".to_owned(),
+        ]),
+        security_context: Some(SecurityContext {
+            run_as_non_root: Some(true),
+            run_as_user: Some(RIFFDB_UID_GID),
+            run_as_group: Some(RIFFDB_UID_GID),
+            allow_privilege_escalation: Some(false),
+            read_only_root_filesystem: Some(true),
+            capabilities: Some(Capabilities {
+                drop: Some(vec!["ALL".to_owned()]),
+                ..Capabilities::default()
+            }),
+            ..SecurityContext::default()
+        }),
+        volume_mounts: Some(vec![
+            VolumeMount {
+                name: "protected".to_owned(),
+                mount_path: "/run/riffdb-protected".to_owned(),
+                read_only: Some(true),
+                ..VolumeMount::default()
+            },
+            VolumeMount {
+                name: "data".to_owned(),
+                mount_path: "/var/lib/riffdb/data".to_owned(),
+                ..VolumeMount::default()
+            },
+        ]),
+        ..Container::default()
+    }
+}
+
 /// Primary container name inside managed RiffDB pods.
 pub const CONTAINER_RIFFDBD: &str = "riffdbd";
 
@@ -227,8 +283,8 @@ pub async fn reconcile_standalone_cluster(
     let instance_name = instance_name_for_sequence(cluster_name, instance_seq);
     let member_dns = format!("{instance_name}.{cluster_name}-members.{namespace}.svc");
 
-    // 1. Reconcile digest keys Secret (never overwrites existing keys).
-    reconcile_digest_keys(store, namespace, cluster_name, &cluster.spec).await?;
+    // 1. Reconcile digest keys Secret (creates once or rotates if spec.security.keyRotation.enabled).
+    let _ = reconcile_digest_keys(store, clock, namespace, cluster_name, &cluster.spec).await?;
 
     // 2. Reconcile TLS (App CA + multi-SAN server leaf covering cluster + per-DB Service names).
     let tls = reconcile_instance_tls(
@@ -336,6 +392,9 @@ pub async fn reconcile_standalone_cluster(
         .await?;
     reconcile_standalone_network(store, namespace, cluster_name, &cluster.spec).await?;
 
+    let enable_init_agent = databases
+        .iter()
+        .any(|db| db.spec.bootstrap.mode == crate::crd::DatabaseBootstrapMode::InitAgent);
     // 6. Ensure bare Pod `<cluster>-1` exists (never overwritten silently on ConfigMap online reload).
     let image_ref = format_image_ref(&cluster.spec.image);
     let existing_pod = store.get_pod(namespace, &instance_name).await?;
@@ -360,6 +419,7 @@ pub async fn reconcile_standalone_cluster(
                 &data_pvc,
                 &backups_pvc,
                 &image_ref,
+                enable_init_agent,
             );
             store.create_pod(namespace, pod).await?;
             ("Pending".to_owned(), false)
@@ -556,6 +616,7 @@ fn build_standalone_pod(
     data_pvc: &str,
     backups_pvc: &str,
     image_ref: &str,
+    enable_init_agent: bool,
 ) -> Pod {
     let mut labels = cluster_labels(cluster_name, "server");
     labels.insert("riffdb.dev/instance".to_owned(), instance_name.to_owned());
@@ -744,6 +805,9 @@ fn build_standalone_pod(
             }]),
             ..Container::default()
         });
+    }
+    if enable_init_agent {
+        containers.push(build_bootstrap_agent_container(spec, image_ref));
     }
 
     let mut secret_projections = vec![
