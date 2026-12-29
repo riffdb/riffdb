@@ -78,9 +78,12 @@ pub struct RenderedServerConfig {
 
 /// Computes the canonical immutable-field fingerprint for one database entry.
 ///
-/// Mirrors `riffdbd`'s online reload `retained_database_changed` check (`MULTIPLE-DATABASES.md`):
-/// `path`, `backup_root`, `projections_root`, `environment`, and `outbox` cannot change
-/// online for an already-open alias without a deliberate restart.
+/// Mirrors `riffdbd`'s online reload `retained_database_changed` check (`MULTIPLE-DATABASES.md`,
+/// `ADR-0445` Decision 2): `path`, `backup_root`, `projections_root`, `environment`,
+/// `outbox`, `extent_profile`, `max_blocking_operations`, `blocking_worker_threads`,
+/// `max_coordinator_capacity`, and `idle_hibernate_seconds` cannot change online without a
+/// restart, while soft limits (`max_storage_bytes`, `max_write_rps`, `write_burst`,
+/// `max_read_rps`, `read_burst`) reload online without tripping drift.
 #[must_use]
 pub fn immutable_database_fingerprint(db: &RiffDBDatabaseSpec) -> String {
     let mut hasher = Sha256::new();
@@ -91,6 +94,27 @@ pub fn immutable_database_fingerprint(db: &RiffDBDatabaseSpec) -> String {
     hasher.update(if db.outbox.enabled { b"1" } else { b"0" });
     hasher.update(b"|");
     hasher.update(db.outbox.quota_encoded_bytes.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(
+        db.limits
+            .extent_profile
+            .unwrap_or_default()
+            .as_toml_str()
+            .as_bytes(),
+    );
+    hasher.update(b"|");
+    hasher.update(db.limits.max_blocking_operations.unwrap_or(0).to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(db.limits.blocking_worker_threads.unwrap_or(0).to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(
+        db.limits
+            .max_coordinator_capacity
+            .unwrap_or(0)
+            .to_be_bytes(),
+    );
+    hasher.update(b"|");
+    hasher.update(db.limits.idle_hibernate_seconds.unwrap_or(0).to_be_bytes());
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for byte in digest {
@@ -168,7 +192,13 @@ pub fn render_standalone_config(
         );
     }
 
-    append_logging_and_listener(&mut toml, spec, &public_endpoint);
+    if let Some(mcp) = spec.listener.mcp.as_ref().filter(|l| l.enabled)
+        && !mcp.allowed_origins.is_empty()
+    {
+        let _ = writeln!(toml, "mcp_origins = {:?}", mcp.allowed_origins);
+    }
+
+    append_logging_and_listener(&mut toml, spec, &service_dns, &public_endpoint);
 
     for (alias, db) in &ordered {
         let _ = writeln!(toml);
@@ -193,11 +223,7 @@ pub fn render_standalone_config(
             );
         }
 
-        if let Some(idle) = db.limits.idle_hibernate_seconds {
-            let _ = writeln!(toml);
-            let _ = writeln!(toml, "[databases.{alias}.limits]");
-            let _ = writeln!(toml, "idle_hibernate_seconds = {idle}");
-        }
+        append_database_limits(&mut toml, alias, &db.limits);
 
         for archive in &db.archives {
             let _ = writeln!(toml);
@@ -335,7 +361,13 @@ pub fn render_raft_member_configs(
         );
     }
 
-    append_logging_and_listener(&mut toml, spec, &public_endpoint);
+    if let Some(mcp) = spec.listener.mcp.as_ref().filter(|l| l.enabled)
+        && !mcp.allowed_origins.is_empty()
+    {
+        let _ = writeln!(toml, "mcp_origins = {:?}", mcp.allowed_origins);
+    }
+
+    append_logging_and_listener(&mut toml, spec, &member_dns, &public_endpoint);
 
     let multi_db = ordered.len() > 1;
     for (alias, database) in &ordered {
@@ -360,6 +392,8 @@ pub fn render_raft_member_configs(
                 database.outbox.quota_encoded_bytes
             );
         }
+
+        append_database_limits(&mut toml, alias, &database.limits);
 
         for archive in &database.archives {
             let _ = writeln!(toml);
@@ -438,7 +472,50 @@ pub fn render_raft_member_configs(
     })
 }
 
-fn append_logging_and_listener(toml: &mut String, spec: &RiffDBClusterSpec, public_endpoint: &str) {
+fn append_database_limits(toml: &mut String, alias: &str, limits: &crate::crd::DatabaseLimitsSpec) {
+    if !limits.is_configured() {
+        return;
+    }
+    let _ = writeln!(toml);
+    let _ = writeln!(toml, "[databases.{alias}.limits]");
+    if let Some(profile) = limits.extent_profile {
+        let _ = writeln!(toml, "extent_profile = {:?}", profile.as_toml_str());
+    }
+    if let Some(bytes) = limits.max_storage_bytes {
+        let _ = writeln!(toml, "max_storage_bytes = {bytes}");
+    }
+    if let Some(rps) = limits.max_write_rps {
+        let _ = writeln!(toml, "max_write_rps = {rps}");
+    }
+    if let Some(burst) = limits.write_burst {
+        let _ = writeln!(toml, "write_burst = {burst}");
+    }
+    if let Some(rps) = limits.max_read_rps {
+        let _ = writeln!(toml, "max_read_rps = {rps}");
+    }
+    if let Some(burst) = limits.read_burst {
+        let _ = writeln!(toml, "read_burst = {burst}");
+    }
+    if let Some(ops) = limits.max_blocking_operations {
+        let _ = writeln!(toml, "max_blocking_operations = {ops}");
+    }
+    if let Some(threads) = limits.blocking_worker_threads {
+        let _ = writeln!(toml, "blocking_worker_threads = {threads}");
+    }
+    if let Some(cap) = limits.max_coordinator_capacity {
+        let _ = writeln!(toml, "max_coordinator_capacity = {cap}");
+    }
+    if let Some(idle) = limits.idle_hibernate_seconds {
+        let _ = writeln!(toml, "idle_hibernate_seconds = {idle}");
+    }
+}
+
+fn append_logging_and_listener(
+    toml: &mut String,
+    spec: &RiffDBClusterSpec,
+    host_dns: &str,
+    public_endpoint: &str,
+) {
     let _ = writeln!(toml);
     let _ = writeln!(toml, "[server.logging]");
     let _ = writeln!(toml, "format = \"json\"");
@@ -458,6 +535,12 @@ fn append_logging_and_listener(toml: &mut String, spec: &RiffDBClusterSpec, publ
         toml,
         "private_key = \"/run/riffdb-protected/server-key.pem\""
     );
+    if spec.listener.client_ca_secret_ref.is_some() {
+        let _ = writeln!(
+            toml,
+            "client_ca_certificate = \"/run/riffdb-protected/client-ca.pem\""
+        );
+    }
 
     let bounds = &spec.listener.bounds;
     let _ = writeln!(toml);
@@ -488,6 +571,61 @@ fn append_logging_and_listener(toml: &mut String, spec: &RiffDBClusterSpec, publ
         "drain_timeout_seconds = {}",
         bounds.drain_timeout_seconds
     );
+    if let Some(per_peer) = bounds.max_pre_auth_connections_per_peer {
+        let _ = writeln!(toml, "max_pre_auth_connections_per_peer = {per_peer}");
+    }
+
+    if let Some(http) = spec.listener.http.as_ref().filter(|l| l.enabled) {
+        let _ = writeln!(toml);
+        let _ = writeln!(toml, "[server.http_listener]");
+        let _ = writeln!(toml, "mode = \"direct_tls\"");
+        let _ = writeln!(toml, "listen = \"0.0.0.0:{}\"", http.port);
+        let _ = writeln!(
+            toml,
+            "public_endpoint = \"https://{host_dns}:{}\"",
+            http.port
+        );
+        let _ = writeln!(
+            toml,
+            "certificate_chain = \"/run/riffdb-protected/server-chain.pem\""
+        );
+        let _ = writeln!(
+            toml,
+            "private_key = \"/run/riffdb-protected/server-key.pem\""
+        );
+        if spec.listener.client_ca_secret_ref.is_some() {
+            let _ = writeln!(
+                toml,
+                "client_ca_certificate = \"/run/riffdb-protected/client-ca.pem\""
+            );
+        }
+    }
+
+    if let Some(mcp) = spec.listener.mcp.as_ref().filter(|l| l.enabled) {
+        let _ = writeln!(toml);
+        let _ = writeln!(toml, "[server.mcp_listener]");
+        let _ = writeln!(toml, "mode = \"direct_tls\"");
+        let _ = writeln!(toml, "listen = \"0.0.0.0:{}\"", mcp.port);
+        let _ = writeln!(
+            toml,
+            "public_endpoint = \"https://{host_dns}:{}\"",
+            mcp.port
+        );
+        let _ = writeln!(
+            toml,
+            "certificate_chain = \"/run/riffdb-protected/server-chain.pem\""
+        );
+        let _ = writeln!(
+            toml,
+            "private_key = \"/run/riffdb-protected/server-key.pem\""
+        );
+        if spec.listener.client_ca_secret_ref.is_some() {
+            let _ = writeln!(
+                toml,
+                "client_ca_certificate = \"/run/riffdb-protected/client-ca.pem\""
+            );
+        }
+    }
 }
 
 fn render_liveness_toml(port: u16, first_alias: Option<&str>) -> String {

@@ -141,11 +141,69 @@ spec:
                   type: string
                 limits:
                   default: {}
-                  description: Optional standalone resource-packing limits.
+                  description: Optional per-database resource-packing, quota, and extent limits.
                   properties:
+                    blockingWorkerThreads:
+                      description: Dedicated blocking worker threads (`1..=8`, `<= maxBlockingOperations`; immutable once opened).
+                      format: uint16
+                      maximum: 65535.0
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    extentProfile:
+                      description: Journal extent allocation profile (`standard` 64 MiB or `compact` 8 MiB).
+                      enum:
+                        - standard
+                        - compact
+                      nullable: true
+                      type: string
                     idleHibernateSeconds:
-                      description: Idle hibernation threshold in seconds (standalone multi-database pools only).
+                      description: Idle hibernation threshold in seconds (`1..=86400`; immutable once opened).
                       format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    maxBlockingOperations:
+                      description: Maximum concurrent blocking port operations (`1..=256`; immutable once opened).
+                      format: uint16
+                      maximum: 65535.0
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    maxCoordinatorCapacity:
+                      description: Maximum commit coordinator workload capacity (`1..=4096`; immutable once opened).
+                      format: uint16
+                      maximum: 65535.0
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    maxReadRps:
+                      description: Maximum sustained read requests per second (`1..=1000000`; hot-reloadable online).
+                      format: uint32
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    maxStorageBytes:
+                      description: Total per-database storage quota in bytes (`>= 65536`; hot-reloadable online).
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    maxWriteRps:
+                      description: Maximum sustained write requests per second (`1..=1000000`; hot-reloadable online).
+                      format: uint32
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    readBurst:
+                      description: Read token-bucket burst size (`1..=1000000`, requires `maxReadRps`; hot-reloadable online).
+                      format: uint32
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    writeBurst:
+                      description: Write token-bucket burst size (`1..=1000000`, requires `maxWriteRps`; hot-reloadable online).
+                      format: uint32
                       minimum: 0.0
                       nullable: true
                       type: integer
@@ -202,6 +260,10 @@ spec:
                       minimum: 0.0
                       type: integer
                   type: object
+                suspended:
+                  default: false
+                  description: When true, withdraws public EndpointSlice addresses for this database while preserving data and Raft membership.
+                  type: boolean
               required:
                 - alias
                 - bootstrap

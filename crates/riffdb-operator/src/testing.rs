@@ -205,6 +205,30 @@ impl KubeStore for MemoryKubeStore {
         })
     }
 
+    fn patch_pvc_size<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        size: &'a str,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            let mut guard = self.pvcs.lock().expect("lock");
+            let pvc = guard
+                .get_mut(&(namespace.to_owned(), name.to_owned()))
+                .ok_or_else(|| PortError::NotFound(format!("PVC {namespace}/{name} not found")))?;
+            if let Some(spec) = pvc.spec.as_mut()
+                && let Some(resources) = spec.resources.as_mut()
+                && let Some(requests) = resources.requests.as_mut()
+            {
+                requests.insert(
+                    "storage".to_owned(),
+                    k8s_openapi::apimachinery::pkg::api::resource::Quantity(size.to_owned()),
+                );
+            }
+            Ok(())
+        })
+    }
+
     fn upsert_service<'a>(&'a self, namespace: &'a str, service: Service) -> PortFuture<'a, ()> {
         Box::pin(async move {
             let name = service.metadata.name.clone().unwrap_or_default();

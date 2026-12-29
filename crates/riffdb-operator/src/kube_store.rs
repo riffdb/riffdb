@@ -202,6 +202,30 @@ impl KubeStore for KubeApiStore {
         })
     }
 
+    fn patch_pvc_size<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        size: &'a str,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            let api: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), namespace);
+            let patch = serde_json::json!({
+                "spec": {
+                    "resources": {
+                        "requests": {
+                            "storage": size
+                        }
+                    }
+                }
+            });
+            api.patch(name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .map(|_| ())
+                .map_err(map_kube_error)
+        })
+    }
+
     fn upsert_service<'a>(&'a self, namespace: &'a str, service: Service) -> PortFuture<'a, ()> {
         Box::pin(async move {
             let name =

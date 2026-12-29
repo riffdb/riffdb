@@ -29,16 +29,80 @@ use crate::crd::{
 use crate::ports::{Clock, KubeStore, PortError};
 use crate::reconcile::endpoints::{followers_service_name, primary_service_name};
 use crate::reconcile::make_condition;
+use crate::reconcile::network::reconcile_standalone_network;
 use crate::tls::{
     KEY_APP_CA_CERT, KEY_CAPABILITY_KEYS, KEY_IDEMPOTENCY_KEYS, KEY_SERVER_CHAIN, KEY_SERVER_KEY,
     TlsReconcileError, cluster_labels, reconcile_digest_keys, reconcile_instance_tls,
 };
+use crate::validation::parse_storage_quantity_bytes;
 
 /// Default container user/group ID matching `release/container/Dockerfile`.
 pub const RIFFDB_UID_GID: i64 = 65_532;
 
 /// Primary container name inside managed RiffDB pods.
 pub const CONTAINER_RIFFDBD: &str = "riffdbd";
+
+/// Secret key holding the edge-to-pod mTLS client CA PEM inside `listener.clientCaSecretRef`.
+pub const KEY_CLIENT_CA_CERT: &str = "client-ca.pem";
+
+/// Ensures an RWO PVC exists and enforces monotonic storage expansion (`ADR-0445` Decision 3).
+///
+/// Fails closed if `desired_size` is strictly smaller than the PVC's existing storage request.
+pub(crate) async fn reconcile_rwo_pvc(
+    store: &dyn KubeStore,
+    namespace: &str,
+    cluster_name: &str,
+    pvc_name: &str,
+    desired_size: &str,
+    storage_class_name: Option<&str>,
+) -> Result<(), String> {
+    let desired_bytes = parse_storage_quantity_bytes(desired_size)?;
+    match store
+        .get_pvc(namespace, pvc_name)
+        .await
+        .map_err(|err| err.to_string())?
+    {
+        None => {
+            store
+                .create_pvc(
+                    namespace,
+                    build_rwo_pvc(
+                        namespace,
+                        cluster_name,
+                        pvc_name,
+                        desired_size,
+                        storage_class_name,
+                    ),
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(())
+        }
+        Some(existing) => {
+            let current_raw = existing
+                .spec
+                .as_ref()
+                .and_then(|s| s.resources.as_ref())
+                .and_then(|r| r.requests.as_ref())
+                .and_then(|reqs| reqs.get("storage"))
+                .map(|q| q.0.as_str())
+                .unwrap_or(desired_size);
+            let current_bytes = parse_storage_quantity_bytes(current_raw)?;
+            if desired_bytes < current_bytes {
+                return Err(format!(
+                    "PVC shrink refused for '{pvc_name}': requested {desired_size} ({desired_bytes} B) < existing {current_raw} ({current_bytes} B)"
+                ));
+            }
+            if desired_bytes > current_bytes {
+                store
+                    .patch_pvc_size(namespace, pvc_name, desired_size)
+                    .await
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(())
+        }
+    }
+}
 
 /// Errors emitted while reconciling a standalone `RiffDBCluster`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -235,45 +299,42 @@ pub async fn reconcile_standalone_cluster(
     };
     store.upsert_config_map(namespace, config_map).await?;
 
-    // 4. Ensure per-instance RWO PVCs (`data` and `backups` strictly separated).
+    // 4. Ensure per-instance RWO PVCs (`data` and `backups` strictly separated) with monotonic expansion.
     let data_pvc = data_pvc_name(&instance_name);
-    if store.get_pvc(namespace, &data_pvc).await?.is_none() {
-        store
-            .create_pvc(
-                namespace,
-                build_rwo_pvc(
-                    namespace,
-                    cluster_name,
-                    &data_pvc,
-                    &cluster.spec.storage.data.size,
-                    cluster.spec.storage.data.storage_class_name.as_deref(),
-                ),
-            )
-            .await?;
+    if let Err(msg) = reconcile_rwo_pvc(
+        store,
+        namespace,
+        cluster_name,
+        &data_pvc,
+        &cluster.spec.storage.data.size,
+        cluster.spec.storage.data.storage_class_name.as_deref(),
+    )
+    .await
+    {
+        return Err(StandaloneReconcileError::Validation(msg));
     }
     let backups_pvc = backups_pvc_name(&instance_name);
-    if store.get_pvc(namespace, &backups_pvc).await?.is_none() {
-        store
-            .create_pvc(
-                namespace,
-                build_rwo_pvc(
-                    namespace,
-                    cluster_name,
-                    &backups_pvc,
-                    &cluster.spec.storage.backups.size,
-                    cluster.spec.storage.backups.storage_class_name.as_deref(),
-                ),
-            )
-            .await?;
+    if let Err(msg) = reconcile_rwo_pvc(
+        store,
+        namespace,
+        cluster_name,
+        &backups_pvc,
+        &cluster.spec.storage.backups.size,
+        cluster.spec.storage.backups.storage_class_name.as_deref(),
+    )
+    .await
+    {
+        return Err(StandaloneReconcileError::Validation(msg));
     }
 
-    // 5. Ensure cluster Service (`<cluster>.<ns>.svc`).
+    // 5. Ensure cluster Service (`<cluster>.<ns>.svc`) and strict Ingress + Egress NetworkPolicy.
     store
         .upsert_service(
             namespace,
-            build_cluster_service(namespace, cluster_name, cluster.spec.listener.port),
+            build_cluster_service(namespace, cluster_name, &cluster.spec),
         )
         .await?;
+    reconcile_standalone_network(store, namespace, cluster_name, &cluster.spec).await?;
 
     // 6. Ensure bare Pod `<cluster>-1` exists (never overwritten silently on ConfigMap online reload).
     let image_ref = format_image_ref(&cluster.spec.image);
@@ -433,13 +494,39 @@ fn build_rwo_pvc(
     }
 }
 
-fn build_cluster_service(namespace: &str, cluster_name: &str, port: u16) -> Service {
+fn build_cluster_service(namespace: &str, cluster_name: &str, spec: &RiffDBClusterSpec) -> Service {
     let mut selector = BTreeMap::new();
     selector.insert("riffdb.dev/cluster".to_owned(), cluster_name.to_owned());
     selector.insert(
         "app.kubernetes.io/component".to_owned(),
         "server".to_owned(),
     );
+
+    let mut ports = vec![ServicePort {
+        name: Some("grpc-tls".to_owned()),
+        port: i32::from(spec.listener.port),
+        protocol: Some("TCP".to_owned()),
+        target_port: Some(IntOrString::String("grpc-tls".to_owned())),
+        ..ServicePort::default()
+    }];
+    if let Some(http) = spec.listener.http.as_ref().filter(|l| l.enabled) {
+        ports.push(ServicePort {
+            name: Some("http-tls".to_owned()),
+            port: i32::from(http.port),
+            protocol: Some("TCP".to_owned()),
+            target_port: Some(IntOrString::String("http-tls".to_owned())),
+            ..ServicePort::default()
+        });
+    }
+    if let Some(mcp) = spec.listener.mcp.as_ref().filter(|l| l.enabled) {
+        ports.push(ServicePort {
+            name: Some("mcp-tls".to_owned()),
+            port: i32::from(mcp.port),
+            protocol: Some("TCP".to_owned()),
+            target_port: Some(IntOrString::String("mcp-tls".to_owned())),
+            ..ServicePort::default()
+        });
+    }
 
     Service {
         metadata: ObjectMeta {
@@ -451,13 +538,7 @@ fn build_cluster_service(namespace: &str, cluster_name: &str, port: u16) -> Serv
         spec: Some(ServiceSpec {
             publish_not_ready_addresses: Some(true),
             selector: Some(selector),
-            ports: Some(vec![ServicePort {
-                name: Some("grpc-tls".to_owned()),
-                port: i32::from(port),
-                protocol: Some("TCP".to_owned()),
-                target_port: Some(IntOrString::String("grpc-tls".to_owned())),
-                ..ServicePort::default()
-            }]),
+            ports: Some(ports),
             ..ServiceSpec::default()
         }),
         ..Service::default()
@@ -534,6 +615,29 @@ fn build_standalone_pod(
         ..Container::default()
     };
 
+    let mut container_ports = vec![ContainerPort {
+        name: Some("grpc-tls".to_owned()),
+        container_port: i32::from(spec.listener.port),
+        protocol: Some("TCP".to_owned()),
+        ..ContainerPort::default()
+    }];
+    if let Some(http) = spec.listener.http.as_ref().filter(|l| l.enabled) {
+        container_ports.push(ContainerPort {
+            name: Some("http-tls".to_owned()),
+            container_port: i32::from(http.port),
+            protocol: Some("TCP".to_owned()),
+            ..ContainerPort::default()
+        });
+    }
+    if let Some(mcp) = spec.listener.mcp.as_ref().filter(|l| l.enabled) {
+        container_ports.push(ContainerPort {
+            name: Some("mcp-tls".to_owned()),
+            container_port: i32::from(mcp.port),
+            protocol: Some("TCP".to_owned()),
+            ..ContainerPort::default()
+        });
+    }
+
     let main_container = Container {
         name: CONTAINER_RIFFDBD.to_owned(),
         image: Some(image_ref.to_owned()),
@@ -543,12 +647,7 @@ fn build_standalone_pod(
             "--config".to_owned(),
             "/etc/riffdb/riffdbd.toml".to_owned(),
         ]),
-        ports: Some(vec![ContainerPort {
-            name: Some("grpc-tls".to_owned()),
-            container_port: i32::from(spec.listener.port),
-            protocol: Some("TCP".to_owned()),
-            ..ContainerPort::default()
-        }]),
+        ports: Some(container_ports),
         security_context: Some(SecurityContext {
             run_as_non_root: Some(true),
             run_as_user: Some(RIFFDB_UID_GID),
@@ -647,6 +746,66 @@ fn build_standalone_pod(
         });
     }
 
+    let mut secret_projections = vec![
+        VolumeProjection {
+            secret: Some(SecretProjection {
+                name: app_tls_secret.to_owned(),
+                items: Some(vec![
+                    KeyToPath {
+                        key: KEY_SERVER_CHAIN.to_owned(),
+                        path: KEY_SERVER_CHAIN.to_owned(),
+                        mode: None,
+                    },
+                    KeyToPath {
+                        key: KEY_SERVER_KEY.to_owned(),
+                        path: KEY_SERVER_KEY.to_owned(),
+                        mode: None,
+                    },
+                    KeyToPath {
+                        key: KEY_APP_CA_CERT.to_owned(),
+                        path: KEY_APP_CA_CERT.to_owned(),
+                        mode: None,
+                    },
+                ]),
+                optional: Some(false),
+            }),
+            ..VolumeProjection::default()
+        },
+        VolumeProjection {
+            secret: Some(SecretProjection {
+                name: spec.digest_keys.secret_ref.clone(),
+                items: Some(vec![
+                    KeyToPath {
+                        key: KEY_CAPABILITY_KEYS.to_owned(),
+                        path: KEY_CAPABILITY_KEYS.to_owned(),
+                        mode: None,
+                    },
+                    KeyToPath {
+                        key: KEY_IDEMPOTENCY_KEYS.to_owned(),
+                        path: KEY_IDEMPOTENCY_KEYS.to_owned(),
+                        mode: None,
+                    },
+                ]),
+                optional: Some(false),
+            }),
+            ..VolumeProjection::default()
+        },
+    ];
+    if let Some(client_ca_secret) = &spec.listener.client_ca_secret_ref {
+        secret_projections.push(VolumeProjection {
+            secret: Some(SecretProjection {
+                name: client_ca_secret.clone(),
+                items: Some(vec![KeyToPath {
+                    key: KEY_CLIENT_CA_CERT.to_owned(),
+                    path: KEY_CLIENT_CA_CERT.to_owned(),
+                    mode: None,
+                }]),
+                optional: Some(false),
+            }),
+            ..VolumeProjection::default()
+        });
+    }
+
     let volumes = vec![
         Volume {
             name: "config".to_owned(),
@@ -660,51 +819,7 @@ fn build_standalone_pod(
             name: "incoming-secrets".to_owned(),
             projected: Some(ProjectedVolumeSource {
                 default_mode: Some(0o400),
-                sources: Some(vec![
-                    VolumeProjection {
-                        secret: Some(SecretProjection {
-                            name: app_tls_secret.to_owned(),
-                            items: Some(vec![
-                                KeyToPath {
-                                    key: KEY_SERVER_CHAIN.to_owned(),
-                                    path: KEY_SERVER_CHAIN.to_owned(),
-                                    mode: None,
-                                },
-                                KeyToPath {
-                                    key: KEY_SERVER_KEY.to_owned(),
-                                    path: KEY_SERVER_KEY.to_owned(),
-                                    mode: None,
-                                },
-                                KeyToPath {
-                                    key: KEY_APP_CA_CERT.to_owned(),
-                                    path: KEY_APP_CA_CERT.to_owned(),
-                                    mode: None,
-                                },
-                            ]),
-                            optional: Some(false),
-                        }),
-                        ..VolumeProjection::default()
-                    },
-                    VolumeProjection {
-                        secret: Some(SecretProjection {
-                            name: spec.digest_keys.secret_ref.clone(),
-                            items: Some(vec![
-                                KeyToPath {
-                                    key: KEY_CAPABILITY_KEYS.to_owned(),
-                                    path: KEY_CAPABILITY_KEYS.to_owned(),
-                                    mode: None,
-                                },
-                                KeyToPath {
-                                    key: KEY_IDEMPOTENCY_KEYS.to_owned(),
-                                    path: KEY_IDEMPOTENCY_KEYS.to_owned(),
-                                    mode: None,
-                                },
-                            ]),
-                            optional: Some(false),
-                        }),
-                        ..VolumeProjection::default()
-                    },
-                ]),
+                sources: Some(secret_projections),
             }),
             ..Volume::default()
         },

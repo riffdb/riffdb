@@ -39,6 +39,27 @@ pub const MAX_CLUSTER_LEARNERS: u16 = 4;
 /// Maximum configured archives per database.
 pub const MAX_DATABASE_ARCHIVES: usize = 8;
 
+/// Maximum NetworkPolicy ingress peers or egress rules per cluster (`ADR-0445` Decision 3).
+pub const MAX_NETWORK_POLICY_PEERS: usize = 32;
+
+/// Minimum per-database storage quota bytes (`64 KiB`, matching `riffdbd`).
+pub const MIN_DATABASE_STORAGE_QUOTA_BYTES: u64 = 64 * 1024;
+
+/// Maximum per-database rate-limit RPS (`1_000_000`, matching `riffdbd`).
+pub const MAX_DATABASE_RATE_LIMIT_RPS: u32 = 1_000_000;
+
+/// Maximum blocking port operations per database (`256`, matching `riffdbd`).
+pub const MAX_DATABASE_BLOCKING_OPERATIONS: u16 = 256;
+
+/// Maximum blocking worker threads per database (`8`, matching `riffdbd`).
+pub const MAX_DATABASE_BLOCKING_WORKER_THREADS: u16 = 8;
+
+/// Maximum commit coordinator workload capacity per database (`4_096`, matching `riffdbd`).
+pub const MAX_DATABASE_COORDINATOR_CAPACITY: u16 = 4_096;
+
+/// Maximum idle hibernation timeout in seconds (`86_400`, matching `riffdbd`).
+pub const MAX_DATABASE_IDLE_HIBERNATE_SECONDS: u64 = 86_400;
+
 /// Maximum allowed listener connections (re-exported from `riffdb-config`).
 pub const MAX_OPERATOR_LISTENER_CONNECTIONS: u32 = MAX_LISTENER_CONNECTIONS;
 
@@ -170,6 +191,87 @@ pub fn validate_immutable_image(
                 "image digest must be a 64-hex-character sha256:<hex> digest",
             ));
         }
+    }
+}
+
+/// Parses a positive Kubernetes storage quantity (e.g. `"10Gi"`, `"512Mi"`, `"1073741824"`)
+/// into exact bytes for monotonic PVC expansion checks (`ADR-0445` Decision 3).
+pub fn parse_storage_quantity_bytes(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("storage quantity must not be empty".to_owned());
+    }
+    let split = trimmed
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (digits, suffix) = trimmed.split_at(split);
+    if digits.is_empty() {
+        return Err(format!("invalid storage quantity '{trimmed}'"));
+    }
+    let base: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid storage quantity '{trimmed}'"))?;
+    if base == 0 {
+        return Err("storage quantity must be greater than zero".to_owned());
+    }
+    let multiplier: u64 = match suffix {
+        "" => 1,
+        "Ki" => 1024,
+        "Mi" => 1024_u64.pow(2),
+        "Gi" => 1024_u64.pow(3),
+        "Ti" => 1024_u64.pow(4),
+        "Pi" => 1024_u64.pow(5),
+        "K" | "k" => 1_000,
+        "M" => 1_000_u64.pow(2),
+        "G" => 1_000_u64.pow(3),
+        "T" => 1_000_u64.pow(4),
+        "P" => 1_000_u64.pow(5),
+        _ => return Err(format!("unsupported storage quantity suffix '{suffix}'")),
+    };
+    base.checked_mul(multiplier)
+        .ok_or_else(|| format!("storage quantity overflow '{trimmed}'"))
+}
+
+/// Returns true if `cidr` targets the cloud link-local metadata range
+/// (`169.254.0.0/16`, `169.254.169.254`, or IPv6 link-local `fe80::/10`).
+#[must_use]
+pub fn is_forbidden_link_local_cidr(cidr: &str) -> bool {
+    let trimmed = cidr.trim();
+    let Some((ip_part, prefix_part)) = trimmed.split_once('/') else {
+        return true;
+    };
+    let Ok(prefix) = prefix_part.parse::<u8>() else {
+        return true;
+    };
+    if let Ok(v4) = ip_part.parse::<std::net::Ipv4Addr>() {
+        if prefix > 32 {
+            return true;
+        }
+        let octets = v4.octets();
+        // Directly inside 169.254.0.0/16 (including 169.254.169.254/32).
+        if octets[0] == 169 && octets[1] == 254 {
+            return true;
+        }
+        // Any supernet covering 169.254.169.254 EXCEPT 0.0.0.0/0 (which we explicitly
+        // rewrite with `except: ["169.254.0.0/16"]` in NetworkPolicy egress rules).
+        if prefix > 0 {
+            let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
+            let net = u32::from(v4) & mask;
+            let meta = u32::from(std::net::Ipv4Addr::new(169, 254, 169, 254)) & mask;
+            if net == meta {
+                return true;
+            }
+        }
+        false
+    } else if let Ok(v6) = ip_part.parse::<std::net::Ipv6Addr>() {
+        if prefix > 128 {
+            return true;
+        }
+        let segs = v6.segments();
+        // Link-local fe80::/10
+        (segs[0] & 0xffc0) == 0xfe80
+    } else {
+        true
     }
 }
 

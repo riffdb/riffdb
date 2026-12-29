@@ -49404,6 +49404,13 @@ work_packages:
     interface_safety: PVC shrinks fail closed; egress policy never allows link-local metadata IP (169.254.169.254); Raft port 7444 remains member-only; soft-vs-immutable limit drift guards remain strict.
     scale: Bounded NetworkPolicy peer lists and CRD validation caps prevent unbounded Kubernetes objects across 512 databases.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-29'
+    decisions_taken:
+    - Enforced strict default-deny Egress NetworkPolicy by default (ClusterNetworkSpec.enforceStrictEgress=true) across both standalone and Raft clusters, rejecting link-local metadata CIDRs (169.254.0.0/16, 169.254.169.254, fe80::/10) at CRD validation and attaching except:[169.254.0.0/16] on any 0.0.0.0/0 egress rule.
+    - Excluded soft per-database limits (max_storage_bytes, write/read RPS and burst) from immutable_database_fingerprint while keeping extent_profile, blocking, coordinator, and hibernation limits fail-closed so soft quotas update online without restarts.
+    - Shared one monotonic reconcile_rwo_pvc helper across standalone and Raft reconcilers that patches larger storage quantities and fails closed on shrinks.
 
 - id: WP-1057
   name: Operator automated digest-key rotation and zero-pods/exec managed bootstrap

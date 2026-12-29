@@ -353,6 +353,14 @@ pub trait KubeStore: Send + Sync {
         pvc: PersistentVolumeClaim,
     ) -> PortFuture<'a, ()>;
 
+    /// Monotonically expands an existing PersistentVolumeClaim storage request (`ADR-0445` Decision 3).
+    fn patch_pvc_size<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        size: &'a str,
+    ) -> PortFuture<'a, ()>;
+
     /// Creates or updates a Service.
     fn upsert_service<'a>(&'a self, namespace: &'a str, service: Service) -> PortFuture<'a, ()>;
 

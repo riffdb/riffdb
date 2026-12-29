@@ -74,6 +74,9 @@ fn standalone_cluster(name: &str) -> RiffDBCluster {
                 audience: "riffdb-pool".to_owned(),
                 termination_grace_period_seconds: 25,
                 bounds: ListenerBoundsSpec::default(),
+                client_ca_secret_ref: None,
+                http: None,
+                mcp: None,
             },
             tls: ClusterTlsSpec::default(),
             digest_keys: DigestKeysSpec {
@@ -103,6 +106,7 @@ fn standalone_cluster(name: &str) -> RiffDBCluster {
             telemetry: TelemetrySpec::default(),
             upgrade: UpgradeSpec::default(),
             maintenance: MaintenanceSpec::default(),
+            network: crate::crd::cluster::ClusterNetworkSpec::default(),
         },
         status: None,
     }
@@ -141,7 +145,9 @@ fn db_cr(
             },
             limits: DatabaseLimitsSpec {
                 idle_hibernate_seconds: Some(300),
+                ..DatabaseLimitsSpec::default()
             },
+            suspended: false,
             replication: None,
             archives: Vec::new(),
             bootstrap: DatabaseBootstrapSpec {

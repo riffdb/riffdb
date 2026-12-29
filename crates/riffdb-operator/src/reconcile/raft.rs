@@ -10,9 +10,8 @@ use std::fmt::{self, Write as _};
 
 use k8s_openapi::api::core::v1::{
     Capabilities, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort, EmptyDirVolumeSource,
-    ExecAction, KeyToPath, PersistentVolumeClaim, PersistentVolumeClaimSpec,
-    PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec, Probe,
-    ProjectedVolumeSource, ResourceRequirements, SecretProjection, SecurityContext, Volume,
+    ExecAction, KeyToPath, PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec,
+    Probe, ProjectedVolumeSource, ResourceRequirements, SecretProjection, SecurityContext, Volume,
     VolumeMount, VolumeProjection,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -41,8 +40,8 @@ use crate::reconcile::network::{
     reconcile_raft_network,
 };
 use crate::reconcile::standalone::{
-    CONTAINER_RIFFDBD, RIFFDB_UID_GID, backups_pvc_name, data_pvc_name, format_image_ref,
-    instance_name_for_sequence, pod_is_ready,
+    CONTAINER_RIFFDBD, KEY_CLIENT_CA_CERT, RIFFDB_UID_GID, backups_pvc_name, data_pvc_name,
+    format_image_ref, instance_name_for_sequence, pod_is_ready, reconcile_rwo_pvc,
 };
 use crate::tls::{
     KEY_APP_CA_CERT, KEY_CAPABILITY_KEYS, KEY_IDEMPOTENCY_KEYS, KEY_MEMBER_CA_CERT,
@@ -690,6 +689,7 @@ pub async fn reconcile_raft_cluster(
             db_cr_name,
             alias,
             cluster.spec.listener.port,
+            db.spec.suspended,
             &status,
             &pod_ips,
         )
@@ -849,6 +849,7 @@ pub async fn reconcile_raft_cluster(
                                 db_cr_name,
                                 alias,
                                 cluster.spec.listener.port,
+                                db.spec.suspended,
                                 &status,
                                 &pod_ips,
                             )
@@ -1097,6 +1098,7 @@ pub async fn reconcile_raft_cluster(
                             db_cr_name,
                             alias,
                             cluster.spec.listener.port,
+                            db.spec.suspended,
                             &status,
                             &pod_ips,
                         )
@@ -1365,35 +1367,27 @@ pub async fn ensure_member_resources_multi(
     store.upsert_config_map(namespace, cm).await?;
 
     let data_pvc = data_pvc_name(instance_name);
-    if store.get_pvc(namespace, &data_pvc).await?.is_none() {
-        store
-            .create_pvc(
-                namespace,
-                build_member_pvc(
-                    namespace,
-                    cluster_name,
-                    &data_pvc,
-                    &spec.storage.data.size,
-                    spec.storage.data.storage_class_name.as_deref(),
-                ),
-            )
-            .await?;
-    }
+    reconcile_rwo_pvc(
+        store,
+        namespace,
+        cluster_name,
+        &data_pvc,
+        &spec.storage.data.size,
+        spec.storage.data.storage_class_name.as_deref(),
+    )
+    .await
+    .map_err(RaftReconcileError::Validation)?;
     let backups_pvc = backups_pvc_name(instance_name);
-    if store.get_pvc(namespace, &backups_pvc).await?.is_none() {
-        store
-            .create_pvc(
-                namespace,
-                build_member_pvc(
-                    namespace,
-                    cluster_name,
-                    &backups_pvc,
-                    &spec.storage.backups.size,
-                    spec.storage.backups.storage_class_name.as_deref(),
-                ),
-            )
-            .await?;
-    }
+    reconcile_rwo_pvc(
+        store,
+        namespace,
+        cluster_name,
+        &backups_pvc,
+        &spec.storage.backups.size,
+        spec.storage.backups.storage_class_name.as_deref(),
+    )
+    .await
+    .map_err(RaftReconcileError::Validation)?;
 
     if store.get_pod(namespace, instance_name).await?.is_none() {
         let pod = build_raft_member_pod(
@@ -1650,9 +1644,23 @@ async fn reconcile_endpoints_for_database(
     db_cr_name: &str,
     alias: &str,
     port: u16,
+    suspended: bool,
     status: &RiffDBClusterStatus,
     pod_ips: &BTreeMap<String, String>,
 ) -> Result<(), PortError> {
+    if suspended {
+        let _ = reconcile_database_endpoints(
+            store,
+            namespace,
+            cluster_name,
+            db_cr_name,
+            port,
+            None,
+            &[],
+        )
+        .await?;
+        return Ok(());
+    }
     let designated_primary_name = status.designated_primary_by_database.get(alias);
     let primary_backend = designated_primary_name.and_then(|name| {
         let pod_ip = pod_ips.get(name)?;
@@ -1739,36 +1747,6 @@ pub fn container_termination_message(pod: &Pod) -> Option<String> {
         }
     }
     None
-}
-
-fn build_member_pvc(
-    namespace: &str,
-    cluster_name: &str,
-    pvc_name: &str,
-    size: &str,
-    storage_class_name: Option<&str>,
-) -> PersistentVolumeClaim {
-    PersistentVolumeClaim {
-        metadata: ObjectMeta {
-            name: Some(pvc_name.to_owned()),
-            namespace: Some(namespace.to_owned()),
-            labels: Some(cluster_labels(cluster_name, "storage")),
-            ..ObjectMeta::default()
-        },
-        spec: Some(PersistentVolumeClaimSpec {
-            access_modes: Some(vec!["ReadWriteOnce".to_owned()]),
-            storage_class_name: storage_class_name.map(ToOwned::to_owned),
-            resources: Some(k8s_openapi::api::core::v1::VolumeResourceRequirements {
-                requests: Some(BTreeMap::from([(
-                    "storage".to_owned(),
-                    Quantity(size.to_owned()),
-                )])),
-                ..Default::default()
-            }),
-            ..PersistentVolumeClaimSpec::default()
-        }),
-        ..PersistentVolumeClaim::default()
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1876,6 +1854,20 @@ fn build_raft_member_pod(
             ..VolumeProjection::default()
         },
     ];
+    if let Some(client_ca_secret) = &spec.listener.client_ca_secret_ref {
+        secret_projections.push(VolumeProjection {
+            secret: Some(SecretProjection {
+                name: client_ca_secret.clone(),
+                items: Some(vec![KeyToPath {
+                    key: KEY_CLIENT_CA_CERT.to_owned(),
+                    path: KEY_CLIENT_CA_CERT.to_owned(),
+                    mode: None,
+                }]),
+                optional: Some(false),
+            }),
+            ..VolumeProjection::default()
+        });
+    }
     for (repl_secret, mount_filename) in repl_cred_mounts {
         secret_projections.push(VolumeProjection {
             secret: Some(SecretProjection {
@@ -1941,6 +1933,37 @@ fn build_raft_member_pod(
         ..Container::default()
     };
 
+    let mut container_ports = vec![
+        ContainerPort {
+            name: Some("grpc-tls".to_owned()),
+            container_port: i32::from(spec.listener.port),
+            protocol: Some("TCP".to_owned()),
+            ..ContainerPort::default()
+        },
+        ContainerPort {
+            name: Some("cluster-tls".to_owned()),
+            container_port: i32::from(spec.listener.cluster_port),
+            protocol: Some("TCP".to_owned()),
+            ..ContainerPort::default()
+        },
+    ];
+    if let Some(http) = spec.listener.http.as_ref().filter(|l| l.enabled) {
+        container_ports.push(ContainerPort {
+            name: Some("http-tls".to_owned()),
+            container_port: i32::from(http.port),
+            protocol: Some("TCP".to_owned()),
+            ..ContainerPort::default()
+        });
+    }
+    if let Some(mcp) = spec.listener.mcp.as_ref().filter(|l| l.enabled) {
+        container_ports.push(ContainerPort {
+            name: Some("mcp-tls".to_owned()),
+            container_port: i32::from(mcp.port),
+            protocol: Some("TCP".to_owned()),
+            ..ContainerPort::default()
+        });
+    }
+
     let main_container = Container {
         name: CONTAINER_RIFFDBD.to_owned(),
         image: Some(image_ref.clone()),
@@ -1950,20 +1973,7 @@ fn build_raft_member_pod(
             "--config".to_owned(),
             "/etc/riffdb/riffdbd.toml".to_owned(),
         ]),
-        ports: Some(vec![
-            ContainerPort {
-                name: Some("grpc-tls".to_owned()),
-                container_port: i32::from(spec.listener.port),
-                protocol: Some("TCP".to_owned()),
-                ..ContainerPort::default()
-            },
-            ContainerPort {
-                name: Some("cluster-tls".to_owned()),
-                container_port: i32::from(spec.listener.cluster_port),
-                protocol: Some("TCP".to_owned()),
-                ..ContainerPort::default()
-            },
-        ]),
+        ports: Some(container_ports),
         security_context: Some(SecurityContext {
             run_as_non_root: Some(true),
             run_as_user: Some(RIFFDB_UID_GID),

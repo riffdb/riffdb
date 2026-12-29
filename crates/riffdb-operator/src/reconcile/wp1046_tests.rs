@@ -69,6 +69,9 @@ fn base_cluster(name: &str) -> RiffDBCluster {
                 audience: "riffdb-ha".to_owned(),
                 termination_grace_period_seconds: 25,
                 bounds: ListenerBoundsSpec::default(),
+                client_ca_secret_ref: None,
+                http: None,
+                mcp: None,
             },
             tls: ClusterTlsSpec::default(),
             digest_keys: DigestKeysSpec {
@@ -95,6 +98,7 @@ fn base_cluster(name: &str) -> RiffDBCluster {
             telemetry: TelemetrySpec::default(),
             upgrade: UpgradeSpec::default(),
             maintenance: MaintenanceSpec::default(),
+            network: crate::crd::cluster::ClusterNetworkSpec::default(),
         },
         status: None,
     }
@@ -116,6 +120,7 @@ fn base_db(cluster_name: &str) -> RiffDBDatabase {
             environment: "production".to_owned(),
             outbox: DatabaseOutboxSpec::default(),
             limits: DatabaseLimitsSpec::default(),
+            suspended: false,
             replication: None,
             archives: Vec::new(),
             bootstrap: DatabaseBootstrapSpec {

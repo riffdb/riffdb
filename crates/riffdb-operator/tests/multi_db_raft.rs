@@ -196,6 +196,30 @@ impl KubeStore for InMemoryKube {
         })
     }
 
+    fn patch_pvc_size<'a>(
+        &'a self,
+        ns: &'a str,
+        name: &'a str,
+        size: &'a str,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            let mut guard = self.pvcs.lock().unwrap();
+            let pvc = guard
+                .get_mut(&(ns.to_owned(), name.to_owned()))
+                .ok_or_else(|| PortError::NotFound(format!("PVC {ns}/{name} not found")))?;
+            if let Some(spec) = pvc.spec.as_mut()
+                && let Some(resources) = spec.resources.as_mut()
+                && let Some(requests) = resources.requests.as_mut()
+            {
+                requests.insert(
+                    "storage".to_owned(),
+                    k8s_openapi::apimachinery::pkg::api::resource::Quantity(size.to_owned()),
+                );
+            }
+            Ok(())
+        })
+    }
+
     fn upsert_service<'a>(&'a self, ns: &'a str, service: Service) -> PortFuture<'a, ()> {
         Box::pin(async move {
             let name = service.metadata.name.clone().unwrap_or_default();
@@ -706,6 +730,9 @@ fn make_cluster(name: &str) -> RiffDBCluster {
                 audience: "riffdb-multi-ha".to_owned(),
                 termination_grace_period_seconds: 25,
                 bounds: ListenerBoundsSpec::default(),
+                client_ca_secret_ref: None,
+                http: None,
+                mcp: None,
             },
             tls: ClusterTlsSpec::default(),
             digest_keys: DigestKeysSpec {
@@ -735,6 +762,7 @@ fn make_cluster(name: &str) -> RiffDBCluster {
                 preferred_primary_by_database: preferred,
                 replace_voter: None,
             },
+            network: riffdb_operator::crd::cluster::ClusterNetworkSpec::default(),
         },
         status: None,
     }
@@ -756,6 +784,7 @@ fn make_db(cluster_name: &str, alias: &str) -> RiffDBDatabase {
             environment: "production".to_owned(),
             outbox: DatabaseOutboxSpec::default(),
             limits: DatabaseLimitsSpec::default(),
+            suspended: false,
             replication: None,
             archives: Vec::new(),
             bootstrap: DatabaseBootstrapSpec {

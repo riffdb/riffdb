@@ -134,16 +134,58 @@ pub async fn reconcile_database(
         .map_err(|err| DatabaseReconcileError::Validation(err.to_string()))?;
 
     // 1. Always reconcile selector-less Services & EndpointSlices first.
+    //    When `spec.suspended` is true, withdraw all public EndpointSlice addresses
+    //    while preserving data, Raft membership, and credentials (`ADR-0445` Decision 3).
+    let (effective_primary, effective_followers): (Option<&EndpointBackend>, &[EndpointBackend]) =
+        if database.spec.suspended {
+            (None, &[])
+        } else {
+            (primary_backend, follower_backends)
+        };
     let (primary_svc, followers_svc) = reconcile_database_endpoints(
         store,
         namespace,
         cluster_name,
         db_cr_name,
         cluster.spec.listener.port,
-        primary_backend,
-        follower_backends,
+        effective_primary,
+        effective_followers,
     )
     .await?;
+
+    if database.spec.suspended {
+        let status = RiffDBDatabaseStatus {
+            ready: false,
+            observed_generation: observed_gen,
+            database_id: database.status.as_ref().and_then(|s| s.database_id.clone()),
+            history_incarnation: database.status.as_ref().and_then(|s| s.history_incarnation),
+            designated_primary_instance: primary_backend.map(|p| p.pod_name.clone()),
+            primary_service_name: Some(primary_svc),
+            followers_service_name: Some(followers_svc),
+            conditions: vec![
+                make_condition(
+                    clock,
+                    "Ready",
+                    false,
+                    "Suspended",
+                    "database traffic suspended via spec.suspended=true; data and Raft membership preserved",
+                    observed_gen,
+                ),
+                make_condition(
+                    clock,
+                    "Suspended",
+                    true,
+                    "OperatorSuspended",
+                    "public EndpointSlice addresses withdrawn",
+                    observed_gen,
+                ),
+            ],
+        };
+        store
+            .patch_database_status(namespace, db_cr_name, status.clone())
+            .await?;
+        return Ok(status);
+    }
 
     let Some(primary) = primary_backend else {
         let status = RiffDBDatabaseStatus {

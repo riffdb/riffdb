@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::crd::cluster::{ClusterMode, ClusterReplicationPolicySpec};
 use crate::validation::{
-    MAX_CREDENTIAL_LIFETIME_SECONDS, MAX_DATABASE_ARCHIVES, ValidationError, ValidationIssue,
-    validate_archive_name, validate_database_alias, validate_k8s_object_name,
+    MAX_CREDENTIAL_LIFETIME_SECONDS, MAX_DATABASE_ARCHIVES, MAX_DATABASE_BLOCKING_OPERATIONS,
+    MAX_DATABASE_BLOCKING_WORKER_THREADS, MAX_DATABASE_COORDINATOR_CAPACITY,
+    MAX_DATABASE_IDLE_HIBERNATE_SECONDS, MAX_DATABASE_RATE_LIMIT_RPS,
+    MIN_DATABASE_STORAGE_QUOTA_BYTES, ValidationError, ValidationIssue, validate_archive_name,
+    validate_database_alias, validate_k8s_object_name,
 };
 
 /// Reference to a target `RiffDBCluster` in the same namespace.
@@ -44,13 +47,80 @@ const fn default_outbox_quota_bytes() -> u64 {
     268_435_456
 }
 
-/// Standalone resource-packing limits for a `RiffDBDatabase`.
+/// Journal extent allocation profile (`standard` 64 MiB or `compact` 8 MiB).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JournalExtentProfileSpec {
+    /// Default 64 MiB extent allocation profile.
+    #[default]
+    Standard,
+    /// Compact 8 MiB extent allocation profile for packed multi-tenant deployments.
+    Compact,
+}
+
+impl JournalExtentProfileSpec {
+    /// Returns the exact TOML literal expected by `riffdbd`.
+    #[must_use]
+    pub const fn as_toml_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Compact => "compact",
+        }
+    }
+}
+
+/// Per-database storage, request-rate, concurrency, extent, and hibernation bounds
+/// (`ADR-0445` Decision 3).
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseLimitsSpec {
-    /// Idle hibernation threshold in seconds (standalone multi-database pools only).
+    /// Journal extent profile (`standard` or `compact`; immutable once opened).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extent_profile: Option<JournalExtentProfileSpec>,
+    /// Total per-database storage quota in bytes (`>= 65536`; hot-reloadable online).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_storage_bytes: Option<u64>,
+    /// Maximum sustained write requests per second (`1..=1000000`; hot-reloadable online).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_write_rps: Option<u32>,
+    /// Write token-bucket burst size (`1..=1000000`, requires `maxWriteRps`; hot-reloadable online).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_burst: Option<u32>,
+    /// Maximum sustained read requests per second (`1..=1000000`; hot-reloadable online).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_read_rps: Option<u32>,
+    /// Read token-bucket burst size (`1..=1000000`, requires `maxReadRps`; hot-reloadable online).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_burst: Option<u32>,
+    /// Maximum concurrent blocking port operations (`1..=256`; immutable once opened).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_blocking_operations: Option<u16>,
+    /// Dedicated blocking worker threads (`1..=8`, `<= maxBlockingOperations`; immutable once opened).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_worker_threads: Option<u16>,
+    /// Maximum commit coordinator workload capacity (`1..=4096`; immutable once opened).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_coordinator_capacity: Option<u16>,
+    /// Idle hibernation threshold in seconds (`1..=86400`; immutable once opened).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_hibernate_seconds: Option<u64>,
+}
+
+impl DatabaseLimitsSpec {
+    /// Returns true if any limit field is explicitly configured.
+    #[must_use]
+    pub const fn is_configured(&self) -> bool {
+        self.extent_profile.is_some()
+            || self.max_storage_bytes.is_some()
+            || self.max_write_rps.is_some()
+            || self.write_burst.is_some()
+            || self.max_read_rps.is_some()
+            || self.read_burst.is_some()
+            || self.max_blocking_operations.is_some()
+            || self.blocking_worker_threads.is_some()
+            || self.max_coordinator_capacity.is_some()
+            || self.idle_hibernate_seconds.is_some()
+    }
 }
 
 /// Continuous changelog archive specification attached to a database.
@@ -181,9 +251,12 @@ pub struct RiffDBDatabaseSpec {
     /// Optional local outbox configuration.
     #[serde(default)]
     pub outbox: DatabaseOutboxSpec,
-    /// Optional standalone resource-packing limits.
+    /// Optional per-database resource-packing, quota, and extent limits.
     #[serde(default)]
     pub limits: DatabaseLimitsSpec,
+    /// When true, withdraws public EndpointSlice addresses for this database while preserving data and Raft membership.
+    #[serde(default)]
+    pub suspended: bool,
     /// Optional per-database Raft replication policy override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replication: Option<ClusterReplicationPolicySpec>,
@@ -337,7 +410,117 @@ impl RiffDBDatabaseSpec {
             }
         }
 
+        self.validate_limits(&mut issues);
+
         ValidationError::from_issues(issues)
+    }
+
+    fn validate_limits(&self, issues: &mut Vec<ValidationIssue>) {
+        let l = &self.limits;
+        if let Some(bytes) = l.max_storage_bytes
+            && bytes < MIN_DATABASE_STORAGE_QUOTA_BYTES
+        {
+            issues.push(ValidationIssue::new(
+                "spec.limits.maxStorageBytes",
+                "storage_quota_below_minimum",
+                format!("maxStorageBytes must be at least {MIN_DATABASE_STORAGE_QUOTA_BYTES}"),
+            ));
+        }
+        if let Some(rps) = l.max_write_rps {
+            if rps == 0 || rps > MAX_DATABASE_RATE_LIMIT_RPS {
+                issues.push(ValidationIssue::new(
+                    "spec.limits.maxWriteRps",
+                    "rate_limit_out_of_range",
+                    format!("maxWriteRps must be within 1..={MAX_DATABASE_RATE_LIMIT_RPS}"),
+                ));
+            }
+        } else if l.write_burst.is_some() {
+            issues.push(ValidationIssue::new(
+                "spec.limits.writeBurst",
+                "burst_requires_rate",
+                "writeBurst requires maxWriteRps to be configured",
+            ));
+        }
+        if let Some(burst) = l.write_burst
+            && (burst == 0 || burst > MAX_DATABASE_RATE_LIMIT_RPS)
+        {
+            issues.push(ValidationIssue::new(
+                "spec.limits.writeBurst",
+                "rate_limit_out_of_range",
+                format!("writeBurst must be within 1..={MAX_DATABASE_RATE_LIMIT_RPS}"),
+            ));
+        }
+        if let Some(rps) = l.max_read_rps {
+            if rps == 0 || rps > MAX_DATABASE_RATE_LIMIT_RPS {
+                issues.push(ValidationIssue::new(
+                    "spec.limits.maxReadRps",
+                    "rate_limit_out_of_range",
+                    format!("maxReadRps must be within 1..={MAX_DATABASE_RATE_LIMIT_RPS}"),
+                ));
+            }
+        } else if l.read_burst.is_some() {
+            issues.push(ValidationIssue::new(
+                "spec.limits.readBurst",
+                "burst_requires_rate",
+                "readBurst requires maxReadRps to be configured",
+            ));
+        }
+        if let Some(burst) = l.read_burst
+            && (burst == 0 || burst > MAX_DATABASE_RATE_LIMIT_RPS)
+        {
+            issues.push(ValidationIssue::new(
+                "spec.limits.readBurst",
+                "rate_limit_out_of_range",
+                format!("readBurst must be within 1..={MAX_DATABASE_RATE_LIMIT_RPS}"),
+            ));
+        }
+        if let Some(ops) = l.max_blocking_operations
+            && (ops == 0 || ops > MAX_DATABASE_BLOCKING_OPERATIONS)
+        {
+            issues.push(ValidationIssue::new(
+                "spec.limits.maxBlockingOperations",
+                "blocking_ops_out_of_range",
+                format!(
+                    "maxBlockingOperations must be within 1..={MAX_DATABASE_BLOCKING_OPERATIONS}"
+                ),
+            ));
+        }
+        if let Some(threads) = l.blocking_worker_threads {
+            let max_ops = l
+                .max_blocking_operations
+                .unwrap_or(MAX_DATABASE_BLOCKING_OPERATIONS);
+            if threads == 0 || threads > MAX_DATABASE_BLOCKING_WORKER_THREADS || threads > max_ops {
+                issues.push(ValidationIssue::new(
+                    "spec.limits.blockingWorkerThreads",
+                    "blocking_threads_out_of_range",
+                    format!(
+                        "blockingWorkerThreads must be within 1..={MAX_DATABASE_BLOCKING_WORKER_THREADS} and <= maxBlockingOperations"
+                    ),
+                ));
+            }
+        }
+        if let Some(cap) = l.max_coordinator_capacity
+            && (cap == 0 || cap > MAX_DATABASE_COORDINATOR_CAPACITY)
+        {
+            issues.push(ValidationIssue::new(
+                "spec.limits.maxCoordinatorCapacity",
+                "coordinator_capacity_out_of_range",
+                format!(
+                    "maxCoordinatorCapacity must be within 1..={MAX_DATABASE_COORDINATOR_CAPACITY}"
+                ),
+            ));
+        }
+        if let Some(idle) = l.idle_hibernate_seconds
+            && (idle == 0 || idle > MAX_DATABASE_IDLE_HIBERNATE_SECONDS)
+        {
+            issues.push(ValidationIssue::new(
+                "spec.limits.idleHibernateSeconds",
+                "idle_hibernate_out_of_range",
+                format!(
+                    "idleHibernateSeconds must be within 1..={MAX_DATABASE_IDLE_HIBERNATE_SECONDS}"
+                ),
+            ));
+        }
     }
 
     /// Validates compatibility between this database and its parent cluster's mode.
@@ -378,7 +561,9 @@ mod tests {
             },
             limits: DatabaseLimitsSpec {
                 idle_hibernate_seconds: Some(300),
+                ..DatabaseLimitsSpec::default()
             },
+            suspended: false,
             replication: None,
             archives: Vec::new(),
             bootstrap: DatabaseBootstrapSpec {

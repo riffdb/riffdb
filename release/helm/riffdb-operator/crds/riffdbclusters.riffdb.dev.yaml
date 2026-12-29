@@ -159,6 +159,12 @@ spec:
                           format: uint32
                           minimum: 0.0
                           type: integer
+                        maxPreAuthConnectionsPerPeer:
+                          description: Optional per-peer cap on concurrent pre-authentication TLS connections (`1..=maxConnections`).
+                          format: uint32
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
                         maxStreamsPerConnection:
                           default: 128
                           description: Maximum concurrent HTTP/2 streams per connection (`1..=MAX_HTTP2_STREAMS`).
@@ -166,6 +172,10 @@ spec:
                           minimum: 0.0
                           type: integer
                       type: object
+                    clientCaSecretRef:
+                      description: Optional Secret holding a PEM client CA (`client-ca.pem`) to enforce edge-to-pod mTLS on application listeners.
+                      nullable: true
+                      type: string
                     clusterPort:
                       default: 7444
                       description: Dedicated Raft cluster mTLS listener port (`1024..=65535`, must differ from `port`).
@@ -173,6 +183,48 @@ spec:
                       maximum: 65535.0
                       minimum: 0.0
                       type: integer
+                    http:
+                      description: Optional Direct-TLS HTTP REST listener configuration.
+                      nullable: true
+                      properties:
+                        allowedOrigins:
+                          description: Optional allowed Origin headers (applicable to hosted MCP listener).
+                          items:
+                            type: string
+                          type: array
+                        enabled:
+                          default: false
+                          description: Enables this Direct-TLS listener on `riffdbd`.
+                          type: boolean
+                        port:
+                          default: 8443
+                          description: Unprivileged TCP port (`1024..=65535`, must not collide with any other listener port).
+                          format: uint16
+                          maximum: 65535.0
+                          minimum: 0.0
+                          type: integer
+                      type: object
+                    mcp:
+                      description: Optional Direct-TLS hosted MCP listener configuration.
+                      nullable: true
+                      properties:
+                        allowedOrigins:
+                          description: Optional allowed Origin headers (applicable to hosted MCP listener).
+                          items:
+                            type: string
+                          type: array
+                        enabled:
+                          default: false
+                          description: Enables this Direct-TLS listener on `riffdbd`.
+                          type: boolean
+                        port:
+                          default: 8443
+                          description: Unprivileged TCP port (`1024..=65535`, must not collide with any other listener port).
+                          format: uint16
+                          maximum: 65535.0
+                          minimum: 0.0
+                          type: integer
+                      type: object
                     port:
                       default: 7443
                       description: Direct-TLS application gRPC listener port (`1024..=65535`).
@@ -212,6 +264,72 @@ spec:
                         - instanceName
                         - reason
                       type: object
+                  type: object
+                network:
+                  default:
+                    enforceStrictEgress: true
+                  description: Strict Ingress and default-deny Egress `NetworkPolicy` controls.
+                  properties:
+                    allowedEgressRules:
+                      description: Optional bounded egress destinations (for example S3/RustFS backup endpoints).
+                      items:
+                        description: Bounded egress allowlist rule emitted under strict default-deny `NetworkPolicy` egress.
+                        properties:
+                          peer:
+                            description: Destination peer selector or CIDR.
+                            properties:
+                              cidr:
+                                description: Optional IP CIDR block (link-local metadata ranges such as `169.254.0.0/16` are rejected fail-closed).
+                                nullable: true
+                                type: string
+                              namespaceSelector:
+                                additionalProperties:
+                                  type: string
+                                description: Optional namespace match labels.
+                                type: object
+                              podSelector:
+                                additionalProperties:
+                                  type: string
+                                description: Optional pod match labels.
+                                type: object
+                            type: object
+                          ports:
+                            description: Allowed destination TCP ports (`1..=65535`).
+                            items:
+                              format: uint16
+                              maximum: 65535.0
+                              minimum: 0.0
+                              type: integer
+                            type: array
+                        required:
+                          - peer
+                        type: object
+                      type: array
+                    allowedIngressPeers:
+                      description: Optional bounded allowlist of peers permitted to connect to application listeners (port 7443 / HTTP / MCP).
+                      items:
+                        description: Bounded peer selector for `NetworkPolicy` ingress/egress allowlists (`ADR-0445` Decision 3).
+                        properties:
+                          cidr:
+                            description: Optional IP CIDR block (link-local metadata ranges such as `169.254.0.0/16` are rejected fail-closed).
+                            nullable: true
+                            type: string
+                          namespaceSelector:
+                            additionalProperties:
+                              type: string
+                            description: Optional namespace match labels.
+                            type: object
+                          podSelector:
+                            additionalProperties:
+                              type: string
+                            description: Optional pod match labels.
+                            type: object
+                        type: object
+                      type: array
+                    enforceStrictEgress:
+                      default: true
+                      description: When true (default), enforces default-deny egress allowing only DNS, intra-cluster member traffic, and explicit `allowedEgressRules` while always excluding `169.254.0.0/16`.
+                      type: boolean
                   type: object
                 replication:
                   default:

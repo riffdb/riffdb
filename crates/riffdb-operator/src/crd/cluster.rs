@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::validation::{
     MAX_CLOCK_RATE_ERROR_PPM, MAX_CLUSTER_LEARNERS, MAX_LEASE_DURATION_MS,
-    MAX_MEMBER_CERT_DURATION_HOURS, MAX_OPERATOR_HTTP2_STREAMS, MAX_OPERATOR_LISTENER_CONNECTIONS,
-    MIN_CLOCK_RATE_ERROR_PPM, MIN_LEASE_DURATION_MS, ValidationError, ValidationIssue,
-    parse_positive_hours_duration, validate_database_alias, validate_immutable_image,
+    MAX_MEMBER_CERT_DURATION_HOURS, MAX_NETWORK_POLICY_PEERS, MAX_OPERATOR_HTTP2_STREAMS,
+    MAX_OPERATOR_LISTENER_CONNECTIONS, MIN_CLOCK_RATE_ERROR_PPM, MIN_LEASE_DURATION_MS,
+    ValidationError, ValidationIssue, is_forbidden_link_local_cidr, parse_positive_hours_duration,
+    parse_storage_quantity_bytes, validate_database_alias, validate_immutable_image,
     validate_k8s_object_name,
 };
 
@@ -207,6 +208,9 @@ pub struct ListenerBoundsSpec {
     /// Graceful drain timeout in seconds (`1..=300`; strictly less than pod termination grace).
     #[serde(default = "default_drain_timeout")]
     pub drain_timeout_seconds: u32,
+    /// Optional per-peer cap on concurrent pre-authentication TLS connections (`1..=maxConnections`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pre_auth_connections_per_peer: Option<u32>,
 }
 
 impl Default for ListenerBoundsSpec {
@@ -218,6 +222,7 @@ impl Default for ListenerBoundsSpec {
             idle_timeout_seconds: default_idle_timeout(),
             keepalive_interval_seconds: default_keepalive_interval(),
             drain_timeout_seconds: default_drain_timeout(),
+            max_pre_auth_connections_per_peer: None,
         }
     }
 }
@@ -241,6 +246,26 @@ const fn default_drain_timeout() -> u32 {
     15
 }
 
+/// Optional Direct-TLS auxiliary listener specification for HTTP REST or hosted MCP
+/// (`ADR-0445` Decision 3).
+#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuxiliaryDirectTlsListenerSpec {
+    /// Enables this Direct-TLS listener on `riffdbd`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Unprivileged TCP port (`1024..=65535`, must not collide with any other listener port).
+    #[serde(default = "default_aux_port")]
+    pub port: u16,
+    /// Optional allowed Origin headers (applicable to hosted MCP listener).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_origins: Vec<String>,
+}
+
+const fn default_aux_port() -> u16 {
+    8443
+}
+
 /// Application and cluster listener settings.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -259,6 +284,15 @@ pub struct ListenerSpec {
     /// Explicit network and drain bounds.
     #[serde(default)]
     pub bounds: ListenerBoundsSpec,
+    /// Optional Secret holding a PEM client CA (`client-ca.pem`) to enforce edge-to-pod mTLS on application listeners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ca_secret_ref: Option<String>,
+    /// Optional Direct-TLS HTTP REST listener configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<AuxiliaryDirectTlsListenerSpec>,
+    /// Optional Direct-TLS hosted MCP listener configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<AuxiliaryDirectTlsListenerSpec>,
 }
 
 const fn default_app_port() -> u16 {
@@ -567,6 +601,58 @@ pub struct MaintenanceSpec {
     pub replace_voter: Option<VoterReplacementIntent>,
 }
 
+/// Bounded peer selector for `NetworkPolicy` ingress/egress allowlists (`ADR-0445` Decision 3).
+#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkPolicyPeerSpec {
+    /// Optional namespace match labels.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub namespace_selector: BTreeMap<String, String>,
+    /// Optional pod match labels.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pod_selector: BTreeMap<String, String>,
+    /// Optional IP CIDR block (link-local metadata ranges such as `169.254.0.0/16` are rejected fail-closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cidr: Option<String>,
+}
+
+/// Bounded egress allowlist rule emitted under strict default-deny `NetworkPolicy` egress.
+#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkEgressRuleSpec {
+    /// Destination peer selector or CIDR.
+    pub peer: NetworkPolicyPeerSpec,
+    /// Allowed destination TCP ports (`1..=65535`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+}
+
+/// Ingress and default-deny egress `NetworkPolicy` controls applied to both standalone
+/// and Raft clusters (`ADR-0445` Decision 3).
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterNetworkSpec {
+    /// Optional bounded allowlist of peers permitted to connect to application listeners (port 7443 / HTTP / MCP).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_ingress_peers: Vec<NetworkPolicyPeerSpec>,
+    /// When true (default), enforces default-deny egress allowing only DNS, intra-cluster member traffic, and explicit `allowedEgressRules` while always excluding `169.254.0.0/16`.
+    #[serde(default = "default_true")]
+    pub enforce_strict_egress: bool,
+    /// Optional bounded egress destinations (for example S3/RustFS backup endpoints).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_egress_rules: Vec<NetworkEgressRuleSpec>,
+}
+
+impl Default for ClusterNetworkSpec {
+    fn default() -> Self {
+        Self {
+            allowed_ingress_peers: Vec::new(),
+            enforce_strict_egress: true,
+            allowed_egress_rules: Vec::new(),
+        }
+    }
+}
+
 /// Specification of a `RiffDBCluster` custom resource (`riffdb.dev/v1alpha1`).
 #[derive(CustomResource, Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[kube(
@@ -615,6 +701,9 @@ pub struct RiffDBClusterSpec {
     /// Explicit day-2 maintenance actions (never auto-populated).
     #[serde(default)]
     pub maintenance: MaintenanceSpec,
+    /// Strict Ingress and default-deny Egress `NetworkPolicy` controls.
+    #[serde(default)]
+    pub network: ClusterNetworkSpec,
 }
 
 /// Observed status of one managed `riffdbd` instance (`Pod` + `PVC` pair).
@@ -861,16 +950,89 @@ impl RiffDBClusterSpec {
                 format!("maxStreamsPerConnection must be within 1..={MAX_OPERATOR_HTTP2_STREAMS}"),
             ));
         }
+        if let Some(per_peer) = b.max_pre_auth_connections_per_peer
+            && (per_peer == 0 || per_peer > b.max_connections)
+        {
+            issues.push(ValidationIssue::new(
+                "spec.listener.bounds.maxPreAuthConnectionsPerPeer",
+                "max_pre_auth_out_of_range",
+                "maxPreAuthConnectionsPerPeer must be within 1..=bounds.maxConnections",
+            ));
+        }
+        if let Some(client_ca) = self.listener.client_ca_secret_ref.as_deref() {
+            validate_k8s_object_name("spec.listener.clientCaSecretRef", client_ca, issues);
+        }
+
+        let mut used_ports = vec![self.listener.port];
+        if self.topology.mode == ClusterMode::Raft {
+            used_ports.push(self.listener.cluster_port);
+        }
+        if let Some(http) = self.listener.http.as_ref().filter(|l| l.enabled) {
+            if http.port < 1024 || used_ports.contains(&http.port) {
+                issues.push(ValidationIssue::new(
+                    "spec.listener.http.port",
+                    "invalid_http_port",
+                    "http.port must be >= 1024 and distinct from all other listener ports",
+                ));
+            }
+            used_ports.push(http.port);
+        }
+        if let Some(mcp) = self.listener.mcp.as_ref().filter(|l| l.enabled) {
+            if mcp.port < 1024 || used_ports.contains(&mcp.port) {
+                issues.push(ValidationIssue::new(
+                    "spec.listener.mcp.port",
+                    "invalid_mcp_port",
+                    "mcp.port must be >= 1024 and distinct from all other listener ports",
+                ));
+            }
+            used_ports.push(mcp.port);
+        }
         if self.telemetry.metrics.enabled {
             let mport = self.telemetry.metrics.port;
-            if mport < 1024
-                || mport == self.listener.port
-                || (self.topology.mode == ClusterMode::Raft && mport == self.listener.cluster_port)
-            {
+            if mport < 1024 || used_ports.contains(&mport) {
                 issues.push(ValidationIssue::new(
                     "spec.telemetry.metrics.port",
                     "invalid_metrics_port",
-                    "metrics port must be >= 1024 and distinct from application and cluster ports",
+                    "metrics port must be >= 1024 and distinct from application, HTTP, MCP, and cluster ports",
+                ));
+            }
+        }
+        self.validate_network_policy(issues);
+    }
+
+    fn validate_network_policy(&self, issues: &mut Vec<ValidationIssue>) {
+        if self.network.allowed_ingress_peers.len() > MAX_NETWORK_POLICY_PEERS {
+            issues.push(ValidationIssue::new(
+                "spec.network.allowedIngressPeers",
+                "network_peer_limit_exceeded",
+                format!("at most {MAX_NETWORK_POLICY_PEERS} allowedIngressPeers may be configured"),
+            ));
+        }
+        for (idx, peer) in self.network.allowed_ingress_peers.iter().enumerate() {
+            validate_network_peer(
+                &format!("spec.network.allowedIngressPeers[{idx}]"),
+                peer,
+                issues,
+            );
+        }
+        if self.network.allowed_egress_rules.len() > MAX_NETWORK_POLICY_PEERS {
+            issues.push(ValidationIssue::new(
+                "spec.network.allowedEgressRules",
+                "network_peer_limit_exceeded",
+                format!("at most {MAX_NETWORK_POLICY_PEERS} allowedEgressRules may be configured"),
+            ));
+        }
+        for (idx, rule) in self.network.allowed_egress_rules.iter().enumerate() {
+            validate_network_peer(
+                &format!("spec.network.allowedEgressRules[{idx}].peer"),
+                &rule.peer,
+                issues,
+            );
+            if rule.ports.contains(&0) {
+                issues.push(ValidationIssue::new(
+                    format!("spec.network.allowedEgressRules[{idx}].ports"),
+                    "invalid_egress_port",
+                    "egress ports must be within 1..=65535",
                 ));
             }
         }
@@ -1020,18 +1182,18 @@ impl RiffDBClusterSpec {
             &self.digest_keys.secret_ref,
             issues,
         );
-        if self.storage.data.size.trim().is_empty() {
+        if parse_storage_quantity_bytes(&self.storage.data.size).is_err() {
             issues.push(ValidationIssue::new(
                 "spec.storage.data.size",
                 "empty_storage_size",
-                "storage.data.size must be a valid Kubernetes quantity",
+                "storage.data.size must be a valid positive Kubernetes quantity (for example 50Gi)",
             ));
         }
-        if self.storage.backups.size.trim().is_empty() {
+        if parse_storage_quantity_bytes(&self.storage.backups.size).is_err() {
             issues.push(ValidationIssue::new(
                 "spec.storage.backups.size",
                 "empty_storage_size",
-                "storage.backups.size must be a valid Kubernetes quantity",
+                "storage.backups.size must be a valid positive Kubernetes quantity (for example 20Gi)",
             ));
         }
         if self.resources.cpu_request.trim().is_empty()
@@ -1089,6 +1251,38 @@ impl RiffDBClusterSpec {
     }
 }
 
+fn validate_network_peer(
+    path: &str,
+    peer: &NetworkPolicyPeerSpec,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let has_selector = !peer.namespace_selector.is_empty() || !peer.pod_selector.is_empty();
+    let has_cidr = peer.cidr.as_deref().is_some_and(|c| !c.trim().is_empty());
+    if !has_selector && !has_cidr {
+        issues.push(ValidationIssue::new(
+            path,
+            "empty_network_peer",
+            "network peer must set cidr and/or namespaceSelector/podSelector",
+        ));
+    }
+    if let Some(cidr) = peer.cidr.as_deref() {
+        if has_selector {
+            issues.push(ValidationIssue::new(
+                format!("{path}.cidr"),
+                "conflicting_cidr_and_selector",
+                "Kubernetes NetworkPolicyPeer cannot combine cidr with podSelector/namespaceSelector",
+            ));
+        }
+        if is_forbidden_link_local_cidr(cidr) {
+            issues.push(ValidationIssue::new(
+                format!("{path}.cidr"),
+                "forbidden_link_local_metadata_cidr",
+                "CIDR is malformed or targets forbidden link-local metadata range (169.254.0.0/16, 169.254.169.254, fe80::/10)",
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,6 +1308,9 @@ mod tests {
                 audience: "riffdb-prod".to_owned(),
                 termination_grace_period_seconds: 25,
                 bounds: ListenerBoundsSpec::default(),
+                client_ca_secret_ref: None,
+                http: None,
+                mcp: None,
             },
             tls: ClusterTlsSpec::default(),
             digest_keys: DigestKeysSpec {
@@ -1140,6 +1337,7 @@ mod tests {
             telemetry: TelemetrySpec::default(),
             upgrade: UpgradeSpec::default(),
             maintenance: MaintenanceSpec::default(),
+            network: ClusterNetworkSpec::default(),
         }
     }
 
