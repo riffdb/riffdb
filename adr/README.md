@@ -477,6 +477,8 @@ record with no front matter.
 | [0442](0442-bounded-recovery-for-attached-v3-followers-and-certified-v3-promotions.md) | Bounded Recovery for Attached V3 Followers and Certified V3 Promotions | Accepted | guarantee |
 | [0443](0443-kubernetes-operator-architecture-and-custom-resources.md) | Kubernetes Operator Architecture And Custom Resources | Accepted | surface |
 | [0444](0444-multi-database-raft-control-planes-sharing-one-cluster-listener.md) | Multi-Database Raft Control Planes Sharing One Cluster Listener | Accepted | guarantee |
+| [0445](0445-multi-tenant-security-quotas-key-rotation-and-online-raft-database-lifecycle.md) | Multi-Tenant Security Quotas Key Rotation And Online Raft Database Lifecycle | Accepted | surface |
+| [0446](0446-high-density-multi-database-worker-pools-compact-cache-and-raft-storage-hibernation.md) | High-Density Multi-Database Worker Pools Compact Cache And Raft Storage Hibernation | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

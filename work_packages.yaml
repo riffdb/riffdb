@@ -49298,3 +49298,288 @@ work_packages:
       populated for 1-DB Raft clusters alongside additive per-database maps and
       <instance>-join-<alias> Secrets for multi-DB clusters so existing single-DB manifests and
       tests remain 100% backward-compatible.
+
+- id: WP-1054
+  name: Accurate total per-database disk quota accounting and multi-DB Prometheus usage metrics
+  tier: surface
+  depends_on: [WP-1053]
+  objective: Implement ADR-0445 Decision 1 by updating ServerDatabaseResourceGovernor
+    to measure all current owned database files (.redb, .riffjournal*, sealed extents,
+    .derived, .control.redb, format markers, projections, outbox, and optional backup_root)
+    under bounded cached accounting, and upgrading RunningTelemetryExporter (metrics_listen)
+    to export bounded per-database usage metrics across all 1..=512 hosted databases.
+  requirements: []
+  required_adrs: [ADR-0445, ADR-0393, ADR-0443, ADR-0444]
+  allowed_paths:
+  - crates/riffdb-server/**
+  - crates/riffdb-observability/**
+  - crates/riffdb-config/**
+  - tests/**
+  - docs/operations/MULTIPLE-DATABASES.md
+  - work_packages.yaml
+  deliverables:
+  - Accurate StorageQuotaPaths accounting covering .redb, .riffjournal*, sealed extents, .derived, .control.redb, .riffdb-format*, projections, outbox, and optional backup_root with bounded TTL caching.
+  - Process-wide multi-DB telemetry registry behind metrics_listen exporting cardinality-safe per-database storage, request, role, and active-connection metrics for all hosted aliases.
+  - Public-boundary proof test multi_db_total_storage_quota_and_metrics_cover_all_hosted_databases.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1054
+  - cargo test --test server_configuration multi_db_total_storage_quota_and_metrics_cover_all_hosted_databases
+  exit_gate: Per-database storage quota enforces total actual disk usage across all current file layouts and metrics_listen exports bounded per-database metrics for every hosted alias.
+  standing_design_tests:
+    interface_safety: Storage quotas remain fail-closed without letting a tenant bypass limits via journals, sealed extents, projections, outbox, or backups; metrics expose no secret material or paths.
+    scale: Directory walks are strictly entry-bounded and TTL-cached; Prometheus metric series are bounded to <= 512 aliases times fixed low-cardinality labels.
+  human_review_triggers: *id001
+
+- id: WP-1055
+  name: Online digest-key rotation and soft per-database limit reload in riffdbd
+  tier: surface
+  depends_on: [WP-1054]
+  objective: Implement ADR-0445 Decision 2 by enabling riffdbd to hot-reload
+    capability_keys and idempotency_keys (promoting a new active signing key while
+    retaining active verifying keys, failing closed on invalid/insecure files or
+    premature key removal) and to update soft per-database limits (max_storage_bytes,
+    write/read RPS and burst) online without restarting sibling databases.
+  requirements: []
+  required_adrs: [ADR-0445, ADR-0393, ADR-0443, ADR-0444]
+  allowed_paths:
+  - crates/riffdb-server/**
+  - crates/riffdb-auth/**
+  - crates/riffdb-idempotency/**
+  - crates/riffdb-config/**
+  - tests/**
+  - docs/operations/MULTIPLE-DATABASES.md
+  - work_packages.yaml
+  deliverables:
+  - Hot-reloading capability and idempotency digest key providers with atomic generation swap, mode-0600 validation, and fail-closed rejection of malformed or key-dropping updates.
+  - Online inventory-reload support for updating soft per-database limits (max_storage_bytes, max_write_rps, write_burst, max_read_rps, read_burst) while keeping immutable fields fail-closed.
+  - Public-boundary proof test online_reload_rotates_digest_keys_and_updates_soft_limits_without_restart.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1055
+  - cargo test --test server_configuration online_reload_rotates_digest_keys_and_updates_soft_limits_without_restart
+  exit_gate: Running riffdbd rotates capability/idempotency digest keys and updates soft per-database quotas online with zero restarts while failing closed on malformed keys or immutable-field drift.
+  standing_design_tests:
+    interface_safety: Reload never weakens 0600 file permission checks, never drops an active verifying key ID prematurely, and never mutates immutable database paths, outbox, or cluster listener TLS online.
+    scale: Key inventories remain strictly bounded in key count and file size; soft-limit swaps are O(1) atomic updates per alias.
+  human_review_triggers: *id001
+
+- id: WP-1056
+  name: Operator multi-tenant quotas, compact extents, mTLS clientCa, HTTP/MCP listeners, strict NetworkPolicies, and PVC expansion
+  tier: surface
+  depends_on: [WP-1055]
+  objective: Implement ADR-0445 Decision 3 across crates/riffdb-operator CRDs,
+    config rendering, network policies, and PVC reconciliation, regenerating all
+    five golden CRD fixtures and Helm chart outputs.
+  requirements: []
+  required_adrs: [ADR-0445, ADR-0393, ADR-0443, ADR-0444]
+  allowed_paths:
+  - crates/riffdb-operator/**
+  - fixtures/operator/**
+  - release/helm/riffdb-operator/**
+  - docs/operations/KUBERNETES-OPERATOR.md
+  - tests/**
+  - work_packages.yaml
+  deliverables:
+  - Extended RiffDBDatabase.spec.limits (extentProfile, maxStorageBytes, maxWriteRps, writeBurst, maxReadRps, readBurst, maxBlockingOperations, blockingWorkerThreads, maxCoordinatorCapacity) and suspended flag.
+  - Extended RiffDBCluster.spec.listener (clientCaSecretRef, maxPreAuthConnectionsPerPeer, optional http/mcp listeners), strict ingress+egress NetworkPolicies for standalone and Raft clusters, and monotonic PVC size expansion.
+  - Regenerated CRD goldens under fixtures/operator/crds/ and release/helm/riffdb-operator/crds/ plus public-boundary test operator_reconciles_multitenant_quotas_mtls_network_policy_and_pvc_expansion.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1056
+  - ./scripts/check-operator-crds
+  - ./scripts/check-operator-helm-render
+  exit_gate: Operator renders all multi-tenant limits, mTLS clientCa, HTTP/MCP listeners, strict ingress/egress NetworkPolicies, suspended routing, and monotonic PVC expansion, with all CRD/Helm goldens matching.
+  standing_design_tests:
+    interface_safety: PVC shrinks fail closed; egress policy never allows link-local metadata IP (169.254.169.254); Raft port 7444 remains member-only; soft-vs-immutable limit drift guards remain strict.
+    scale: Bounded NetworkPolicy peer lists and CRD validation caps prevent unbounded Kubernetes objects across 512 databases.
+  human_review_triggers: *id001
+
+- id: WP-1057
+  name: Operator automated digest-key rotation and zero-pods/exec managed bootstrap
+  tier: surface
+  depends_on: [WP-1056]
+  objective: Implement ADR-0445 Decision 4 by adding opt-in automated rotation of
+    capability.keys and idempotency.keys Secrets on RiffDBCluster and a zero-pods/exec
+    managed bootstrap mode (initAgent) that operates with rbac.allowManagedBootstrapExec=false.
+  requirements: []
+  required_adrs: [ADR-0445, ADR-0393, ADR-0443, ADR-0444]
+  allowed_paths:
+  - crates/riffdb-operator/**
+  - fixtures/operator/**
+  - release/helm/riffdb-operator/**
+  - docs/operations/KUBERNETES-OPERATOR.md
+  - tests/**
+  - work_packages.yaml
+  deliverables:
+  - RiffDBCluster.spec.security.keyRotation controller appending fresh key versions to capability.keys/idempotency.keys Secrets and retiring expired versions after maxCapabilityLifetime + grace without Pod restarts.
+  - DatabaseBootstrapMode::InitAgent loopback bootstrap path requiring zero pods/exec RBAC permissions.
+  - Regenerated CRD/Helm goldens and public-boundary test operator_rotates_digest_keys_and_bootstraps_without_pods_exec.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1057
+  - ./scripts/check-operator-crds
+  - ./scripts/check-operator-helm-render
+  exit_gate: Operator rotates digest keys online without Pod restarts and bootstraps databases cleanly without pods/exec RBAC.
+  standing_design_tests:
+    interface_safety: Secret key bytes never enter CRD status, events, or logs; key retirement refuses to drop any key younger than maxCapabilityLifetime + grace; loopback bootstrap trust stays strictly local.
+    scale: Retained verifying key set is strictly bounded to active + grace window generations.
+  human_review_triggers: *id001
+
+- id: WP-1058
+  name: Zero-restart online Raft DB add, opt-in Raft DB retirement/reclaim, and automatic primary rebalancing
+  tier: surface
+  depends_on: [WP-1057]
+  objective: Implement ADR-0445 Decision 5 by adding audited online Raft database
+    retirement in riffdbd and extending riffdb-operator with zero-restart online add
+    of new RiffDBDatabase CRs to running Raft clusters, opt-in Delete/ArchiveThenDelete
+    reclaim across member PVCs, and rate-limited automatic primary balancing.
+  requirements: []
+  required_adrs: [ADR-0445, ADR-0393, ADR-0443, ADR-0444]
+  allowed_paths:
+  - crates/riffdb-server/**
+  - crates/riffdb-operator/**
+  - fixtures/operator/**
+  - release/helm/riffdb-operator/**
+  - docs/operations/KUBERNETES-OPERATOR.md
+  - docs/operations/MULTIPLE-DATABASES.md
+  - tests/**
+  - work_packages.yaml
+  deliverables:
+  - Clean online Raft database retirement handoff in riffdbd releasing <alias>.control.redb and data locks without disturbing sibling Raft groups.
+  - Operator zero-restart online add of new RiffDBDatabase CRs onto running 3- or 5-voter Raft clusters, opt-in DeprovisionPolicy::Delete / ArchiveThenDelete PVC reclaim, and spec.maintenance.primaryBalancing (auto | manual).
+  - Public-boundary proof test operator_adds_rebalances_and_reclaims_raft_databases_without_pod_restart.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1058
+  - ./scripts/check-operator-crds
+  - ./scripts/check-operator-helm-render
+  exit_gate: New Raft databases join live clusters with zero Pod restarts, opt-in deletion cleanly retires and reclaims PVC space across all voters, and auto primary balancing keeps primaries spread evenly.
+  standing_design_tests:
+    interface_safety: Default DeprovisionPolicy remains Retain; Delete/ArchiveThenDelete refuse to delete files for any unretired active Raft group; auto-balancing uses lossless SwitchoverTo only and never invokes --accept-loss.
+    scale: Auto-balancing rate-limits to at most one switchover in flight per cluster; online add/remove stays O(1) in sibling databases.
+  human_review_triggers: *id001
+
+- id: WP-1059
+  name: Configurable compact redb cache profile per database
+  tier: guarantee
+  depends_on: [WP-1054]
+  objective: Implement ADR-0446 Decision 1 by adding [databases.<alias>.limits]
+    cache_profile = standard | compact in riffdb-storage-redb and riffdb-server
+    (bounding primary redb, derived sidecar, and locator caches in compact mode)
+    and exposing cacheProfile on RiffDBDatabase.spec.limits.
+  requirements: []
+  required_adrs: [ADR-0446, ADR-0317, ADR-0444, ADR-0445]
+  allowed_paths:
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-server/**
+  - crates/riffdb-operator/**
+  - fixtures/operator/**
+  - release/helm/riffdb-operator/**
+  - docs/operations/KUBERNETES-OPERATOR.md
+  - docs/operations/MULTIPLE-DATABASES.md
+  - tests/**
+  - work_packages.yaml
+  deliverables:
+  - RedbCacheProfile (Standard | Compact) wired through RedbStore, derived sidecar, and command locator cache without altering durability or MVCC semantics.
+  - Config parsing in riffdbd and RiffDBDatabase.spec.limits.cacheProfile in riffdb-operator with regenerated CRD goldens.
+  - Public-boundary proof test compact_cache_profile_bounds_memory_and_preserves_durability_invariants.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1059
+  - ./scripts/check-operator-crds
+  exit_gate: Compact cache profile bounds per-database redb/derived/locator cache budgets while passing all durability, crash recovery, and operator CRD checks.
+  standing_design_tests:
+    interface_safety: Cache profile is a closed two-variant enum (standard | compact) that never weakens commit durability, journal framing, or validated-prefix invariants.
+    scale: Compact profile reduces per-database cache ceiling by ~6x (12 MiB -> 2 MiB primary, 4 MiB -> 512 KiB derived, 16 MiB -> 1 MiB locator) for 512-DB packing.
+  human_review_triggers: *id001
+
+- id: WP-1060
+  name: Process-wide shared bounded worker pools and lazy optional contract workers
+  tier: guarantee
+  depends_on: [WP-1059]
+  objective: Implement ADR-0446 Decision 2 by introducing process-wide shared
+    bounded worker pools (gated by per-database concurrency permits and explicit
+    DatabaseAlias scoping) for blocking and background workers, and lazily
+    deferring optional contract-driven workers (columnar, exact text, saga,
+    outbox) until declared by an active contract.
+  requirements: []
+  required_adrs: [ADR-0446, ADR-0444, ADR-0445]
+  allowed_paths:
+  - crates/riffdb-server/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-storage-redb/**
+  - tests/**
+  - docs/operations/MULTIPLE-DATABASES.md
+  - work_packages.yaml
+  deliverables:
+  - Shared bounded process-wide worker pools with strict per-database concurrency permits and explicit DatabaseAlias scoping across blocking, scrub, retention, projection, source, registration, and telemetry work.
+  - Lazy on-demand activation of columnar, exact-text, saga, and outbox workers driven by active contract features.
+  - Public-boundary proof test multi_db_shared_worker_pools_bound_os_threads_across_many_databases proving bounded OS thread count and sibling isolation across 100+ open databases.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1060
+  - cargo test --test server_configuration multi_db_shared_worker_pools_bound_os_threads_across_many_databases
+  exit_gate: 100+ simultaneous open databases stay under a bounded O(cores) OS-thread ceiling with zero cross-database starvation or seam-state leakage.
+  standing_design_tests:
+    interface_safety: Shared pools preserve per-database DatabaseAlias scoping, fault isolation, and clean shutdown drains without allowing one database to starve or poison sibling databases.
+    scale: OS thread count scales O(cores) instead of O(databases) across up to 512 resident databases.
+  human_review_triggers: *id001
+
+- id: WP-1061
+  name: Storage-only hibernation for idle Raft databases
+  tier: guarantee
+  depends_on: [WP-1060]
+  objective: Implement ADR-0446 Decision 3 (amending ADR-0444 Decision 4) by
+    allowing idle_hibernate_seconds on Raft-enabled databases strictly as
+    storage-only hibernation that keeps OpenRaft, <alias>.control.redb, and
+    AppendBatch heartbeats resident while closing data redb and data workers,
+    with single-flight role-verified wake on RPC, replication, promotion, or
+    demotion.
+  requirements: []
+  required_adrs: [ADR-0446, ADR-0387, ADR-0444]
+  allowed_paths:
+  - crates/riffdb-server/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-sim/**
+  - crates/riffdb-operator/**
+  - fixtures/operator/**
+  - release/helm/riffdb-operator/**
+  - docs/operations/KUBERNETES-OPERATOR.md
+  - docs/operations/MULTIPLE-DATABASES.md
+  - tests/**
+  - work_packages.yaml
+  deliverables:
+  - Storage-only hibernation lifecycle for Raft databases keeping ControlPlane, <alias>.control.redb, vote fence, and AppendBatch heartbeats resident while closing data redb and data workers cleanly.
+  - Single-flight wake path triggered by client RPCs, replication streams, promotion, demotion, or maintenance, verifying applied designation and persisted vote fence before admitting writes.
+  - Public-boundary test multi_db_raft_storage_hibernation_wakes_and_fails_over_without_loss and deterministic seam simulation in crates/riffdb-sim.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1061
+  - cargo test --test replication_control_plane --features test-fixtures multi_db_raft_storage_hibernation_wakes_and_fails_over_without_loss
+  - ./scripts/seam-sim-sweep --budget change
+  exit_gate: Idle Raft databases close data storage while maintaining uninterrupted Raft leases/heartbeats, wake cleanly on demand, and fail over or demote without lost writes or stale votes.
+  standing_design_tests:
+    interface_safety: Control store and OpenRaft never hibernate; a primary deposed while storage-hibernated wakes strictly as follower under persisted vote fencing and never admits writes at a stale epoch.
+    scale: Single-flight wake bounds concurrent waiters per database and releases file descriptors and redb caches for idle Raft databases across 512-DB clusters.
+  human_review_triggers: *id001
+
+- id: WP-1062
+  name: End-to-end packed multi-tenant kind + RustFS acceptance and handbook updates
+  tier: surface
+  depends_on: [WP-1058, WP-1061]
+  objective: Implement ADR-0446 Decision 4 by extending scripts/check-operator-e2e
+    (live kind + RustFS) to prove packed multi-tenant Raft lifecycle end to end
+    and updating KUBERNETES-OPERATOR.md and MULTIPLE-DATABASES.md.
+  requirements: []
+  required_adrs: [ADR-0446, ADR-0445, ADR-0443, ADR-0444]
+  allowed_paths:
+  - tests/kubernetes_operator/**
+  - scripts/check-operator-e2e
+  - docs/operations/KUBERNETES-OPERATOR.md
+  - docs/operations/MULTIPLE-DATABASES.md
+  - work_packages.yaml
+  deliverables:
+  - Live kind + RustFS E2E scenarios verifying online Raft DB add, compact extents/caches, per-DB quotas, mTLS clientCa, auto primary balancing, suspend, opt-in delete/reclaim, storage-only Raft hibernation wake, and multi-DB metrics.
+  - Updated docs/operations/KUBERNETES-OPERATOR.md and docs/operations/MULTIPLE-DATABASES.md reflecting packed multi-tenant HA deployment guidance.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1062
+  - ./scripts/check-operator-e2e
+  - ./scripts/handbook check
+  exit_gate: Live kind + RustFS E2E suite and handbook checks pass end to end across all packed multi-tenant features.
+  standing_design_tests:
+    interface_safety: E2E exercises only public CRD, gRPC, HTTP/metrics, and S3 boundaries with zero bypasses or test-only security relaxations.
+    scale: Validates multi-DB packing density, bounded thread count, and clean resource reclamation under live Kubernetes orchestration.
+  human_review_triggers: *id001
