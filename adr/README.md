@@ -476,6 +476,7 @@ record with no front matter.
 | [0441](0441-promotion-registry-completion-fast-service-audit-cache-skip-and-parallel-entity-index-validation.md) | Promotion Registry Completion, Fast Service Audit Cache Skip, and Parallel Entity Index Validation | Accepted | guarantee |
 | [0442](0442-bounded-recovery-for-attached-v3-followers-and-certified-v3-promotions.md) | Bounded Recovery for Attached V3 Followers and Certified V3 Promotions | Accepted | guarantee |
 | [0443](0443-kubernetes-operator-architecture-and-custom-resources.md) | Kubernetes Operator Architecture And Custom Resources | Accepted | surface |
+| [0444](0444-multi-database-raft-control-planes-sharing-one-cluster-listener.md) | Multi-Database Raft Control Planes Sharing One Cluster Listener | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

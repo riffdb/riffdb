@@ -49123,3 +49123,121 @@ work_packages:
     decisions_taken:
     - Provided --self-test mode on scripts/check-operator-e2e so CI and local developers get fast public-boundary CLI + real HTTP SigV4 sync verification even without a container runtime, while keeping full ephemeral kind + RustFS verification as the default mode.
     - Kept host CPU/memory undisturbed during the main worktree's 24-hour WP-975 endurance run by validating the live kind harness offline via --self-test.
+- id: WP-1050
+  name: Per-database Raft control planes in riffdbd sharing one cluster listener
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0444 Decisions 1, 2, 4, and 5 in riffdb-server by keying SeamNodeState
+    and control_plane_host per DatabaseAlias, sharing one validated mTLS cluster listener and
+    pooled per-peer HTTP/2 transport across up to MAX_DATABASES_PER_PROCESS (512) Raft-enabled
+    databases, preserving standalone coexistence, online reload guards, and zero changes to
+    OpenRaft or durable control-store format.
+  requirements: []
+  required_adrs: [ADR-0444, ADR-0387, ADR-0393, ADR-0414]
+  allowed_paths:
+  - crates/riffdb-server/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-config/**
+  - tests/**
+  - docs/**
+  - work_packages.yaml
+  deliverables:
+  - Per-database SeamNodeState and control_plane_host state keyed by DatabaseAlias with independent HostState, registrations, cluster_admin, member_streams, member_registration_log, and follower_refusal per database.
+  - Shared node-level cluster listener validation (ControlPlaneListenerMismatch), MAX_DATABASES_PER_PROCESS (512) ceiling enforcement, pooled per-peer HTTP/2 transport, and online reload guards refusing listener drift or dropping active Raft control stores.
+  - Public-boundary tests multi_db_raft_databases_elect_and_fail_over_independently and multi_db_raft_refuses_mismatched_listener_and_exceeding_ceiling proving ADR-0444 obligations.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1050
+  exit_gate: Multiple Raft-enabled databases run independent primaries, elections, switchovers,
+    and failovers on one shared cluster listener while single-database deployments remain unchanged.
+  standing_design_tests:
+    interface_safety: Refuses mismatched node-level cluster listener settings, hibernation on Raft databases, online removal of active Raft control stores, and databases with orphan control stores.
+    scale: Hard ceiling MAX_DATABASES_PER_PROCESS (512) and O(members) pooled peer HTTP/2 channels.
+  human_review_triggers: *id001
+- id: WP-1051
+  name: Transport-level AppendBatch heartbeat coalescing and UNIMPLEMENTED fallback
+  tier: guarantee
+  depends_on: [WP-1050]
+  objective: Implement ADR-0444 Decision 3 by adding ControlRpcMethodV1::AppendBatch with
+    bounded canonical framing and golden wire fixtures in riffdb-proto, single-auth batch demux
+    in riffdb-api-grpc, and an outbound per-peer 5 ms / 64-item coalescer in riffdb-server that
+    leaves single-database unary Append untouched and falls back cleanly on UNIMPLEMENTED.
+  requirements: []
+  required_adrs: [ADR-0444, ADR-0387, ADR-0393]
+  allowed_paths:
+  - crates/riffdb-proto/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-server/**
+  - crates/riffdb-observability/**
+  - fixtures/**
+  - tests/**
+  - work_packages.yaml
+  deliverables:
+  - ControlRpcMethodV1::AppendBatch canonical wire codec (<= 64 items, <= 512 KiB) and committed golden wire fixtures.
+  - Server-side batch preflight (one ADR-0393 mTLS and deadline check per batch) and per-database handler dispatch in riffdb-api-grpc.
+  - Outbound per-peer coalescer above ControlPlaneWireClient active only when >= 2 Raft DBs share a peer with UNIMPLEMENTED fallback, plus public-boundary test multi_db_raft_coalesces_append_batches_and_falls_back_on_unimplemented.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1051
+  exit_gate: Multi-database Append heartbeats coalesce within 64 items / 512 KiB / 5 ms,
+    single-DB unary Append is unchanged, and mixed-version UNIMPLEMENTED fallback passes cleanly.
+  standing_design_tests:
+    interface_safety: Never delays OpenRaft heartbeat send-time stamping, never weakens ADR-0387 lease bounds, and validates every entry's DatabaseAlias and size ceiling.
+    scale: Bounded 64-item / 512-KiB batch frames reducing 512-DB idle RPC volume by 20x-40x.
+  human_review_triggers: *id001
+- id: WP-1052
+  name: Multi-database Raft seam simulation and rollback-quarantine isolation proofs
+  tier: guarantee
+  depends_on: [WP-1051]
+  objective: Implement ADR-0444 isolation verification by adding deterministic multi-database
+    Raft scenarios to crates/riffdb-sim and public-boundary multi-node process tests proving
+    rollback quarantine, partition, or election on database A never fences sibling database B.
+  requirements: []
+  required_adrs: [ADR-0444, ADR-0387, ADR-0423]
+  allowed_paths:
+  - crates/riffdb-sim/**
+  - crates/riffdb-server/**
+  - tests/**
+  - fixtures/seam-sim/**
+  - work_packages.yaml
+  deliverables:
+  - Deterministic multi-database fault schedule in crates/riffdb-sim covering independent primaries, partition, and rollback quarantine isolation.
+  - Public-boundary test multi_db_raft_quarantine_and_partition_do_not_fence_sibling_database proving zero cross-database fate sharing.
+  - Passing ./scripts/seam-sim-sweep --budget change.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1052
+  - ./scripts/seam-sim-sweep --budget change
+  exit_gate: Multi-database seam simulation and process-level isolation proofs pass deterministically.
+  standing_design_tests:
+    interface_safety: Zero cross-database write fencing, lease revocation, or quarantine leakage.
+    scale: Deterministic bounded seam simulation schedules completing within the change budget.
+  human_review_triggers: *id001
+- id: WP-1053
+  name: Lift Kubernetes operator single-DB Raft guard to multi-database Raft clusters
+  tier: surface
+  depends_on: [WP-1052]
+  objective: Implement ADR-0444 Decision 6 in crates/riffdb-operator by lifting the 1-DB Raft
+    cluster guard up to MAX_DATABASES_PER_PROCESS (512) RiffDBDatabase CRs per mode=raft
+    RiffDBCluster, reconciling per-database join-file Secrets and independent Raft groups,
+    balancing primaries via preferredPrimaryByDatabase, and updating docs/operations/KUBERNETES-OPERATOR.md.
+  requirements: []
+  required_adrs: [ADR-0444, ADR-0443]
+  allowed_paths:
+  - crates/riffdb-operator/**
+  - fixtures/operator/**
+  - release/helm/riffdb-operator/**
+  - docs/operations/KUBERNETES-OPERATOR.md
+  - tests/**
+  - work_packages.yaml
+  deliverables:
+  - Multi-database Raft cluster reconciliation in crates/riffdb-operator supporting up to 512 RiffDBDatabase CRs with per-database join files, independent primary tracking, and per-DB EndpointSlice routing.
+  - Public-boundary test operator_reconciles_multiple_databases_on_one_raft_cluster proving ADR-0444 operator obligation.
+  - Updated docs/operations/KUBERNETES-OPERATOR.md reflecting multi-database Raft support.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1053
+  - ./scripts/check-operator-crds
+  - ./scripts/check-operator-helm-render
+  exit_gate: Operator reconciles multiple databases on one Raft cluster with independent
+    primaries and EndpointSlices, and all CRD/Helm/handbook checks pass.
+  standing_design_tests:
+    interface_safety: Enforces <= 512 databases per Raft cluster, keeps per-database join files isolated, and preserves all ADR-0443 safety guardrails.
+    scale: Bounded <= 512 databases per Raft cluster with per-database EndpointSlice routing.
+  human_review_triggers: *id001
