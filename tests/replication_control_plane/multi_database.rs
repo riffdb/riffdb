@@ -582,3 +582,449 @@ async fn multi_db_raft_databases_elect_and_fail_over_independently() {
     stop(&mut node1);
     stop(&mut node2);
 }
+
+/// ADR-0444 Decision 3 (`WP-1051` obligation proof):
+/// Proves that `ControlPlaneServiceServer` + `AppendBatchCoalescer`:
+/// 1. Coalesces concurrent multi-database `Append` RPCs into bounded
+///    `AppendBatch` HTTP/2 calls (`<= 64` items, `<= 512 KiB`, `<= 5 ms`),
+///    preserving exact per-database responses and splitting `> 64`-item bursts
+///    cleanly.
+/// 2. Enforces single-database invariance (single-DB callers send unary
+///    `Append` directly without touching `AppendBatch`).
+/// 3. Falls back cleanly with zero dropped heartbeats when a mixed-version
+///    peer answers `UNIMPLEMENTED` for `AppendBatch`, and pins that peer to
+///    unary `Append` thereafter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_db_raft_coalesces_append_batches_and_falls_back_on_unimplemented() {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Poll};
+
+    use riffdb_api_grpc::{
+        CheckedGrpcRestoreRetrySecurityContext, CheckedGrpcSecurityContext, ControlPlaneRpcHandler,
+        ControlPlaneWireClient, DesigneeStanding, GrpcApplication, GrpcBootstrapCompletion,
+        GrpcDatabaseRoutes, GrpcLifecycleRoute, GrpcOfflineMaintenanceOperation, GrpcRequestLimits,
+        MemberStreamBinding, VerifiedPeerCertificate,
+    };
+    use riffdb_proto::control::{
+        CONTROL_APPEND_BATCH_PATH_V1, CONTROL_PLANE_SERVICE_V1, ControlRpcMethodV1,
+        MAX_CONTROL_APPEND_BATCH_BYTES_V1,
+    };
+    use riffdb_server::test_fixtures::{AppendBatchCoalescer, submit_coalesced_append};
+    use riffdb_service::{
+        ApplicationService, HealthRequest, HealthResult, RecoveryOfflineMaintenanceApplication,
+        RestoreRetryOfflineMaintenanceApplication, ServiceFuture,
+    };
+    use riffdb_types::{
+        OfflineMaintenanceInputHash, OfflineMaintenanceOperationId, ServiceOperationV1,
+    };
+
+    struct StubLifecycleRoute;
+
+    impl GrpcLifecycleRoute for StubLifecycleRoute {
+        fn admit_authenticated(
+            &self,
+            _: ServiceOperationV1,
+        ) -> Option<Arc<dyn ApplicationService>> {
+            None
+        }
+        fn admit_offline_maintenance(
+            &self,
+            _: GrpcOfflineMaintenanceOperation,
+        ) -> Option<Arc<dyn ApplicationService>> {
+            None
+        }
+        fn offline_maintenance_refusal(&self) -> Option<riffdb_errors::PublicError> {
+            None
+        }
+        fn admit_restore_retry(
+            &self,
+            _: OfflineMaintenanceOperationId,
+            _: OfflineMaintenanceInputHash,
+        ) -> Option<Arc<dyn RestoreRetryOfflineMaintenanceApplication>> {
+            None
+        }
+        fn admit_recovery_restore(
+            &self,
+            _: OfflineMaintenanceOperationId,
+            _: OfflineMaintenanceInputHash,
+        ) -> Option<Arc<dyn RecoveryOfflineMaintenanceApplication>> {
+            None
+        }
+        fn security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+            None
+        }
+        fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+            None
+        }
+        fn restore_retry_security_context(&self) -> Option<CheckedGrpcRestoreRetrySecurityContext> {
+            None
+        }
+        fn server_generation(&self) -> Option<[u8; 16]> {
+            None
+        }
+        fn history_incarnation(&self) -> Option<u64> {
+            None
+        }
+        fn restricted_health(&self, _: HealthRequest) -> Option<ServiceFuture<'_, HealthResult>> {
+            None
+        }
+        fn bootstrap_available(&self) -> bool {
+            false
+        }
+        fn begin_bootstrap(&self) -> Option<Arc<dyn ApplicationService>> {
+            None
+        }
+        fn finish_bootstrap(&self, _: GrpcBootstrapCompletion) {}
+        fn finish_deployment(&self, _: riffdb_api_grpc::GrpcDeploymentCompletion) {}
+    }
+
+    struct EchoControlHandler {
+        tag: u8,
+        calls: Arc<AtomicU64>,
+    }
+
+    impl ControlPlaneRpcHandler for EchoControlHandler {
+        fn handle_control_rpc(
+            &self,
+            _peer: VerifiedPeerCertificate,
+            method: ControlRpcMethodV1,
+            request: Vec<u8>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + '_>> {
+            assert_eq!(method, ControlRpcMethodV1::Append);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut reply = Vec::with_capacity(1 + request.len().min(16));
+            reply.push(self.tag);
+            reply.extend_from_slice(&request[..request.len().min(16)]);
+            Box::pin(async move { reply })
+        }
+
+        fn peer_valid_now(&self, _peer: &VerifiedPeerCertificate) -> bool {
+            true
+        }
+
+        fn bind_member_stream(
+            &self,
+            _: &riffdb_auth::AuthenticatedPrincipal,
+            _: Option<[u8; 16]>,
+            _: Option<&VerifiedPeerCertificate>,
+        ) -> MemberStreamBinding {
+            MemberStreamBinding::NoMember
+        }
+
+        fn designee_standing(&self) -> DesigneeStanding {
+            DesigneeStanding::NoDesignation
+        }
+    }
+
+    #[derive(Clone)]
+    struct CountingControlService<S> {
+        inner: S,
+        batch_rpcs: Arc<AtomicU64>,
+        unary_append_rpcs: Arc<AtomicU64>,
+        reject_batch_unimplemented: bool,
+    }
+
+    impl<S> tonic::server::NamedService for CountingControlService<S> {
+        const NAME: &'static str = CONTROL_PLANE_SERVICE_V1;
+    }
+
+    impl<S, B> tower_service::Service<tonic::codegen::http::Request<B>> for CountingControlService<S>
+    where
+        S: tower_service::Service<
+                tonic::codegen::http::Request<B>,
+                Response = tonic::codegen::http::Response<tonic::body::Body>,
+                Error = std::convert::Infallible,
+            > + Clone
+            + Send
+            + 'static,
+        S::Future: Send + 'static,
+        B: Send + 'static,
+    {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future =
+            Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, mut req: tonic::codegen::http::Request<B>) -> Self::Future {
+            let path = req.uri().path().to_owned();
+            if path == CONTROL_APPEND_BATCH_PATH_V1 {
+                self.batch_rpcs.fetch_add(1, Ordering::SeqCst);
+                if self.reject_batch_unimplemented {
+                    return Box::pin(async move {
+                        Ok(
+                            tonic::Status::unimplemented("legacy peer without AppendBatch")
+                                .into_http(),
+                        )
+                    });
+                }
+            } else if path == ControlRpcMethodV1::Append.path() {
+                self.unary_append_rpcs.fetch_add(1, Ordering::SeqCst);
+            }
+            req.extensions_mut().insert(VerifiedPeerCertificate::new(&[
+                0x30, 0x03, 0x02, 0x01, 0x01,
+            ]));
+            let mut inner = self.inner.clone();
+            Box::pin(async move { inner.call(req).await })
+        }
+    }
+
+    async fn spawn_control_server(
+        databases: &[(&str, u8)],
+        reject_batch_unimplemented: bool,
+    ) -> (
+        String,
+        Arc<AtomicU64>,
+        Arc<AtomicU64>,
+        Vec<Arc<AtomicU64>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let route_entries = databases
+            .iter()
+            .map(|(name, _)| {
+                (
+                    DatabaseAlias::new(*name).unwrap(),
+                    Arc::new(StubLifecycleRoute) as Arc<dyn GrpcLifecycleRoute>,
+                )
+            })
+            .collect::<Vec<_>>();
+        let routes = Arc::new(GrpcDatabaseRoutes::new(route_entries).unwrap());
+        let mut per_db_calls = Vec::new();
+        for (name, tag) in databases {
+            let calls = Arc::new(AtomicU64::new(0));
+            routes
+                .hold_control_endpoint(
+                    DatabaseAlias::new(*name).unwrap(),
+                    Arc::new(EchoControlHandler {
+                        tag: *tag,
+                        calls: Arc::clone(&calls),
+                    }),
+                )
+                .unwrap();
+            per_db_calls.push(calls);
+        }
+        let app = GrpcApplication::with_database_routes(
+            routes,
+            GrpcRequestLimits::new(Duration::from_secs(30)).unwrap(),
+        )
+        .for_confidential_listener();
+        let batch_rpcs = Arc::new(AtomicU64::new(0));
+        let unary_append_rpcs = Arc::new(AtomicU64::new(0));
+        let svc = CountingControlService {
+            inner: app.control_plane_server(),
+            batch_rpcs: Arc::clone(&batch_rpcs),
+            unary_append_rpcs: Arc::clone(&unary_append_rpcs),
+            reject_batch_unimplemented,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (
+            format!("http://{addr}"),
+            batch_rpcs,
+            unary_append_rpcs,
+            per_db_calls,
+            handle,
+        )
+    }
+
+    // 1. Multi-database coalescing over real tonic HTTP/2 ControlPlaneServiceServer.
+    let dbs = [("alpha", 1u8), ("beta", 2), ("gamma", 3), ("delta", 4)];
+    let (modern_ep, batch_rpcs, unary_rpcs, per_db_calls, modern_handle) =
+        spawn_control_server(&dbs, false).await;
+    let modern_channel = tonic::transport::Endpoint::from_shared(modern_ep.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let modern_client = ControlPlaneWireClient::new(modern_channel);
+    let coalescer = Arc::new(AppendBatchCoalescer::default());
+
+    // 1a. 16 concurrent Appends across 4 databases coalesce into strictly fewer wire RPCs.
+    let futs = (0..16usize).map(|idx| {
+        let coalescer = Arc::clone(&coalescer);
+        let client = modern_client.clone();
+        let ep = modern_ep.clone();
+        let (db_name, tag) = dbs[idx % dbs.len()];
+        async move {
+            let payload = vec![0xA0, u8::try_from(idx).unwrap()];
+            let reply = submit_coalesced_append(
+                &coalescer,
+                &ep,
+                "node-2.example.com",
+                &client,
+                DatabaseAlias::new(db_name).unwrap(),
+                payload.clone(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("coalesced append succeeds");
+            assert_eq!(reply[0], tag);
+            assert_eq!(&reply[1..], payload.as_slice());
+        }
+    });
+    futures_util::future::join_all(futs).await;
+
+    let batch_hits = batch_rpcs.load(Ordering::SeqCst);
+    assert!(
+        (1..=4).contains(&batch_hits),
+        "16 concurrent Appends must coalesce (got {batch_hits} AppendBatch RPCs)"
+    );
+    assert_eq!(
+        unary_rpcs.load(Ordering::SeqCst),
+        0,
+        "modern peer should serve all coalesced Appends over AppendBatch"
+    );
+    for calls in &per_db_calls {
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    // 1b. Burst of 70 concurrent Appends (> 64 ceiling) splits cleanly across >= 2 batches.
+    let before_burst = batch_rpcs.load(Ordering::SeqCst);
+    let burst = (0..70usize).map(|idx| {
+        let coalescer = Arc::clone(&coalescer);
+        let client = modern_client.clone();
+        let ep = modern_ep.clone();
+        let (db_name, tag) = dbs[idx % dbs.len()];
+        async move {
+            let payload = vec![0xB0, u8::try_from(idx).unwrap()];
+            let reply = submit_coalesced_append(
+                &coalescer,
+                &ep,
+                "node-2.example.com",
+                &client,
+                DatabaseAlias::new(db_name).unwrap(),
+                payload.clone(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("burst append succeeds");
+            assert_eq!(reply[0], tag);
+            assert_eq!(&reply[1..], payload.as_slice());
+        }
+    });
+    futures_util::future::join_all(burst).await;
+    let burst_batches = batch_rpcs.load(Ordering::SeqCst) - before_burst;
+    assert!(
+        (2..=10).contains(&burst_batches),
+        "70 Appends must split into bounded <= 64-item batches (got {burst_batches})"
+    );
+    assert_eq!(unary_rpcs.load(Ordering::SeqCst), 0);
+
+    // 1c. An oversized Append (> 512 KiB batch ceiling) bypasses AppendBatch cleanly to unary Append.
+    let oversized_payload = vec![0xCC; MAX_CONTROL_APPEND_BATCH_BYTES_V1];
+    let oversized_reply = submit_coalesced_append(
+        &coalescer,
+        &modern_ep,
+        "node-2.example.com",
+        &modern_client,
+        DatabaseAlias::new("alpha").unwrap(),
+        oversized_payload,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("oversized append falls back to unary Append");
+    assert_eq!(oversized_reply[0], 1);
+    assert_eq!(unary_rpcs.load(Ordering::SeqCst), 1);
+
+    // 2. Mixed-version peer returning UNIMPLEMENTED for AppendBatch falls back with zero dropped Appends.
+    let (legacy_ep, legacy_batch_rpcs, legacy_unary_rpcs, legacy_db_calls, legacy_handle) =
+        spawn_control_server(&dbs, true).await;
+    let legacy_channel = tonic::transport::Endpoint::from_shared(legacy_ep.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let legacy_client = ControlPlaneWireClient::new(legacy_channel);
+
+    // First multi-DB burst hits AppendBatch once -> UNIMPLEMENTED -> immediate unary retry for all 8 items.
+    let legacy_burst = (0..8usize).map(|idx| {
+        let coalescer = Arc::clone(&coalescer);
+        let client = legacy_client.clone();
+        let ep = legacy_ep.clone();
+        let (db_name, tag) = dbs[idx % dbs.len()];
+        async move {
+            let payload = vec![0xD0, u8::try_from(idx).unwrap()];
+            let reply = submit_coalesced_append(
+                &coalescer,
+                &ep,
+                "legacy-node.example.com",
+                &client,
+                DatabaseAlias::new(db_name).unwrap(),
+                payload.clone(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("legacy UNIMPLEMENTED fallback drops zero Appends");
+            assert_eq!(reply[0], tag);
+            assert_eq!(&reply[1..], payload.as_slice());
+        }
+    });
+    futures_util::future::join_all(legacy_burst).await;
+    let batch_attempts_after_first = legacy_batch_rpcs.load(Ordering::SeqCst);
+    assert!(
+        batch_attempts_after_first >= 1,
+        "initial probe must attempt AppendBatch"
+    );
+    assert_eq!(legacy_unary_rpcs.load(Ordering::SeqCst), 8);
+    assert!(coalescer.is_peer_unimplemented(&(
+        legacy_ep.clone(),
+        "legacy-node.example.com".to_owned(),
+        Vec::new()
+    )));
+
+    // Subsequent Appends to that peer bypass AppendBatch immediately (zero new AppendBatch attempts).
+    for (idx, &(db_name, tag)) in dbs.iter().enumerate() {
+        let payload = vec![0xE0, u8::try_from(idx).unwrap()];
+        let reply = submit_coalesced_append(
+            &coalescer,
+            &legacy_ep,
+            "legacy-node.example.com",
+            &legacy_client,
+            DatabaseAlias::new(db_name).unwrap(),
+            payload.clone(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("pinned unary Append succeeds");
+        assert_eq!(reply[0], tag);
+    }
+    assert_eq!(
+        legacy_batch_rpcs.load(Ordering::SeqCst),
+        batch_attempts_after_first,
+        "pinned legacy peer must not be probed with AppendBatch again"
+    );
+    assert_eq!(legacy_unary_rpcs.load(Ordering::SeqCst), 12);
+    for calls in &legacy_db_calls {
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+    assert!(coalescer.stats().batch_rpcs_sent >= 3);
+    assert!(coalescer.stats().unary_fallback_rpcs_sent >= 8);
+
+    // 3. Single-DB invariance: plain unary ControlPlaneWireClient::call works untouched.
+    let single_reply = modern_client
+        .call(
+            ControlRpcMethodV1::Append,
+            vec![0xF1, 0xF2],
+            "beta",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("single-DB unary Append remains untouched");
+    assert_eq!(single_reply, vec![2, 0xF1, 0xF2]);
+    assert_eq!(unary_rpcs.load(Ordering::SeqCst), 2);
+
+    modern_handle.abort();
+    legacy_handle.abort();
+}

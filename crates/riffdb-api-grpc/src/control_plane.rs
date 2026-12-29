@@ -16,7 +16,11 @@
 //! credential changes nothing.
 
 use super::*;
-use riffdb_proto::control::{CONTROL_PLANE_SERVICE_V1, ControlRpcMethodV1};
+use riffdb_proto::control::{
+    CONTROL_APPEND_BATCH_PATH_V1, CONTROL_PLANE_SERVICE_V1, ControlAppendBatchReplyItemV1,
+    ControlAppendBatchReplyStatusV1, ControlAppendBatchRequestV1, ControlAppendBatchResponseV1,
+    ControlRpcMethodV1, ControlRpcRouteV1, MAX_CONTROL_APPEND_BATCH_BYTES_V1,
+};
 
 /// The DER leaf certificate a connection's TLS client presented, carried
 /// as a request extension. The listener inserts one only after the TLS
@@ -306,7 +310,7 @@ where
     }
 
     fn call(&mut self, req: tonic::codegen::http::Request<B>) -> Self::Future {
-        let Some(method) = ControlRpcMethodV1::from_path(req.uri().path()) else {
+        let Some(route) = ControlRpcRouteV1::from_path(req.uri().path()) else {
             return Box::pin(async move {
                 let mut response =
                     tonic::codegen::http::Response::new(tonic::body::Body::default());
@@ -322,38 +326,79 @@ where
                 Ok(response)
             });
         };
-        struct ControlSvc(ControlRpcMethodV1, Option<ControlAdmission>);
-        impl tonic::server::UnaryService<Vec<u8>> for ControlSvc {
-            type Response = Vec<u8>;
-            type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+        match route {
+            ControlRpcRouteV1::Single(method) => {
+                struct ControlSvc(ControlRpcMethodV1, Option<ControlAdmission>);
+                impl tonic::server::UnaryService<Vec<u8>> for ControlSvc {
+                    type Response = Vec<u8>;
+                    type Future =
+                        tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
 
-            fn call(&mut self, request: tonic::Request<Vec<u8>>) -> Self::Future {
-                let (method, admission) = (self.0, self.1.take());
+                    fn call(&mut self, request: tonic::Request<Vec<u8>>) -> Self::Future {
+                        let (method, admission) = (self.0, self.1.take());
+                        Box::pin(async move {
+                            // A unary service is called once per request.
+                            let admission = admission.ok_or_else(|| {
+                                Status::internal(crate::EMERGENCY_INTERNAL_MESSAGE)
+                            })?;
+                            admission.serve(method, request).await
+                        })
+                    }
+                }
+                // Every check of ADR-0393 decision 4 up to the member binding runs
+                // on the request head, before its body is read: a request past its
+                // deadline, or under a leaf outside its validity period, costs no
+                // decoding.
+                let admitted = self.application.control_preflight(method, &req);
                 Box::pin(async move {
-                    // A unary service is called once per request.
-                    let admission = admission
-                        .ok_or_else(|| Status::internal(crate::EMERGENCY_INTERNAL_MESSAGE))?;
-                    admission.serve(method, request).await
+                    let admission = match admitted {
+                        Ok(admission) => admission,
+                        Err(status) => return Ok(status.into_http()),
+                    };
+                    let request_limit = method.max_request_bytes();
+                    let response_limit = method.max_response_bytes();
+                    let mut grpc = tonic::server::Grpc::new(BoundedBytesCodec::new(
+                        request_limit,
+                        response_limit,
+                    ))
+                    .apply_max_message_size_config(Some(request_limit), Some(response_limit));
+                    Ok(grpc.unary(ControlSvc(method, Some(admission)), req).await)
+                })
+            }
+            ControlRpcRouteV1::AppendBatch => {
+                struct BatchControlSvc(Option<ControlBatchAdmission>);
+                impl tonic::server::UnaryService<Vec<u8>> for BatchControlSvc {
+                    type Response = Vec<u8>;
+                    type Future =
+                        tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+                    fn call(&mut self, request: tonic::Request<Vec<u8>>) -> Self::Future {
+                        let admission = self.0.take();
+                        Box::pin(async move {
+                            let admission = admission.ok_or_else(|| {
+                                Status::internal(crate::EMERGENCY_INTERNAL_MESSAGE)
+                            })?;
+                            admission.serve_batch(request).await
+                        })
+                    }
+                }
+                let admitted = self.application.control_batch_preflight(&req);
+                Box::pin(async move {
+                    let admission = match admitted {
+                        Ok(admission) => admission,
+                        Err(status) => return Ok(status.into_http()),
+                    };
+                    let request_limit = route.max_request_bytes();
+                    let response_limit = route.max_response_bytes();
+                    let mut grpc = tonic::server::Grpc::new(BoundedBytesCodec::new(
+                        request_limit,
+                        response_limit,
+                    ))
+                    .apply_max_message_size_config(Some(request_limit), Some(response_limit));
+                    Ok(grpc.unary(BatchControlSvc(Some(admission)), req).await)
                 })
             }
         }
-        // Every check of ADR-0393 decision 4 up to the member binding runs
-        // on the request head, before its body is read: a request past its
-        // deadline, or under a leaf outside its validity period, costs no
-        // decoding.
-        let admitted = self.application.control_preflight(method, &req);
-        Box::pin(async move {
-            let admission = match admitted {
-                Ok(admission) => admission,
-                Err(status) => return Ok(status.into_http()),
-            };
-            let request_limit = method.max_request_bytes();
-            let response_limit = method.max_response_bytes();
-            let mut grpc =
-                tonic::server::Grpc::new(BoundedBytesCodec::new(request_limit, response_limit))
-                    .apply_max_message_size_config(Some(request_limit), Some(response_limit));
-            Ok(grpc.unary(ControlSvc(method, Some(admission)), req).await)
-        })
     }
 }
 
@@ -383,7 +428,94 @@ impl ControlAdmission {
     }
 }
 
+/// A coalesced `AppendBatch` request that passed (a) to (c) of ADR-0393
+/// decision 4 once per batch (`ADR-0444` Decision 3).
+struct ControlBatchAdmission {
+    deadline: Instant,
+    application: GrpcApplication,
+    peer: VerifiedPeerCertificate,
+}
+
+impl ControlBatchAdmission {
+    async fn serve_batch(self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, Status> {
+        let decoded = ControlAppendBatchRequestV1::decode(&request.into_inner())
+            .map_err(|_| Status::invalid_argument("invalid control append batch"))?;
+        let deadline = tokio::time::Instant::from_std(self.deadline);
+        let futs = decoded.items.into_iter().map(|item| {
+            let application = self.application.clone();
+            let peer = self.peer.clone();
+            async move {
+                let Some(handler) = application.control_endpoint_by_alias(&item.database) else {
+                    return ControlAppendBatchReplyItemV1 {
+                        status: ControlAppendBatchReplyStatusV1::DatabaseUnavailable,
+                        payload: Vec::new(),
+                    };
+                };
+                match tokio::time::timeout_at(
+                    deadline,
+                    handler.handle_control_rpc(peer, ControlRpcMethodV1::Append, item.payload),
+                )
+                .await
+                {
+                    Ok(payload) => ControlAppendBatchReplyItemV1 {
+                        status: ControlAppendBatchReplyStatusV1::Ok,
+                        payload,
+                    },
+                    Err(_) => ControlAppendBatchReplyItemV1 {
+                        status: ControlAppendBatchReplyStatusV1::Timeout,
+                        payload: Vec::new(),
+                    },
+                }
+            }
+        });
+        let items = futures_util::future::join_all(futs).await;
+        let encoded = ControlAppendBatchResponseV1 { items }
+            .encode()
+            .map_err(|_| Status::internal(crate::EMERGENCY_INTERNAL_MESSAGE))?;
+        Ok(Response::new(encoded))
+    }
+}
+
 impl GrpcApplication {
+    /// Checks ADR-0393 decision 4 on a coalesced `AppendBatch` head once per
+    /// batch: (a) confidential connection with verified leaf, (b) deadline,
+    /// and (c) leaf validity against the shared node TLS clock (`ADR-0444`).
+    fn control_batch_preflight<B>(
+        &self,
+        request: &tonic::codegen::http::Request<B>,
+    ) -> Result<ControlBatchAdmission, Status> {
+        let unauthenticated = || {
+            riffdb_observability::record_control_rpc_refusal(
+                riffdb_observability::ControlRpcRefusalKind::Unauthenticated,
+                riffdb_observability::ControlRpcMethodLabel::AppendBatch,
+            );
+            unauthenticated()
+        };
+        if !self.replication_confidential {
+            return Err(Status::permission_denied(
+                "replication requires a confidential connection",
+            ));
+        }
+        let peer = request
+            .extensions()
+            .get::<VerifiedPeerCertificate>()
+            .cloned()
+            .ok_or_else(unauthenticated)?;
+        let metadata = MetadataMap::from_headers(request.headers().clone());
+        let deadline = self.limits.deadline(&metadata)?;
+        if deadline <= Instant::now() {
+            return Err(control_deadline_exceeded());
+        }
+        let handler = self.any_control_endpoint()?;
+        if !handler.peer_valid_now(&peer) {
+            return Err(unauthenticated());
+        }
+        Ok(ControlBatchAdmission {
+            deadline,
+            application: self.clone(),
+            peer,
+        })
+    }
     /// Checks ADR-0393 decision 4 on a request head, in Amendment 1 decision
     /// 3's order: (a) a confidential connection with a verified leaf, (b) the
     /// deadline, then the process-held endpoint the database metadata selects
@@ -453,6 +585,17 @@ pub fn control_rpc_method_label(
     }
 }
 
+/// The closed telemetry label of any control RPC route (single method or batch).
+#[must_use]
+pub(crate) fn control_rpc_route_label(
+    route: ControlRpcRouteV1,
+) -> riffdb_observability::ControlRpcMethodLabel {
+    match route {
+        ControlRpcRouteV1::Single(method) => control_rpc_method_label(method),
+        ControlRpcRouteV1::AppendBatch => riffdb_observability::ControlRpcMethodLabel::AppendBatch,
+    }
+}
+
 fn control_deadline_exceeded() -> Status {
     Status::deadline_exceeded(crate::error::DEADLINE_EXCEEDED_MESSAGE)
 }
@@ -486,6 +629,9 @@ pub enum ControlPlaneWireError {
     /// The peer refused at the transport: not confidential, not ready, or
     /// another status.
     Refused,
+    /// The peer does not implement this additive RPC method (`UNIMPLEMENTED`),
+    /// allowing mixed-version callers to fall back cleanly (`ADR-0444`).
+    Unimplemented,
 }
 
 #[cfg(feature = "client")]
@@ -542,6 +688,49 @@ impl ControlPlaneWireClient {
             .map_err(|status| match status.code() {
                 tonic::Code::Unauthenticated => ControlPlaneWireError::Unauthenticated,
                 tonic::Code::DeadlineExceeded => ControlPlaneWireError::Timeout,
+                tonic::Code::Unimplemented => ControlPlaneWireError::Unimplemented,
+                tonic::Code::Unavailable | tonic::Code::Unknown => {
+                    ControlPlaneWireError::Unreachable
+                }
+                _ => ControlPlaneWireError::Refused,
+            })?;
+        Ok(response.into_inner())
+    }
+
+    /// Sends one canonical `ControlAppendBatchRequestV1` frame and returns the
+    /// encoded `ControlAppendBatchResponseV1` frame (`ADR-0444` Decision 3).
+    /// Returns [`ControlPlaneWireError::Unimplemented`] when talking to an
+    /// older peer that does not serve `AppendBatch`.
+    pub async fn call_append_batch(
+        &self,
+        request: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ControlPlaneWireError> {
+        let limit = MAX_CONTROL_APPEND_BATCH_BYTES_V1;
+        if request.len() > limit {
+            return Err(ControlPlaneWireError::Refused);
+        }
+        let mut grpc = tonic::client::Grpc::new(self.channel.clone())
+            .max_encoding_message_size(limit)
+            .max_decoding_message_size(limit);
+        grpc.ready()
+            .await
+            .map_err(|_| ControlPlaneWireError::Unreachable)?;
+        let mut call = tonic::Request::new(request);
+        call.set_timeout(timeout);
+        call.extensions_mut().insert(tonic::GrpcMethod::new(
+            CONTROL_PLANE_SERVICE_V1,
+            "AppendBatch",
+        ));
+        let path =
+            tonic::codegen::http::uri::PathAndQuery::from_static(CONTROL_APPEND_BATCH_PATH_V1);
+        let response = grpc
+            .unary(call, path, BoundedBytesCodec::new(limit, limit))
+            .await
+            .map_err(|status| match status.code() {
+                tonic::Code::Unauthenticated => ControlPlaneWireError::Unauthenticated,
+                tonic::Code::DeadlineExceeded => ControlPlaneWireError::Timeout,
+                tonic::Code::Unimplemented => ControlPlaneWireError::Unimplemented,
                 tonic::Code::Unavailable | tonic::Code::Unknown => {
                     ControlPlaneWireError::Unreachable
                 }

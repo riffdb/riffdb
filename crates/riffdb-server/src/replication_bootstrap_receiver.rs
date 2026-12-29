@@ -664,7 +664,11 @@ async fn run_step<T: Send + 'static, U: Send + 'static>(
     owner.check()?;
     let deadline = owner.deadline;
     let mut cancellation = CancelWaiter(Some(Arc::clone(&owner.cancellation)));
-    let task = seam_ports::spawn_blocking(move || owner.map(step));
+    let alias = crate::seam_node_state::active_database_alias();
+    let task = seam_ports::spawn_blocking(move || {
+        let _scope = crate::seam_node_state::enter_optional_database(alias);
+        owner.map(step)
+    });
     let returned = seam_ports::timeout_at(deadline, task)
         .await
         .map_err(|_| unavailable())?

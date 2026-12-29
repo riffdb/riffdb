@@ -9,6 +9,11 @@
 /// The one accepted details-free INTERNAL message before a public error exists.
 pub const EMERGENCY_INTERNAL_MESSAGE: &str = "an internal error occurred";
 pub use riffdb_proto::DATABASE_METADATA_KEY;
+pub use riffdb_proto::control::{
+    ControlAppendBatchItemV1, ControlAppendBatchReplyItemV1, ControlAppendBatchReplyStatusV1,
+    ControlAppendBatchRequestV1, ControlAppendBatchResponseV1, ControlRpcMethodV1,
+    MAX_CONTROL_APPEND_BATCH_BYTES_V1, MAX_CONTROL_APPEND_BATCH_ITEMS_V1,
+};
 
 #[cfg(feature = "server")]
 mod authentication;

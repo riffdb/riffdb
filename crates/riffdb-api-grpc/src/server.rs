@@ -518,6 +518,20 @@ impl GrpcDatabaseRoutes {
         self.control_endpoints.read().ok()?.get(&alias).cloned()
     }
 
+    /// Looks up one database's control endpoint directly by alias (`ADR-0444`).
+    pub(crate) fn control_endpoint_by_alias(
+        &self,
+        alias: &DatabaseAlias,
+    ) -> Option<Arc<dyn ControlPlaneRpcHandler>> {
+        self.control_endpoints.read().ok()?.get(alias).cloned()
+    }
+
+    /// Returns any registered control endpoint on this node for shared
+    /// node-level leaf validity checks on `AppendBatch` (`ADR-0444` Decision 3).
+    pub(crate) fn any_control_endpoint(&self) -> Option<Arc<dyn ControlPlaneRpcHandler>> {
+        self.control_endpoints.read().ok()?.values().next().cloned()
+    }
+
     /// Current lifecycle route registered for `alias`, if any.
     #[must_use]
     pub fn route(&self, alias: &DatabaseAlias) -> Option<Arc<dyn GrpcLifecycleRoute>> {
@@ -1509,6 +1523,22 @@ impl GrpcApplication {
             .ok_or_else(service_not_ready)
     }
 
+    /// Returns any registered control endpoint for shared node-level mTLS
+    /// validity checking on `AppendBatch` (`ADR-0444` Decision 3).
+    pub(crate) fn any_control_endpoint(&self) -> Result<Arc<dyn ControlPlaneRpcHandler>, Status> {
+        self.routes
+            .any_control_endpoint()
+            .ok_or_else(service_not_ready)
+    }
+
+    /// Looks up one database's control endpoint directly by alias (`ADR-0444`).
+    pub(crate) fn control_endpoint_by_alias(
+        &self,
+        alias: &DatabaseAlias,
+    ) -> Option<Arc<dyn ControlPlaneRpcHandler>> {
+        self.routes.control_endpoint_by_alias(alias)
+    }
+
     fn select_lifecycle(
         &self,
         metadata: &MetadataMap,
@@ -1963,7 +1993,7 @@ where
         // A control-plane RPC is served by a process-held handler that checks
         // the verified leaf first (`ADR-0393` decision 4) and takes its gate
         // permit there after the member certificate check.
-        let lifecycle = if riffdb_proto::control::ControlRpcMethodV1::from_path(path).is_some() {
+        let lifecycle = if riffdb_proto::control::ControlRpcRouteV1::from_path(path).is_some() {
             None
         } else {
             self.application.select_lifecycle(&metadata).ok()
@@ -2071,7 +2101,7 @@ fn is_known_grpc_method(path: &str) -> bool {
                 | "/riffdb.v1.AdminService/RestoreOfflineBackup"
                 | "/riffdb.v1.AdminService/RestoreArchivedBackup"
         )
-        || riffdb_proto::control::ControlRpcMethodV1::from_path(path).is_some()
+        || riffdb_proto::control::ControlRpcRouteV1::from_path(path).is_some()
 }
 
 /// The cutover gate's future for a parked caller.
@@ -2145,8 +2175,8 @@ impl GrpcApplication {
         lifecycle: Option<&dyn GrpcLifecycleRoute>,
     ) -> Result<InboundAdmission, Status> {
         let path = req.uri().path();
-        if let Some(method) = riffdb_proto::control::ControlRpcMethodV1::from_path(path) {
-            self.check_control_inbound_head(method, req, metadata)?;
+        if let Some(route) = riffdb_proto::control::ControlRpcRouteV1::from_path(path) {
+            self.check_control_inbound_head(route, req, metadata)?;
             let permit = self.try_acquire_inbound_permit(path)?;
             let pre_admitted =
                 self.pre_admit_http_request(path, req.headers(), req.extensions(), None)?;
@@ -2305,14 +2335,15 @@ impl GrpcApplication {
     /// before taking an inbound permit (`ADR-0380` Amendment 4 item 1).
     fn check_control_inbound_head<B>(
         &self,
-        method: riffdb_proto::control::ControlRpcMethodV1,
+        route: riffdb_proto::control::ControlRpcRouteV1,
         req: &tonic::codegen::http::Request<B>,
         metadata: &MetadataMap,
     ) -> Result<(), Status> {
+        let label = control_plane::control_rpc_route_label(route);
         let refuse_unauthenticated = || {
             riffdb_observability::record_control_rpc_refusal(
                 riffdb_observability::ControlRpcRefusalKind::Unauthenticated,
-                control_rpc_method_label(method),
+                label,
             );
             unauthenticated()
         };
@@ -2331,7 +2362,12 @@ impl GrpcApplication {
                 crate::error::DEADLINE_EXCEEDED_MESSAGE,
             ));
         }
-        let handler = self.select_control_endpoint(metadata)?;
+        let handler = match route {
+            riffdb_proto::control::ControlRpcRouteV1::Single(_) => {
+                self.select_control_endpoint(metadata)?
+            }
+            riffdb_proto::control::ControlRpcRouteV1::AppendBatch => self.any_control_endpoint()?,
+        };
         if !handler.peer_valid_now(peer) {
             return Err(refuse_unauthenticated());
         }
@@ -3165,7 +3201,7 @@ impl GrpcApplication {
             // verified leaf, then the deadline, then the credential, so none
             // of them is checked here out of that order.
             _ if !self.replication_confidential
-                && riffdb_proto::control::ControlRpcMethodV1::from_path(path).is_some() =>
+                && riffdb_proto::control::ControlRpcRouteV1::from_path(path).is_some() =>
             {
                 return Err(Status::permission_denied(
                     "replication requires a confidential connection",

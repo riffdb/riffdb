@@ -66,6 +66,7 @@ use crate::lifecycle::ProductionLifecycleRoute;
 mod graph;
 mod join;
 
+pub(crate) mod coalescer;
 mod material;
 mod member_tls;
 mod multi;
@@ -3831,6 +3832,9 @@ struct GrpcControlTransport {
     /// were connected with; a reloaded snapshot drops them, so every new
     /// connection uses it (NET-007).
     clients: Arc<Mutex<ConnectedClients>>,
+    /// Shared per-peer `AppendBatch` coalescer active when `>= 2` Raft
+    /// databases share this node (`ADR-0444` Decision 3).
+    coalescer: Arc<coalescer::AppendBatchCoalescer>,
 }
 
 /// The member TLS snapshot the clients were connected under, a monotonic
@@ -4101,6 +4105,7 @@ impl GrpcControlTransport {
             tls: Arc::clone(&pool.tls),
             database,
             clients: Arc::clone(&pool.clients),
+            coalescer: Arc::clone(&pool.coalescer),
         })
     }
 
@@ -4177,15 +4182,53 @@ impl ControlPeerTransport for GrpcControlTransport {
     ) -> ControlRpcFuture {
         let client = self.client(member, others);
         let clients = Arc::clone(&self.clients);
+        let coalescer = Arc::clone(&self.coalescer);
         let encoded = wire::encode_request(&request);
         let database = Arc::clone(&self.database);
+        let multi_db_active = crate::seam_node_state::current().database_count() >= 2;
         Box::pin(async move {
-            let (method, bytes) = encoded?;
+            let (method, mut bytes) = encoded?;
             #[cfg(feature = "test-fixtures")]
             if fixture::control_cut_for(method) {
                 return Err(ControlTransportError::Unreachable);
             }
             let (key, generation, client) = client.ok_or(ControlTransportError::Unreachable)?;
+            let map_wire_error = |error: ControlPlaneWireError| match error {
+                ControlPlaneWireError::Unreachable => ControlTransportError::Unreachable,
+                ControlPlaneWireError::Timeout => ControlTransportError::Timeout,
+                ControlPlaneWireError::Unauthenticated => ControlTransportError::Unauthenticated,
+                ControlPlaneWireError::Refused | ControlPlaneWireError::Unimplemented => {
+                    ControlTransportError::Refused(ControlRpcRefusal::Unavailable)
+                }
+            };
+            // ADR-0444 Decision 3: single-database nodes bypass coalescing and
+            // send unary Append directly; multi-database nodes (>= 2 Raft DBs)
+            // coalesce Append RPCs per peer with automatic UNIMPLEMENTED fallback.
+            if multi_db_active
+                && method == ControlRpcMethodV1::Append
+                && let Ok(alias) = riffdb_types::DatabaseAlias::new(&*database)
+            {
+                match coalescer
+                    .submit(
+                        key.clone(),
+                        generation,
+                        client.clone(),
+                        Some(Arc::clone(&clients)),
+                        alias,
+                        bytes,
+                        timeout,
+                    )
+                    .await
+                {
+                    coalescer::CoalescedOutcome::Completed(result) => {
+                        let response = result.map_err(map_wire_error)?;
+                        return wire::decode_reply(method, &response);
+                    }
+                    coalescer::CoalescedOutcome::FallbackUnary(original_bytes) => {
+                        bytes = original_bytes;
+                    }
+                }
+            }
             // Evict the cached channel on timeout, transport failure, OR outer
             // future cancellation (e.g. `PeerClient::send`'s outer timeout
             // dropping this future before `tonic` resolves), so a peer resuming
@@ -4219,20 +4262,13 @@ impl ControlPeerTransport for GrpcControlTransport {
                 .map_err(|error| {
                     if matches!(
                         error,
-                        ControlPlaneWireError::Unauthenticated | ControlPlaneWireError::Refused
+                        ControlPlaneWireError::Unauthenticated
+                            | ControlPlaneWireError::Refused
+                            | ControlPlaneWireError::Unimplemented
                     ) {
                         evict.key = None;
                     }
-                    match error {
-                        ControlPlaneWireError::Unreachable => ControlTransportError::Unreachable,
-                        ControlPlaneWireError::Timeout => ControlTransportError::Timeout,
-                        ControlPlaneWireError::Unauthenticated => {
-                            ControlTransportError::Unauthenticated
-                        }
-                        ControlPlaneWireError::Refused => {
-                            ControlTransportError::Refused(ControlRpcRefusal::Unavailable)
-                        }
-                    }
+                    map_wire_error(error)
                 })?;
             evict.key = None;
             wire::decode_reply(method, &response)

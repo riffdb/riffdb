@@ -83,11 +83,13 @@ impl ClusterListenerMaterial {
     }
 }
 
-/// Shared node-level member TLS reloader and per-peer HTTP/2 client channel pool
-/// (`ADR-0444` Decision 2: `O(members)` sockets across up to `512` Raft databases).
+/// Shared node-level member TLS reloader, per-peer HTTP/2 client channel pool,
+/// and per-peer `AppendBatch` heartbeat coalescer (`ADR-0444` Decisions 2 & 3:
+/// `O(members)` sockets across up to `512` Raft databases).
 pub(crate) struct SharedTransportPool {
     pub(super) tls: Arc<MemberTlsSource>,
     pub(super) clients: Arc<Mutex<ConnectedClients>>,
+    pub(super) coalescer: Arc<super::coalescer::AppendBatchCoalescer>,
 }
 
 impl SharedTransportPool {
@@ -113,6 +115,7 @@ impl SharedTransportPool {
         let pool = Arc::new(Self {
             tls,
             clients: Arc::new(Mutex::new((None, 0, BTreeMap::new()))),
+            coalescer: Arc::new(super::coalescer::AppendBatchCoalescer::default()),
         });
         *slot = Some(Arc::clone(&pool));
         Some(pool)

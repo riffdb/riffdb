@@ -144,6 +144,39 @@ pub mod test_fixtures {
         crate::daemon::promotion_retry::install_probe(probe)
     }
 
+    pub use crate::control_plane_host::coalescer::{AppendBatchCoalescer, AppendBatchStats};
+
+    /// Submits one encoded `Append` payload through `coalescer` to `client`,
+    /// falling back to unary `Append` if the coalescer bypasses the peer or
+    /// oversized payload (`ADR-0444` Decision 3 boundary test helper).
+    pub async fn submit_coalesced_append(
+        coalescer: &std::sync::Arc<AppendBatchCoalescer>,
+        endpoint: &str,
+        tls_identity: &str,
+        client: &riffdb_api_grpc::ControlPlaneWireClient,
+        database: riffdb_types::DatabaseAlias,
+        payload: Vec<u8>,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, riffdb_api_grpc::ControlPlaneWireError> {
+        let key = (endpoint.to_owned(), tls_identity.to_owned(), Vec::new());
+        match coalescer
+            .submit_for_test(key, client.clone(), database.clone(), payload, timeout)
+            .await
+        {
+            crate::control_plane_host::coalescer::CoalescedOutcome::Completed(res) => res,
+            crate::control_plane_host::coalescer::CoalescedOutcome::FallbackUnary(bytes) => {
+                client
+                    .call(
+                        riffdb_api_grpc::ControlRpcMethodV1::Append,
+                        bytes,
+                        database.as_str(),
+                        timeout,
+                    )
+                    .await
+            }
+        }
+    }
+
     pub use crate::archive_worker::install_archive_progress_probe;
     pub use crate::columnar_lifecycle_probe::{
         install_columnar_lifecycle_probe, install_projection_status_probe,
