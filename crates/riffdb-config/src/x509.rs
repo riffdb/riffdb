@@ -28,7 +28,7 @@ mod member;
 
 pub use member::{
     LeafName as MemberLeafName, LeafShape as MemberLeafShape, MAX_MEMBER_LEAF_VALIDITY_SECONDS,
-    issue_member_ca, issue_member_leaf,
+    issue_member_ca, issue_member_leaf, issue_member_leaf_from_ca_pem,
 };
 #[cfg(feature = "test-fixtures")]
 pub use member::{issue_member_test_crl, issue_member_test_leaf};
@@ -403,6 +403,53 @@ pub fn reissue_leaf_bundle_from_ca_pem(
         rng,
         &ca_key,
         std::slice::from_ref(endpoint.identity()),
+        not_before,
+        not_after,
+        issue_client,
+    )?;
+    Ok(IssuedTlsBundle {
+        ca: IssuedTlsIdentityPem {
+            certificate_pem: ca_cert_pem.to_owned(),
+            private_key_pem: ca_key_pem.to_owned(),
+        },
+        server,
+        client,
+    })
+}
+
+/// Re-issues a multi-SAN server (and optional client) leaf bundle signed by an
+/// existing PKCS#8 P-256 CA key at an explicit Unix timestamp (`ADR-0443`).
+pub fn reissue_leaf_bundle_for_identities_from_ca_pem_at(
+    rng: &SystemRandom,
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+    identities: &[TlsServerIdentity],
+    now_unix_seconds: u64,
+    validity_days: u16,
+    issue_client: bool,
+) -> Result<IssuedTlsBundle, RemoteConfigError> {
+    if validity_days == 0
+        || validity_days > 3_650
+        || identities.is_empty()
+        || identities.len() > MAX_TLS_SUBJECT_ALT_NAMES
+    {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let (_ca_not_before, ca_not_after) = certificate_validity_window_unix(ca_cert_pem)?;
+    let ca_key = SigningKey::from_pem(ca_key_pem, rng)?;
+    if ca_not_after <= now_unix_seconds.saturating_add(60) {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let not_before = now_unix_seconds.saturating_sub(300);
+    let requested_not_after = now_unix_seconds.saturating_add(u64::from(validity_days) * 86_400);
+    let not_after = requested_not_after.min(ca_not_after);
+    if not_after <= not_before {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let (server, client) = issue_leaves(
+        rng,
+        &ca_key,
+        identities,
         not_before,
         not_after,
         issue_client,

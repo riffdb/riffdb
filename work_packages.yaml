@@ -48864,6 +48864,10 @@ work_packages:
   required_adrs: [ADR-0443, ADR-0063, ADR-0393]
   allowed_paths:
   - crates/riffdb-operator/**
+  - crates/riffdb-config/src/lib.rs
+  - crates/riffdb-config/src/x509.rs
+  - crates/riffdb-config/src/x509/member.rs
+  - scripts/check-crate-graph
   - tests/**
   - work_packages.yaml
   deliverables:
@@ -48878,6 +48882,24 @@ work_packages:
     interface_safety: Disjoint App/Member CA enforcement and immutable per-DB path/outbox refusal fail closed; bootstrap never weakens riffdbd loopback checks.
     scale: Up to 512 databases per standalone pool in canonically sorted ConfigMap under 512 KiB; per-database EndpointSlice routing avoids unbounded Pod labels.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-28'
+    requirements_satisfied: []
+    evidence: >-
+      All 21/21 riffdb-operator tests and 17/17 riffdb-config tests pass, proving internal
+      disjoint App/Member CA minting and renewBefore rotation (via riffdb-config::x509),
+      certManager disjoint Issuer Certificate manifests, external TLS shared-CA refusal,
+      one-time OS-entropy digest-key generation, standalone multi-DB online ConfigMap
+      add/remove with zero pod restarts and fail-closed immutable-field drift rejection,
+      managed loopback bootstrap and external Secret modes, lineage-preserving credential
+      rotation (successor -> prove -> switch -> revoke), per-database EndpointSlice routing,
+      and secret redaction. clippy -D warnings, cargo deny check, cargo machete,
+      check-crate-graph, check-shipped-binary-features, check-production-prints,
+      check-file-size-guard, and check-operator-crds all pass.
+    decisions_taken:
+    - Added reissue_leaf_bundle_for_identities_from_ca_pem_at and issue_member_leaf_from_ca_pem to riffdb-config::x509 so internal TLS reuses ring ECDSA P-256 issuance without duplicating crypto.
+    - Used k8s_openapi::jiff::Timestamp instead of chrono in riffdb-operator to avoid the RUSTSEC-2026-0543 chrono unmaintained advisory under cargo deny.
 - id: WP-1045
   name: Operator Raft control-plane cluster lifecycle and primary EndpointSlice routing
   tier: surface

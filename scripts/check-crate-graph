@@ -63,7 +63,8 @@ EXCEPTIONS = {
   %w[riffdb-cli riffdb-client-rust] => "ADR-0037",
   %w[riffdb-mcp-stdio riffdb-client-rust] => "ADR-0065",
   %w[riffdb-driver-host riffdb-client-rust] => "ADR-0179",
-  %w[riffdb-client-python-native riffdb-driver-host] => "ADR-0179"
+  %w[riffdb-client-python-native riffdb-driver-host] => "ADR-0179",
+  %w[riffdb-operator riffdb-client-rust] => "ADR-0443"
 }.freeze
 
 def cargo_metadata(root)

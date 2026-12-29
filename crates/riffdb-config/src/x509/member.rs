@@ -84,6 +84,23 @@ pub fn issue_member_leaf(
     issue_leaf(rng, ca, &shape, not_before_unix, not_after_unix)
 }
 
+/// Issues a member leaf signed by an existing member CA certificate and key PEM
+/// pair loaded from external secret storage (`ADR-0393`, `ADR-0443`).
+pub fn issue_member_leaf_from_ca_pem(
+    rng: &SystemRandom,
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+    identity: &TlsServerIdentity,
+    not_before_unix: u64,
+    not_after_unix: u64,
+) -> Result<IssuedTlsIdentityPem, RemoteConfigError> {
+    let ca = IssuedTlsIdentityPem {
+        certificate_pem: ca_cert_pem.to_owned(),
+        private_key_pem: ca_key_pem.to_owned(),
+    };
+    issue_member_leaf(rng, &ca, identity, not_before_unix, not_after_unix)
+}
+
 /// The subject and names of a leaf signed by a member CA.
 #[derive(Clone, Debug)]
 pub struct LeafShape {

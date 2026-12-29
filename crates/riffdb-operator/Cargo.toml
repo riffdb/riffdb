@@ -13,14 +13,19 @@ default = []
 clap = { version = "=4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 k8s-openapi = { workspace = true }
 kube = { workspace = true }
+riffdb-client-rust = { version = "0.3.0", path = "../riffdb-client-rust", default-features = false }
 riffdb-config = { version = "0.3.0", path = "../riffdb-config", default-features = false }
+riffdb-proto = { version = "0.3.0", path = "../riffdb-proto", default-features = false, features = ["client"] }
 riffdb-types = { version = "0.3.0", path = "../riffdb-types", default-features = false }
+ring = { version = "=0.17.14", default-features = false }
 schemars = { version = "=1.2.3", default-features = false, features = ["derive", "std"] }
 serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+sha2 = { version = "=0.11.1", default-features = false }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "signal"] }
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "json", "env-filter"] }
+zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 
 [[bin]]
 name = "riffdb-operator"

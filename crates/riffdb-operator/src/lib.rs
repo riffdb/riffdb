@@ -16,6 +16,14 @@
 //! monotonic `tls_identity` allocation), S3-compatible off-cluster backups and
 //! PITR restores, and per-database `EndpointSlice` routing.
 
+pub mod client;
+pub mod config_render;
 pub mod crd;
+pub mod ports;
+pub mod reconcile;
+pub mod tls;
 pub mod validation;
 pub mod yaml;
+
+#[cfg(test)]
+mod testing;
