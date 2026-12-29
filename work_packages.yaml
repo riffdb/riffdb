@@ -48967,6 +48967,20 @@ work_packages:
     interface_safety: Refuses automatic voter replacement, automatic --accept-loss, and automatic follower rebootstrap; halts rollout on any rollback quarantine or degraded quorum.
     scale: One member upgraded or replaced at a time with bounded backoff respecting lease_duration_ms.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-28'
+    requirements_satisfied: []
+    evidence: >-
+      All 28/28 riffdb-operator tests pass (including follower-first rolling upgrade from 0.3.0
+      to 0.3.1 with requireBackupBeforeUpgrade gating, PDB maxUnavailable=0 locking during
+      rollout, clean TARGET_BEHIND deferral, lossless ChangeCluster(SwitchoverTo), planned
+      preferredPrimaryByDatabase switchover, rollback quarantine halt with RollbackQuarantined
+      and MemberActionRequired and zero automatic replacement, and explicit declarative
+      replaceVoter allocating fresh monotonic <cluster>-4 without reusing replaced identity).
+      clippy -D warnings, fmt, and check-production-prints all pass.
+    decisions_taken:
+    - Split rolling upgrade (reconcile/upgrade.rs) and explicit voter replacement (reconcile/replacement.rs) into separate pure state-machine steps so each reconcile pass performs at most one audited ChangeCluster mutation with a persisted UUIDv7 request_id.
 - id: WP-1047
   name: Operator backup, scheduled backup, S3/RustFS sync agent, and restore/PITR
   tier: surface

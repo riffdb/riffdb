@@ -4,12 +4,16 @@ pub mod database;
 pub mod endpoints;
 pub mod network;
 pub mod raft;
+pub mod replacement;
 pub mod standalone;
+pub mod upgrade;
 
 #[cfg(test)]
 mod wp1044_tests;
 #[cfg(test)]
 mod wp1045_tests;
+#[cfg(test)]
+mod wp1046_tests;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 
