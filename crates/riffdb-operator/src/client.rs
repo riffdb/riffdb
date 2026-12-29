@@ -7,20 +7,24 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use riffdb_client_rust::{
-    AttemptBudget, BearerCredential, CallMetadata, ClientError, NormalCapabilityCreateTemplate,
-    RiffDbClient, generate_request_id,
+    AttemptBudget, BearerCredential, CallMetadata, ClientError, CreateOfflineBackup,
+    NormalCapabilityCreateTemplate, RestoreArchivedBackup, RestoreOfflineBackup,
+    RetireOfflineBackup, RiffDbClient, generate_request_id,
 };
 use riffdb_config::write_protected_pem_file;
 use riffdb_proto::v1;
-use riffdb_types::{CapabilityId, DatabaseAlias};
+use riffdb_types::{
+    ArchiveNameV1, ArchiveRestoreStopV1, BackupNameV1, CapabilityId, CommitSequence, DatabaseAlias,
+    OfflineMaintenanceOperationId, OfflineMaintenanceReplacementConfirmation,
+};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::crd::CommitAcknowledgementMode;
 use crate::ports::{
     ClusterMemberView, ClusterPolicyView, ClusterRefusalKind, ClusterRpcOutcome, ClusterStatusView,
-    DatabaseHealthSnapshot, PortError, PortFuture, RiffDbAdminPort, RiffDbDialTarget,
-    RotatedOperatorCredential,
+    DatabaseHealthSnapshot, MaintenanceOpOutcome, PortError, PortFuture, RiffDbAdminPort,
+    RiffDbDialTarget, RotatedOperatorCredential,
 };
 
 /// Default per-RPC operator deadline.
@@ -380,6 +384,236 @@ impl RiffDbAdminPort for RiffDbGrpcAdminClient {
             request_id,
             v1::change_cluster_request::Change::SwitchoverTo(target_node_id),
         )
+    }
+
+    fn create_offline_backup<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+    ) -> PortFuture<'a, MaintenanceOpOutcome> {
+        Box::pin(async move {
+            let (mut client, metadata) = self.connect(target).await?;
+            let op_id = OfflineMaintenanceOperationId::from_bytes(*operation_id).map_err(|_| {
+                PortError::Permanent("invalid backup operation_id UUIDv7".to_owned())
+            })?;
+            let name = BackupNameV1::new(backup_name.to_owned())
+                .map_err(|_| PortError::Permanent("invalid BackupNameV1".to_owned()))?;
+            let submission = CreateOfflineBackup::new(op_id, name);
+            let budget = AttemptBudget::new(3)
+                .ok_or_else(|| PortError::Permanent("invalid attempt budget".to_owned()))?;
+            let resp = client
+                .create_offline_backup_with_retry(&submission, budget, &metadata)
+                .await
+                .map_err(map_client_error)?;
+            Ok(decode_maintenance_start(
+                resp.disposition,
+                resp.operation,
+                resp.busy,
+            ))
+        })
+    }
+
+    fn retire_offline_backup<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+    ) -> PortFuture<'a, MaintenanceOpOutcome> {
+        Box::pin(async move {
+            let (mut client, metadata) = self.connect(target).await?;
+            let op_id = OfflineMaintenanceOperationId::from_bytes(*operation_id).map_err(|_| {
+                PortError::Permanent("invalid retire operation_id UUIDv7".to_owned())
+            })?;
+            let name = BackupNameV1::new(backup_name.to_owned())
+                .map_err(|_| PortError::Permanent("invalid BackupNameV1".to_owned()))?;
+            let submission = RetireOfflineBackup::new(op_id, name);
+            let budget = AttemptBudget::new(3)
+                .ok_or_else(|| PortError::Permanent("invalid attempt budget".to_owned()))?;
+            let resp = client
+                .retire_offline_backup_with_retry(&submission, budget, &metadata)
+                .await
+                .map_err(map_client_error)?;
+            Ok(decode_maintenance_start(
+                resp.disposition,
+                resp.operation,
+                resp.busy,
+            ))
+        })
+    }
+
+    fn restore_offline_backup<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+        confirm_replace_nonempty: bool,
+    ) -> PortFuture<'a, MaintenanceOpOutcome> {
+        Box::pin(async move {
+            let (mut client, metadata) = self.connect(target).await?;
+            let op_id = OfflineMaintenanceOperationId::from_bytes(*operation_id).map_err(|_| {
+                PortError::Permanent("invalid restore operation_id UUIDv7".to_owned())
+            })?;
+            let name = BackupNameV1::new(backup_name.to_owned())
+                .map_err(|_| PortError::Permanent("invalid BackupNameV1".to_owned()))?;
+            let confirmation = if confirm_replace_nonempty {
+                OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget
+            } else {
+                OfflineMaintenanceReplacementConfirmation::NotProvided
+            };
+            let submission = RestoreOfflineBackup::new(op_id, name, confirmation);
+            let budget = AttemptBudget::new(3)
+                .ok_or_else(|| PortError::Permanent("invalid attempt budget".to_owned()))?;
+            let resp = client
+                .restore_offline_backup_with_retry(&submission, budget, &metadata)
+                .await
+                .map_err(map_client_error)?;
+            Ok(decode_maintenance_start(
+                resp.disposition,
+                resp.operation,
+                resp.busy,
+            ))
+        })
+    }
+
+    fn restore_archived_backup<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+        archive_name: &'a str,
+        stop_at_sequence: Option<u64>,
+        confirm_replace_nonempty: bool,
+    ) -> PortFuture<'a, MaintenanceOpOutcome> {
+        Box::pin(async move {
+            let (mut client, metadata) = self.connect(target).await?;
+            let op_id = OfflineMaintenanceOperationId::from_bytes(*operation_id).map_err(|_| {
+                PortError::Permanent("invalid restore operation_id UUIDv7".to_owned())
+            })?;
+            let bname = BackupNameV1::new(backup_name.to_owned())
+                .map_err(|_| PortError::Permanent("invalid BackupNameV1".to_owned()))?;
+            let aname = ArchiveNameV1::new(archive_name.to_owned())
+                .map_err(|_| PortError::Permanent("invalid ArchiveNameV1".to_owned()))?;
+            let stop = match stop_at_sequence {
+                None => ArchiveRestoreStopV1::LastArchived,
+                Some(seq) => ArchiveRestoreStopV1::AtApplicationSequence(
+                    CommitSequence::new(seq).ok_or_else(|| {
+                        PortError::Permanent("stop_at_sequence must be >= 1".to_owned())
+                    })?,
+                ),
+            };
+            let confirmation = if confirm_replace_nonempty {
+                OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget
+            } else {
+                OfflineMaintenanceReplacementConfirmation::NotProvided
+            };
+            let submission = RestoreArchivedBackup::new(op_id, bname, aname, stop, confirmation);
+            let budget = AttemptBudget::new(3)
+                .ok_or_else(|| PortError::Permanent("invalid attempt budget".to_owned()))?;
+            let resp = client
+                .restore_archived_backup_with_retry(&submission, budget, &metadata)
+                .await
+                .map_err(map_client_error)?;
+            Ok(decode_maintenance_start(
+                resp.disposition,
+                resp.operation,
+                resp.busy,
+            ))
+        })
+    }
+
+    fn get_offline_maintenance_operation<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+    ) -> PortFuture<'a, MaintenanceOpOutcome> {
+        Box::pin(async move {
+            let (mut client, metadata) = self.connect(target).await?;
+            let request_id = generate_request_id()
+                .map_err(|_| PortError::Transient("failed to generate request ID".to_owned()))?
+                .into_bytes()
+                .to_vec();
+            let resp = client
+                .get_offline_maintenance_operation(
+                    v1::GetOfflineMaintenanceOperationRequest {
+                        request_id,
+                        operation_id: operation_id.to_vec(),
+                    },
+                    &metadata,
+                )
+                .await
+                .map_err(map_client_error)?;
+            match resp.result {
+                Some(v1::get_offline_maintenance_operation_response::Result::Found(op)) => {
+                    Ok(decode_maintenance_op(op))
+                }
+                Some(v1::get_offline_maintenance_operation_response::Result::NotFound(_))
+                | None => Ok(MaintenanceOpOutcome::NotFound),
+            }
+        })
+    }
+}
+
+fn decode_maintenance_start(
+    disposition: i32,
+    operation: Option<v1::OfflineMaintenanceOperation>,
+    busy: Option<v1::MaintenanceBusy>,
+) -> MaintenanceOpOutcome {
+    if disposition == v1::OfflineMaintenanceStartDisposition::Busy as i32 {
+        let holder = busy
+            .as_ref()
+            .and_then(|b| v1::MaintenanceHolderKind::try_from(b.holder).ok())
+            .map_or_else(|| "unknown".to_owned(), |h| format!("{h:?}"));
+        let holder_operation_id = busy
+            .and_then(|b| (!b.holder_operation_id.is_empty()).then_some(b.holder_operation_id))
+            .map(|bytes| {
+                let mut hex = String::with_capacity(bytes.len() * 2);
+                for byte in bytes {
+                    let _ = write!(hex, "{byte:02x}");
+                }
+                hex
+            });
+        return MaintenanceOpOutcome::Busy {
+            holder,
+            holder_operation_id,
+        };
+    }
+    match operation {
+        Some(op) => decode_maintenance_op(op),
+        None => MaintenanceOpOutcome::InProgress {
+            phase: "Accepted".to_owned(),
+        },
+    }
+}
+
+fn decode_maintenance_op(op: v1::OfflineMaintenanceOperation) -> MaintenanceOpOutcome {
+    match v1::OfflineMaintenancePhase::try_from(op.phase) {
+        Ok(v1::OfflineMaintenancePhase::Succeeded) => {
+            let restored_application_sequence = op
+                .archive_restore
+                .as_ref()
+                .and_then(|ar| ar.restored_frontier.as_ref())
+                .and_then(|rf| rf.application.as_ref())
+                .and_then(|pos| match pos.position {
+                    Some(v1::frontier_position::Position::AppliedThrough(seq)) => Some(seq),
+                    _ => None,
+                });
+            MaintenanceOpOutcome::Succeeded {
+                restored_history_incarnation: None,
+                restored_application_sequence,
+            }
+        }
+        Ok(v1::OfflineMaintenancePhase::FailedClosed) => {
+            let failure_class = v1::OfflineMaintenanceFailureClass::try_from(op.failure)
+                .map_or_else(|_| "unknown".to_owned(), |f| format!("{f:?}"));
+            MaintenanceOpOutcome::FailedClosed { failure_class }
+        }
+        Ok(other) => MaintenanceOpOutcome::InProgress {
+            phase: format!("{other:?}"),
+        },
+        Err(_) => MaintenanceOpOutcome::InProgress {
+            phase: "Unknown".to_owned(),
+        },
     }
 }
 

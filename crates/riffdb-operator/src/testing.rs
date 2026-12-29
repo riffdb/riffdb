@@ -2,6 +2,8 @@
 //! zero-sleep reconciliation, TLS, bootstrap, rotation, and safety tests.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,12 +14,21 @@ use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::crd::{CommitAcknowledgementMode, RiffDBClusterStatus, RiffDBDatabaseStatus};
+use crate::backup_sync::{
+    BackupUploadIndexV1, UPLOAD_INDEX_SCHEMA_V1, remote_backup_prefix, scan_and_verify_backup_dir,
+    verify_downloaded_backup_bytes,
+};
+use crate::crd::{
+    CommitAcknowledgementMode, ObjectStoreSpec, RiffDBBackup, RiffDBBackupStatus,
+    RiffDBClusterStatus, RiffDBDatabaseStatus, RiffDBRestoreStatus, RiffDBScheduledBackupStatus,
+};
 use crate::ports::{
     Clock, ClusterMemberView, ClusterPolicyView, ClusterRefusalKind, ClusterRpcOutcome,
-    ClusterStatusView, DatabaseHealthSnapshot, ExecOutput, KubeStore, PortError, PortFuture,
-    RiffDbAdminPort, RiffDbDialTarget, RotatedOperatorCredential,
+    ClusterStatusView, DatabaseHealthSnapshot, ExecOutput, KubeStore, MaintenanceOpOutcome,
+    ObjectStoragePort, PortError, PortFuture, RiffDbAdminPort, RiffDbDialTarget,
+    RotatedOperatorCredential, UploadedBackupReceipt,
 };
+use crate::s3::S3Credentials;
 
 /// Deterministic manual clock for testing certificate & credential renewal windows.
 #[derive(Debug)]
@@ -62,6 +73,11 @@ pub(crate) struct MemoryKubeStore {
     pub(crate) cert_manager_certs: Mutex<BTreeMap<NamespacedKey, Value>>,
     pub(crate) cluster_statuses: Mutex<BTreeMap<NamespacedKey, RiffDBClusterStatus>>,
     pub(crate) database_statuses: Mutex<BTreeMap<NamespacedKey, RiffDBDatabaseStatus>>,
+    pub(crate) backups: Mutex<BTreeMap<NamespacedKey, RiffDBBackup>>,
+    pub(crate) backup_statuses: Mutex<BTreeMap<NamespacedKey, RiffDBBackupStatus>>,
+    pub(crate) scheduled_backup_statuses:
+        Mutex<BTreeMap<NamespacedKey, RiffDBScheduledBackupStatus>>,
+    pub(crate) restore_statuses: Mutex<BTreeMap<NamespacedKey, RiffDBRestoreStatus>>,
     pub(crate) exec_calls: Mutex<Vec<(String, String, Vec<String>)>>,
     pub(crate) next_exec_output: Mutex<Option<ExecOutput>>,
 }
@@ -310,6 +326,72 @@ impl KubeStore for MemoryKubeStore {
             Ok(())
         })
     }
+
+    fn patch_backup_status<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        status: RiffDBBackupStatus,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            self.backup_statuses
+                .lock()
+                .expect("lock")
+                .insert((namespace.to_owned(), name.to_owned()), status);
+            Ok(())
+        })
+    }
+
+    fn create_backup<'a>(&'a self, namespace: &'a str, backup: RiffDBBackup) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            let name = backup.metadata.name.clone().unwrap_or_default();
+            self.backups
+                .lock()
+                .expect("lock")
+                .insert((namespace.to_owned(), name), backup);
+            Ok(())
+        })
+    }
+
+    fn delete_backup<'a>(&'a self, namespace: &'a str, name: &'a str) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            self.backups
+                .lock()
+                .expect("lock")
+                .remove(&(namespace.to_owned(), name.to_owned()));
+            Ok(())
+        })
+    }
+
+    fn patch_scheduled_backup_status<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        status: RiffDBScheduledBackupStatus,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            self.scheduled_backup_statuses
+                .lock()
+                .expect("lock")
+                .insert((namespace.to_owned(), name.to_owned()), status);
+            Ok(())
+        })
+    }
+
+    fn patch_restore_status<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        status: RiffDBRestoreStatus,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            self.restore_statuses
+                .lock()
+                .expect("lock")
+                .insert((namespace.to_owned(), name.to_owned()), status);
+            Ok(())
+        })
+    }
 }
 
 /// Simulated Raft cluster state inside `MockRiffDbAdminPort` for deterministic tests.
@@ -378,7 +460,22 @@ impl MockRaftState {
     }
 }
 
-/// Deterministic mock RiffDB admin port recording health checks, rotations, revocations, and Raft calls.
+type RecordedArchiveRestore = ([u8; 16], String, String, Option<u64>, bool);
+type UploadedBucketEntry = (BackupUploadIndexV1, BTreeMap<String, Vec<u8>>);
+
+/// Simulated offline maintenance custody and operation receipt table for `WP-1047`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MockMaintenanceState {
+    pub(crate) busy_holder: Option<String>,
+    pub(crate) fail_closed_with: Option<String>,
+    pub(crate) operations: BTreeMap<[u8; 16], MaintenanceOpOutcome>,
+    pub(crate) created_backups: Vec<([u8; 16], String)>,
+    pub(crate) retired_backups: Vec<([u8; 16], String)>,
+    pub(crate) restored_backups: Vec<([u8; 16], String, bool)>,
+    pub(crate) restored_archives: Vec<RecordedArchiveRestore>,
+}
+
+/// Deterministic mock RiffDB admin port recording health checks, rotations, revocations, Raft, and maintenance calls.
 #[derive(Default)]
 pub(crate) struct MockRiffDbAdminPort {
     pub(crate) health_by_token: Mutex<BTreeMap<String, DatabaseHealthSnapshot>>,
@@ -386,6 +483,7 @@ pub(crate) struct MockRiffDbAdminPort {
     pub(crate) rotated_predecessors: Mutex<Vec<String>>,
     pub(crate) revoked_capabilities: Mutex<Vec<String>>,
     pub(crate) raft: Mutex<MockRaftState>,
+    pub(crate) maintenance: Mutex<MockMaintenanceState>,
 }
 
 impl MockRiffDbAdminPort {
@@ -676,6 +774,252 @@ impl RiffDbAdminPort for MockRiffDbAdminPort {
                     .status_for(&target.tls_server_name)
                     .expect("answering member"),
             ))
+        })
+    }
+
+    fn create_offline_backup<'a>(
+        &'a self,
+        _target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+    ) -> PortFuture<'a, MaintenanceOpOutcome> {
+        Box::pin(async move {
+            let mut m = self.maintenance.lock().expect("lock");
+            if let Some(holder) = &m.busy_holder {
+                return Ok(MaintenanceOpOutcome::Busy {
+                    holder: holder.clone(),
+                    holder_operation_id: None,
+                });
+            }
+            if let Some(existing) = m.operations.get(operation_id).cloned() {
+                return Ok(existing);
+            }
+            m.created_backups
+                .push((*operation_id, backup_name.to_owned()));
+            let outcome = match &m.fail_closed_with {
+                Some(fc) => MaintenanceOpOutcome::FailedClosed {
+                    failure_class: fc.clone(),
+                },
+                None => MaintenanceOpOutcome::Succeeded {
+                    restored_history_incarnation: None,
+                    restored_application_sequence: None,
+                },
+            };
+            m.operations.insert(*operation_id, outcome.clone());
+            Ok(outcome)
+        })
+    }
+
+    fn retire_offline_backup<'a>(
+        &'a self,
+        _target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+    ) -> PortFuture<'a, MaintenanceOpOutcome> {
+        Box::pin(async move {
+            let mut m = self.maintenance.lock().expect("lock");
+            if let Some(holder) = &m.busy_holder {
+                return Ok(MaintenanceOpOutcome::Busy {
+                    holder: holder.clone(),
+                    holder_operation_id: None,
+                });
+            }
+            if let Some(existing) = m.operations.get(operation_id).cloned() {
+                return Ok(existing);
+            }
+            m.retired_backups
+                .push((*operation_id, backup_name.to_owned()));
+            let outcome = MaintenanceOpOutcome::Succeeded {
+                restored_history_incarnation: None,
+                restored_application_sequence: None,
+            };
+            m.operations.insert(*operation_id, outcome.clone());
+            Ok(outcome)
+        })
+    }
+
+    fn restore_offline_backup<'a>(
+        &'a self,
+        _target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+        confirm_replace_nonempty: bool,
+    ) -> PortFuture<'a, MaintenanceOpOutcome> {
+        Box::pin(async move {
+            let mut m = self.maintenance.lock().expect("lock");
+            if let Some(holder) = &m.busy_holder {
+                return Ok(MaintenanceOpOutcome::Busy {
+                    holder: holder.clone(),
+                    holder_operation_id: None,
+                });
+            }
+            if let Some(existing) = m.operations.get(operation_id).cloned() {
+                return Ok(existing);
+            }
+            m.restored_backups.push((
+                *operation_id,
+                backup_name.to_owned(),
+                confirm_replace_nonempty,
+            ));
+            let outcome = match &m.fail_closed_with {
+                Some(fc) => MaintenanceOpOutcome::FailedClosed {
+                    failure_class: fc.clone(),
+                },
+                None => MaintenanceOpOutcome::Succeeded {
+                    restored_history_incarnation: Some(2),
+                    restored_application_sequence: None,
+                },
+            };
+            m.operations.insert(*operation_id, outcome.clone());
+            Ok(outcome)
+        })
+    }
+
+    fn restore_archived_backup<'a>(
+        &'a self,
+        _target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+        archive_name: &'a str,
+        stop_at_sequence: Option<u64>,
+        confirm_replace_nonempty: bool,
+    ) -> PortFuture<'a, MaintenanceOpOutcome> {
+        Box::pin(async move {
+            let mut m = self.maintenance.lock().expect("lock");
+            if let Some(holder) = &m.busy_holder {
+                return Ok(MaintenanceOpOutcome::Busy {
+                    holder: holder.clone(),
+                    holder_operation_id: None,
+                });
+            }
+            if let Some(existing) = m.operations.get(operation_id).cloned() {
+                return Ok(existing);
+            }
+            m.restored_archives.push((
+                *operation_id,
+                backup_name.to_owned(),
+                archive_name.to_owned(),
+                stop_at_sequence,
+                confirm_replace_nonempty,
+            ));
+            let outcome = MaintenanceOpOutcome::Succeeded {
+                restored_history_incarnation: Some(3),
+                restored_application_sequence: stop_at_sequence.or(Some(42)),
+            };
+            m.operations.insert(*operation_id, outcome.clone());
+            Ok(outcome)
+        })
+    }
+
+    fn get_offline_maintenance_operation<'a>(
+        &'a self,
+        _target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+    ) -> PortFuture<'a, MaintenanceOpOutcome> {
+        Box::pin(async move {
+            let m = self.maintenance.lock().expect("lock");
+            Ok(m.operations
+                .get(operation_id)
+                .cloned()
+                .unwrap_or(MaintenanceOpOutcome::NotFound))
+        })
+    }
+}
+
+/// In-memory S3-compatible object store exercising the real closed-inventory validator
+/// and SHA-256 tamper verification (`WP-1047`).
+#[derive(Default)]
+pub(crate) struct MemoryObjectStore {
+    pub(crate) buckets: Mutex<BTreeMap<(String, String), UploadedBucketEntry>>,
+    pub(crate) deleted_prefixes: Mutex<Vec<String>>,
+}
+
+impl ObjectStoragePort for MemoryObjectStore {
+    fn upload_backup<'a>(
+        &'a self,
+        spec: &'a ObjectStoreSpec,
+        _creds: &'a S3Credentials,
+        backup_name: &'a str,
+        local_backup_dir: &'a Path,
+    ) -> PortFuture<'a, UploadedBackupReceipt> {
+        Box::pin(async move {
+            let inventory = scan_and_verify_backup_dir(local_backup_dir, backup_name)
+                .map_err(|err| PortError::Permanent(err.to_string()))?;
+            let remote_prefix = remote_backup_prefix(&spec.prefix, backup_name);
+            let mut files_sha256 = BTreeMap::new();
+            let mut blobs = BTreeMap::new();
+            for (name, (path, digest, _)) in &inventory.files {
+                let bytes = fs::read(path)
+                    .map_err(|err| PortError::Permanent(format!("read {name}: {err}")))?;
+                files_sha256.insert(name.clone(), digest.clone());
+                blobs.insert(name.clone(), bytes);
+            }
+            let index = BackupUploadIndexV1 {
+                schema: UPLOAD_INDEX_SCHEMA_V1.to_owned(),
+                backup_name: backup_name.to_owned(),
+                manifest_sha256: inventory.manifest_sha256.clone(),
+                files_sha256,
+            };
+            self.buckets
+                .lock()
+                .expect("lock")
+                .insert((spec.bucket.clone(), remote_prefix.clone()), (index, blobs));
+            Ok(UploadedBackupReceipt {
+                manifest_sha256: inventory.manifest_sha256,
+                object_store_uri: format!("s3://{}/{remote_prefix}", spec.bucket),
+            })
+        })
+    }
+
+    fn download_backup<'a>(
+        &'a self,
+        spec: &'a ObjectStoreSpec,
+        _creds: &'a S3Credentials,
+        backup_name: &'a str,
+        expected_manifest_sha256: Option<&'a str>,
+        destination_dir: &'a Path,
+    ) -> PortFuture<'a, String> {
+        Box::pin(async move {
+            let remote_prefix = remote_backup_prefix(&spec.prefix, backup_name);
+            let (index, blobs) = self
+                .buckets
+                .lock()
+                .expect("lock")
+                .get(&(spec.bucket.clone(), remote_prefix))
+                .cloned()
+                .ok_or_else(|| {
+                    PortError::NotFound(format!("remote backup '{backup_name}' not found"))
+                })?;
+            let verified_sha =
+                verify_downloaded_backup_bytes(&index, expected_manifest_sha256, &blobs)
+                    .map_err(|err| PortError::Permanent(err.to_string()))?;
+            fs::create_dir_all(destination_dir)
+                .map_err(|err| PortError::Permanent(format!("mkdir: {err}")))?;
+            for (name, bytes) in blobs {
+                fs::write(destination_dir.join(name), bytes)
+                    .map_err(|err| PortError::Permanent(format!("write: {err}")))?;
+            }
+            Ok(verified_sha)
+        })
+    }
+
+    fn delete_backup<'a>(
+        &'a self,
+        spec: &'a ObjectStoreSpec,
+        _creds: &'a S3Credentials,
+        backup_name: &'a str,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            let remote_prefix = remote_backup_prefix(&spec.prefix, backup_name);
+            self.buckets
+                .lock()
+                .expect("lock")
+                .remove(&(spec.bucket.clone(), remote_prefix.clone()));
+            self.deleted_prefixes
+                .lock()
+                .expect("lock")
+                .push(remote_prefix);
+            Ok(())
         })
     }
 }

@@ -1,10 +1,13 @@
 //! Declarative Kubernetes reconcilers for RiffDB custom resources (`ADR-0443`).
 
+pub mod backup;
 pub mod database;
 pub mod endpoints;
 pub mod network;
 pub mod raft;
 pub mod replacement;
+pub mod restore;
+pub mod scheduled_backup;
 pub mod standalone;
 pub mod upgrade;
 
@@ -14,6 +17,8 @@ mod wp1044_tests;
 mod wp1045_tests;
 #[cfg(test)]
 mod wp1046_tests;
+#[cfg(test)]
+mod wp1047_tests;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 

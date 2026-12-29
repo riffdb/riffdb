@@ -18,7 +18,11 @@ use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::crd::{CommitAcknowledgementMode, RiffDBClusterStatus, RiffDBDatabaseStatus};
+use crate::crd::{
+    CommitAcknowledgementMode, ObjectStoreSpec, RiffDBBackup, RiffDBBackupStatus,
+    RiffDBClusterStatus, RiffDBDatabaseStatus, RiffDBRestoreStatus, RiffDBScheduledBackupStatus,
+};
+use crate::s3::S3Credentials;
 
 /// Boxed `Send` future returned by async boundary port methods.
 pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, PortError>> + Send + 'a>>;
@@ -233,6 +237,77 @@ pub enum ClusterRpcOutcome {
     Refused(ClusterRefusalKind),
 }
 
+/// Outcome of starting or polling an offline maintenance operation (`ADR-0050`, `ADR-0389`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MaintenanceOpOutcome {
+    /// Accepted or still running in progress.
+    InProgress {
+        /// Phase name (for example `Accepted`, `Offline`, `Validating`).
+        phase: String,
+    },
+    /// Conflicted with an active maintenance custody holder (`ADR-0389` `MaintenanceBusy`).
+    Busy {
+        /// Holder kind name.
+        holder: String,
+        /// Conflicting holder operation ID if any.
+        holder_operation_id: Option<String>,
+    },
+    /// Reached terminal success.
+    Succeeded {
+        /// Restored `history_incarnation` if applicable.
+        restored_history_incarnation: Option<u64>,
+        /// Restored application commit sequence if archive PITR restore.
+        restored_application_sequence: Option<u64>,
+    },
+    /// Reached terminal failure (`failed_closed`).
+    FailedClosed {
+        /// Stable failure class name.
+        failure_class: String,
+    },
+    /// No receipt exists for this operation ID (`GetOfflineMaintenanceOperation` `NotFound`).
+    NotFound,
+}
+
+/// Verified upload receipt returned by `ObjectStoragePort::upload_backup`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UploadedBackupReceipt {
+    /// SHA-256 hex digest of `manifest.riffdb`.
+    pub manifest_sha256: String,
+    /// Remote URI (`s3://<bucket>/<prefix>/<backup_name>`).
+    pub object_store_uri: String,
+}
+
+/// Abstract S3-compatible off-cluster backup sync boundary (implemented by `S3HttpClient` + `backup_sync`).
+pub trait ObjectStoragePort: Send + Sync {
+    /// Verifies a published local backup directory read-only and uploads its closed inventory to S3.
+    fn upload_backup<'a>(
+        &'a self,
+        spec: &'a ObjectStoreSpec,
+        creds: &'a S3Credentials,
+        backup_name: &'a str,
+        local_backup_dir: &'a std::path::Path,
+    ) -> PortFuture<'a, UploadedBackupReceipt>;
+
+    /// Downloads a backup from S3, verifies every file's SHA-256 and `expected_manifest_sha256`,
+    /// and atomically populates `destination_dir`.
+    fn download_backup<'a>(
+        &'a self,
+        spec: &'a ObjectStoreSpec,
+        creds: &'a S3Credentials,
+        backup_name: &'a str,
+        expected_manifest_sha256: Option<&'a str>,
+        destination_dir: &'a std::path::Path,
+    ) -> PortFuture<'a, String>;
+
+    /// Deletes a retired backup prefix from S3.
+    fn delete_backup<'a>(
+        &'a self,
+        spec: &'a ObjectStoreSpec,
+        creds: &'a S3Credentials,
+        backup_name: &'a str,
+    ) -> PortFuture<'a, ()>;
+}
+
 /// Abstract Kubernetes resource persistence and pod-exec boundary.
 pub trait KubeStore: Send + Sync {
     /// Reads a Secret if it exists.
@@ -331,6 +406,36 @@ pub trait KubeStore: Send + Sync {
         name: &'a str,
         status: RiffDBDatabaseStatus,
     ) -> PortFuture<'a, ()>;
+
+    /// Updates the status subresource of a `RiffDBBackup`.
+    fn patch_backup_status<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        status: RiffDBBackupStatus,
+    ) -> PortFuture<'a, ()>;
+
+    /// Creates a `RiffDBBackup` custom resource (used by `RiffDBScheduledBackup`).
+    fn create_backup<'a>(&'a self, namespace: &'a str, backup: RiffDBBackup) -> PortFuture<'a, ()>;
+
+    /// Deletes a `RiffDBBackup` custom resource during scheduled-backup retention pruning.
+    fn delete_backup<'a>(&'a self, namespace: &'a str, name: &'a str) -> PortFuture<'a, ()>;
+
+    /// Updates the status subresource of a `RiffDBScheduledBackup`.
+    fn patch_scheduled_backup_status<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        status: RiffDBScheduledBackupStatus,
+    ) -> PortFuture<'a, ()>;
+
+    /// Updates the status subresource of a `RiffDBRestore`.
+    fn patch_restore_status<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        status: RiffDBRestoreStatus,
+    ) -> PortFuture<'a, ()>;
 }
 
 /// Abstract RiffDB administrative gRPC client boundary.
@@ -419,6 +524,49 @@ pub trait RiffDbAdminPort: Send + Sync {
         request_id: &'a [u8; 16],
         target_node_id: u64,
     ) -> PortFuture<'a, ClusterRpcOutcome>;
+
+    /// Starts or retries `CreateOfflineBackup` with caller-stable UUIDv7 `operation_id`.
+    fn create_offline_backup<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+    ) -> PortFuture<'a, MaintenanceOpOutcome>;
+
+    /// Starts or retries `RetireOfflineBackup` with caller-stable UUIDv7 `operation_id`.
+    fn retire_offline_backup<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+    ) -> PortFuture<'a, MaintenanceOpOutcome>;
+
+    /// Starts or retries `RestoreOfflineBackup` with caller-stable UUIDv7 `operation_id`.
+    fn restore_offline_backup<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+        confirm_replace_nonempty: bool,
+    ) -> PortFuture<'a, MaintenanceOpOutcome>;
+
+    /// Starts or retries `RestoreArchivedBackup` (PITR) with caller-stable UUIDv7 `operation_id`.
+    fn restore_archived_backup<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+        backup_name: &'a str,
+        archive_name: &'a str,
+        stop_at_sequence: Option<u64>,
+        confirm_replace_nonempty: bool,
+    ) -> PortFuture<'a, MaintenanceOpOutcome>;
+
+    /// Polls `GetOfflineMaintenanceOperation` for `operation_id`.
+    fn get_offline_maintenance_operation<'a>(
+        &'a self,
+        target: &'a RiffDbDialTarget,
+        operation_id: &'a [u8; 16],
+    ) -> PortFuture<'a, MaintenanceOpOutcome>;
 }
 
 /// Builds a Secret with `string_data` or `data` bytes cleanly from UTF-8 entries.

@@ -15,9 +15,14 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
-use riffdb_operator::crd::{all_crds, render_all_crds_yaml, render_crd_yaml};
+use clap::{Args, Parser, Subcommand};
+use riffdb_operator::backup_sync::{S3BackupSyncStore, load_s3_credentials_from_dir_or_env};
+use riffdb_operator::crd::{ObjectStoreSpec, all_crds, render_all_crds_yaml, render_crd_yaml};
+use riffdb_operator::ports::{ObjectStoragePort as _, SystemClock};
+use riffdb_operator::runtime::run_controller_manager;
+use riffdb_operator::validation::{ValidationError, validate_backup_name};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -39,19 +44,82 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         output_dir: Option<PathBuf>,
     },
-    /// Runs the Kubernetes controller manager (implemented in WP-1044..WP-1047).
+    /// Runs the Kubernetes controller manager (`ADR-0443`).
     Run {
         /// Optional single namespace to restrict watches to.
         #[arg(long, value_name = "NAMESPACE")]
         namespace: Option<String>,
+        /// Bind address for `/healthz` and `/readyz` HTTP probes.
+        #[arg(long, default_value = "0.0.0.0:8081", value_name = "ADDR")]
+        health_probe_bind_addr: String,
+        /// Writable temporary directory for SHA-256-keyed public CA PEM trust roots.
+        #[arg(long, default_value = "/tmp/riffdb-operator-ca", value_name = "DIR")]
+        trust_root_dir: PathBuf,
+        /// Local backup staging root used by off-cluster backup/restore sync.
+        #[arg(
+            long,
+            default_value = "/tmp/riffdb-operator-backups",
+            value_name = "DIR"
+        )]
+        backup_root_dir: PathBuf,
     },
+    /// First-party read-only S3/RustFS backup sync agent (`ADR-0443` Decision 2).
+    BackupSyncAgent {
+        #[command(subcommand)]
+        action: BackupSyncAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupSyncAction {
+    /// Verifies a published local backup directory read-only and uploads it to S3.
+    Upload(BackupSyncCommonArgs),
+    /// Downloads a backup from S3, verifies every SHA-256 digest, and atomically places it.
+    Download {
+        #[command(flatten)]
+        common: BackupSyncCommonArgs,
+        /// Optional pinned SHA-256 hex digest of `manifest.riffdb`.
+        #[arg(long, value_name = "SHA256_HEX")]
+        expected_manifest_sha256: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct BackupSyncCommonArgs {
+    /// Local RiffDB `backup_root` directory (the agent never touches `.maintenance/`).
+    #[arg(long, value_name = "DIR")]
+    backup_root: PathBuf,
+    /// Canonical `BackupNameV1` directory name under `backup_root`.
+    #[arg(long, value_name = "NAME")]
+    backup_name: String,
+    /// Target S3-compatible bucket name.
+    #[arg(long, value_name = "BUCKET")]
+    bucket: String,
+    /// Optional S3 key prefix.
+    #[arg(long, default_value = "", value_name = "PREFIX")]
+    prefix: String,
+    /// S3-compatible endpoint URL (for example `https://s3.us-east-1.amazonaws.com` or RustFS).
+    #[arg(long, value_name = "URL")]
+    endpoint: String,
+    /// S3 region name.
+    #[arg(long, default_value = "us-east-1", value_name = "REGION")]
+    region: String,
+    /// Use path-style S3 addressing (`<endpoint>/<bucket>/<key>`).
+    #[arg(long)]
+    force_path_style: bool,
+    /// Permit `http://` endpoint strictly for in-cluster testing (for example RustFS).
+    #[arg(long)]
+    allow_insecure_http: bool,
+    /// Optional mounted Kubernetes Secret directory containing `access_key_id` and `secret_access_key`.
+    #[arg(long, value_name = "DIR")]
+    credentials_dir: Option<PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
-    match dispatch(cli.command) {
+    match dispatch(cli.command).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             tracing::error!(error = %message, "riffdb-operator exited with error");
@@ -69,16 +137,99 @@ fn init_tracing() {
         .try_init();
 }
 
-fn dispatch(command: Command) -> Result<(), String> {
+async fn dispatch(command: Command) -> Result<(), String> {
     match command {
         Command::Crds { output_dir } => emit_crds(output_dir),
-        Command::Run { namespace } => {
-            let scope = namespace.as_deref().unwrap_or("<all-namespaces>");
-            Err(format!(
-                "controller manager runtime for scope {scope} lands in WP-1044..WP-1047"
-            ))
+        Command::Run {
+            namespace,
+            health_probe_bind_addr,
+            trust_root_dir,
+            backup_root_dir,
+        } => {
+            run_controller_manager(
+                namespace,
+                health_probe_bind_addr,
+                trust_root_dir,
+                backup_root_dir,
+            )
+            .await
+        }
+        Command::BackupSyncAgent { action } => run_backup_sync_agent(action).await,
+    }
+}
+
+async fn run_backup_sync_agent(action: BackupSyncAction) -> Result<(), String> {
+    let store = S3BackupSyncStore::new(Arc::new(SystemClock)).map_err(|err| err.to_string())?;
+    match action {
+        BackupSyncAction::Upload(args) => {
+            let (spec, local_dir) = build_sync_spec_and_path(&args)?;
+            let creds = load_s3_credentials_from_dir_or_env(args.credentials_dir.as_deref())
+                .map_err(|err| err.to_string())?;
+            let receipt = store
+                .upload_backup(&spec, &creds, &args.backup_name, &local_dir)
+                .await
+                .map_err(|err| err.to_string())?;
+            let json = serde_json::json!({
+                "backup_name": args.backup_name,
+                "manifest_sha256": receipt.manifest_sha256,
+                "object_store_uri": receipt.object_store_uri,
+            });
+            write_stdout_line(&json.to_string())
+        }
+        BackupSyncAction::Download {
+            common,
+            expected_manifest_sha256,
+        } => {
+            let (spec, local_dir) = build_sync_spec_and_path(&common)?;
+            let creds = load_s3_credentials_from_dir_or_env(common.credentials_dir.as_deref())
+                .map_err(|err| err.to_string())?;
+            let verified_sha = store
+                .download_backup(
+                    &spec,
+                    &creds,
+                    &common.backup_name,
+                    expected_manifest_sha256.as_deref(),
+                    &local_dir,
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+            let json = serde_json::json!({
+                "backup_name": common.backup_name,
+                "manifest_sha256": verified_sha,
+            });
+            write_stdout_line(&json.to_string())
         }
     }
+}
+
+fn build_sync_spec_and_path(
+    args: &BackupSyncCommonArgs,
+) -> Result<(ObjectStoreSpec, PathBuf), String> {
+    let mut issues = Vec::new();
+    validate_backup_name("backup_name", &args.backup_name, &mut issues);
+    let spec = ObjectStoreSpec {
+        enabled: true,
+        bucket: args.bucket.clone(),
+        prefix: args.prefix.clone(),
+        endpoint: args.endpoint.clone(),
+        region: args.region.clone(),
+        force_path_style: args.force_path_style,
+        allow_insecure_http: args.allow_insecure_http,
+        credentials_secret_ref: "agent-mounted".to_owned(),
+    };
+    spec.validate("objectStore", &mut issues);
+    ValidationError::from_issues(issues).map_err(|err| err.to_string())?;
+    let local_dir = args.backup_root.join(&args.backup_name);
+    Ok((spec, local_dir))
+}
+
+fn write_stdout_line(line: &str) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(line.as_bytes())
+        .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush())
+        .map_err(|err| format!("failed to write to stdout: {err}"))
 }
 
 fn emit_crds(output_dir: Option<PathBuf>) -> Result<(), String> {

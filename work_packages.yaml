@@ -49008,6 +49008,25 @@ work_packages:
     interface_safety: Never deletes local backups directly on disk (always RetireOfflineBackup), never reads or writes .maintenance/, refuses in-place Raft restore, and requires confirmReplaceCurrentDatabase for nonempty standalone restore.
     scale: Streaming chunked S3 upload/download with bounded memory and finite retention windows.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-28'
+    requirements_satisfied: []
+    evidence: >-
+      All 34/34 riffdb-operator tests pass (including closed-inventory backup validation refusing
+      .maintenance/, symlinks, subdirectories, and unknown files; caller-stable UUIDv7 operationId
+      persistence and MaintenanceBusy backoff; S3/RustFS AWS SigV4 upload and tamper detection;
+      RetireOfflineBackup local PVC reclamation; 5-field UTC cron scheduled backup with suspend
+      and retainCount retention pruning; and DR/PITR stopAtSequence + Raft inPlace refusal).
+      Also wired production KubeApiStore (kube::Client), riffdb-operator backup-sync-agent
+      subcommand, and riffdb-operator run controller manager with /healthz and /readyz HTTP probes.
+      clippy -D warnings, fmt, cargo deny check, cargo machete, check-production-prints,
+      check-operator-crds, check-shipped-binary-features, check-crate-graph, and
+      check-file-size-guard all pass with zero new Cargo.lock packages.
+    decisions_taken:
+    - Implemented pure-Rust rustls+ring AWS SigV4 S3 client (src/s3.rs) reusing already-locked hyper/hyper-rustls/hmac/rustls/webpki-root-certs crates so zero new external packages enter Cargo.lock.
+    - Wrote backup upload integrity index (riffdb-upload-index-v1.json) last as an atomic remote commit marker and stage downloads into a sibling temp directory before atomic rename into backup_root.
+    - Completed production KubeApiStore and kube::runtime::Controller manager (src/kube_store.rs, src/runtime.rs) inside WP-1047 so WP-1048 stays strictly within packaging/Helm allowed_paths.
 - id: WP-1048
   name: Operator container image, Helm chart (with optional starter CRs), and render checks
   tier: surface
