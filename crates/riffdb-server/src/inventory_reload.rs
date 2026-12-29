@@ -170,9 +170,29 @@ fn supports_named_database_reload(config: &ServerConfig) -> bool {
     if !config.uses_named_databases() {
         return false;
     }
-    match config.mode() {
-        ServerMode::Primary => true,
-        ServerMode::Follower => config.databases().iter().all(|db| db.follower().is_none()),
+    config
+        .databases()
+        .iter()
+        .all(|db| db.follower().is_none() || db.replication().control_plane.is_some())
+}
+
+fn preserve_raft_runtime_overrides(current: &ServerConfig, candidate: &mut ServerConfig) {
+    let mut any_follower = false;
+    for candidate_db in candidate.databases_mut() {
+        if candidate_db.replication().control_plane.is_some()
+            && let Some(existing_db) = current
+                .databases()
+                .iter()
+                .find(|db| db.alias() == candidate_db.alias())
+        {
+            candidate_db.set_follower_override(existing_db.follower().cloned());
+        }
+        if candidate_db.follower().is_some() {
+            any_follower = true;
+        }
+    }
+    if any_follower {
+        candidate.set_mode_override(ServerMode::Follower);
     }
 }
 
@@ -364,6 +384,8 @@ pub(crate) async fn reconcile_multi_database_inventory(
 
     if added_configs.is_empty() && removed_aliases.is_empty() {
         apply_retained_soft_limit_updates(&current_by_alias, &candidate_by_alias, graphs);
+        let mut candidate_config = candidate_config;
+        preserve_raft_runtime_overrides(current_config, &mut candidate_config);
         *current_config = candidate_config;
         return Ok(InventoryReconciliationSummary::default());
     }
@@ -481,6 +503,8 @@ pub(crate) async fn reconcile_multi_database_inventory(
     // The added databases are installed: they hold their directories now.
     apply_retained_soft_limit_updates(&current_by_alias, &candidate_by_alias, graphs);
     claims.keep();
+    let mut candidate_config = candidate_config;
+    preserve_raft_runtime_overrides(current_config, &mut candidate_config);
     *current_config = candidate_config;
     if let Some(err) = deprovision_error {
         return Err(err);
@@ -497,9 +521,17 @@ fn validate_reload_compatibility(
     candidate: &ServerConfig,
     graphs: &[MultiDatabaseGraph],
 ) -> Result<(), InventoryReloadError> {
+    let raft_managed = current
+        .databases()
+        .iter()
+        .any(|db| db.replication().control_plane.is_some())
+        || candidate
+            .databases()
+            .iter()
+            .any(|db| db.replication().control_plane.is_some());
     if !supports_named_database_reload(current)
         || !supports_named_database_reload(candidate)
-        || current.mode() != candidate.mode()
+        || (!raft_managed && current.mode() != candidate.mode())
     {
         return Err(InventoryReloadError::IncompatibleMode);
     }
@@ -534,7 +566,7 @@ fn validate_reload_compatibility(
         candidate.databases().iter().map(|db| db.alias()).collect();
 
     for candidate_db in candidate.databases() {
-        if candidate_db.follower().is_some() {
+        if candidate_db.follower().is_some() && candidate_db.replication().control_plane.is_none() {
             return Err(InventoryReloadError::IncompatibleMode);
         }
         if let Some(existing_db) = current_by_alias.get(candidate_db.alias())
@@ -611,6 +643,8 @@ fn apply_retained_soft_limit_updates(
 }
 
 fn retained_database_compatible(existing: &DatabaseConfig, candidate: &DatabaseConfig) -> bool {
+    let raft_controlled = existing.replication().control_plane.is_some()
+        && existing.replication().control_plane == candidate.replication().control_plane;
     existing.database_path() == candidate.database_path()
         && existing.backup_root() == candidate.backup_root()
         && existing.projections_root() == candidate.projections_root()
@@ -620,8 +654,7 @@ fn retained_database_compatible(existing: &DatabaseConfig, candidate: &DatabaseC
         && existing.archives() == candidate.archives()
         && existing.limits().immutable_fields_equal(candidate.limits())
         && existing.replication().control_plane == candidate.replication().control_plane
-        && existing.follower().is_none()
-        && candidate.follower().is_none()
+        && (raft_controlled || (existing.follower().is_none() && candidate.follower().is_none()))
 }
 
 pub(crate) fn build_provisioned_database_graph(
@@ -1482,5 +1515,122 @@ extent_profile = "compact"
         );
 
         shutdown_harness(hosted_mcp, hosted_http, graphs, monitors).await;
+    }
+
+    #[test]
+    fn raft_demoted_follower_override_allows_online_soft_limit_reload() {
+        let scope = tempfile::tempdir().expect("tempdir");
+        let cap_keys = scope.path().join("cap.keys");
+        let idem_keys = scope.path().join("idem.keys");
+        let member_ca = scope.path().join("member-ca.pem");
+        let member_chain = scope.path().join("member-chain.pem");
+        let member_key = scope.path().join("member-key.pem");
+        let cred_file = scope.path().join("repl.cred");
+        for p in [
+            &cap_keys,
+            &idem_keys,
+            &member_ca,
+            &member_chain,
+            &member_key,
+            &cred_file,
+        ] {
+            fs::write(p, b"placeholder").expect("write placeholder");
+        }
+        let render = |sessions_quota: u64| {
+            format!(
+                "[server]\n\
+                 audience = \"raft-reload-test\"\n\
+                 capability_keys = {cap:?}\n\
+                 idempotency_keys = {idem:?}\n\
+                 \n\
+                 [server.application_listener]\n\
+                 mode = \"loopback_cleartext\"\n\
+                 listen = \"127.0.0.1:17443\"\n\
+                 \n\
+                 [databases.catalog]\n\
+                 path = {cat_path:?}\n\
+                 backup_root = {cat_bak:?}\n\
+                 projections_root = {cat_proj:?}\n\
+                 environment = \"test\"\n\
+                 \n\
+                 [databases.catalog.replication.control_plane]\n\
+                 listen = \"127.0.0.1:17444\"\n\
+                 endpoint = \"https://node-1.example.com:17444\"\n\
+                 tls_identity = \"node-1.example.com\"\n\
+                 member_ca = {ca:?}\n\
+                 certificate_chain = {chain:?}\n\
+                 private_key = {key:?}\n\
+                 credential_file = {cred:?}\n\
+                 \n\
+                 [databases.sessions]\n\
+                 path = {ses_path:?}\n\
+                 backup_root = {ses_bak:?}\n\
+                 projections_root = {ses_proj:?}\n\
+                 environment = \"test\"\n\
+                 \n\
+                 [databases.sessions.limits]\n\
+                 max_storage_bytes = {sessions_quota}\n\
+                 \n\
+                 [databases.sessions.replication.control_plane]\n\
+                 listen = \"127.0.0.1:17444\"\n\
+                 endpoint = \"https://node-1.example.com:17444\"\n\
+                 tls_identity = \"node-1.example.com\"\n\
+                 member_ca = {ca:?}\n\
+                 certificate_chain = {chain:?}\n\
+                 private_key = {key:?}\n\
+                 credential_file = {cred:?}\n",
+                cap = cap_keys,
+                idem = idem_keys,
+                cat_path = scope.path().join("catalog.redb"),
+                cat_bak = scope.path().join("catalog-bak"),
+                cat_proj = scope.path().join("catalog-proj"),
+                ses_path = scope.path().join("sessions.redb"),
+                ses_bak = scope.path().join("sessions-bak"),
+                ses_proj = scope.path().join("sessions-proj"),
+                ca = member_ca,
+                chain = member_chain,
+                key = member_key,
+                cred = cred_file,
+            )
+        };
+
+        let cfg_path = scope.path().join("riffdbd.toml");
+        fs::write(&cfg_path, render(536_870_912)).expect("write v1");
+        let mut current = ServerConfig::parse_config_file(&cfg_path, scope.path()).expect("v1");
+
+        // Simulate runtime Raft demotion of `catalog` on this member (setting follower
+        // override + process mode override while the static TOML remains unchanged).
+        let follower_override = crate::config::FollowerSourceConfig {
+            tls: None,
+            credential: riffdb_config::ProtectedFilePath::new(cred_file.clone())
+                .expect("cred path"),
+            database: DatabaseAlias::new("catalog").expect("alias"),
+            lineage: riffdb_storage_api::ChangelogLineageV3::new_frozen_catalog_v1(
+                riffdb_types::DatabaseId::from_unix_milliseconds_and_random(1, [7; 10])
+                    .expect("db id"),
+                1,
+                riffdb_types::LeadershipEpochV1::new(1).expect("epoch"),
+            )
+            .expect("lineage"),
+            hold: riffdb_storage_api::ReplicationSourceHoldIdV1::new([9; 16]).expect("hold"),
+        };
+        current.databases_mut()[0].set_follower_override(Some(follower_override));
+        current.set_mode_override(ServerMode::Follower);
+
+        fs::write(&cfg_path, render(1_073_741_824)).expect("write v2");
+        let mut candidate = ServerConfig::parse_config_file(&cfg_path, scope.path()).expect("v2");
+
+        validate_reload_compatibility(&current, &candidate, &[])
+            .expect("demoted Raft database must allow sibling soft-limit reload");
+        preserve_raft_runtime_overrides(&current, &mut candidate);
+        assert!(candidate.databases()[0].follower().is_some());
+        assert_eq!(candidate.mode(), ServerMode::Follower);
+        assert_eq!(
+            candidate.databases()[1]
+                .limits()
+                .max_storage_bytes()
+                .map(std::num::NonZeroU64::get),
+            Some(1_073_741_824)
+        );
     }
 }
