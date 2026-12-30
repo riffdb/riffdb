@@ -949,7 +949,10 @@ fn check_text(
     let is_manifest = whole
         .as_ref()
         .is_some_and(|v| serde_json::from_value::<super::manifest::Manifest>(v.clone()).is_ok());
-    if !is_manifest {
+    let is_redacted_evidence_shape = whole
+        .as_ref()
+        .is_some_and(|v| is_redacted_evidence_topology_shape(lower, v));
+    if !is_manifest && !is_redacted_evidence_shape {
         line_topology(text, out);
     }
     if let Some(bytes) = base64_payload(text)
@@ -1005,9 +1008,33 @@ fn check_text(
     }
 }
 
+/// Returns true only for a committed slot-only redacted evidence
+/// `topology-shape.json` under `release/evidence/multi-node-endurance/` that
+/// carries zero placement keys, passes both disclosure layers, and validates
+/// strictly as a placement-free `Topology` (`END-018`, `END-026`).
+fn is_redacted_evidence_topology_shape(lower: &str, value: &Value) -> bool {
+    if !(lower.ends_with("/topology-shape.json")
+        && lower.contains("release/evidence/multi-node-endurance/"))
+    {
+        return false;
+    }
+    let mut keys = Vec::new();
+    placement_keys(value, &mut keys);
+    if !keys.is_empty() {
+        return false;
+    }
+    if !disclosure::shape_findings(value).is_empty() || !disclosure::scan(value).is_empty() {
+        return false;
+    }
+    serde_json::from_value::<Topology>(value.clone())
+        .is_ok_and(|topology| topology.structural_findings(false).is_empty())
+}
+
 fn check_topology_value(name: &str, value: &Value) -> Vec<Finding> {
     let mut out = Vec::new();
-    if value.get("kind").and_then(Value::as_str) == Some("cloud") || name.contains("topology-cloud")
+    let redacted_evidence_shape = is_redacted_evidence_topology_shape(name, value);
+    if (!redacted_evidence_shape && value.get("kind").and_then(Value::as_str) == Some("cloud"))
+        || name.contains("topology-cloud")
     {
         out.push(Finding::new(
             FindingCode::CommittedCloudTopology,
