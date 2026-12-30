@@ -40,31 +40,16 @@ from a second terminal (the generated starter uses
 the scoped driver and development daemon. Use `riffdb dev --seed --watch` when
 you want contract/query regeneration without starting the application process.
 
-Seed JSONL uses symbolic tagged values. UUID and enum examples are
-`{"$uuid":"01900000-0000-7000-8000-000000000001"}` and
-`{"$enum":"Open"}`. Write exact decimals as strings—
-`{"$decimal":"12.34"}` or
-`{"$money":{"currency":"USD","amount":"12.34"}}`—never as JSON
-floating-point numbers. If a batch rejects an item, rerun with `--output json`;
-the bounded `rejected_items` list names its JSONL ordinal, symbolic outcome,
-public code, and corrective message without echoing the input.
+Seed JSONL accepts natural JSON scalars matched against the compiled contract
+types (for example, plain UUID strings `"01900000-0000-7000-8000-000000000001"`,
+enum variant strings `"Open"`, decimal strings `"12.34"`, and integers) as well
+as explicit tagged values such as `{"$money":{"currency":"USD","amount":"12.34"}}`.
+Always write exact decimals as strings, never as JSON floating-point numbers.
+If a batch rejects an item, rerun with `--output json`; the bounded
+`rejected_items` list names its JSONL ordinal, symbolic outcome, public code,
+and corrective message without echoing the input.
 
-In TypeScript application code, import `exactMoney` or `exactDecimal` from
-`@riffdb/application` and pass their results directly to generated command
-methods. These helpers parse decimal text exactly and remove any need to encode
-coefficient bytes by hand. See `AUTHORING.md` for the complete example.
-
-For a generated Rust application, the repository already contains the exact
-dependency lock. The first build is therefore the same locked build used by
-automation:
-
-```text
-cargo check --locked
-```
-
-The sealed evaluator and installed release provide the SDK and checksummed
-vendored dependencies offline; no registry lookup or dependency-resolution
-step is required.
+{{LANGUAGE_NOTES}}
 
 Handwritten code belongs in `src/`. Files below `generated/`, plus a Python
 module at the exact locked `generation.python` path, are compiler-owned.

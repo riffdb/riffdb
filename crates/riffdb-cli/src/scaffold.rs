@@ -2151,16 +2151,20 @@ pub(crate) fn application_contract_version(source_path: &Path) -> Result<u64, Sc
 }
 
 pub(crate) fn application_contract_source(source_path: &Path) -> Result<String, ScaffoldError> {
+    application_contract_source_with_path(source_path).map(|(_, text)| text)
+}
+
+pub(crate) fn application_contract_source_with_path(
+    source_path: &Path,
+) -> Result<(String, String), ScaffoldError> {
     let source_bytes = read_bounded(source_path, 1_048_576)?;
     let source_text =
         std::str::from_utf8(&source_bytes).map_err(|_| ScaffoldError::ApplicationSource)?;
     let source = ApplicationSourceManifest::parse(source_text)
         .map_err(|error| application_source_diagnostic(source_path, error))?;
-    read_workspace_text(
-        source_parent(source_path),
-        source.contract().source(),
-        1_048_576,
-    )
+    let contract_rel = source.contract().source().to_owned();
+    let text = read_workspace_text(source_parent(source_path), &contract_rel, 1_048_576)?;
+    Ok((contract_rel, text))
 }
 
 fn compile_symbolic_application(
@@ -3795,8 +3799,8 @@ fn write_repository(
     write_file(
         root,
         "README.md",
-        render(
-            README_TEMPLATE,
+        render_readme(
+            language,
             application,
             contract_name,
             role_name,
@@ -3810,15 +3814,14 @@ fn write_repository(
         ScaffoldLanguage::Rust => {
             write_file(
                 root,
+                "rust-toolchain.toml",
+                b"[toolchain]\nchannel = \"1.99.1\"\ncomponents = [\"rustfmt\", \"clippy\"]\n",
+            )?;
+            write_file(
+                root,
                 "Cargo.toml",
-                render(
-                    CARGO_TEMPLATE,
-                    application,
-                    contract_name,
-                    role_name,
-                    module_client,
-                )
-                .as_bytes(),
+                render_rust_cargo_toml(application, contract_name, role_name, module_client)
+                    .as_bytes(),
             )?;
             write_file(
                 root,
@@ -4027,6 +4030,83 @@ fn write_repository(
         }
     }
     Ok(())
+}
+
+fn render_rust_cargo_toml(
+    application: &str,
+    contract_name: &str,
+    role_name: &str,
+    module_client: &str,
+) -> String {
+    let rendered = render(
+        CARGO_TEMPLATE,
+        application,
+        contract_name,
+        role_name,
+        module_client,
+    );
+    rendered.replace(
+        "\n# The checked-in template keeps language-specific Rust source at `rust-main.rs`\n\
+         # until `riffdb new` materializes the conventional `src/main.rs` layout.\n\
+         [package.metadata.cargo-machete]\n\
+         ignored = [\"riffdb-client-rust\", \"tokio\"]\n",
+        "",
+    )
+}
+
+fn render_readme(
+    language: ScaffoldLanguage,
+    application: &str,
+    contract_name: &str,
+    role_name: &str,
+    module_client: &str,
+) -> String {
+    let notes = match language {
+        ScaffoldLanguage::Rust => {
+            "\
+For a generated Rust application, the repository already contains both the exact\n\
+dependency lock (`Cargo.lock`) and `rust-toolchain.toml` (pinning Rust `1.99.1`,\n\
+or set `RUSTUP_TOOLCHAIN=1.99.1` explicitly). The first build is therefore the\n\
+same locked build used by automation:\n\
+\n\
+```text\n\
+cargo check --locked\n\
+cargo test --locked\n\
+```\n\
+\n\
+The sealed evaluator and installed release provide the SDK and checksummed\n\
+vendored dependencies offline; no registry lookup or dependency-resolution\n\
+step is required."
+        }
+        ScaffoldLanguage::Typescript => {
+            "\
+In TypeScript application code, import `exactMoney` or `exactDecimal` from\n\
+`@riffdb/application` and pass their results directly to generated command\n\
+methods. These helpers parse decimal text exactly and remove any need to encode\n\
+coefficient bytes by hand. See `AUTHORING.md` for the complete example."
+        }
+        ScaffoldLanguage::Python => {
+            "\
+In Python application code, pass `decimal.Decimal` and `riffdb_application.Money`\n\
+values to generated command methods, and run `mypy` and `ruff check` against\n\
+`src/` (compiler-generated `generated.py` is excluded in `pyproject.toml`). See\n\
+`AUTHORING.md` for complete sync and async examples."
+        }
+        ScaffoldLanguage::Go => {
+            "\
+In Go application code, run `go vet ./...` and `go test ./...` offline against\n\
+the local `third_party/riffdb-application` module and generated bindings under\n\
+`generated/go/`. See `AUTHORING.md` for complete examples."
+        }
+    };
+    render(
+        README_TEMPLATE,
+        application,
+        contract_name,
+        role_name,
+        module_client,
+    )
+    .replace("{{LANGUAGE_NOTES}}", notes)
 }
 
 fn render_cargo_lock(
@@ -4844,6 +4924,11 @@ fn atomic_write_absolute(path: &Path, bytes: &[u8]) -> Result<(), ScaffoldError>
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&temporary_path, fs::Permissions::from_mode(0o644))?;
+        }
         fs::rename(&temporary_path, path)?;
         directory.sync_all()?;
         Ok::<(), io::Error>(())
@@ -5941,9 +6026,10 @@ mod tests {
         let cargo_lock = fs::read_to_string(first.join("Cargo.lock")).expect("Cargo lock");
         assert!(cargo_lock.contains("name = \"order-desk\""));
         assert!(!cargo_lock.contains("{{APPLICATION_NAME}}"));
-        assert!(cargo_lock.contains(
-            "checksum = \"ddce645311cbaa9cac7af93a5a8ac7e14b7c4475e94b1ebea5bd2d3b73da9207\""
-        ));
+        assert!(cargo_lock.contains(&format!(
+            "name = \"riffdb-client-rust\"\nversion = \"{}\"",
+            env!("CARGO_PKG_VERSION")
+        )));
         let authoring = fs::read_to_string(first.join("AUTHORING.md")).expect("authoring guide");
         assert!(authoring.contains("exactMoney(\"USD\", \"25.00\")"));
         assert!(authoring.contains("application code never decodes transport JSON"));

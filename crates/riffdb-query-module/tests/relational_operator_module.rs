@@ -71,7 +71,8 @@ fn relational_operator_module_uses_v18_without_exposing_plan_structure() {
         }
     }
     assert!(rust.contains("pub comments: Vec<TicketCommentsFoundTicketsComments>"));
-    assert!(go.contains("Comments []struct"));
+    let go_compact = go.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(go_compact.contains("Comments []TicketCommentsFoundTicketsRowCommentsRow"));
     assert!(typescript.contains("readonly comments: ReadonlyArray<"));
     assert!(python.contains("comments: tuple[TicketCommentsFoundTicketsComments, ...]"));
     let tools = generate_mcp_tools(&module).expect("MCP tools");

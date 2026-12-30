@@ -234,10 +234,16 @@ compiler-generated operations. It may not:
 - create handwritten RiffDB transport wrappers;
 - place handwritten code under `generated/`.
 
-Run the mandatory check with:
+Run the mandatory check from a source checkout with:
 
 ```text
 scripts/check-application-boundary .
+```
+
+Or from an installed or sealed release bundle with:
+
+```text
+<bundle-root>/libexec/check-application-boundary .
 ```
 
 Generated bindings contain a compiler marker and are the only files allowed to

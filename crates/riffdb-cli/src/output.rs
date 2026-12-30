@@ -764,7 +764,15 @@ struct ContractExplanationResult {
     explanation: String,
 }
 
+#[cfg(test)]
 pub(crate) fn render_contract_validation(response: &v1::ValidateContractResponse) -> Terminal {
+    render_contract_validation_with_source(response, None)
+}
+
+pub(crate) fn render_contract_validation_with_source(
+    response: &v1::ValidateContractResponse,
+    source_ctx: Option<(&str, &str)>,
+) -> Terminal {
     use v1::validate_contract_response::Result;
     match response.result.as_ref() {
         Some(Result::Valid(_)) => success(
@@ -772,9 +780,11 @@ pub(crate) fn render_contract_validation(response: &v1::ValidateContractResponse
             "valid",
             &StatusResult { status: "valid" },
         ),
-        Some(Result::Invalid(diagnostics)) => {
-            render_compilation_diagnostics(CommandIdentity::ContractValidate, diagnostics)
-        }
+        Some(Result::Invalid(diagnostics)) => render_compilation_diagnostics_with_source(
+            CommandIdentity::ContractValidate,
+            diagnostics,
+            source_ctx,
+        ),
         Some(Result::Candidate(_)) => success(
             CommandIdentity::ContractValidate,
             "candidate",
@@ -786,43 +796,152 @@ pub(crate) fn render_contract_validation(response: &v1::ValidateContractResponse
     }
 }
 
-pub(crate) fn render_compilation_diagnostics(
+fn line_column_for_byte_offset(source: &str, offset: u32) -> (usize, usize) {
+    let target = (offset as usize).min(source.len());
+    let mut clamped = target;
+    while clamped > 0 && !source.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &source[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+    let column = prefix[line_start..].chars().count() + 1;
+    (line, column)
+}
+
+fn format_compilation_diagnostics_human(
+    command: CommandIdentity,
+    code: &'static str,
+    diagnostics: &v1::CompilationDiagnostics,
+    source_ctx: Option<(&str, &str)>,
+) -> String {
+    use std::fmt::Write as _;
+    use v1::compilation_diagnostics::Diagnostics;
+
+    const MAX_RENDERED_DIAGNOSTICS: usize = 16;
+    const MAX_RENDERED_EXPECTED: usize = 8;
+
+    let mut human = format!(
+        "{}: {code}: {}",
+        command.as_str(),
+        domain_failure_message(code)
+    );
+    match diagnostics.diagnostics.as_ref() {
+        Some(Diagnostics::Syntax(list)) => {
+            for diagnostic in list.diagnostics.iter().take(MAX_RENDERED_DIAGNOSTICS) {
+                let _ = write!(&mut human, "\n  {}", diagnostic.code);
+                if let Some(span) = diagnostic.span.as_ref() {
+                    if let Some((path, source)) = source_ctx {
+                        let (line, column) = line_column_for_byte_offset(source, span.start);
+                        let _ = write!(&mut human, " --> {path}:{line}:{column}");
+                    } else {
+                        let _ = write!(&mut human, " [byte {}..{}]", span.start, span.end);
+                    }
+                }
+                let _ = write!(&mut human, ": {}", diagnostic.summary);
+                if !diagnostic.expected.is_empty() {
+                    let expected: Vec<&str> = diagnostic
+                        .expected
+                        .iter()
+                        .take(MAX_RENDERED_EXPECTED)
+                        .map(String::as_str)
+                        .collect();
+                    let _ = write!(&mut human, "\n    expected: {}", expected.join(", "));
+                }
+                if let Some(help) = diagnostic.help.as_deref() {
+                    let _ = write!(&mut human, "\n    help: {help}");
+                }
+            }
+            if list.diagnostics.len() > MAX_RENDERED_DIAGNOSTICS {
+                let omitted = list.diagnostics.len() - MAX_RENDERED_DIAGNOSTICS;
+                let _ = write!(&mut human, "\n  ... ({omitted} more diagnostic(s) omitted)");
+            }
+        }
+        Some(Diagnostics::Semantic(list)) => {
+            for diagnostic in list.diagnostics.iter().take(MAX_RENDERED_DIAGNOSTICS) {
+                let _ = write!(&mut human, "\n  {}", diagnostic.code);
+                if let Some(span) = diagnostic.primary_span.as_ref() {
+                    if let Some((path, source)) = source_ctx {
+                        let (line, column) = line_column_for_byte_offset(source, span.start);
+                        let _ = write!(&mut human, " --> {path}:{line}:{column}");
+                    } else {
+                        let _ = write!(&mut human, " [byte {}..{}]", span.start, span.end);
+                    }
+                }
+                let _ = write!(&mut human, ": {}", diagnostic.summary);
+                if let Some(help) = diagnostic.help.as_deref() {
+                    let _ = write!(&mut human, "\n    help: {help}");
+                }
+            }
+            if list.diagnostics.len() > MAX_RENDERED_DIAGNOSTICS {
+                let omitted = list.diagnostics.len() - MAX_RENDERED_DIAGNOSTICS;
+                let _ = write!(&mut human, "\n  ... ({omitted} more diagnostic(s) omitted)");
+            }
+        }
+        None => {}
+    }
+    human
+}
+
+pub(crate) fn render_compilation_diagnostics_with_source(
     command: CommandIdentity,
     diagnostics: &v1::CompilationDiagnostics,
+    source_ctx: Option<(&str, &str)>,
 ) -> Terminal {
     use v1::compilation_diagnostics::Diagnostics;
     match diagnostics.diagnostics.as_ref() {
-        Some(Diagnostics::Syntax(list)) => domain_failure(
+        Some(Diagnostics::Syntax(list)) => domain_failure_with_human(
             command,
             "invalid_syntax",
             &SyntaxResult {
                 status: "invalid_syntax",
                 diagnostics: SyntaxDiagnostics(&list.diagnostics),
             },
+            format_compilation_diagnostics_human(
+                command,
+                "invalid_syntax",
+                diagnostics,
+                source_ctx,
+            ),
         ),
-        Some(Diagnostics::Semantic(list)) => domain_failure(
+        Some(Diagnostics::Semantic(list)) => domain_failure_with_human(
             command,
             "invalid_semantic",
             &SemanticResult {
                 status: "invalid_semantic",
                 diagnostics: SemanticDiagnostics(&list.diagnostics),
             },
+            format_compilation_diagnostics_human(
+                command,
+                "invalid_semantic",
+                diagnostics,
+                source_ctx,
+            ),
         ),
         None => rendering_failure(command),
     }
 }
 
+#[cfg(test)]
 pub(crate) fn render_contract_deploy(response: &v1::DeployContractResponse) -> Terminal {
-    render_contract_deploy_with_identity(CommandIdentity::ContractDeploy, response)
+    render_contract_deploy_with_identity(CommandIdentity::ContractDeploy, response, None)
+}
+
+pub(crate) fn render_contract_deploy_with_source(
+    response: &v1::DeployContractResponse,
+    source_ctx: Option<(&str, &str)>,
+) -> Terminal {
+    render_contract_deploy_with_identity(CommandIdentity::ContractDeploy, response, source_ctx)
 }
 
 pub(crate) fn render_contract_retire_before(response: &v1::DeployContractResponse) -> Terminal {
-    render_contract_deploy_with_identity(CommandIdentity::ContractRetireBefore, response)
+    render_contract_deploy_with_identity(CommandIdentity::ContractRetireBefore, response, None)
 }
 
 fn render_contract_deploy_with_identity(
     command: CommandIdentity,
     response: &v1::DeployContractResponse,
+    source_ctx: Option<(&str, &str)>,
 ) -> Terminal {
     use v1::deploy_contract_response::Result;
     match response.result.as_ref() {
@@ -850,7 +969,7 @@ fn render_contract_deploy_with_identity(
             },
         ),
         Some(Result::InvalidSource(diagnostics)) => {
-            render_compilation_diagnostics(command, diagnostics)
+            render_compilation_diagnostics_with_source(command, diagnostics, source_ctx)
         }
         Some(Result::IncompatibleCandidate(contract)) => domain_failure(
             command,

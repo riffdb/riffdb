@@ -86,12 +86,12 @@ use crate::output::{
     domain_failure, follower_failover_uncertain, local_error, local_error_with,
     local_error_with_detail, local_error_with_hint,
     maintenance_uncertain, render_archive_restore_maintenance_start, render_bootstrap,
-    render_commit, render_command_run_execution, render_compilation_diagnostics,
-    render_contract_deploy, render_contract_migration_check_refused,
+    render_commit, render_command_run_execution, render_compilation_diagnostics_with_source,
+    render_contract_deploy_with_source, render_contract_migration_check_refused,
     render_contract_migration_control, render_contract_migration_lookup,
     render_contract_migration_operation, render_contract_migration_start_with_notice,
     render_contract_migration_waited_terminal, render_contract_retire_before,
-    render_contract_validation,
+    render_contract_validation_with_source,
     render_create_maintenance_start, render_entity, render_execution, render_maintenance_busy,
     render_follower_status, render_health, render_installation_observation,
     render_installation_start, render_maintenance_operation, render_normal_create, render_outcome,
@@ -441,7 +441,7 @@ fn application_seed_guidance(seed_input_count: usize) -> String {
 use crate::scaffold::{
     ApplicationCheckStatus, ApplicationLockPreview, LockedApplication, PinnedLockPreview,
     PinnedLockRefresh, QueryCostReport, RoleCoverageReport, ScaffoldLanguage,
-    application_contract_source, application_contract_version, application_lock_identity,
+    application_contract_source_with_path, application_contract_version, application_lock_identity,
     check_application, check_application_lock, check_application_sources,
     check_project_application_lock, compile_workspace_contract_bundle, create_application,
     generate_application, generate_project_application_offline, load_locked_application,
@@ -1667,7 +1667,7 @@ async fn preview_project_successor(
     ),
     Terminal,
 > {
-    let source = application_contract_source(source_path).map_err(|_| {
+    let (contract_path, source) = application_contract_source_with_path(source_path).map_err(|_| {
         local_error(
             identity,
             "project_schema_invalid",
@@ -1682,7 +1682,7 @@ async fn preview_project_successor(
         .validate_contract(
             v1::ValidateContractRequest {
                 request_id: request_id().map_err(|error| client_error(identity, &error))?,
-                source,
+                source: source.clone(),
                 preview_active_successor: true,
             },
             &metadata,
@@ -1692,7 +1692,11 @@ async fn preview_project_successor(
     let candidate = match response.result.as_ref() {
         Some(v1::validate_contract_response::Result::Candidate(candidate)) => candidate,
         Some(v1::validate_contract_response::Result::Invalid(diagnostics)) => {
-            return Err(render_compilation_diagnostics(identity, diagnostics));
+            return Err(render_compilation_diagnostics_with_source(
+                identity,
+                diagnostics,
+                Some((&contract_path, &source)),
+            ));
         }
         _ => {
             return Err(local_error(
@@ -5586,8 +5590,9 @@ async fn write_successor_application_lock(
     environment: &dyn Environment,
 ) -> Terminal {
     let identity = CommandIdentity::ApplicationLock;
-    let source = match application_contract_source(Path::new(source_path)) {
-        Ok(source) => source,
+    let (contract_path, source) = match application_contract_source_with_path(Path::new(source_path))
+    {
+        Ok(value) => value,
         Err(_) => {
             return local_error(
                 identity,
@@ -5612,7 +5617,7 @@ async fn write_successor_application_lock(
         .validate_contract(
             v1::ValidateContractRequest {
                 request_id,
-                source,
+                source: source.clone(),
                 preview_active_successor: true,
             },
             &metadata,
@@ -5625,7 +5630,11 @@ async fn write_successor_application_lock(
     let candidate = match response.result.as_ref() {
         Some(v1::validate_contract_response::Result::Candidate(candidate)) => candidate,
         Some(v1::validate_contract_response::Result::Invalid(diagnostics)) => {
-            return render_compilation_diagnostics(identity, diagnostics);
+            return render_compilation_diagnostics_with_source(
+                identity,
+                diagnostics,
+                Some((&contract_path, &source)),
+            );
         }
         Some(v1::validate_contract_response::Result::Valid(_)) | None => {
             return local_error(
@@ -5756,7 +5765,8 @@ fn prepare_deployment_root(
                     return Err(LocalRefusal::directory(
                         Cause::ParentMissing,
                         format!(
-                            "parent directory `{}` of `--deployment-dir` does not exist; create `{}` first",
+                            "parent directory `{}` of `--deployment-dir` does not exist; create it first (for example: `mkdir -p {} && chmod 0700 {}`)",
+                            parent.display(),
                             parent.display(),
                             parent.display()
                         ),
@@ -5837,10 +5847,18 @@ fn prepare_deployment_root(
             }
         }
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            let current_mode = fs::symlink_metadata(directory)
+                .ok()
+                .map(|meta| meta.permissions().mode() & 0o777);
+            let mode_detail = current_mode.map_or_else(
+                String::new,
+                |mode| format!(" (current mode {mode:04o})"),
+            );
             LocalRefusal::directory(
                 Cause::PermissionsFailed,
                 format!(
-                    "cannot set mode 0700 on deployment directory `{}`: {}",
+                    "cannot set mode 0700 on deployment directory `{}`{mode_detail}; run `chmod 0700 {}` or ensure operator ownership: {}",
+                    directory.display(),
                     directory.display(),
                     err.kind()
                 ),
@@ -9155,6 +9173,36 @@ fn reimport_uncertain(
     )
 }
 
+fn display_contract_path(source_path: &OsStr) -> String {
+    if source_path.as_encoded_bytes() == b"-" {
+        return "<contract>".to_owned();
+    }
+    let path = Path::new(source_path);
+    let relative = if path.is_absolute() {
+        std::env::current_dir()
+            .ok()
+            .and_then(|directory| path.strip_prefix(directory).ok().map(Path::to_path_buf))
+    } else {
+        Some(path.to_path_buf())
+    };
+    let normal = relative.and_then(|relative| {
+        let mut parts = Vec::new();
+        for component in relative.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(part) => parts.push(part.to_str()?),
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("/"))
+    });
+    normal
+        .or_else(|| path.file_name()?.to_str().map(str::to_owned))
+        .unwrap_or_else(|| "<contract>".to_owned())
+}
+
 async fn contract_command(
     command: ContractCommand,
     config: &EffectiveConfig,
@@ -9162,8 +9210,9 @@ async fn contract_command(
     stdin: &mut dyn Read,
 ) -> Terminal {
     match command {
-        ContractCommand::Validate { source } => {
-            let source = match read_text(&source, stdin) {
+        ContractCommand::Validate { source: source_arg } => {
+            let display_path = display_contract_path(&source_arg);
+            let source = match read_text(&source_arg, stdin) {
                 Ok(source) => source,
                 Err(error) => return input_terminal(CommandIdentity::ContractValidate, error),
             };
@@ -9184,22 +9233,26 @@ async fn contract_command(
                 .validate_contract(
                     v1::ValidateContractRequest {
                         request_id,
-                        source,
+                        source: source.clone(),
                         preview_active_successor: false,
                     },
                     &metadata,
                 )
                 .await
             {
-                Ok(response) => render_contract_validation(&response),
+                Ok(response) => render_contract_validation_with_source(
+                    &response,
+                    Some((&display_path, &source)),
+                ),
                 Err(error) => client_error(CommandIdentity::ContractValidate, &error),
             }
         }
         ContractCommand::Deploy {
-            source,
+            source: source_arg,
             expected_version,
         } => {
-            let source = match read_text(&source, stdin) {
+            let display_path = display_contract_path(&source_arg);
+            let source = match read_text(&source_arg, stdin) {
                 Ok(source) => source,
                 Err(error) => return input_terminal(CommandIdentity::ContractDeploy, error),
             };
@@ -9223,14 +9276,17 @@ async fn contract_command(
             };
             let request = v1::DeployContractRequest {
                 request_id,
-                source,
+                source: source.clone(),
                 expected_active_version,
                 expected_active_bundle_hash: Vec::new(),
                 expected_candidate_bundle_hash: Vec::new(),
                 retire_serving_versions_before: None,
             };
             match client.deploy_contract(request, &metadata).await {
-                Ok(response) => render_contract_deploy(&response),
+                Ok(response) => render_contract_deploy_with_source(
+                    &response,
+                    Some((&display_path, &source)),
+                ),
                 Err(error) => client_error(CommandIdentity::ContractDeploy, &error),
             }
         }
@@ -15164,22 +15220,31 @@ fn diagnose_capability_create_input_error(
         .and_then(|grant| grant.get("permissions"))
         .and_then(serde_json::Value::as_array)
     {
-        for entry in permissions {
+        for (index, entry) in permissions.iter().enumerate() {
             match entry.get("type").and_then(serde_json::Value::as_str) {
                 Some(kind) if VALID_PERMISSIONS.contains(&kind) => {
                     if CapabilityPermissionInput::deserialize(entry).is_err() {
-                        return local_error(
+                        let hint = format!("grant.permissions[{index}] ({kind})");
+                        return local_error_with_hint(
                             command,
                             "input_invalid",
                             "a grant.permissions entry has missing or unexpected fields (for example, migrate_contract and install_application require contract_lineage; invoke_command, read_entity, and scan_index require contract_lineage and stable_id)",
+                            Some(&hint),
                         );
                     }
                 }
-                _ => {
-                    return local_error(
+                raw_kind => {
+                    let hint = match raw_kind.and_then(sanitize_permission_token) {
+                        Some(token) => format!("grant.permissions[{index}]: \"{token}\""),
+                        None => {
+                            format!("grant.permissions[{index}]: missing or invalid \"type\" token")
+                        }
+                    };
+                    return local_error_with_hint(
                         command,
                         "input_invalid",
                         "unknown capability permission type in grant.permissions (valid types include validate_contract, read_contract, deploy_contract, migrate_contract, install_application, create_capability, revoke_capability, administer_capabilities, read_health, read_statistics; note: deploy_contract also covers query/reactive modules)",
+                        Some(&hint),
                     );
                 }
             }
@@ -15190,6 +15255,18 @@ fn diagnose_capability_create_input_error(
         "input_invalid",
         "capability request JSON has missing, unknown, or wrongly typed fields (expected principal_id, actor_kind, requested_lifetime_seconds, audiences, and grant)",
     )
+}
+
+fn sanitize_permission_token(raw: &str) -> Option<&str> {
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(raw)
 }
 
 fn capability_request(

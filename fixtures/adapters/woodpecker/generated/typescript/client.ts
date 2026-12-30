@@ -71,7 +71,7 @@ export interface ApplicationErrorDetails {
   readonly recoveryAction: ApplicationRecoveryAction;
   readonly operation: ApplicationOperation;
   readonly contractLineage?: string;
-  readonly contractVersion?: number;
+  readonly contractVersion?: number | bigint;
   readonly operationSymbol?: string;
   readonly symbolPath: ReadonlyArray<string>;
   readonly authorizationDiagnostic?: AuthorizationDiagnosticCode;
@@ -79,15 +79,23 @@ export interface ApplicationErrorDetails {
   readonly resource?: ExecutionLimitResource;
   readonly sourceSpan?: { readonly start: number; readonly end: number };
   readonly fixes: ReadonlyArray<ApplicationFixCode>;
+  readonly retryability?: string;
+  readonly outcomeUncertain?: boolean;
   readonly traceId?: string;
   readonly incidentId?: string;
 }
 
+const RIFFDB_APPLICATION_ERROR = Symbol.for("riffdb.application.error");
+
 export class RiffDbApplicationError extends Error {
   public override readonly name = "RiffDbApplicationError";
+  public static override [Symbol.hasInstance](value: unknown): value is RiffDbApplicationError {
+    return value instanceof Error && (value as unknown as Record<PropertyKey, unknown>)[RIFFDB_APPLICATION_ERROR] === true;
+  }
   public constructor(public readonly details: ApplicationErrorDetails) {
     const diagnostic = details.authorizationDiagnostic ?? details.idempotencyDiagnostic;
     super(`${details.code}: ${details.message}${diagnostic === undefined ? "" : ` [diagnostic: ${diagnostic}]`} [${details.operation}]`);
+    Object.defineProperty(this, RIFFDB_APPLICATION_ERROR, { value: true });
   }
 }
 

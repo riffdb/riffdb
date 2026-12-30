@@ -23,6 +23,7 @@ type QueryIdentity struct {
 	QueryName          string `json:"query_name"`
 	PlanHash           string `json:"plan_hash"`
 }
+
 type QueryResult[T any] struct {
 	Value           T                           `json:"value"`
 	Identity        QueryIdentity               `json:"identity"`
@@ -30,10 +31,12 @@ type QueryResult[T any] struct {
 	NextCursor      string                      `json:"next_cursor,omitempty"`
 	Disposition     riffdb.QueryPageDisposition `json:"disposition"`
 }
+
 type WorkflowSuccessorRevision struct {
 	Binding  string `json:"binding"`
 	Revision uint64 `json:"revision"`
 }
+
 type CommandResult[T any] struct {
 	Outcome           T                           `json:"outcome"`
 	CommitSequence    *uint64                     `json:"commit_sequence,omitempty"`
@@ -43,11 +46,13 @@ type CommandResult[T any] struct {
 	OutcomeURI        string                      `json:"outcome_uri,omitempty"`
 	WorkflowRevisions []WorkflowSuccessorRevision `json:"workflow_revisions,omitempty"`
 }
+
 type BatchItem[T any] struct {
 	Index  uint32            `json:"index"`
 	Result *CommandResult[T] `json:"result,omitempty"`
 	Error  error             `json:"error,omitempty"`
 }
+
 type BatchResult[T any] struct {
 	Items      []BatchItem[T] `json:"items"`
 	Checkpoint uint32         `json:"checkpoint"`
@@ -132,17 +137,22 @@ type BoardPage200Params struct {
 	Status         TicketStatus `json:"status"`
 }
 
-type BoardPage200Result interface{ isBoardPage200Result() }
+type BoardPage200Result interface {
+	isBoardPage200Result()
+}
+
+type BoardPage200FoundTicketsRow struct {
+	TicketId   string       `json:"ticket_id"`
+	ProjectId  string       `json:"project_id"`
+	Title      string       `json:"title"`
+	Status     TicketStatus `json:"status"`
+	ReporterId string       `json:"reporter_id"`
+	AssigneeId string       `json:"assignee_id"`
+}
+
 type BoardPage200Found struct {
-	Outcome string `json:"outcome"`
-	Tickets []struct {
-		TicketId   string       `json:"ticket_id"`
-		ProjectId  string       `json:"project_id"`
-		Title      string       `json:"title"`
-		Status     TicketStatus `json:"status"`
-		ReporterId string       `json:"reporter_id"`
-		AssigneeId string       `json:"assignee_id"`
-	} `json:"tickets"`
+	Outcome string                        `json:"outcome"`
+	Tickets []BoardPage200FoundTicketsRow `json:"tickets"`
 }
 
 func (BoardPage200Found) isBoardPage200Result() {}
@@ -164,17 +174,22 @@ type BoardPage450Params struct {
 	Status         TicketStatus `json:"status"`
 }
 
-type BoardPage450Result interface{ isBoardPage450Result() }
+type BoardPage450Result interface {
+	isBoardPage450Result()
+}
+
+type BoardPage450FoundTicketsRow struct {
+	TicketId   string       `json:"ticket_id"`
+	ProjectId  string       `json:"project_id"`
+	Title      string       `json:"title"`
+	Status     TicketStatus `json:"status"`
+	ReporterId string       `json:"reporter_id"`
+	AssigneeId string       `json:"assignee_id"`
+}
+
 type BoardPage450Found struct {
-	Outcome string `json:"outcome"`
-	Tickets []struct {
-		TicketId   string       `json:"ticket_id"`
-		ProjectId  string       `json:"project_id"`
-		Title      string       `json:"title"`
-		Status     TicketStatus `json:"status"`
-		ReporterId string       `json:"reporter_id"`
-		AssigneeId string       `json:"assignee_id"`
-	} `json:"tickets"`
+	Outcome string                        `json:"outcome"`
+	Tickets []BoardPage450FoundTicketsRow `json:"tickets"`
 }
 
 func (BoardPage450Found) isBoardPage450Result() {}
@@ -196,17 +211,22 @@ type BoardPage50Params struct {
 	Status         TicketStatus `json:"status"`
 }
 
-type BoardPage50Result interface{ isBoardPage50Result() }
+type BoardPage50Result interface {
+	isBoardPage50Result()
+}
+
+type BoardPage50FoundTicketsRow struct {
+	TicketId   string       `json:"ticket_id"`
+	ProjectId  string       `json:"project_id"`
+	Title      string       `json:"title"`
+	Status     TicketStatus `json:"status"`
+	ReporterId string       `json:"reporter_id"`
+	AssigneeId string       `json:"assignee_id"`
+}
+
 type BoardPage50Found struct {
-	Outcome string `json:"outcome"`
-	Tickets []struct {
-		TicketId   string       `json:"ticket_id"`
-		ProjectId  string       `json:"project_id"`
-		Title      string       `json:"title"`
-		Status     TicketStatus `json:"status"`
-		ReporterId string       `json:"reporter_id"`
-		AssigneeId string       `json:"assignee_id"`
-	} `json:"tickets"`
+	Outcome string                       `json:"outcome"`
+	Tickets []BoardPage50FoundTicketsRow `json:"tickets"`
 }
 
 func (BoardPage50Found) isBoardPage50Result() {}
@@ -227,17 +247,22 @@ type GetTicketParams struct {
 	TicketId       string `json:"ticket_id"`
 }
 
-type GetTicketResult interface{ isGetTicketResult() }
+type GetTicketResult interface {
+	isGetTicketResult()
+}
+
+type GetTicketFoundTicket struct {
+	TicketId   string       `json:"ticket_id"`
+	ProjectId  string       `json:"project_id"`
+	Title      string       `json:"title"`
+	Status     TicketStatus `json:"status"`
+	ReporterId string       `json:"reporter_id"`
+	AssigneeId string       `json:"assignee_id"`
+}
+
 type GetTicketFound struct {
-	Outcome string `json:"outcome"`
-	Ticket  struct {
-		TicketId   string       `json:"ticket_id"`
-		ProjectId  string       `json:"project_id"`
-		Title      string       `json:"title"`
-		Status     TicketStatus `json:"status"`
-		ReporterId string       `json:"reporter_id"`
-		AssigneeId string       `json:"assignee_id"`
-	} `json:"ticket"`
+	Outcome string               `json:"outcome"`
+	Ticket  GetTicketFoundTicket `json:"ticket"`
 }
 
 func (GetTicketFound) isGetTicketResult() {}
@@ -268,14 +293,19 @@ type GetUserParams struct {
 	UserId         string `json:"user_id"`
 }
 
-type GetUserResult interface{ isGetUserResult() }
+type GetUserResult interface {
+	isGetUserResult()
+}
+
+type GetUserFoundUser struct {
+	UserId      string `json:"user_id"`
+	Email       string `json:"email"`
+	DisplayName string `json:"display_name"`
+}
+
 type GetUserFound struct {
-	Outcome string `json:"outcome"`
-	User    struct {
-		UserId      string `json:"user_id"`
-		Email       string `json:"email"`
-		DisplayName string `json:"display_name"`
-	} `json:"user"`
+	Outcome string           `json:"outcome"`
+	User    GetUserFoundUser `json:"user"`
 }
 
 func (GetUserFound) isGetUserResult() {}
@@ -308,15 +338,20 @@ type ListCommentsParams struct {
 	Limit          *uint32 `json:"limit"`
 }
 
-type ListCommentsResult interface{ isListCommentsResult() }
+type ListCommentsResult interface {
+	isListCommentsResult()
+}
+
+type ListCommentsFoundCommentsRow struct {
+	CommentId string         `json:"comment_id"`
+	Body      string         `json:"body"`
+	AuthorId  string         `json:"author_id"`
+	CreatedAt riffdb.Instant `json:"created_at"`
+}
+
 type ListCommentsFound struct {
-	Outcome  string `json:"outcome"`
-	Comments []struct {
-		CommentId string         `json:"comment_id"`
-		Body      string         `json:"body"`
-		AuthorId  string         `json:"author_id"`
-		CreatedAt riffdb.Instant `json:"created_at"`
-	} `json:"comments"`
+	Outcome  string                         `json:"outcome"`
+	Comments []ListCommentsFoundCommentsRow `json:"comments"`
 }
 
 func (ListCommentsFound) isListCommentsResult() {}
@@ -340,18 +375,23 @@ type ListTicketsParams struct {
 	Limit          *uint32        `json:"limit"`
 }
 
-type ListTicketsResult interface{ isListTicketsResult() }
+type ListTicketsResult interface {
+	isListTicketsResult()
+}
+
+type ListTicketsFoundTicketsRow struct {
+	TicketId   string         `json:"ticket_id"`
+	ProjectId  string         `json:"project_id"`
+	Title      string         `json:"title"`
+	Status     TicketStatus   `json:"status"`
+	UpdatedAt  riffdb.Instant `json:"updated_at"`
+	ReporterId string         `json:"reporter_id"`
+	AssigneeId string         `json:"assignee_id"`
+}
+
 type ListTicketsFound struct {
-	Outcome string `json:"outcome"`
-	Tickets []struct {
-		TicketId   string         `json:"ticket_id"`
-		ProjectId  string         `json:"project_id"`
-		Title      string         `json:"title"`
-		Status     TicketStatus   `json:"status"`
-		UpdatedAt  riffdb.Instant `json:"updated_at"`
-		ReporterId string         `json:"reporter_id"`
-		AssigneeId string         `json:"assignee_id"`
-	} `json:"tickets"`
+	Outcome string                       `json:"outcome"`
+	Tickets []ListTicketsFoundTicketsRow `json:"tickets"`
 }
 
 func (ListTicketsFound) isListTicketsResult() {}
@@ -375,18 +415,23 @@ type ListTicketsByAssigneeParams struct {
 	Limit          *uint32        `json:"limit"`
 }
 
-type ListTicketsByAssigneeResult interface{ isListTicketsByAssigneeResult() }
+type ListTicketsByAssigneeResult interface {
+	isListTicketsByAssigneeResult()
+}
+
+type ListTicketsByAssigneeFoundTicketsRow struct {
+	TicketId   string         `json:"ticket_id"`
+	ProjectId  string         `json:"project_id"`
+	Title      string         `json:"title"`
+	Status     TicketStatus   `json:"status"`
+	UpdatedAt  riffdb.Instant `json:"updated_at"`
+	ReporterId string         `json:"reporter_id"`
+	AssigneeId string         `json:"assignee_id"`
+}
+
 type ListTicketsByAssigneeFound struct {
-	Outcome string `json:"outcome"`
-	Tickets []struct {
-		TicketId   string         `json:"ticket_id"`
-		ProjectId  string         `json:"project_id"`
-		Title      string         `json:"title"`
-		Status     TicketStatus   `json:"status"`
-		UpdatedAt  riffdb.Instant `json:"updated_at"`
-		ReporterId string         `json:"reporter_id"`
-		AssigneeId string         `json:"assignee_id"`
-	} `json:"tickets"`
+	Outcome string                                 `json:"outcome"`
+	Tickets []ListTicketsByAssigneeFoundTicketsRow `json:"tickets"`
 }
 
 func (ListTicketsByAssigneeFound) isListTicketsByAssigneeResult() {}
@@ -408,13 +453,18 @@ type ProjectMembersParams struct {
 	After          *string `json:"after"`
 }
 
-type ProjectMembersResult interface{ isProjectMembersResult() }
+type ProjectMembersResult interface {
+	isProjectMembersResult()
+}
+
+type ProjectMembersFoundMembersRow struct {
+	UserId string `json:"user_id"`
+	Role   string `json:"role"`
+}
+
 type ProjectMembersFound struct {
-	Outcome string `json:"outcome"`
-	Members []struct {
-		UserId string `json:"user_id"`
-		Role   string `json:"role"`
-	} `json:"members"`
+	Outcome string                          `json:"outcome"`
+	Members []ProjectMembersFoundMembersRow `json:"members"`
 }
 
 func (ProjectMembersFound) isProjectMembersResult() {}
@@ -436,19 +486,26 @@ type ProjectSummaryParams struct {
 	Status         TicketStatus `json:"status"`
 }
 
-type ProjectSummaryResult interface{ isProjectSummaryResult() }
+type ProjectSummaryResult interface {
+	isProjectSummaryResult()
+}
+
+type ProjectSummaryFoundProject struct {
+	ProjectId string `json:"project_id"`
+	Name      string `json:"name"`
+}
+
+type ProjectSummaryFoundRecentTicketsRow struct {
+	TicketId  string         `json:"ticket_id"`
+	Title     string         `json:"title"`
+	Status    TicketStatus   `json:"status"`
+	UpdatedAt riffdb.Instant `json:"updated_at"`
+}
+
 type ProjectSummaryFound struct {
-	Outcome string `json:"outcome"`
-	Project struct {
-		ProjectId string `json:"project_id"`
-		Name      string `json:"name"`
-	} `json:"project"`
-	RecentTickets []struct {
-		TicketId  string         `json:"ticket_id"`
-		Title     string         `json:"title"`
-		Status    TicketStatus   `json:"status"`
-		UpdatedAt riffdb.Instant `json:"updated_at"`
-	} `json:"recent_tickets"`
+	Outcome       string                                `json:"outcome"`
+	Project       ProjectSummaryFoundProject            `json:"project"`
+	RecentTickets []ProjectSummaryFoundRecentTicketsRow `json:"recent_tickets"`
 }
 
 func (ProjectSummaryFound) isProjectSummaryResult() {}
@@ -479,43 +536,60 @@ type TicketPageParams struct {
 	TicketId       string `json:"ticket_id"`
 }
 
-type TicketPageResult interface{ isTicketPageResult() }
+type TicketPageResult interface {
+	isTicketPageResult()
+}
+
+type TicketPageFoundTicket struct {
+	TicketId  string         `json:"ticket_id"`
+	ProjectId string         `json:"project_id"`
+	Title     string         `json:"title"`
+	Status    TicketStatus   `json:"status"`
+	CreatedAt riffdb.Instant `json:"created_at"`
+	UpdatedAt riffdb.Instant `json:"updated_at"`
+}
+
+type TicketPageFoundProject struct {
+	ProjectId string `json:"project_id"`
+	Name      string `json:"name"`
+}
+
+type TicketPageFoundOrganization struct {
+	OrganizationId string `json:"organization_id"`
+	Name           string `json:"name"`
+}
+
+type TicketPageFoundReporter struct {
+	UserId      string `json:"user_id"`
+	DisplayName string `json:"display_name"`
+}
+
+type TicketPageFoundAssignee struct {
+	UserId      string `json:"user_id"`
+	DisplayName string `json:"display_name"`
+}
+
+type TicketPageFoundCommentsRow struct {
+	CommentId string         `json:"comment_id"`
+	Body      string         `json:"body"`
+	AuthorId  string         `json:"author_id"`
+	CreatedAt riffdb.Instant `json:"created_at"`
+}
+
+type TicketPageFoundLabelsRow struct {
+	LabelId string `json:"label_id"`
+	Name    string `json:"name"`
+}
+
 type TicketPageFound struct {
-	Outcome string `json:"outcome"`
-	Ticket  struct {
-		TicketId  string         `json:"ticket_id"`
-		ProjectId string         `json:"project_id"`
-		Title     string         `json:"title"`
-		Status    TicketStatus   `json:"status"`
-		CreatedAt riffdb.Instant `json:"created_at"`
-		UpdatedAt riffdb.Instant `json:"updated_at"`
-	} `json:"ticket"`
-	Project struct {
-		ProjectId string `json:"project_id"`
-		Name      string `json:"name"`
-	} `json:"project"`
-	Organization struct {
-		OrganizationId string `json:"organization_id"`
-		Name           string `json:"name"`
-	} `json:"organization"`
-	Reporter struct {
-		UserId      string `json:"user_id"`
-		DisplayName string `json:"display_name"`
-	} `json:"reporter"`
-	Assignee *struct {
-		UserId      string `json:"user_id"`
-		DisplayName string `json:"display_name"`
-	} `json:"assignee"`
-	Comments []struct {
-		CommentId string         `json:"comment_id"`
-		Body      string         `json:"body"`
-		AuthorId  string         `json:"author_id"`
-		CreatedAt riffdb.Instant `json:"created_at"`
-	} `json:"comments"`
-	Labels []struct {
-		LabelId string `json:"label_id"`
-		Name    string `json:"name"`
-	} `json:"labels"`
+	Outcome      string                       `json:"outcome"`
+	Ticket       TicketPageFoundTicket        `json:"ticket"`
+	Project      TicketPageFoundProject       `json:"project"`
+	Organization TicketPageFoundOrganization  `json:"organization"`
+	Reporter     TicketPageFoundReporter      `json:"reporter"`
+	Assignee     *TicketPageFoundAssignee     `json:"assignee"`
+	Comments     []TicketPageFoundCommentsRow `json:"comments"`
+	Labels       []TicketPageFoundLabelsRow   `json:"labels"`
 }
 
 func (TicketPageFound) isTicketPageResult() {}
@@ -557,43 +631,60 @@ type TicketPagePagedParams struct {
 	CommentsAfter  *string `json:"comments_after"`
 }
 
-type TicketPagePagedResult interface{ isTicketPagePagedResult() }
+type TicketPagePagedResult interface {
+	isTicketPagePagedResult()
+}
+
+type TicketPagePagedFoundTicket struct {
+	TicketId  string         `json:"ticket_id"`
+	ProjectId string         `json:"project_id"`
+	Title     string         `json:"title"`
+	Status    TicketStatus   `json:"status"`
+	CreatedAt riffdb.Instant `json:"created_at"`
+	UpdatedAt riffdb.Instant `json:"updated_at"`
+}
+
+type TicketPagePagedFoundProject struct {
+	ProjectId string `json:"project_id"`
+	Name      string `json:"name"`
+}
+
+type TicketPagePagedFoundOrganization struct {
+	OrganizationId string `json:"organization_id"`
+	Name           string `json:"name"`
+}
+
+type TicketPagePagedFoundReporter struct {
+	UserId      string `json:"user_id"`
+	DisplayName string `json:"display_name"`
+}
+
+type TicketPagePagedFoundAssignee struct {
+	UserId      string `json:"user_id"`
+	DisplayName string `json:"display_name"`
+}
+
+type TicketPagePagedFoundCommentsRow struct {
+	CommentId string         `json:"comment_id"`
+	Body      string         `json:"body"`
+	AuthorId  string         `json:"author_id"`
+	CreatedAt riffdb.Instant `json:"created_at"`
+}
+
+type TicketPagePagedFoundLabelsRow struct {
+	LabelId string `json:"label_id"`
+	Name    string `json:"name"`
+}
+
 type TicketPagePagedFound struct {
-	Outcome string `json:"outcome"`
-	Ticket  struct {
-		TicketId  string         `json:"ticket_id"`
-		ProjectId string         `json:"project_id"`
-		Title     string         `json:"title"`
-		Status    TicketStatus   `json:"status"`
-		CreatedAt riffdb.Instant `json:"created_at"`
-		UpdatedAt riffdb.Instant `json:"updated_at"`
-	} `json:"ticket"`
-	Project struct {
-		ProjectId string `json:"project_id"`
-		Name      string `json:"name"`
-	} `json:"project"`
-	Organization struct {
-		OrganizationId string `json:"organization_id"`
-		Name           string `json:"name"`
-	} `json:"organization"`
-	Reporter struct {
-		UserId      string `json:"user_id"`
-		DisplayName string `json:"display_name"`
-	} `json:"reporter"`
-	Assignee *struct {
-		UserId      string `json:"user_id"`
-		DisplayName string `json:"display_name"`
-	} `json:"assignee"`
-	Comments []struct {
-		CommentId string         `json:"comment_id"`
-		Body      string         `json:"body"`
-		AuthorId  string         `json:"author_id"`
-		CreatedAt riffdb.Instant `json:"created_at"`
-	} `json:"comments"`
-	Labels []struct {
-		LabelId string `json:"label_id"`
-		Name    string `json:"name"`
-	} `json:"labels"`
+	Outcome      string                            `json:"outcome"`
+	Ticket       TicketPagePagedFoundTicket        `json:"ticket"`
+	Project      TicketPagePagedFoundProject       `json:"project"`
+	Organization TicketPagePagedFoundOrganization  `json:"organization"`
+	Reporter     TicketPagePagedFoundReporter      `json:"reporter"`
+	Assignee     *TicketPagePagedFoundAssignee     `json:"assignee"`
+	Comments     []TicketPagePagedFoundCommentsRow `json:"comments"`
+	Labels       []TicketPagePagedFoundLabelsRow   `json:"labels"`
 }
 
 func (TicketPagePagedFound) isTicketPagePagedResult() {}
@@ -634,19 +725,24 @@ type TicketQueueParams struct {
 	ProjectId      string `json:"project_id"`
 }
 
-type TicketQueueResult interface{ isTicketQueueResult() }
+type TicketQueueResult interface {
+	isTicketQueueResult()
+}
+
+type TicketQueueFoundTicketsRow struct {
+	OrganizationId string         `json:"organization_id"`
+	TicketId       string         `json:"ticket_id"`
+	ProjectId      string         `json:"project_id"`
+	Title          string         `json:"title"`
+	Status         TicketStatus   `json:"status"`
+	UpdatedAt      riffdb.Instant `json:"updated_at"`
+	ReporterId     string         `json:"reporter_id"`
+	AssigneeId     string         `json:"assignee_id"`
+}
+
 type TicketQueueFound struct {
-	Outcome string `json:"outcome"`
-	Tickets []struct {
-		OrganizationId string         `json:"organization_id"`
-		TicketId       string         `json:"ticket_id"`
-		ProjectId      string         `json:"project_id"`
-		Title          string         `json:"title"`
-		Status         TicketStatus   `json:"status"`
-		UpdatedAt      riffdb.Instant `json:"updated_at"`
-		ReporterId     string         `json:"reporter_id"`
-		AssigneeId     string         `json:"assignee_id"`
-	} `json:"tickets"`
+	Outcome string                       `json:"outcome"`
+	Tickets []TicketQueueFoundTicketsRow `json:"tickets"`
 }
 
 func (TicketQueueFound) isTicketQueueResult() {}
@@ -669,7 +765,11 @@ type AddProjectMemberInput struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	OrganizationId string `json:"organization_id"`
 }
-type AddProjectMemberOutcome interface{ isAddProjectMemberOutcome() }
+
+type AddProjectMemberOutcome interface {
+	isAddProjectMemberOutcome()
+}
+
 type AddProjectMemberCreated struct {
 	Outcome string        `json:"outcome"`
 	Member  ProjectMember `json:"member"`
@@ -721,7 +821,11 @@ type AttachLabelInput struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	OrganizationId string `json:"organization_id"`
 }
-type AttachLabelOutcome interface{ isAttachLabelOutcome() }
+
+type AttachLabelOutcome interface {
+	isAttachLabelOutcome()
+}
+
 type AttachLabelCreated struct {
 	Outcome string      `json:"outcome"`
 	Link    TicketLabel `json:"link"`
@@ -775,7 +879,11 @@ type CloseTicketWithCommentInput struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	OrganizationId string `json:"organization_id"`
 }
-type CloseTicketWithCommentOutcome interface{ isCloseTicketWithCommentOutcome() }
+
+type CloseTicketWithCommentOutcome interface {
+	isCloseTicketWithCommentOutcome()
+}
+
 type CloseTicketWithCommentClosed struct {
 	Outcome string  `json:"outcome"`
 	Ticket  Ticket  `json:"ticket"`
@@ -840,7 +948,11 @@ type CreateCommentInput struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	OrganizationId string `json:"organization_id"`
 }
-type CreateCommentOutcome interface{ isCreateCommentOutcome() }
+
+type CreateCommentOutcome interface {
+	isCreateCommentOutcome()
+}
+
 type CreateCommentCreated struct {
 	Outcome string  `json:"outcome"`
 	Comment Comment `json:"comment"`
@@ -891,7 +1003,11 @@ type CreateLabelInput struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	OrganizationId string `json:"organization_id"`
 }
-type CreateLabelOutcome interface{ isCreateLabelOutcome() }
+
+type CreateLabelOutcome interface {
+	isCreateLabelOutcome()
+}
+
 type CreateLabelCreated struct {
 	Outcome string `json:"outcome"`
 	Label   Label  `json:"label"`
@@ -930,7 +1046,11 @@ type CreateOrganizationInput struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	OrganizationId string `json:"organization_id"`
 }
-type CreateOrganizationOutcome interface{ isCreateOrganizationOutcome() }
+
+type CreateOrganizationOutcome interface {
+	isCreateOrganizationOutcome()
+}
+
 type CreateOrganizationCreated struct {
 	Outcome      string       `json:"outcome"`
 	Organization Organization `json:"organization"`
@@ -959,7 +1079,11 @@ type CreateProjectInput struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	OrganizationId string `json:"organization_id"`
 }
-type CreateProjectOutcome interface{ isCreateProjectOutcome() }
+
+type CreateProjectOutcome interface {
+	isCreateProjectOutcome()
+}
+
 type CreateProjectCreated struct {
 	Outcome string  `json:"outcome"`
 	Project Project `json:"project"`
@@ -1003,7 +1127,11 @@ type CreateTicketInput struct {
 	IdempotencyKey string       `json:"idempotency_key"`
 	OrganizationId string       `json:"organization_id"`
 }
-type CreateTicketOutcome interface{ isCreateTicketOutcome() }
+
+type CreateTicketOutcome interface {
+	isCreateTicketOutcome()
+}
+
 type CreateTicketCreated struct {
 	Outcome string `json:"outcome"`
 	Ticket  Ticket `json:"ticket"`
@@ -1066,7 +1194,11 @@ type CreateUserInput struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	OrganizationId string `json:"organization_id"`
 }
-type CreateUserOutcome interface{ isCreateUserOutcome() }
+
+type CreateUserOutcome interface {
+	isCreateUserOutcome()
+}
+
 type CreateUserCreated struct {
 	Outcome string  `json:"outcome"`
 	User    AppUser `json:"user"`
@@ -1111,7 +1243,11 @@ type OpenTicketWithLabelsInput struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	OrganizationId string `json:"organization_id"`
 }
-type OpenTicketWithLabelsOutcome interface{ isOpenTicketWithLabelsOutcome() }
+
+type OpenTicketWithLabelsOutcome interface {
+	isOpenTicketWithLabelsOutcome()
+}
+
 type OpenTicketWithLabelsCreated struct {
 	Outcome    string      `json:"outcome"`
 	Ticket     Ticket      `json:"ticket"`
@@ -1201,7 +1337,11 @@ type SwapMemberRolesInput struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	OrganizationId string `json:"organization_id"`
 }
-type SwapMemberRolesOutcome interface{ isSwapMemberRolesOutcome() }
+
+type SwapMemberRolesOutcome interface {
+	isSwapMemberRolesOutcome()
+}
+
 type SwapMemberRolesSwapped struct {
 	Outcome string        `json:"outcome"`
 	MemberA ProjectMember `json:"member_a"`
@@ -1258,6 +1398,7 @@ func NewClient(session *riffdb.Session, commandAttempts ...uint32) (*Client, err
 	}
 	return &Client{session: session, commandAttempts: attempts, trackCausalWrites: true}, nil
 }
+
 func DriverIdentity(role string, database ...string) riffdb.Identity {
 	var db string
 	if len(database) > 0 {
@@ -1265,6 +1406,7 @@ func DriverIdentity(role string, database ...string) riffdb.Identity {
 	}
 	return riffdb.Identity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, Role: role, Database: db}
 }
+
 func Connect(ctx context.Context, socketPath string, role string, database ...string) (*Client, error) {
 	if len(database) > 1 {
 		return nil, errors.New("invalid generated RiffDB client configuration")
@@ -1275,6 +1417,7 @@ func Connect(ctx context.Context, socketPath string, role string, database ...st
 	}
 	return NewClient(session)
 }
+
 func ConnectFromEnv(ctx context.Context, prefix ...string) (*Client, error) {
 	if len(prefix) > 1 {
 		return nil, errors.New("invalid generated RiffDB client configuration")
@@ -1289,12 +1432,14 @@ func ConnectFromEnv(ctx context.Context, prefix ...string) (*Client, error) {
 	}
 	return NewClient(session)
 }
+
 func (client *Client) Close() error {
 	if client == nil || client.session == nil {
 		return nil
 	}
 	return client.session.Close()
 }
+
 func (client *Client) WithReadAfterCommit(commitSequence *uint64) *Client {
 	var copied *uint64
 	if commitSequence != nil {
@@ -1303,6 +1448,7 @@ func (client *Client) WithReadAfterCommit(commitSequence *uint64) *Client {
 	}
 	return &Client{session: client.session, commandAttempts: client.commandAttempts, readAfterCommit: copied, trackCausalWrites: client.trackCausalWrites}
 }
+
 func (client *Client) CausalSession(initialCommitSequence ...uint64) *Client {
 	var copied *uint64
 	if len(initialCommitSequence) > 0 {
@@ -1313,6 +1459,7 @@ func (client *Client) CausalSession(initialCommitSequence ...uint64) *Client {
 	}
 	return &Client{session: client.session, commandAttempts: client.commandAttempts, readAfterCommit: copied, trackCausalWrites: true}
 }
+
 func (client *Client) LastCommitSequence() *uint64 {
 	client.causalMu.Lock()
 	defer client.causalMu.Unlock()
@@ -1322,6 +1469,7 @@ func (client *Client) LastCommitSequence() *uint64 {
 	value := *client.readAfterCommit
 	return &value
 }
+
 func (client *Client) observeCommit(commitSequence *uint64) {
 	if !client.trackCausalWrites || commitSequence == nil || *commitSequence == 0 {
 		return
@@ -1342,6 +1490,7 @@ func encodeLabel(value Label) riffdb.Value {
 		"organization_id": riffdb.UUID(value.OrganizationId),
 	})
 }
+
 func decodeLabel(value riffdb.Value) (Label, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -1397,6 +1546,7 @@ func encodeTicket(value Ticket) riffdb.Value {
 		"organization_id": riffdb.UUID(value.OrganizationId),
 	})
 }
+
 func decodeTicket(value riffdb.Value) (Ticket, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -1416,7 +1566,10 @@ func decodeTicket(value riffdb.Value) (Ticket, error) {
 	if err != nil {
 		return result, err
 	}
-	result.Status, err = func() (TicketStatus, error) { raw, err := riffdb.EnumValue(raw); return TicketStatus(raw), err }()
+	result.Status, err = func() (TicketStatus, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return TicketStatus(raw), err
+	}()
 	if err != nil {
 		return result, err
 	}
@@ -1488,6 +1641,7 @@ func encodeAppUser(value AppUser) riffdb.Value {
 		"organization_id": riffdb.UUID(value.OrganizationId),
 	})
 }
+
 func decodeAppUser(value riffdb.Value) (AppUser, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -1548,6 +1702,7 @@ func encodeComment(value Comment) riffdb.Value {
 		"organization_id": riffdb.UUID(value.OrganizationId),
 	})
 }
+
 func decodeComment(value riffdb.Value) (Comment, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -1614,6 +1769,7 @@ func encodeProject(value Project) riffdb.Value {
 		"organization_id": riffdb.UUID(value.OrganizationId),
 	})
 }
+
 func decodeProject(value riffdb.Value) (Project, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -1664,6 +1820,7 @@ func encodeTicketLabel(value TicketLabel) riffdb.Value {
 		"organization_id": riffdb.UUID(value.OrganizationId),
 	})
 }
+
 func decodeTicketLabel(value riffdb.Value) (TicketLabel, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -1713,6 +1870,7 @@ func encodeOrganization(value Organization) riffdb.Value {
 		"organization_id": riffdb.UUID(value.OrganizationId),
 	})
 }
+
 func decodeOrganization(value riffdb.Value) (Organization, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -1756,6 +1914,7 @@ func encodeProjectMember(value ProjectMember) riffdb.Value {
 		"organization_id": riffdb.UUID(value.OrganizationId),
 	})
 }
+
 func decodeProjectMember(value riffdb.Value) (ProjectMember, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -1810,6 +1969,67 @@ const BoardPage200QueryPlanHash = "da84eeaf4236bfb56cecf6054fe53811224702e06e651
 
 var BoardPage200Operation = riffdb.Operation{Name: "ticketdesk_board_page200", InputSchemaHash: "09bcdc1788d66641ac2def372383c69f620a3006fa4cd7763832752bf75b2c30"}
 
+func decodeBoardPage200FoundTicketsRow(value riffdb.Value) (BoardPage200FoundTicketsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return BoardPage200FoundTicketsRow{}, err
+	}
+	var result BoardPage200FoundTicketsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "ticket_id")
+	if err != nil {
+		return result, err
+	}
+	result.TicketId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "status")
+	if err != nil {
+		return result, err
+	}
+	result.Status, err = func() (TicketStatus, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return TicketStatus(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "reporter_id")
+	if err != nil {
+		return result, err
+	}
+	result.ReporterId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "assignee_id")
+	if err != nil {
+		return result, err
+	}
+	result.AssigneeId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
 func decodeBoardPage200Result(value riffdb.Value) (BoardPage200Result, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -1831,61 +2051,7 @@ func decodeBoardPage200Result(value riffdb.Value) (BoardPage200Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}, error) { return func() (struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				TicketId   string       `json:"ticket_id"`
-				ProjectId  string       `json:"project_id"`
-				Title      string       `json:"title"`
-				Status     TicketStatus `json:"status"`
-				ReporterId string       `json:"reporter_id"`
-				AssigneeId string       `json:"assignee_id"`
-			}{}, err
-		}; var result struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
-			return result, err
-		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "title"); if err != nil {
-			return result, err
-		}; result.Title, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "status"); if err != nil {
-			return result, err
-		}; result.Status, err = func() (TicketStatus, error) { raw, err := riffdb.EnumValue(raw); return TicketStatus(raw), err }(); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "reporter_id"); if err != nil {
-			return result, err
-		}; result.ReporterId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "assignee_id"); if err != nil {
-			return result, err
-		}; result.AssigneeId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Tickets, err = riffdb.DecodeValues(raw, decodeBoardPage200FoundTicketsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -1894,6 +2060,7 @@ func decodeBoardPage200Result(value riffdb.Value) (BoardPage200Result, error) {
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func decodeBoardPage200Compact(value *riffdb.CompactQueryResult) (BoardPage200Result, error) {
 	if value == nil || value.Outcome != "Found" || value.ResultName != "tickets" || value.Entity != "Ticket" || len(value.Fields) != 6 || len(value.Rows) > 200 {
 		return nil, errors.New("RiffDB driver returned invalid compact result")
@@ -1904,26 +2071,12 @@ func decodeBoardPage200Compact(value *riffdb.CompactQueryResult) (BoardPage200Re
 			return nil, errors.New("RiffDB driver returned invalid compact result")
 		}
 	}
-	rows := make([]struct {
-		TicketId   string       `json:"ticket_id"`
-		ProjectId  string       `json:"project_id"`
-		Title      string       `json:"title"`
-		Status     TicketStatus `json:"status"`
-		ReporterId string       `json:"reporter_id"`
-		AssigneeId string       `json:"assignee_id"`
-	}, 0, len(value.Rows))
+	rows := make([]BoardPage200FoundTicketsRow, 0, len(value.Rows))
 	for _, rawRow := range value.Rows {
 		if len(rawRow) != len(expected) {
 			return nil, errors.New("RiffDB driver returned invalid compact result")
 		}
-		var row struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}
+		var row BoardPage200FoundTicketsRow
 		var err error
 		row.AssigneeId, err = riffdb.UUIDValue(rawRow[0])
 		if err != nil {
@@ -1970,6 +2123,7 @@ func decodeBoardPage200Compact(value *riffdb.CompactQueryResult) (BoardPage200Re
 	}
 	return BoardPage200Found{Outcome: "Found", Tickets: rows}, nil
 }
+
 func (client *Client) BoardPage200(ctx context.Context, parameters BoardPage200Params, optionsList ...QueryOptions) (QueryResult[BoardPage200Result], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2004,6 +2158,7 @@ func (client *Client) BoardPage200(ctx context.Context, parameters BoardPage200P
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "BoardPage200", PlanHash: BoardPage200QueryPlanHash}
 	return QueryResult[BoardPage200Result]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) BoardPage200AfterCommit(ctx context.Context, parameters BoardPage200Params, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[BoardPage200Result], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2018,6 +2173,67 @@ func (client *Client) BoardPage200AfterCommit(ctx context.Context, parameters Bo
 const BoardPage450QueryPlanHash = "007055227f3f668176e112feea998644a30246b18109ea01c1f911aae77d3f11"
 
 var BoardPage450Operation = riffdb.Operation{Name: "ticketdesk_board_page450", InputSchemaHash: "09bcdc1788d66641ac2def372383c69f620a3006fa4cd7763832752bf75b2c30"}
+
+func decodeBoardPage450FoundTicketsRow(value riffdb.Value) (BoardPage450FoundTicketsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return BoardPage450FoundTicketsRow{}, err
+	}
+	var result BoardPage450FoundTicketsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "ticket_id")
+	if err != nil {
+		return result, err
+	}
+	result.TicketId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "status")
+	if err != nil {
+		return result, err
+	}
+	result.Status, err = func() (TicketStatus, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return TicketStatus(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "reporter_id")
+	if err != nil {
+		return result, err
+	}
+	result.ReporterId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "assignee_id")
+	if err != nil {
+		return result, err
+	}
+	result.AssigneeId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
 
 func decodeBoardPage450Result(value riffdb.Value) (BoardPage450Result, error) {
 	fields, err := riffdb.RecordFields(value)
@@ -2040,61 +2256,7 @@ func decodeBoardPage450Result(value riffdb.Value) (BoardPage450Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}, error) { return func() (struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				TicketId   string       `json:"ticket_id"`
-				ProjectId  string       `json:"project_id"`
-				Title      string       `json:"title"`
-				Status     TicketStatus `json:"status"`
-				ReporterId string       `json:"reporter_id"`
-				AssigneeId string       `json:"assignee_id"`
-			}{}, err
-		}; var result struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
-			return result, err
-		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "title"); if err != nil {
-			return result, err
-		}; result.Title, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "status"); if err != nil {
-			return result, err
-		}; result.Status, err = func() (TicketStatus, error) { raw, err := riffdb.EnumValue(raw); return TicketStatus(raw), err }(); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "reporter_id"); if err != nil {
-			return result, err
-		}; result.ReporterId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "assignee_id"); if err != nil {
-			return result, err
-		}; result.AssigneeId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Tickets, err = riffdb.DecodeValues(raw, decodeBoardPage450FoundTicketsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -2103,6 +2265,7 @@ func decodeBoardPage450Result(value riffdb.Value) (BoardPage450Result, error) {
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func decodeBoardPage450Compact(value *riffdb.CompactQueryResult) (BoardPage450Result, error) {
 	if value == nil || value.Outcome != "Found" || value.ResultName != "tickets" || value.Entity != "Ticket" || len(value.Fields) != 6 || len(value.Rows) > 450 {
 		return nil, errors.New("RiffDB driver returned invalid compact result")
@@ -2113,26 +2276,12 @@ func decodeBoardPage450Compact(value *riffdb.CompactQueryResult) (BoardPage450Re
 			return nil, errors.New("RiffDB driver returned invalid compact result")
 		}
 	}
-	rows := make([]struct {
-		TicketId   string       `json:"ticket_id"`
-		ProjectId  string       `json:"project_id"`
-		Title      string       `json:"title"`
-		Status     TicketStatus `json:"status"`
-		ReporterId string       `json:"reporter_id"`
-		AssigneeId string       `json:"assignee_id"`
-	}, 0, len(value.Rows))
+	rows := make([]BoardPage450FoundTicketsRow, 0, len(value.Rows))
 	for _, rawRow := range value.Rows {
 		if len(rawRow) != len(expected) {
 			return nil, errors.New("RiffDB driver returned invalid compact result")
 		}
-		var row struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}
+		var row BoardPage450FoundTicketsRow
 		var err error
 		row.AssigneeId, err = riffdb.UUIDValue(rawRow[0])
 		if err != nil {
@@ -2179,6 +2328,7 @@ func decodeBoardPage450Compact(value *riffdb.CompactQueryResult) (BoardPage450Re
 	}
 	return BoardPage450Found{Outcome: "Found", Tickets: rows}, nil
 }
+
 func (client *Client) BoardPage450(ctx context.Context, parameters BoardPage450Params, optionsList ...QueryOptions) (QueryResult[BoardPage450Result], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2213,6 +2363,7 @@ func (client *Client) BoardPage450(ctx context.Context, parameters BoardPage450P
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "BoardPage450", PlanHash: BoardPage450QueryPlanHash}
 	return QueryResult[BoardPage450Result]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) BoardPage450AfterCommit(ctx context.Context, parameters BoardPage450Params, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[BoardPage450Result], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2227,6 +2378,67 @@ func (client *Client) BoardPage450AfterCommit(ctx context.Context, parameters Bo
 const BoardPage50QueryPlanHash = "96b58ab739ce2389ecb8f45e24518943333e062d151cdf41f73066950f0dc25b"
 
 var BoardPage50Operation = riffdb.Operation{Name: "ticketdesk_board_page50", InputSchemaHash: "09bcdc1788d66641ac2def372383c69f620a3006fa4cd7763832752bf75b2c30"}
+
+func decodeBoardPage50FoundTicketsRow(value riffdb.Value) (BoardPage50FoundTicketsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return BoardPage50FoundTicketsRow{}, err
+	}
+	var result BoardPage50FoundTicketsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "ticket_id")
+	if err != nil {
+		return result, err
+	}
+	result.TicketId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "status")
+	if err != nil {
+		return result, err
+	}
+	result.Status, err = func() (TicketStatus, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return TicketStatus(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "reporter_id")
+	if err != nil {
+		return result, err
+	}
+	result.ReporterId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "assignee_id")
+	if err != nil {
+		return result, err
+	}
+	result.AssigneeId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
 
 func decodeBoardPage50Result(value riffdb.Value) (BoardPage50Result, error) {
 	fields, err := riffdb.RecordFields(value)
@@ -2249,61 +2461,7 @@ func decodeBoardPage50Result(value riffdb.Value) (BoardPage50Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}, error) { return func() (struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				TicketId   string       `json:"ticket_id"`
-				ProjectId  string       `json:"project_id"`
-				Title      string       `json:"title"`
-				Status     TicketStatus `json:"status"`
-				ReporterId string       `json:"reporter_id"`
-				AssigneeId string       `json:"assignee_id"`
-			}{}, err
-		}; var result struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
-			return result, err
-		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "title"); if err != nil {
-			return result, err
-		}; result.Title, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "status"); if err != nil {
-			return result, err
-		}; result.Status, err = func() (TicketStatus, error) { raw, err := riffdb.EnumValue(raw); return TicketStatus(raw), err }(); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "reporter_id"); if err != nil {
-			return result, err
-		}; result.ReporterId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "assignee_id"); if err != nil {
-			return result, err
-		}; result.AssigneeId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Tickets, err = riffdb.DecodeValues(raw, decodeBoardPage50FoundTicketsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -2312,6 +2470,7 @@ func decodeBoardPage50Result(value riffdb.Value) (BoardPage50Result, error) {
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func decodeBoardPage50Compact(value *riffdb.CompactQueryResult) (BoardPage50Result, error) {
 	if value == nil || value.Outcome != "Found" || value.ResultName != "tickets" || value.Entity != "Ticket" || len(value.Fields) != 6 || len(value.Rows) > 50 {
 		return nil, errors.New("RiffDB driver returned invalid compact result")
@@ -2322,26 +2481,12 @@ func decodeBoardPage50Compact(value *riffdb.CompactQueryResult) (BoardPage50Resu
 			return nil, errors.New("RiffDB driver returned invalid compact result")
 		}
 	}
-	rows := make([]struct {
-		TicketId   string       `json:"ticket_id"`
-		ProjectId  string       `json:"project_id"`
-		Title      string       `json:"title"`
-		Status     TicketStatus `json:"status"`
-		ReporterId string       `json:"reporter_id"`
-		AssigneeId string       `json:"assignee_id"`
-	}, 0, len(value.Rows))
+	rows := make([]BoardPage50FoundTicketsRow, 0, len(value.Rows))
 	for _, rawRow := range value.Rows {
 		if len(rawRow) != len(expected) {
 			return nil, errors.New("RiffDB driver returned invalid compact result")
 		}
-		var row struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}
+		var row BoardPage50FoundTicketsRow
 		var err error
 		row.AssigneeId, err = riffdb.UUIDValue(rawRow[0])
 		if err != nil {
@@ -2388,6 +2533,7 @@ func decodeBoardPage50Compact(value *riffdb.CompactQueryResult) (BoardPage50Resu
 	}
 	return BoardPage50Found{Outcome: "Found", Tickets: rows}, nil
 }
+
 func (client *Client) BoardPage50(ctx context.Context, parameters BoardPage50Params, optionsList ...QueryOptions) (QueryResult[BoardPage50Result], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2422,6 +2568,7 @@ func (client *Client) BoardPage50(ctx context.Context, parameters BoardPage50Par
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "BoardPage50", PlanHash: BoardPage50QueryPlanHash}
 	return QueryResult[BoardPage50Result]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) BoardPage50AfterCommit(ctx context.Context, parameters BoardPage50Params, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[BoardPage50Result], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2436,6 +2583,67 @@ func (client *Client) BoardPage50AfterCommit(ctx context.Context, parameters Boa
 const GetTicketQueryPlanHash = "c5cb3ec127b22f8f3e5067b336efef5f08b6d72da9d4b959c2c81e48d4c76c30"
 
 var GetTicketOperation = riffdb.Operation{Name: "ticketdesk_get_ticket", InputSchemaHash: "cd3d7f77ee75dee8d99ace0a2fc341057aeb943342378d0d22cd1fce32b9010b"}
+
+func decodeGetTicketFoundTicket(value riffdb.Value) (GetTicketFoundTicket, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return GetTicketFoundTicket{}, err
+	}
+	var result GetTicketFoundTicket
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "ticket_id")
+	if err != nil {
+		return result, err
+	}
+	result.TicketId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "status")
+	if err != nil {
+		return result, err
+	}
+	result.Status, err = func() (TicketStatus, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return TicketStatus(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "reporter_id")
+	if err != nil {
+		return result, err
+	}
+	result.ReporterId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "assignee_id")
+	if err != nil {
+		return result, err
+	}
+	result.AssigneeId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
 
 func decodeGetTicketResult(value riffdb.Value) (GetTicketResult, error) {
 	fields, err := riffdb.RecordFields(value)
@@ -2458,54 +2666,7 @@ func decodeGetTicketResult(value riffdb.Value) (GetTicketResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Ticket, err = func() (struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
-			return struct {
-				TicketId   string       `json:"ticket_id"`
-				ProjectId  string       `json:"project_id"`
-				Title      string       `json:"title"`
-				Status     TicketStatus `json:"status"`
-				ReporterId string       `json:"reporter_id"`
-				AssigneeId string       `json:"assignee_id"`
-			}{}, err
-		}; var result struct {
-			TicketId   string       `json:"ticket_id"`
-			ProjectId  string       `json:"project_id"`
-			Title      string       `json:"title"`
-			Status     TicketStatus `json:"status"`
-			ReporterId string       `json:"reporter_id"`
-			AssigneeId string       `json:"assignee_id"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
-			return result, err
-		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "title"); if err != nil {
-			return result, err
-		}; result.Title, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "status"); if err != nil {
-			return result, err
-		}; result.Status, err = func() (TicketStatus, error) { raw, err := riffdb.EnumValue(raw); return TicketStatus(raw), err }(); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "reporter_id"); if err != nil {
-			return result, err
-		}; result.ReporterId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "assignee_id"); if err != nil {
-			return result, err
-		}; result.AssigneeId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }()
+		result.Ticket, err = decodeGetTicketFoundTicket(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -2517,6 +2678,7 @@ func decodeGetTicketResult(value riffdb.Value) (GetTicketResult, error) {
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func (client *Client) GetTicket(ctx context.Context, parameters GetTicketParams, optionsList ...QueryOptions) (QueryResult[GetTicketResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2544,6 +2706,7 @@ func (client *Client) GetTicket(ctx context.Context, parameters GetTicketParams,
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "GetTicket", PlanHash: GetTicketQueryPlanHash}
 	return QueryResult[GetTicketResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) GetTicketAfterCommit(ctx context.Context, parameters GetTicketParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[GetTicketResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2558,6 +2721,40 @@ func (client *Client) GetTicketAfterCommit(ctx context.Context, parameters GetTi
 const GetUserQueryPlanHash = "5069b0cad5bc55091614c38f9da86ce56a524092bb709f2b2a22d5657d3b2d7e"
 
 var GetUserOperation = riffdb.Operation{Name: "ticketdesk_get_user", InputSchemaHash: "55fc1b8b0854edb2d5cffb1ed6f3ac0f4b562e81f48c8dac7cd955339ebb0a60"}
+
+func decodeGetUserFoundUser(value riffdb.Value) (GetUserFoundUser, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return GetUserFoundUser{}, err
+	}
+	var result GetUserFoundUser
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "email")
+	if err != nil {
+		return result, err
+	}
+	result.Email, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "display_name")
+	if err != nil {
+		return result, err
+	}
+	result.DisplayName, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
 
 func decodeGetUserResult(value riffdb.Value) (GetUserResult, error) {
 	fields, err := riffdb.RecordFields(value)
@@ -2580,33 +2777,7 @@ func decodeGetUserResult(value riffdb.Value) (GetUserResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.User, err = func() (struct {
-			UserId      string `json:"user_id"`
-			Email       string `json:"email"`
-			DisplayName string `json:"display_name"`
-		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
-			return struct {
-				UserId      string `json:"user_id"`
-				Email       string `json:"email"`
-				DisplayName string `json:"display_name"`
-			}{}, err
-		}; var result struct {
-			UserId      string `json:"user_id"`
-			Email       string `json:"email"`
-			DisplayName string `json:"display_name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
-			return result, err
-		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "email"); if err != nil {
-			return result, err
-		}; result.Email, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "display_name"); if err != nil {
-			return result, err
-		}; result.DisplayName, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }()
+		result.User, err = decodeGetUserFoundUser(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -2618,6 +2789,7 @@ func decodeGetUserResult(value riffdb.Value) (GetUserResult, error) {
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func (client *Client) GetUser(ctx context.Context, parameters GetUserParams, optionsList ...QueryOptions) (QueryResult[GetUserResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2645,6 +2817,7 @@ func (client *Client) GetUser(ctx context.Context, parameters GetUserParams, opt
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "GetUser", PlanHash: GetUserQueryPlanHash}
 	return QueryResult[GetUserResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) GetUserAfterCommit(ctx context.Context, parameters GetUserParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[GetUserResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2659,6 +2832,48 @@ func (client *Client) GetUserAfterCommit(ctx context.Context, parameters GetUser
 const ListCommentsQueryPlanHash = "268327ca68f15d0e082c10aca78bead32cb087244b9d6ad0fdc95685222c4d65"
 
 var ListCommentsOperation = riffdb.Operation{Name: "ticketdesk_list_comments", InputSchemaHash: "20d05fad284c4121a3b1622a326bfb35aed8821aaad545d0c5add8c5a4ae21bc"}
+
+func decodeListCommentsFoundCommentsRow(value riffdb.Value) (ListCommentsFoundCommentsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return ListCommentsFoundCommentsRow{}, err
+	}
+	var result ListCommentsFoundCommentsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "comment_id")
+	if err != nil {
+		return result, err
+	}
+	result.CommentId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "body")
+	if err != nil {
+		return result, err
+	}
+	result.Body, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "author_id")
+	if err != nil {
+		return result, err
+	}
+	result.AuthorId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "created_at")
+	if err != nil {
+		return result, err
+	}
+	result.CreatedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
 
 func decodeListCommentsResult(value riffdb.Value) (ListCommentsResult, error) {
 	fields, err := riffdb.RecordFields(value)
@@ -2681,45 +2896,7 @@ func decodeListCommentsResult(value riffdb.Value) (ListCommentsResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Comments, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			CommentId string         `json:"comment_id"`
-			Body      string         `json:"body"`
-			AuthorId  string         `json:"author_id"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-		}, error) { return func() (struct {
-			CommentId string         `json:"comment_id"`
-			Body      string         `json:"body"`
-			AuthorId  string         `json:"author_id"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				CommentId string         `json:"comment_id"`
-				Body      string         `json:"body"`
-				AuthorId  string         `json:"author_id"`
-				CreatedAt riffdb.Instant `json:"created_at"`
-			}{}, err
-		}; var result struct {
-			CommentId string         `json:"comment_id"`
-			Body      string         `json:"body"`
-			AuthorId  string         `json:"author_id"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "comment_id"); if err != nil {
-			return result, err
-		}; result.CommentId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "body"); if err != nil {
-			return result, err
-		}; result.Body, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "author_id"); if err != nil {
-			return result, err
-		}; result.AuthorId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "created_at"); if err != nil {
-			return result, err
-		}; result.CreatedAt, err = riffdb.TimestampValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Comments, err = riffdb.DecodeValues(raw, decodeListCommentsFoundCommentsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -2728,6 +2905,7 @@ func decodeListCommentsResult(value riffdb.Value) (ListCommentsResult, error) {
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func (client *Client) ListComments(ctx context.Context, parameters ListCommentsParams, optionsList ...QueryOptions) (QueryResult[ListCommentsResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2767,6 +2945,7 @@ func (client *Client) ListComments(ctx context.Context, parameters ListCommentsP
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "ListComments", PlanHash: ListCommentsQueryPlanHash}
 	return QueryResult[ListCommentsResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) ListCommentsAfterCommit(ctx context.Context, parameters ListCommentsParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[ListCommentsResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2777,6 +2956,7 @@ func (client *Client) ListCommentsAfterCommit(ctx context.Context, parameters Li
 	options.ReadAfterCommit = &commitSequence
 	return client.ListComments(ctx, parameters, options)
 }
+
 func (client *Client) ListCommentsPages(ctx context.Context, parameters ListCommentsParams, maxPages uint32, optionsList ...QueryOptions) ([]QueryResult[ListCommentsResult], error) {
 	if maxPages == 0 {
 		maxPages = 64
@@ -2816,6 +2996,75 @@ const ListTicketsQueryPlanHash = "7fed7c289e2486706606f8037b28126600bb0844e3d43a
 
 var ListTicketsOperation = riffdb.Operation{Name: "ticketdesk_list_tickets", InputSchemaHash: "2e773748669493c1c19390469c5c3866a2d7a534e7c11b9531af6b8934035b2f"}
 
+func decodeListTicketsFoundTicketsRow(value riffdb.Value) (ListTicketsFoundTicketsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return ListTicketsFoundTicketsRow{}, err
+	}
+	var result ListTicketsFoundTicketsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "ticket_id")
+	if err != nil {
+		return result, err
+	}
+	result.TicketId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "status")
+	if err != nil {
+		return result, err
+	}
+	result.Status, err = func() (TicketStatus, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return TicketStatus(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "updated_at")
+	if err != nil {
+		return result, err
+	}
+	result.UpdatedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "reporter_id")
+	if err != nil {
+		return result, err
+	}
+	result.ReporterId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "assignee_id")
+	if err != nil {
+		return result, err
+	}
+	result.AssigneeId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
 func decodeListTicketsResult(value riffdb.Value) (ListTicketsResult, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -2837,69 +3086,7 @@ func decodeListTicketsResult(value riffdb.Value) (ListTicketsResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId   string         `json:"ticket_id"`
-			ProjectId  string         `json:"project_id"`
-			Title      string         `json:"title"`
-			Status     TicketStatus   `json:"status"`
-			UpdatedAt  riffdb.Instant `json:"updated_at"`
-			ReporterId string         `json:"reporter_id"`
-			AssigneeId string         `json:"assignee_id"`
-		}, error) { return func() (struct {
-			TicketId   string         `json:"ticket_id"`
-			ProjectId  string         `json:"project_id"`
-			Title      string         `json:"title"`
-			Status     TicketStatus   `json:"status"`
-			UpdatedAt  riffdb.Instant `json:"updated_at"`
-			ReporterId string         `json:"reporter_id"`
-			AssigneeId string         `json:"assignee_id"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				TicketId   string         `json:"ticket_id"`
-				ProjectId  string         `json:"project_id"`
-				Title      string         `json:"title"`
-				Status     TicketStatus   `json:"status"`
-				UpdatedAt  riffdb.Instant `json:"updated_at"`
-				ReporterId string         `json:"reporter_id"`
-				AssigneeId string         `json:"assignee_id"`
-			}{}, err
-		}; var result struct {
-			TicketId   string         `json:"ticket_id"`
-			ProjectId  string         `json:"project_id"`
-			Title      string         `json:"title"`
-			Status     TicketStatus   `json:"status"`
-			UpdatedAt  riffdb.Instant `json:"updated_at"`
-			ReporterId string         `json:"reporter_id"`
-			AssigneeId string         `json:"assignee_id"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
-			return result, err
-		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "title"); if err != nil {
-			return result, err
-		}; result.Title, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "status"); if err != nil {
-			return result, err
-		}; result.Status, err = func() (TicketStatus, error) { raw, err := riffdb.EnumValue(raw); return TicketStatus(raw), err }(); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "updated_at"); if err != nil {
-			return result, err
-		}; result.UpdatedAt, err = riffdb.TimestampValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "reporter_id"); if err != nil {
-			return result, err
-		}; result.ReporterId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "assignee_id"); if err != nil {
-			return result, err
-		}; result.AssigneeId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Tickets, err = riffdb.DecodeValues(raw, decodeListTicketsFoundTicketsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -2908,6 +3095,7 @@ func decodeListTicketsResult(value riffdb.Value) (ListTicketsResult, error) {
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func (client *Client) ListTickets(ctx context.Context, parameters ListTicketsParams, optionsList ...QueryOptions) (QueryResult[ListTicketsResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2948,6 +3136,7 @@ func (client *Client) ListTickets(ctx context.Context, parameters ListTicketsPar
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "ListTickets", PlanHash: ListTicketsQueryPlanHash}
 	return QueryResult[ListTicketsResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) ListTicketsAfterCommit(ctx context.Context, parameters ListTicketsParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[ListTicketsResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -2958,6 +3147,7 @@ func (client *Client) ListTicketsAfterCommit(ctx context.Context, parameters Lis
 	options.ReadAfterCommit = &commitSequence
 	return client.ListTickets(ctx, parameters, options)
 }
+
 func (client *Client) ListTicketsPages(ctx context.Context, parameters ListTicketsParams, maxPages uint32, optionsList ...QueryOptions) ([]QueryResult[ListTicketsResult], error) {
 	if maxPages == 0 {
 		maxPages = 64
@@ -2997,6 +3187,75 @@ const ListTicketsByAssigneeQueryPlanHash = "f4b6ab2de9ae63b720f94de2f2683ac129d2
 
 var ListTicketsByAssigneeOperation = riffdb.Operation{Name: "ticketdesk_list_tickets_by_assignee", InputSchemaHash: "a9f85816c8b408b769438a894cc30c08db18a1abf62ce326bd1a6b824a249063"}
 
+func decodeListTicketsByAssigneeFoundTicketsRow(value riffdb.Value) (ListTicketsByAssigneeFoundTicketsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return ListTicketsByAssigneeFoundTicketsRow{}, err
+	}
+	var result ListTicketsByAssigneeFoundTicketsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "ticket_id")
+	if err != nil {
+		return result, err
+	}
+	result.TicketId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "status")
+	if err != nil {
+		return result, err
+	}
+	result.Status, err = func() (TicketStatus, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return TicketStatus(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "updated_at")
+	if err != nil {
+		return result, err
+	}
+	result.UpdatedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "reporter_id")
+	if err != nil {
+		return result, err
+	}
+	result.ReporterId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "assignee_id")
+	if err != nil {
+		return result, err
+	}
+	result.AssigneeId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
 func decodeListTicketsByAssigneeResult(value riffdb.Value) (ListTicketsByAssigneeResult, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -3018,69 +3277,7 @@ func decodeListTicketsByAssigneeResult(value riffdb.Value) (ListTicketsByAssigne
 		if err != nil {
 			return nil, err
 		}
-		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId   string         `json:"ticket_id"`
-			ProjectId  string         `json:"project_id"`
-			Title      string         `json:"title"`
-			Status     TicketStatus   `json:"status"`
-			UpdatedAt  riffdb.Instant `json:"updated_at"`
-			ReporterId string         `json:"reporter_id"`
-			AssigneeId string         `json:"assignee_id"`
-		}, error) { return func() (struct {
-			TicketId   string         `json:"ticket_id"`
-			ProjectId  string         `json:"project_id"`
-			Title      string         `json:"title"`
-			Status     TicketStatus   `json:"status"`
-			UpdatedAt  riffdb.Instant `json:"updated_at"`
-			ReporterId string         `json:"reporter_id"`
-			AssigneeId string         `json:"assignee_id"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				TicketId   string         `json:"ticket_id"`
-				ProjectId  string         `json:"project_id"`
-				Title      string         `json:"title"`
-				Status     TicketStatus   `json:"status"`
-				UpdatedAt  riffdb.Instant `json:"updated_at"`
-				ReporterId string         `json:"reporter_id"`
-				AssigneeId string         `json:"assignee_id"`
-			}{}, err
-		}; var result struct {
-			TicketId   string         `json:"ticket_id"`
-			ProjectId  string         `json:"project_id"`
-			Title      string         `json:"title"`
-			Status     TicketStatus   `json:"status"`
-			UpdatedAt  riffdb.Instant `json:"updated_at"`
-			ReporterId string         `json:"reporter_id"`
-			AssigneeId string         `json:"assignee_id"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
-			return result, err
-		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "title"); if err != nil {
-			return result, err
-		}; result.Title, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "status"); if err != nil {
-			return result, err
-		}; result.Status, err = func() (TicketStatus, error) { raw, err := riffdb.EnumValue(raw); return TicketStatus(raw), err }(); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "updated_at"); if err != nil {
-			return result, err
-		}; result.UpdatedAt, err = riffdb.TimestampValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "reporter_id"); if err != nil {
-			return result, err
-		}; result.ReporterId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "assignee_id"); if err != nil {
-			return result, err
-		}; result.AssigneeId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Tickets, err = riffdb.DecodeValues(raw, decodeListTicketsByAssigneeFoundTicketsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -3089,6 +3286,7 @@ func decodeListTicketsByAssigneeResult(value riffdb.Value) (ListTicketsByAssigne
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func (client *Client) ListTicketsByAssignee(ctx context.Context, parameters ListTicketsByAssigneeParams, optionsList ...QueryOptions) (QueryResult[ListTicketsByAssigneeResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -3129,6 +3327,7 @@ func (client *Client) ListTicketsByAssignee(ctx context.Context, parameters List
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "ListTicketsByAssignee", PlanHash: ListTicketsByAssigneeQueryPlanHash}
 	return QueryResult[ListTicketsByAssigneeResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) ListTicketsByAssigneeAfterCommit(ctx context.Context, parameters ListTicketsByAssigneeParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[ListTicketsByAssigneeResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -3139,6 +3338,7 @@ func (client *Client) ListTicketsByAssigneeAfterCommit(ctx context.Context, para
 	options.ReadAfterCommit = &commitSequence
 	return client.ListTicketsByAssignee(ctx, parameters, options)
 }
+
 func (client *Client) ListTicketsByAssigneePages(ctx context.Context, parameters ListTicketsByAssigneeParams, maxPages uint32, optionsList ...QueryOptions) ([]QueryResult[ListTicketsByAssigneeResult], error) {
 	if maxPages == 0 {
 		maxPages = 64
@@ -3178,6 +3378,32 @@ const ProjectMembersQueryPlanHash = "d815e682a4d5c6430a3058ce49f1a31f9e68a513d58
 
 var ProjectMembersOperation = riffdb.Operation{Name: "ticketdesk_project_members", InputSchemaHash: "140d0b389b383b0f8616b4b12003f9fcc6233ddb5240913fc25d78a15c9b374e"}
 
+func decodeProjectMembersFoundMembersRow(value riffdb.Value) (ProjectMembersFoundMembersRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return ProjectMembersFoundMembersRow{}, err
+	}
+	var result ProjectMembersFoundMembersRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "role")
+	if err != nil {
+		return result, err
+	}
+	result.Role, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
 func decodeProjectMembersResult(value riffdb.Value) (ProjectMembersResult, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -3199,29 +3425,7 @@ func decodeProjectMembersResult(value riffdb.Value) (ProjectMembersResult, error
 		if err != nil {
 			return nil, err
 		}
-		result.Members, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			UserId string `json:"user_id"`
-			Role   string `json:"role"`
-		}, error) { return func() (struct {
-			UserId string `json:"user_id"`
-			Role   string `json:"role"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				UserId string `json:"user_id"`
-				Role   string `json:"role"`
-			}{}, err
-		}; var result struct {
-			UserId string `json:"user_id"`
-			Role   string `json:"role"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
-			return result, err
-		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "role"); if err != nil {
-			return result, err
-		}; result.Role, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Members, err = riffdb.DecodeValues(raw, decodeProjectMembersFoundMembersRow)
 		if err != nil {
 			return nil, err
 		}
@@ -3230,6 +3434,7 @@ func decodeProjectMembersResult(value riffdb.Value) (ProjectMembersResult, error
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func (client *Client) ProjectMembers(ctx context.Context, parameters ProjectMembersParams, optionsList ...QueryOptions) (QueryResult[ProjectMembersResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -3263,6 +3468,7 @@ func (client *Client) ProjectMembers(ctx context.Context, parameters ProjectMemb
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "ProjectMembers", PlanHash: ProjectMembersQueryPlanHash}
 	return QueryResult[ProjectMembersResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) ProjectMembersAfterCommit(ctx context.Context, parameters ProjectMembersParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[ProjectMembersResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -3273,6 +3479,7 @@ func (client *Client) ProjectMembersAfterCommit(ctx context.Context, parameters 
 	options.ReadAfterCommit = &commitSequence
 	return client.ProjectMembers(ctx, parameters, options)
 }
+
 func (client *Client) ProjectMembersPages(ctx context.Context, parameters ProjectMembersParams, maxPages uint32, optionsList ...QueryOptions) ([]QueryResult[ProjectMembersResult], error) {
 	if maxPages == 0 {
 		maxPages = 64
@@ -3312,6 +3519,77 @@ const ProjectSummaryQueryPlanHash = "9c60b3cc6235f177482c0a46e06134c8c5d030e1d35
 
 var ProjectSummaryOperation = riffdb.Operation{Name: "ticketdesk_project_summary", InputSchemaHash: "09bcdc1788d66641ac2def372383c69f620a3006fa4cd7763832752bf75b2c30"}
 
+func decodeProjectSummaryFoundProject(value riffdb.Value) (ProjectSummaryFoundProject, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return ProjectSummaryFoundProject{}, err
+	}
+	var result ProjectSummaryFoundProject
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "name")
+	if err != nil {
+		return result, err
+	}
+	result.Name, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeProjectSummaryFoundRecentTicketsRow(value riffdb.Value) (ProjectSummaryFoundRecentTicketsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return ProjectSummaryFoundRecentTicketsRow{}, err
+	}
+	var result ProjectSummaryFoundRecentTicketsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "ticket_id")
+	if err != nil {
+		return result, err
+	}
+	result.TicketId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "status")
+	if err != nil {
+		return result, err
+	}
+	result.Status, err = func() (TicketStatus, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return TicketStatus(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "updated_at")
+	if err != nil {
+		return result, err
+	}
+	result.UpdatedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
 func decodeProjectSummaryResult(value riffdb.Value) (ProjectSummaryResult, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -3333,26 +3611,7 @@ func decodeProjectSummaryResult(value riffdb.Value) (ProjectSummaryResult, error
 		if err != nil {
 			return nil, err
 		}
-		result.Project, err = func() (struct {
-			ProjectId string `json:"project_id"`
-			Name      string `json:"name"`
-		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
-			return struct {
-				ProjectId string `json:"project_id"`
-				Name      string `json:"name"`
-			}{}, err
-		}; var result struct {
-			ProjectId string `json:"project_id"`
-			Name      string `json:"name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "name"); if err != nil {
-			return result, err
-		}; result.Name, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }()
+		result.Project, err = decodeProjectSummaryFoundProject(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -3360,45 +3619,7 @@ func decodeProjectSummaryResult(value riffdb.Value) (ProjectSummaryResult, error
 		if err != nil {
 			return nil, err
 		}
-		result.RecentTickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId  string         `json:"ticket_id"`
-			Title     string         `json:"title"`
-			Status    TicketStatus   `json:"status"`
-			UpdatedAt riffdb.Instant `json:"updated_at"`
-		}, error) { return func() (struct {
-			TicketId  string         `json:"ticket_id"`
-			Title     string         `json:"title"`
-			Status    TicketStatus   `json:"status"`
-			UpdatedAt riffdb.Instant `json:"updated_at"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				TicketId  string         `json:"ticket_id"`
-				Title     string         `json:"title"`
-				Status    TicketStatus   `json:"status"`
-				UpdatedAt riffdb.Instant `json:"updated_at"`
-			}{}, err
-		}; var result struct {
-			TicketId  string         `json:"ticket_id"`
-			Title     string         `json:"title"`
-			Status    TicketStatus   `json:"status"`
-			UpdatedAt riffdb.Instant `json:"updated_at"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
-			return result, err
-		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "title"); if err != nil {
-			return result, err
-		}; result.Title, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "status"); if err != nil {
-			return result, err
-		}; result.Status, err = func() (TicketStatus, error) { raw, err := riffdb.EnumValue(raw); return TicketStatus(raw), err }(); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "updated_at"); if err != nil {
-			return result, err
-		}; result.UpdatedAt, err = riffdb.TimestampValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.RecentTickets, err = riffdb.DecodeValues(raw, decodeProjectSummaryFoundRecentTicketsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -3410,6 +3631,7 @@ func decodeProjectSummaryResult(value riffdb.Value) (ProjectSummaryResult, error
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func (client *Client) ProjectSummary(ctx context.Context, parameters ProjectSummaryParams, optionsList ...QueryOptions) (QueryResult[ProjectSummaryResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -3438,6 +3660,7 @@ func (client *Client) ProjectSummary(ctx context.Context, parameters ProjectSumm
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "ProjectSummary", PlanHash: ProjectSummaryQueryPlanHash}
 	return QueryResult[ProjectSummaryResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) ProjectSummaryAfterCommit(ctx context.Context, parameters ProjectSummaryParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[ProjectSummaryResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -3452,6 +3675,239 @@ func (client *Client) ProjectSummaryAfterCommit(ctx context.Context, parameters 
 const TicketPageQueryPlanHash = "ad03fde1180aacccb022d69a610d66b1e5ae62faf5456d5cb264ad134926f884"
 
 var TicketPageOperation = riffdb.Operation{Name: "ticketdesk_ticket_page", InputSchemaHash: "cd3d7f77ee75dee8d99ace0a2fc341057aeb943342378d0d22cd1fce32b9010b"}
+
+func decodeTicketPageFoundTicket(value riffdb.Value) (TicketPageFoundTicket, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPageFoundTicket{}, err
+	}
+	var result TicketPageFoundTicket
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "ticket_id")
+	if err != nil {
+		return result, err
+	}
+	result.TicketId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "status")
+	if err != nil {
+		return result, err
+	}
+	result.Status, err = func() (TicketStatus, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return TicketStatus(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "created_at")
+	if err != nil {
+		return result, err
+	}
+	result.CreatedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "updated_at")
+	if err != nil {
+		return result, err
+	}
+	result.UpdatedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPageFoundProject(value riffdb.Value) (TicketPageFoundProject, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPageFoundProject{}, err
+	}
+	var result TicketPageFoundProject
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "name")
+	if err != nil {
+		return result, err
+	}
+	result.Name, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPageFoundOrganization(value riffdb.Value) (TicketPageFoundOrganization, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPageFoundOrganization{}, err
+	}
+	var result TicketPageFoundOrganization
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "name")
+	if err != nil {
+		return result, err
+	}
+	result.Name, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPageFoundReporter(value riffdb.Value) (TicketPageFoundReporter, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPageFoundReporter{}, err
+	}
+	var result TicketPageFoundReporter
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "display_name")
+	if err != nil {
+		return result, err
+	}
+	result.DisplayName, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPageFoundAssignee(value riffdb.Value) (TicketPageFoundAssignee, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPageFoundAssignee{}, err
+	}
+	var result TicketPageFoundAssignee
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "display_name")
+	if err != nil {
+		return result, err
+	}
+	result.DisplayName, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPageFoundCommentsRow(value riffdb.Value) (TicketPageFoundCommentsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPageFoundCommentsRow{}, err
+	}
+	var result TicketPageFoundCommentsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "comment_id")
+	if err != nil {
+		return result, err
+	}
+	result.CommentId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "body")
+	if err != nil {
+		return result, err
+	}
+	result.Body, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "author_id")
+	if err != nil {
+		return result, err
+	}
+	result.AuthorId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "created_at")
+	if err != nil {
+		return result, err
+	}
+	result.CreatedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPageFoundLabelsRow(value riffdb.Value) (TicketPageFoundLabelsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPageFoundLabelsRow{}, err
+	}
+	var result TicketPageFoundLabelsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "label_id")
+	if err != nil {
+		return result, err
+	}
+	result.LabelId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "name")
+	if err != nil {
+		return result, err
+	}
+	result.Name, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
 
 func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 	fields, err := riffdb.RecordFields(value)
@@ -3474,54 +3930,7 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Ticket, err = func() (struct {
-			TicketId  string         `json:"ticket_id"`
-			ProjectId string         `json:"project_id"`
-			Title     string         `json:"title"`
-			Status    TicketStatus   `json:"status"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-			UpdatedAt riffdb.Instant `json:"updated_at"`
-		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
-			return struct {
-				TicketId  string         `json:"ticket_id"`
-				ProjectId string         `json:"project_id"`
-				Title     string         `json:"title"`
-				Status    TicketStatus   `json:"status"`
-				CreatedAt riffdb.Instant `json:"created_at"`
-				UpdatedAt riffdb.Instant `json:"updated_at"`
-			}{}, err
-		}; var result struct {
-			TicketId  string         `json:"ticket_id"`
-			ProjectId string         `json:"project_id"`
-			Title     string         `json:"title"`
-			Status    TicketStatus   `json:"status"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-			UpdatedAt riffdb.Instant `json:"updated_at"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
-			return result, err
-		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "title"); if err != nil {
-			return result, err
-		}; result.Title, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "status"); if err != nil {
-			return result, err
-		}; result.Status, err = func() (TicketStatus, error) { raw, err := riffdb.EnumValue(raw); return TicketStatus(raw), err }(); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "created_at"); if err != nil {
-			return result, err
-		}; result.CreatedAt, err = riffdb.TimestampValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "updated_at"); if err != nil {
-			return result, err
-		}; result.UpdatedAt, err = riffdb.TimestampValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }()
+		result.Ticket, err = decodeTicketPageFoundTicket(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -3529,26 +3938,7 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Project, err = func() (struct {
-			ProjectId string `json:"project_id"`
-			Name      string `json:"name"`
-		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
-			return struct {
-				ProjectId string `json:"project_id"`
-				Name      string `json:"name"`
-			}{}, err
-		}; var result struct {
-			ProjectId string `json:"project_id"`
-			Name      string `json:"name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "name"); if err != nil {
-			return result, err
-		}; result.Name, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }()
+		result.Project, err = decodeTicketPageFoundProject(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -3556,26 +3946,7 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Organization, err = func() (struct {
-			OrganizationId string `json:"organization_id"`
-			Name           string `json:"name"`
-		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
-			return struct {
-				OrganizationId string `json:"organization_id"`
-				Name           string `json:"name"`
-			}{}, err
-		}; var result struct {
-			OrganizationId string `json:"organization_id"`
-			Name           string `json:"name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil {
-			return result, err
-		}; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "name"); if err != nil {
-			return result, err
-		}; result.Name, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }()
+		result.Organization, err = decodeTicketPageFoundOrganization(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -3583,26 +3954,7 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Reporter, err = func() (struct {
-			UserId      string `json:"user_id"`
-			DisplayName string `json:"display_name"`
-		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
-			return struct {
-				UserId      string `json:"user_id"`
-				DisplayName string `json:"display_name"`
-			}{}, err
-		}; var result struct {
-			UserId      string `json:"user_id"`
-			DisplayName string `json:"display_name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
-			return result, err
-		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "display_name"); if err != nil {
-			return result, err
-		}; result.DisplayName, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }()
+		result.Reporter, err = decodeTicketPageFoundReporter(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -3610,29 +3962,7 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Assignee, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (struct {
-			UserId      string `json:"user_id"`
-			DisplayName string `json:"display_name"`
-		}, error) { return func() (struct {
-			UserId      string `json:"user_id"`
-			DisplayName string `json:"display_name"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				UserId      string `json:"user_id"`
-				DisplayName string `json:"display_name"`
-			}{}, err
-		}; var result struct {
-			UserId      string `json:"user_id"`
-			DisplayName string `json:"display_name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
-			return result, err
-		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "display_name"); if err != nil {
-			return result, err
-		}; result.DisplayName, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Assignee, err = riffdb.DecodeOptional(raw, decodeTicketPageFoundAssignee)
 		if err != nil {
 			return nil, err
 		}
@@ -3640,45 +3970,7 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Comments, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			CommentId string         `json:"comment_id"`
-			Body      string         `json:"body"`
-			AuthorId  string         `json:"author_id"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-		}, error) { return func() (struct {
-			CommentId string         `json:"comment_id"`
-			Body      string         `json:"body"`
-			AuthorId  string         `json:"author_id"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				CommentId string         `json:"comment_id"`
-				Body      string         `json:"body"`
-				AuthorId  string         `json:"author_id"`
-				CreatedAt riffdb.Instant `json:"created_at"`
-			}{}, err
-		}; var result struct {
-			CommentId string         `json:"comment_id"`
-			Body      string         `json:"body"`
-			AuthorId  string         `json:"author_id"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "comment_id"); if err != nil {
-			return result, err
-		}; result.CommentId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "body"); if err != nil {
-			return result, err
-		}; result.Body, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "author_id"); if err != nil {
-			return result, err
-		}; result.AuthorId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "created_at"); if err != nil {
-			return result, err
-		}; result.CreatedAt, err = riffdb.TimestampValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Comments, err = riffdb.DecodeValues(raw, decodeTicketPageFoundCommentsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -3686,29 +3978,7 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Labels, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			LabelId string `json:"label_id"`
-			Name    string `json:"name"`
-		}, error) { return func() (struct {
-			LabelId string `json:"label_id"`
-			Name    string `json:"name"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				LabelId string `json:"label_id"`
-				Name    string `json:"name"`
-			}{}, err
-		}; var result struct {
-			LabelId string `json:"label_id"`
-			Name    string `json:"name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "label_id"); if err != nil {
-			return result, err
-		}; result.LabelId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "name"); if err != nil {
-			return result, err
-		}; result.Name, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Labels, err = riffdb.DecodeValues(raw, decodeTicketPageFoundLabelsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -3723,6 +3993,7 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func (client *Client) TicketPage(ctx context.Context, parameters TicketPageParams, optionsList ...QueryOptions) (QueryResult[TicketPageResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -3750,6 +4021,7 @@ func (client *Client) TicketPage(ctx context.Context, parameters TicketPageParam
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "TicketPage", PlanHash: TicketPageQueryPlanHash}
 	return QueryResult[TicketPageResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) TicketPageAfterCommit(ctx context.Context, parameters TicketPageParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[TicketPageResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -3764,6 +4036,239 @@ func (client *Client) TicketPageAfterCommit(ctx context.Context, parameters Tick
 const TicketPagePagedQueryPlanHash = "80162e1d6b005f9a7a27b8a76b54e32107dfee8c2cadc4b1218567c7c74e8925"
 
 var TicketPagePagedOperation = riffdb.Operation{Name: "ticketdesk_ticket_page_paged", InputSchemaHash: "24e73f5e8fe92707c91f1fea4f5d0b60d49f141e22494ebe7a0f4f8d1eab7166"}
+
+func decodeTicketPagePagedFoundTicket(value riffdb.Value) (TicketPagePagedFoundTicket, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPagePagedFoundTicket{}, err
+	}
+	var result TicketPagePagedFoundTicket
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "ticket_id")
+	if err != nil {
+		return result, err
+	}
+	result.TicketId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "status")
+	if err != nil {
+		return result, err
+	}
+	result.Status, err = func() (TicketStatus, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return TicketStatus(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "created_at")
+	if err != nil {
+		return result, err
+	}
+	result.CreatedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "updated_at")
+	if err != nil {
+		return result, err
+	}
+	result.UpdatedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPagePagedFoundProject(value riffdb.Value) (TicketPagePagedFoundProject, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPagePagedFoundProject{}, err
+	}
+	var result TicketPagePagedFoundProject
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "name")
+	if err != nil {
+		return result, err
+	}
+	result.Name, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPagePagedFoundOrganization(value riffdb.Value) (TicketPagePagedFoundOrganization, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPagePagedFoundOrganization{}, err
+	}
+	var result TicketPagePagedFoundOrganization
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "name")
+	if err != nil {
+		return result, err
+	}
+	result.Name, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPagePagedFoundReporter(value riffdb.Value) (TicketPagePagedFoundReporter, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPagePagedFoundReporter{}, err
+	}
+	var result TicketPagePagedFoundReporter
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "display_name")
+	if err != nil {
+		return result, err
+	}
+	result.DisplayName, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPagePagedFoundAssignee(value riffdb.Value) (TicketPagePagedFoundAssignee, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPagePagedFoundAssignee{}, err
+	}
+	var result TicketPagePagedFoundAssignee
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "display_name")
+	if err != nil {
+		return result, err
+	}
+	result.DisplayName, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPagePagedFoundCommentsRow(value riffdb.Value) (TicketPagePagedFoundCommentsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPagePagedFoundCommentsRow{}, err
+	}
+	var result TicketPagePagedFoundCommentsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "comment_id")
+	if err != nil {
+		return result, err
+	}
+	result.CommentId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "body")
+	if err != nil {
+		return result, err
+	}
+	result.Body, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "author_id")
+	if err != nil {
+		return result, err
+	}
+	result.AuthorId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "created_at")
+	if err != nil {
+		return result, err
+	}
+	result.CreatedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeTicketPagePagedFoundLabelsRow(value riffdb.Value) (TicketPagePagedFoundLabelsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketPagePagedFoundLabelsRow{}, err
+	}
+	var result TicketPagePagedFoundLabelsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "label_id")
+	if err != nil {
+		return result, err
+	}
+	result.LabelId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "name")
+	if err != nil {
+		return result, err
+	}
+	result.Name, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
 
 func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, error) {
 	fields, err := riffdb.RecordFields(value)
@@ -3786,54 +4291,7 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 		if err != nil {
 			return nil, err
 		}
-		result.Ticket, err = func() (struct {
-			TicketId  string         `json:"ticket_id"`
-			ProjectId string         `json:"project_id"`
-			Title     string         `json:"title"`
-			Status    TicketStatus   `json:"status"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-			UpdatedAt riffdb.Instant `json:"updated_at"`
-		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
-			return struct {
-				TicketId  string         `json:"ticket_id"`
-				ProjectId string         `json:"project_id"`
-				Title     string         `json:"title"`
-				Status    TicketStatus   `json:"status"`
-				CreatedAt riffdb.Instant `json:"created_at"`
-				UpdatedAt riffdb.Instant `json:"updated_at"`
-			}{}, err
-		}; var result struct {
-			TicketId  string         `json:"ticket_id"`
-			ProjectId string         `json:"project_id"`
-			Title     string         `json:"title"`
-			Status    TicketStatus   `json:"status"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-			UpdatedAt riffdb.Instant `json:"updated_at"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
-			return result, err
-		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "title"); if err != nil {
-			return result, err
-		}; result.Title, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "status"); if err != nil {
-			return result, err
-		}; result.Status, err = func() (TicketStatus, error) { raw, err := riffdb.EnumValue(raw); return TicketStatus(raw), err }(); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "created_at"); if err != nil {
-			return result, err
-		}; result.CreatedAt, err = riffdb.TimestampValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "updated_at"); if err != nil {
-			return result, err
-		}; result.UpdatedAt, err = riffdb.TimestampValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }()
+		result.Ticket, err = decodeTicketPagePagedFoundTicket(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -3841,26 +4299,7 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 		if err != nil {
 			return nil, err
 		}
-		result.Project, err = func() (struct {
-			ProjectId string `json:"project_id"`
-			Name      string `json:"name"`
-		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
-			return struct {
-				ProjectId string `json:"project_id"`
-				Name      string `json:"name"`
-			}{}, err
-		}; var result struct {
-			ProjectId string `json:"project_id"`
-			Name      string `json:"name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "name"); if err != nil {
-			return result, err
-		}; result.Name, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }()
+		result.Project, err = decodeTicketPagePagedFoundProject(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -3868,26 +4307,7 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 		if err != nil {
 			return nil, err
 		}
-		result.Organization, err = func() (struct {
-			OrganizationId string `json:"organization_id"`
-			Name           string `json:"name"`
-		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
-			return struct {
-				OrganizationId string `json:"organization_id"`
-				Name           string `json:"name"`
-			}{}, err
-		}; var result struct {
-			OrganizationId string `json:"organization_id"`
-			Name           string `json:"name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil {
-			return result, err
-		}; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "name"); if err != nil {
-			return result, err
-		}; result.Name, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }()
+		result.Organization, err = decodeTicketPagePagedFoundOrganization(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -3895,26 +4315,7 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 		if err != nil {
 			return nil, err
 		}
-		result.Reporter, err = func() (struct {
-			UserId      string `json:"user_id"`
-			DisplayName string `json:"display_name"`
-		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
-			return struct {
-				UserId      string `json:"user_id"`
-				DisplayName string `json:"display_name"`
-			}{}, err
-		}; var result struct {
-			UserId      string `json:"user_id"`
-			DisplayName string `json:"display_name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
-			return result, err
-		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "display_name"); if err != nil {
-			return result, err
-		}; result.DisplayName, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }()
+		result.Reporter, err = decodeTicketPagePagedFoundReporter(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -3922,29 +4323,7 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 		if err != nil {
 			return nil, err
 		}
-		result.Assignee, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (struct {
-			UserId      string `json:"user_id"`
-			DisplayName string `json:"display_name"`
-		}, error) { return func() (struct {
-			UserId      string `json:"user_id"`
-			DisplayName string `json:"display_name"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				UserId      string `json:"user_id"`
-				DisplayName string `json:"display_name"`
-			}{}, err
-		}; var result struct {
-			UserId      string `json:"user_id"`
-			DisplayName string `json:"display_name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
-			return result, err
-		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "display_name"); if err != nil {
-			return result, err
-		}; result.DisplayName, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Assignee, err = riffdb.DecodeOptional(raw, decodeTicketPagePagedFoundAssignee)
 		if err != nil {
 			return nil, err
 		}
@@ -3952,45 +4331,7 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 		if err != nil {
 			return nil, err
 		}
-		result.Comments, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			CommentId string         `json:"comment_id"`
-			Body      string         `json:"body"`
-			AuthorId  string         `json:"author_id"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-		}, error) { return func() (struct {
-			CommentId string         `json:"comment_id"`
-			Body      string         `json:"body"`
-			AuthorId  string         `json:"author_id"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				CommentId string         `json:"comment_id"`
-				Body      string         `json:"body"`
-				AuthorId  string         `json:"author_id"`
-				CreatedAt riffdb.Instant `json:"created_at"`
-			}{}, err
-		}; var result struct {
-			CommentId string         `json:"comment_id"`
-			Body      string         `json:"body"`
-			AuthorId  string         `json:"author_id"`
-			CreatedAt riffdb.Instant `json:"created_at"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "comment_id"); if err != nil {
-			return result, err
-		}; result.CommentId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "body"); if err != nil {
-			return result, err
-		}; result.Body, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "author_id"); if err != nil {
-			return result, err
-		}; result.AuthorId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "created_at"); if err != nil {
-			return result, err
-		}; result.CreatedAt, err = riffdb.TimestampValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Comments, err = riffdb.DecodeValues(raw, decodeTicketPagePagedFoundCommentsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -3998,29 +4339,7 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 		if err != nil {
 			return nil, err
 		}
-		result.Labels, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			LabelId string `json:"label_id"`
-			Name    string `json:"name"`
-		}, error) { return func() (struct {
-			LabelId string `json:"label_id"`
-			Name    string `json:"name"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				LabelId string `json:"label_id"`
-				Name    string `json:"name"`
-			}{}, err
-		}; var result struct {
-			LabelId string `json:"label_id"`
-			Name    string `json:"name"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "label_id"); if err != nil {
-			return result, err
-		}; result.LabelId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "name"); if err != nil {
-			return result, err
-		}; result.Name, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Labels, err = riffdb.DecodeValues(raw, decodeTicketPagePagedFoundLabelsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -4035,6 +4354,7 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func (client *Client) TicketPagePaged(ctx context.Context, parameters TicketPagePagedParams, optionsList ...QueryOptions) (QueryResult[TicketPagePagedResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -4068,6 +4388,7 @@ func (client *Client) TicketPagePaged(ctx context.Context, parameters TicketPage
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "TicketPagePaged", PlanHash: TicketPagePagedQueryPlanHash}
 	return QueryResult[TicketPagePagedResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) TicketPagePagedAfterCommit(ctx context.Context, parameters TicketPagePagedParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[TicketPagePagedResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -4078,6 +4399,7 @@ func (client *Client) TicketPagePagedAfterCommit(ctx context.Context, parameters
 	options.ReadAfterCommit = &commitSequence
 	return client.TicketPagePaged(ctx, parameters, options)
 }
+
 func (client *Client) TicketPagePagedPages(ctx context.Context, parameters TicketPagePagedParams, maxPages uint32, optionsList ...QueryOptions) ([]QueryResult[TicketPagePagedResult], error) {
 	if maxPages == 0 {
 		maxPages = 64
@@ -4117,6 +4439,83 @@ const TicketQueueQueryPlanHash = "a3b9a852c3fe2748e210b6ae4a38be7bd3445f874d0948
 
 var TicketQueueOperation = riffdb.Operation{Name: "ticketdesk_ticket_queue", InputSchemaHash: "8bd9c7956b74fb8ae16b2e958f77daf2eae2c899b53171f3063d88a065440b68"}
 
+func decodeTicketQueueFoundTicketsRow(value riffdb.Value) (TicketQueueFoundTicketsRow, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return TicketQueueFoundTicketsRow{}, err
+	}
+	var result TicketQueueFoundTicketsRow
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "ticket_id")
+	if err != nil {
+		return result, err
+	}
+	result.TicketId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "project_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProjectId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "status")
+	if err != nil {
+		return result, err
+	}
+	result.Status, err = func() (TicketStatus, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return TicketStatus(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "updated_at")
+	if err != nil {
+		return result, err
+	}
+	result.UpdatedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "reporter_id")
+	if err != nil {
+		return result, err
+	}
+	result.ReporterId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "assignee_id")
+	if err != nil {
+		return result, err
+	}
+	result.AssigneeId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
 func decodeTicketQueueResult(value riffdb.Value) (TicketQueueResult, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -4138,77 +4537,7 @@ func decodeTicketQueueResult(value riffdb.Value) (TicketQueueResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			OrganizationId string         `json:"organization_id"`
-			TicketId       string         `json:"ticket_id"`
-			ProjectId      string         `json:"project_id"`
-			Title          string         `json:"title"`
-			Status         TicketStatus   `json:"status"`
-			UpdatedAt      riffdb.Instant `json:"updated_at"`
-			ReporterId     string         `json:"reporter_id"`
-			AssigneeId     string         `json:"assignee_id"`
-		}, error) { return func() (struct {
-			OrganizationId string         `json:"organization_id"`
-			TicketId       string         `json:"ticket_id"`
-			ProjectId      string         `json:"project_id"`
-			Title          string         `json:"title"`
-			Status         TicketStatus   `json:"status"`
-			UpdatedAt      riffdb.Instant `json:"updated_at"`
-			ReporterId     string         `json:"reporter_id"`
-			AssigneeId     string         `json:"assignee_id"`
-		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
-			return struct {
-				OrganizationId string         `json:"organization_id"`
-				TicketId       string         `json:"ticket_id"`
-				ProjectId      string         `json:"project_id"`
-				Title          string         `json:"title"`
-				Status         TicketStatus   `json:"status"`
-				UpdatedAt      riffdb.Instant `json:"updated_at"`
-				ReporterId     string         `json:"reporter_id"`
-				AssigneeId     string         `json:"assignee_id"`
-			}{}, err
-		}; var result struct {
-			OrganizationId string         `json:"organization_id"`
-			TicketId       string         `json:"ticket_id"`
-			ProjectId      string         `json:"project_id"`
-			Title          string         `json:"title"`
-			Status         TicketStatus   `json:"status"`
-			UpdatedAt      riffdb.Instant `json:"updated_at"`
-			ReporterId     string         `json:"reporter_id"`
-			AssigneeId     string         `json:"assignee_id"`
-		}; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil {
-			return result, err
-		}; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "ticket_id"); if err != nil {
-			return result, err
-		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "project_id"); if err != nil {
-			return result, err
-		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "title"); if err != nil {
-			return result, err
-		}; result.Title, err = riffdb.StringValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "status"); if err != nil {
-			return result, err
-		}; result.Status, err = func() (TicketStatus, error) { raw, err := riffdb.EnumValue(raw); return TicketStatus(raw), err }(); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "updated_at"); if err != nil {
-			return result, err
-		}; result.UpdatedAt, err = riffdb.TimestampValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "reporter_id"); if err != nil {
-			return result, err
-		}; result.ReporterId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; raw, err = requiredField(fields, "assignee_id"); if err != nil {
-			return result, err
-		}; result.AssigneeId, err = riffdb.UUIDValue(raw); if err != nil {
-			return result, err
-		}; return result, nil }() })
+		result.Tickets, err = riffdb.DecodeValues(raw, decodeTicketQueueFoundTicketsRow)
 		if err != nil {
 			return nil, err
 		}
@@ -4217,6 +4546,7 @@ func decodeTicketQueueResult(value riffdb.Value) (TicketQueueResult, error) {
 		return nil, errors.New("RiffDB driver returned unknown query outcome")
 	}
 }
+
 func (client *Client) TicketQueue(ctx context.Context, parameters TicketQueueParams, optionsList ...QueryOptions) (QueryResult[TicketQueueResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -4244,6 +4574,7 @@ func (client *Client) TicketQueue(ctx context.Context, parameters TicketQueuePar
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "TicketQueue", PlanHash: TicketQueueQueryPlanHash}
 	return QueryResult[TicketQueueResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
+
 func (client *Client) TicketQueueAfterCommit(ctx context.Context, parameters TicketQueueParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[TicketQueueResult], error) {
 	var options QueryOptions
 	if len(optionsList) > 1 {
@@ -4269,6 +4600,7 @@ func encodeAddProjectMemberInput(input AddProjectMemberInput) map[string]riffdb.
 		"organization_id": riffdb.UUID(input.OrganizationId),
 	}
 }
+
 func decodeAddProjectMemberOutcome(value riffdb.Value) (AddProjectMemberOutcome, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -4340,6 +4672,7 @@ func decodeAddProjectMemberOutcome(value riffdb.Value) (AddProjectMemberOutcome,
 		return nil, errors.New("RiffDB driver returned unknown command outcome")
 	}
 }
+
 func (client *Client) AddProjectMember(ctx context.Context, input AddProjectMemberInput) (CommandResult[AddProjectMemberOutcome], error) {
 	response, err := client.session.Invoke(ctx, AddProjectMemberOperation, encodeAddProjectMemberInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
 	if err != nil {
@@ -4352,6 +4685,7 @@ func (client *Client) AddProjectMember(ctx context.Context, input AddProjectMemb
 	client.observeCommit(response.ApplicationHead)
 	return CommandResult[AddProjectMemberOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: AddProjectMemberPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
 }
+
 func (client *Client) AddProjectMemberBatch(ctx context.Context, inputs []AddProjectMemberInput, concurrency, checkpoint uint32) (BatchResult[AddProjectMemberOutcome], error) {
 	encoded := make([]map[string]riffdb.Value, len(inputs))
 	for index, input := range inputs {
@@ -4392,6 +4726,7 @@ func encodeAttachLabelInput(input AttachLabelInput) map[string]riffdb.Value {
 		"organization_id": riffdb.UUID(input.OrganizationId),
 	}
 }
+
 func decodeAttachLabelOutcome(value riffdb.Value) (AttachLabelOutcome, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -4463,6 +4798,7 @@ func decodeAttachLabelOutcome(value riffdb.Value) (AttachLabelOutcome, error) {
 		return nil, errors.New("RiffDB driver returned unknown command outcome")
 	}
 }
+
 func (client *Client) AttachLabel(ctx context.Context, input AttachLabelInput) (CommandResult[AttachLabelOutcome], error) {
 	response, err := client.session.Invoke(ctx, AttachLabelOperation, encodeAttachLabelInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
 	if err != nil {
@@ -4475,6 +4811,7 @@ func (client *Client) AttachLabel(ctx context.Context, input AttachLabelInput) (
 	client.observeCommit(response.ApplicationHead)
 	return CommandResult[AttachLabelOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: AttachLabelPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
 }
+
 func (client *Client) AttachLabelBatch(ctx context.Context, inputs []AttachLabelInput, concurrency, checkpoint uint32) (BatchResult[AttachLabelOutcome], error) {
 	encoded := make([]map[string]riffdb.Value, len(inputs))
 	for index, input := range inputs {
@@ -4517,6 +4854,7 @@ func encodeCloseTicketWithCommentInput(input CloseTicketWithCommentInput) map[st
 		"organization_id": riffdb.UUID(input.OrganizationId),
 	}
 }
+
 func decodeCloseTicketWithCommentOutcome(value riffdb.Value) (CloseTicketWithCommentOutcome, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -4599,6 +4937,7 @@ func decodeCloseTicketWithCommentOutcome(value riffdb.Value) (CloseTicketWithCom
 		return nil, errors.New("RiffDB driver returned unknown command outcome")
 	}
 }
+
 func (client *Client) CloseTicketWithComment(ctx context.Context, input CloseTicketWithCommentInput) (CommandResult[CloseTicketWithCommentOutcome], error) {
 	response, err := client.session.Invoke(ctx, CloseTicketWithCommentOperation, encodeCloseTicketWithCommentInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
 	if err != nil {
@@ -4611,6 +4950,7 @@ func (client *Client) CloseTicketWithComment(ctx context.Context, input CloseTic
 	client.observeCommit(response.ApplicationHead)
 	return CommandResult[CloseTicketWithCommentOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CloseTicketWithCommentPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
 }
+
 func (client *Client) CloseTicketWithCommentBatch(ctx context.Context, inputs []CloseTicketWithCommentInput, concurrency, checkpoint uint32) (BatchResult[CloseTicketWithCommentOutcome], error) {
 	encoded := make([]map[string]riffdb.Value, len(inputs))
 	for index, input := range inputs {
@@ -4653,6 +4993,7 @@ func encodeCreateCommentInput(input CreateCommentInput) map[string]riffdb.Value 
 		"organization_id": riffdb.UUID(input.OrganizationId),
 	}
 }
+
 func decodeCreateCommentOutcome(value riffdb.Value) (CreateCommentOutcome, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -4716,6 +5057,7 @@ func decodeCreateCommentOutcome(value riffdb.Value) (CreateCommentOutcome, error
 		return nil, errors.New("RiffDB driver returned unknown command outcome")
 	}
 }
+
 func (client *Client) CreateComment(ctx context.Context, input CreateCommentInput) (CommandResult[CreateCommentOutcome], error) {
 	response, err := client.session.Invoke(ctx, CreateCommentOperation, encodeCreateCommentInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
 	if err != nil {
@@ -4728,6 +5070,7 @@ func (client *Client) CreateComment(ctx context.Context, input CreateCommentInpu
 	client.observeCommit(response.ApplicationHead)
 	return CommandResult[CreateCommentOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateCommentPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
 }
+
 func (client *Client) CreateCommentBatch(ctx context.Context, inputs []CreateCommentInput, concurrency, checkpoint uint32) (BatchResult[CreateCommentOutcome], error) {
 	encoded := make([]map[string]riffdb.Value, len(inputs))
 	for index, input := range inputs {
@@ -4768,6 +5111,7 @@ func encodeCreateLabelInput(input CreateLabelInput) map[string]riffdb.Value {
 		"organization_id": riffdb.UUID(input.OrganizationId),
 	}
 }
+
 func decodeCreateLabelOutcome(value riffdb.Value) (CreateLabelOutcome, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -4820,6 +5164,7 @@ func decodeCreateLabelOutcome(value riffdb.Value) (CreateLabelOutcome, error) {
 		return nil, errors.New("RiffDB driver returned unknown command outcome")
 	}
 }
+
 func (client *Client) CreateLabel(ctx context.Context, input CreateLabelInput) (CommandResult[CreateLabelOutcome], error) {
 	response, err := client.session.Invoke(ctx, CreateLabelOperation, encodeCreateLabelInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
 	if err != nil {
@@ -4832,6 +5177,7 @@ func (client *Client) CreateLabel(ctx context.Context, input CreateLabelInput) (
 	client.observeCommit(response.ApplicationHead)
 	return CommandResult[CreateLabelOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateLabelPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
 }
+
 func (client *Client) CreateLabelBatch(ctx context.Context, inputs []CreateLabelInput, concurrency, checkpoint uint32) (BatchResult[CreateLabelOutcome], error) {
 	encoded := make([]map[string]riffdb.Value, len(inputs))
 	for index, input := range inputs {
@@ -4871,6 +5217,7 @@ func encodeCreateOrganizationInput(input CreateOrganizationInput) map[string]rif
 		"organization_id": riffdb.UUID(input.OrganizationId),
 	}
 }
+
 func decodeCreateOrganizationOutcome(value riffdb.Value) (CreateOrganizationOutcome, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -4912,6 +5259,7 @@ func decodeCreateOrganizationOutcome(value riffdb.Value) (CreateOrganizationOutc
 		return nil, errors.New("RiffDB driver returned unknown command outcome")
 	}
 }
+
 func (client *Client) CreateOrganization(ctx context.Context, input CreateOrganizationInput) (CommandResult[CreateOrganizationOutcome], error) {
 	response, err := client.session.Invoke(ctx, CreateOrganizationOperation, encodeCreateOrganizationInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
 	if err != nil {
@@ -4924,6 +5272,7 @@ func (client *Client) CreateOrganization(ctx context.Context, input CreateOrgani
 	client.observeCommit(response.ApplicationHead)
 	return CommandResult[CreateOrganizationOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateOrganizationPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
 }
+
 func (client *Client) CreateOrganizationBatch(ctx context.Context, inputs []CreateOrganizationInput, concurrency, checkpoint uint32) (BatchResult[CreateOrganizationOutcome], error) {
 	encoded := make([]map[string]riffdb.Value, len(inputs))
 	for index, input := range inputs {
@@ -4964,6 +5313,7 @@ func encodeCreateProjectInput(input CreateProjectInput) map[string]riffdb.Value 
 		"organization_id": riffdb.UUID(input.OrganizationId),
 	}
 }
+
 func decodeCreateProjectOutcome(value riffdb.Value) (CreateProjectOutcome, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -5016,6 +5366,7 @@ func decodeCreateProjectOutcome(value riffdb.Value) (CreateProjectOutcome, error
 		return nil, errors.New("RiffDB driver returned unknown command outcome")
 	}
 }
+
 func (client *Client) CreateProject(ctx context.Context, input CreateProjectInput) (CommandResult[CreateProjectOutcome], error) {
 	response, err := client.session.Invoke(ctx, CreateProjectOperation, encodeCreateProjectInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
 	if err != nil {
@@ -5028,6 +5379,7 @@ func (client *Client) CreateProject(ctx context.Context, input CreateProjectInpu
 	client.observeCommit(response.ApplicationHead)
 	return CommandResult[CreateProjectOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateProjectPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
 }
+
 func (client *Client) CreateProjectBatch(ctx context.Context, inputs []CreateProjectInput, concurrency, checkpoint uint32) (BatchResult[CreateProjectOutcome], error) {
 	encoded := make([]map[string]riffdb.Value, len(inputs))
 	for index, input := range inputs {
@@ -5072,6 +5424,7 @@ func encodeCreateTicketInput(input CreateTicketInput) map[string]riffdb.Value {
 		"organization_id": riffdb.UUID(input.OrganizationId),
 	}
 }
+
 func decodeCreateTicketOutcome(value riffdb.Value) (CreateTicketOutcome, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -5146,6 +5499,7 @@ func decodeCreateTicketOutcome(value riffdb.Value) (CreateTicketOutcome, error) 
 		return nil, errors.New("RiffDB driver returned unknown command outcome")
 	}
 }
+
 func (client *Client) CreateTicket(ctx context.Context, input CreateTicketInput) (CommandResult[CreateTicketOutcome], error) {
 	response, err := client.session.Invoke(ctx, CreateTicketOperation, encodeCreateTicketInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
 	if err != nil {
@@ -5158,6 +5512,7 @@ func (client *Client) CreateTicket(ctx context.Context, input CreateTicketInput)
 	client.observeCommit(response.ApplicationHead)
 	return CommandResult[CreateTicketOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateTicketPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
 }
+
 func (client *Client) CreateTicketBatch(ctx context.Context, inputs []CreateTicketInput, concurrency, checkpoint uint32) (BatchResult[CreateTicketOutcome], error) {
 	encoded := make([]map[string]riffdb.Value, len(inputs))
 	for index, input := range inputs {
@@ -5199,6 +5554,7 @@ func encodeCreateUserInput(input CreateUserInput) map[string]riffdb.Value {
 		"organization_id": riffdb.UUID(input.OrganizationId),
 	}
 }
+
 func decodeCreateUserOutcome(value riffdb.Value) (CreateUserOutcome, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -5251,6 +5607,7 @@ func decodeCreateUserOutcome(value riffdb.Value) (CreateUserOutcome, error) {
 		return nil, errors.New("RiffDB driver returned unknown command outcome")
 	}
 }
+
 func (client *Client) CreateUser(ctx context.Context, input CreateUserInput) (CommandResult[CreateUserOutcome], error) {
 	response, err := client.session.Invoke(ctx, CreateUserOperation, encodeCreateUserInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
 	if err != nil {
@@ -5263,6 +5620,7 @@ func (client *Client) CreateUser(ctx context.Context, input CreateUserInput) (Co
 	client.observeCommit(response.ApplicationHead)
 	return CommandResult[CreateUserOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateUserPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
 }
+
 func (client *Client) CreateUserBatch(ctx context.Context, inputs []CreateUserInput, concurrency, checkpoint uint32) (BatchResult[CreateUserOutcome], error) {
 	encoded := make([]map[string]riffdb.Value, len(inputs))
 	for index, input := range inputs {
@@ -5308,6 +5666,7 @@ func encodeOpenTicketWithLabelsInput(input OpenTicketWithLabelsInput) map[string
 		"organization_id": riffdb.UUID(input.OrganizationId),
 	}
 }
+
 func decodeOpenTicketWithLabelsOutcome(value riffdb.Value) (OpenTicketWithLabelsOutcome, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -5428,6 +5787,7 @@ func decodeOpenTicketWithLabelsOutcome(value riffdb.Value) (OpenTicketWithLabels
 		return nil, errors.New("RiffDB driver returned unknown command outcome")
 	}
 }
+
 func (client *Client) OpenTicketWithLabels(ctx context.Context, input OpenTicketWithLabelsInput) (CommandResult[OpenTicketWithLabelsOutcome], error) {
 	response, err := client.session.Invoke(ctx, OpenTicketWithLabelsOperation, encodeOpenTicketWithLabelsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
 	if err != nil {
@@ -5440,6 +5800,7 @@ func (client *Client) OpenTicketWithLabels(ctx context.Context, input OpenTicket
 	client.observeCommit(response.ApplicationHead)
 	return CommandResult[OpenTicketWithLabelsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: OpenTicketWithLabelsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
 }
+
 func (client *Client) OpenTicketWithLabelsBatch(ctx context.Context, inputs []OpenTicketWithLabelsInput, concurrency, checkpoint uint32) (BatchResult[OpenTicketWithLabelsOutcome], error) {
 	encoded := make([]map[string]riffdb.Value, len(inputs))
 	for index, input := range inputs {
@@ -5483,6 +5844,7 @@ func encodeSwapMemberRolesInput(input SwapMemberRolesInput) map[string]riffdb.Va
 		"organization_id": riffdb.UUID(input.OrganizationId),
 	}
 }
+
 func decodeSwapMemberRolesOutcome(value riffdb.Value) (SwapMemberRolesOutcome, error) {
 	fields, err := riffdb.RecordFields(value)
 	if err != nil {
@@ -5543,6 +5905,7 @@ func decodeSwapMemberRolesOutcome(value riffdb.Value) (SwapMemberRolesOutcome, e
 		return nil, errors.New("RiffDB driver returned unknown command outcome")
 	}
 }
+
 func (client *Client) SwapMemberRoles(ctx context.Context, input SwapMemberRolesInput) (CommandResult[SwapMemberRolesOutcome], error) {
 	response, err := client.session.Invoke(ctx, SwapMemberRolesOperation, encodeSwapMemberRolesInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
 	if err != nil {
@@ -5555,6 +5918,7 @@ func (client *Client) SwapMemberRoles(ctx context.Context, input SwapMemberRoles
 	client.observeCommit(response.ApplicationHead)
 	return CommandResult[SwapMemberRolesOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: SwapMemberRolesPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
 }
+
 func (client *Client) SwapMemberRolesBatch(ctx context.Context, inputs []SwapMemberRolesInput, concurrency, checkpoint uint32) (BatchResult[SwapMemberRolesOutcome], error) {
 	encoded := make([]map[string]riffdb.Value, len(inputs))
 	for index, input := range inputs {
@@ -5589,6 +5953,7 @@ func requiredString(fields map[string]riffdb.Value, name string) (string, error)
 	}
 	return riffdb.StringValue(value)
 }
+
 func requiredU64(fields map[string]riffdb.Value, name string) (uint64, error) {
 	value, err := requiredField(fields, name)
 	if err != nil {
@@ -5596,6 +5961,7 @@ func requiredU64(fields map[string]riffdb.Value, name string) (uint64, error) {
 	}
 	return riffdb.U64Value(value)
 }
+
 func requiredU32(fields map[string]riffdb.Value, name string) (uint32, error) {
 	value, err := requiredU64(fields, name)
 	if err != nil || value > uint64(^uint32(0)) {
@@ -5603,6 +5969,7 @@ func requiredU32(fields map[string]riffdb.Value, name string) (uint32, error) {
 	}
 	return uint32(value), nil
 }
+
 func requiredField(fields map[string]riffdb.Value, name string) (riffdb.Value, error) {
 	value, ok := fields[name]
 	if !ok {

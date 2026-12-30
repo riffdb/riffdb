@@ -3262,6 +3262,7 @@ export {
   DRIVER_PROTOCOL_VERSION,
   DRIVER_VALUE_REGISTRY_HASH,
   DriverApplicationError,
+  DriverApplicationError as RiffDbApplicationError,
   DriverApplicationTransport,
   resolveTransportOptionsFromEnv,
 } from "./driver.js";

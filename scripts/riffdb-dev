@@ -285,7 +285,7 @@ fi
 if ((generic_application)); then
     application_source="$application_root/riffdb.application.json"
     "$riffdb" application lock "$application_source" --write "${lock_sync_args[@]}"
-    "$riffdb" application generate "$application_source" --locked
+    "$riffdb" application generate "$application_source" --locked >/dev/null
     application_manifest="$application_root/generated/riffdb.application.exact.json"
     "$repo_root/scripts/check-application-boundary" "$application_root"
     contract="$application_root/$(jq -er '.contract.source' "$application_manifest")"
@@ -1086,7 +1086,7 @@ while kill -0 "$server_pid" 2>/dev/null; do
         if ! {
             if ((generic_application)); then
                 "$riffdb" application lock "$application_source" --write "${lock_sync_args[@]}" &&
-                    "$riffdb" application generate "$application_source" --locked &&
+                    "$riffdb" application generate "$application_source" --locked >/dev/null &&
                     "$repo_root/scripts/check-application-boundary" "$application_root" &&
                     stage_application_queries
             fi &&
@@ -1106,7 +1106,7 @@ while kill -0 "$server_pid" 2>/dev/null; do
         if {
             if ((generic_application)); then
                 "$riffdb" application lock "$application_source" --write "${lock_sync_args[@]}" &&
-                    "$riffdb" application generate "$application_source" --locked &&
+                    "$riffdb" application generate "$application_source" --locked >/dev/null &&
                     "$repo_root/scripts/check-application-boundary" "$application_root" &&
                     stage_application_queries
             fi &&

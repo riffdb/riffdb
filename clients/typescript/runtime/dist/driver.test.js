@@ -1813,3 +1813,49 @@ test("a_sibling_reaction_under_a_held_key_is_complete_and_acknowledged", async (
         await rm(root, { recursive: true, force: true });
     }
 });
+// ADR-0447 OBL-0447-2: errors thrown by DriverGeneratedApplicationTransport must match
+// both instanceof generated RiffDbApplicationError and instanceof DriverApplicationError.
+async function typescript_driver_errors_match_generated_riffdb_application_error_instanceof() {
+    const root = join(homedir(), "tmp", `riffdb-ts-error-parity-${process.pid}`);
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    const fixture = await DriverFixture.start((request) => {
+        if (request.type !== "invoke")
+            return undefined;
+        return {
+            type: "error",
+            request_id: request.request_id,
+            code: "RDB-AUTH-0214",
+            category: "authorization",
+            operation: "ExecuteQuery",
+            symbol_path: ["ticketdesk", "list_comments"],
+            authorization_diagnostic: "missing_permission",
+            message: "application operation is not authorized",
+            retryability: "not_retryable",
+            recovery_action: "obtain_permission",
+            outcome_uncertain: false,
+        };
+    });
+    try {
+        const generated = await import(await compileTicketDeskClient(root));
+        const runtimeIndex = await import("./index.js");
+        assert.equal(runtimeIndex.RiffDbApplicationError, DriverApplicationError, "@riffdb/application must re-export DriverApplicationError as RiffDbApplicationError");
+        const driver = await DriverApplicationTransport.connect({ socketPath: fixture.path, identity });
+        const client = generated.TicketDeskClient.fromTransport(new DriverGeneratedApplicationTransport(driver));
+        await assert.rejects(client.listComments({
+            organization_id: "018f0f79-7b5e-7c03-9b12-b16f57a4c998",
+            ticket_id: "018f0f79-7b5e-7c03-9b12-b16f57a4c999",
+        }), (err) => {
+            assert.ok(err instanceof DriverApplicationError, "error must match instanceof DriverApplicationError");
+            assert.ok(err instanceof generated.RiffDbApplicationError, "error must match instanceof generated RiffDbApplicationError");
+            assert.equal(err.details.code, "RDB-AUTH-0214");
+            assert.equal(err.details.authorizationDiagnostic, "missing_permission");
+            return true;
+        });
+        await driver.shutdown();
+    }
+    finally {
+        await fixture.close();
+        await rm(root, { recursive: true, force: true });
+    }
+}
+test("typescript_driver_errors_match_generated_riffdb_application_error_instanceof", typescript_driver_errors_match_generated_riffdb_application_error_instanceof);

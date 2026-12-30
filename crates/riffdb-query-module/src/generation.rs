@@ -5111,7 +5111,7 @@ export interface ApplicationErrorDetails {
   readonly recoveryAction: ApplicationRecoveryAction;
   readonly operation: ApplicationOperation;
   readonly contractLineage?: string;
-  readonly contractVersion?: number;
+  readonly contractVersion?: number | bigint;
   readonly operationSymbol?: string;
   readonly symbolPath: ReadonlyArray<string>;
   readonly authorizationDiagnostic?: AuthorizationDiagnosticCode;
@@ -5119,15 +5119,23 @@ export interface ApplicationErrorDetails {
   readonly resource?: ExecutionLimitResource;
   readonly sourceSpan?: { readonly start: number; readonly end: number };
   readonly fixes: ReadonlyArray<ApplicationFixCode>;
+  readonly retryability?: string;
+  readonly outcomeUncertain?: boolean;
   readonly traceId?: string;
   readonly incidentId?: string;
 }
 
+const RIFFDB_APPLICATION_ERROR = Symbol.for("riffdb.application.error");
+
 export class RiffDbApplicationError extends Error {
   public override readonly name = "RiffDbApplicationError";
+  public static override [Symbol.hasInstance](value: unknown): value is RiffDbApplicationError {
+    return value instanceof Error && (value as unknown as Record<PropertyKey, unknown>)[RIFFDB_APPLICATION_ERROR] === true;
+  }
   public constructor(public readonly details: ApplicationErrorDetails) {
     const diagnostic = details.authorizationDiagnostic ?? details.idempotencyDiagnostic;
     super(`${details.code}: ${details.message}${diagnostic === undefined ? "" : ` [diagnostic: ${diagnostic}]`} [${details.operation}]`);
+    Object.defineProperty(this, RIFFDB_APPLICATION_ERROR, { value: true });
   }
 }
 
@@ -6517,7 +6525,8 @@ mod tests {
 
         assert!(rust.contains("pub after: String,"));
         assert!(rust.contains("let generated_cursor = Some(self.0.after);"));
-        assert!(go.contains("After string"));
+        let go_compact = go.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(go_compact.contains("After string"));
         assert!(go.contains("options.Cursor = parameters.After"));
         assert!(typescript.contains("readonly after: string;"));
         assert!(python.contains("after: str\n"));
@@ -7216,8 +7225,9 @@ mod tests {
         assert!(typescript.contains("readonly done?: boolean | null;"));
         assert!(python.contains("title: str | None = None"));
         assert!(python.contains("done: bool | None = None"));
-        assert!(go.contains("Title *string"));
-        assert!(go.contains("Done *bool"));
+        let go_compact = go.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(go_compact.contains("Title *string"));
+        assert!(go_compact.contains("Done *bool"));
 
         // Per-query set bound constants and <query>All helpers with set chunking, cursor pagination, and applicationHead pinning
         assert!(
@@ -7294,7 +7304,7 @@ mod tests {
         assert!(typescript.contains("this.transport.executeCommandBatch(updateTodo(normalizedInputs[start]!), normalizedInputs, options.concurrency, start, this.commandAttemptBudget)"));
         assert!(typescript.contains("if (this.trackCausalWrites && item.result.commitSequence !== undefined && item.result.commitSequence > 0n && (this.lastCommitSeq === undefined || item.result.commitSequence > this.lastCommitSeq)) { this.lastCommitSeq = item.result.commitSequence; }"));
         assert!(go.contains("client.observeCommit(item.Result.CommitSequence)"));
-        assert!(go.contains("causalMu sync.Mutex"));
+        assert!(go_compact.contains("causalMu sync.Mutex"));
     }
 
     // req: MCP-010, MCP-020, MCP-021, MCP-040

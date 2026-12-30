@@ -49736,6 +49736,13 @@ work_packages:
     interface_safety: output/v1 JSON bytes stay frozen, json-v2 stays path-free, and capability diagnostics sanitize echoed tokens and never echo secrets.
     scale: Human diagnostic lines stay bounded by MAX_OUTPUT_BYTES and bounded diagnostic counts.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-30'
+    decisions_taken:
+    - Added render_compilation_diagnostics_with_source, render_contract_validation_with_source, and render_contract_deploy_with_source in crates/riffdb-cli/src/output.rs and wired contract validate, contract deploy, successor application lock --write, and project push preview in fixtures/compatibility/operation-adapters-v1/riffdb-cli/app.rs.in to render bounded code/line:column/expected/help spans in human output while keeping output/v1 JSON bytes verbatim.
+    - Enriched deployment_state_unsafe human and json-v2 diagnostics with concrete missing-parent (mkdir -p && chmod 0700) and octal-mode (current mode vs 0700) remedies while preserving frozen output/v1 bytes per fixtures/diagnostics/cli-output-v2/interface.json.
+    - Enumerated grant.permissions entries in capability create validation to report the offending index and sanitized ASCII-identifier permission token without echoing secrets, verified RED-then-GREEN by OBL-0447-1 (cli_syntax_deployment_and_capability_diagnostics_report_actionable_causes).
 - id: WP-1065
   name: TypeScript unified RiffDbApplicationError and DriverApplicationError parity
   tier: surface
@@ -49770,6 +49777,11 @@ work_packages:
     interface_safety: Generated client.ts stays zero-import and error validation remains owned by the Rust driver host.
     scale: Symbol property check is O(1) with zero extra allocations.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-30'
+    decisions_taken:
+    - Unified runtime instanceof matching between DriverApplicationError and generated RiffDbApplicationError via shared Symbol.for("riffdb.application.error") non-enumerable marker and static override [Symbol.hasInstance], re-exported DriverApplicationError as RiffDbApplicationError from @riffdb/application, aligned shared details field types for strict TypeScript, kept generated client.ts zero-import, rebuilt dist/ and scaffold assets, and verified RED-then-GREEN via OBL-0447-2 (54/54 TS runtime tests and dx_ergonomics).
 - id: WP-1066
   name: Go ErrorDetails snake_case JSON tags and gofmt-clean named projection rows
   tier: surface
@@ -49805,6 +49817,13 @@ work_packages:
     interface_safety: Generated Go types remain closed, immutable value wrappers preserving Rust driver validation.
     scale: Compile-time named struct emission and static JSON tags add O(1) metadata with zero runtime overhead.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-30'
+    decisions_taken:
+    - Added canonical snake_case json struct tags across all 15 fields of riffdb.ErrorDetails in clients/go/runtime/runtime.go and synced scaffold assets.
+    - Extracted named exported Go structs (<Query><Branch><Field>Row / <Query><Branch><Field>) and decoders for projected query rows and compact decoders instead of anonymous inline struct types, and added a pure-Rust deterministic UTF-8-preserving Go formatter (crates/riffdb-query-module/src/go_format.rs) producing gofmt-clean multi-line Go.
+    - Verified RED-then-GREEN via TestErrorDetailsJSONSnakeCase and OBL-0447-3 (generated_go_client_emits_named_projection_rows_gofmt_and_error_details_json_tags), plus full riffdb-query-module and check-sdk-runtimes suites.
 - id: WP-1067
   name: Language scaffolds, riffdb dev status/permissions, Python Ruff config, and doc fixes
   tier: surface
@@ -49849,3 +49868,10 @@ work_packages:
     interface_safety: Only workspace-tracked lock and generated source files use mode 0644; .riffdb credentials and state remain strictly 0700/0600.
     scale: Scaffold materialization and chmod are O(files) with fixed small file counts.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-30'
+    decisions_taken:
+    - Updated riffdb new --language rust to emit rust-toolchain.toml (1.99.1), strip internal template comments and cargo-machete metadata from materialized Cargo.toml, synchronize templates/application/Cargo.toml and Cargo.lock to 0.3.0 (wired into scripts/bump-version and removing the stale 0.2.5->0.1.0 sed rewrite in scripts/agent-application-alpha-package), and emit language-specific README.md guidance with natural JSON scalar seed examples.
+    - Excluded generated bindings in templates/application/pyproject.toml [tool.ruff], added # ruff: noqa to templates/generators/python/client.py.j2, deduplicated exact-lock stdout in scripts/riffdb-dev and scripts/riffdb-dev-installed, explicitly set mode 0644 on workspace lock/generated files in atomic_write_absolute while keeping .riffdb state 0700/0600, and updated docs/getting-started/AGENT-APPLICATION-QUICKSTART.md and docs/python-driver.md.
+    - Verified RED-then-GREEN via OBL-0447-4 (scaffolds_and_dev_loop_emit_toolchain_ruff_exclude_clean_permissions_and_single_status), bump-version --check/--self-test, check-generated, check-sdk-runtimes, and handbook check.

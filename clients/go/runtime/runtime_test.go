@@ -902,7 +902,7 @@ func TestDriverErrorKeepsClosedExecutionResource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(details), `"Resource":"hidden work ceiling"`) {
+	if !strings.Contains(string(details), `"resource":"hidden work ceiling"`) {
 		t.Fatalf("decoded details dropped the closed resource: %s", details)
 	}
 	for _, invalid := range [][]byte{
@@ -936,6 +936,54 @@ func TestApplicationUUIDIsAnyCanonicalLowercaseText(t *testing.T) {
 	} {
 		if err := validateOperation(operation, map[string]Value{"id": UUID(text)}); err == nil {
 			t.Fatalf("non-canonical uuid %s accepted", text)
+		}
+	}
+}
+
+// ADR-0447 OBL-0447-3: ErrorDetails marshals every field with canonical snake_case json tags.
+func TestErrorDetailsJSONSnakeCase(t *testing.T) {
+	version := uint64(2)
+	details := ErrorDetails{
+		Code:                    "RDB-AUTH-0214",
+		Category:                "authorization",
+		Operation:               "ExecuteQuery",
+		SymbolPath:              []string{"orders", "list"},
+		AuthorizationDiagnostic: "missing_permission",
+		ContractLineage:         "OrderDesk",
+		ContractVersion:         &version,
+		Message:                 "application operation is not authorized",
+		Retryability:            "not_retryable",
+		RecoveryAction:          "obtain_permission",
+		OutcomeUncertain:        false,
+	}
+	encoded, err := json.Marshal(details)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{
+		"code",
+		"category",
+		"operation",
+		"symbol_path",
+		"authorization_diagnostic",
+		"contract_lineage",
+		"contract_version",
+		"message",
+		"retryability",
+		"recovery_action",
+		"outcome_uncertain",
+	} {
+		if _, ok := decoded[key]; !ok {
+			t.Fatalf("ErrorDetails JSON missing snake_case key %q: %s", key, encoded)
+		}
+	}
+	for _, forbidden := range []string{"Code", "AuthorizationDiagnostic", "OutcomeUncertain"} {
+		if _, ok := decoded[forbidden]; ok {
+			t.Fatalf("ErrorDetails JSON must not emit PascalCase key %q: %s", forbidden, encoded)
 		}
 	}
 }

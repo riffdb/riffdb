@@ -394,7 +394,8 @@ query SearchTickets(
     assert!(rust.contains("pub status: Option<String>"));
     assert!(typescript.contains("readonly status?: string | null;"));
     assert!(python.contains("status: str | None = None"));
-    assert!(go.contains("Status *string"));
+    let go_compact = go.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(go_compact.contains("Status *string"));
     let input: serde_json::Value = serde_json::from_str(&mcp[0].input_schema).expect("MCP input");
     assert!(
         !input["required"]

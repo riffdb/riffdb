@@ -178,6 +178,7 @@ export interface DriverErrorDetails {
 export declare class DriverApplicationError extends Error {
     readonly details: DriverErrorDetails;
     readonly name = "DriverApplicationError";
+    static [Symbol.hasInstance](value: unknown): value is DriverApplicationError;
     constructor(details: DriverErrorDetails);
 }
 /**

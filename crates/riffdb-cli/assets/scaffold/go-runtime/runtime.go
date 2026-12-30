@@ -988,21 +988,21 @@ type ExecutionLimitResource string
 const HiddenWorkCeiling ExecutionLimitResource = "hidden work ceiling"
 
 type ErrorDetails struct {
-	Code                    string
-	Category                string
-	Operation               string
-	SymbolPath              []string
-	AuthorizationDiagnostic string
-	IdempotencyDiagnostic   string
-	Resource                ExecutionLimitResource `json:",omitempty"`
-	ContractLineage         string
-	ContractVersion         *uint64
-	TraceID                 string
-	IncidentID              string
-	Message                 string
-	Retryability            string
-	RecoveryAction          string
-	OutcomeUncertain        bool
+	Code                    string                 `json:"code"`
+	Category                string                 `json:"category"`
+	Operation               string                 `json:"operation,omitempty"`
+	SymbolPath              []string               `json:"symbol_path"`
+	AuthorizationDiagnostic string                 `json:"authorization_diagnostic,omitempty"`
+	IdempotencyDiagnostic   string                 `json:"idempotency_diagnostic,omitempty"`
+	Resource                ExecutionLimitResource `json:"resource,omitempty"`
+	ContractLineage         string                 `json:"contract_lineage,omitempty"`
+	ContractVersion         *uint64                `json:"contract_version,omitempty"`
+	TraceID                 string                 `json:"trace_id,omitempty"`
+	IncidentID              string                 `json:"incident_id,omitempty"`
+	Message                 string                 `json:"message"`
+	Retryability            string                 `json:"retryability"`
+	RecoveryAction          string                 `json:"recovery_action"`
+	OutcomeUncertain        bool                   `json:"outcome_uncertain"`
 }
 
 type ApplicationError struct{ Details ErrorDetails }

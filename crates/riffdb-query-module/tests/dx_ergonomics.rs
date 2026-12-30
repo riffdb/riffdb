@@ -111,10 +111,15 @@ fn generated_typescript_client_emits_enum_union_types_for_queries_and_commands()
     );
 }
 
+fn collapse_spaces(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[test]
 fn generated_go_client_emits_snake_case_json_struct_tags() {
     let (contract, module) = compile_fixture();
     let go = generate_go_application_client(&module, &contract, &[]);
+    let normalized = collapse_spaces(&go);
 
     for expected in [
         r#"StoreId string `json:"store_id"`"#,
@@ -125,7 +130,7 @@ fn generated_go_client_emits_snake_case_json_struct_tags() {
         r#"InitialStatus OrderStatus `json:"initial_status"`"#,
     ] {
         assert!(
-            go.contains(expected),
+            normalized.contains(expected),
             "expected Go struct tag `{expected}` in generated Go client:\n{go}"
         );
     }
@@ -184,6 +189,7 @@ fn generated_rust_client_types_contract_enum_fields_with_generated_enums() {
 fn generated_go_client_tags_outer_result_wrappers_with_snake_case_json() {
     let (contract, module) = compile_fixture();
     let go = generate_go_application_client(&module, &contract, &[]);
+    let normalized = collapse_spaces(&go);
 
     for expected in [
         r#"ContractLineage string `json:"contract_lineage"`"#,
@@ -194,8 +200,124 @@ fn generated_go_client_tags_outer_result_wrappers_with_snake_case_json() {
         r#"OutcomeURI string `json:"outcome_uri,omitempty"`"#,
     ] {
         assert!(
-            go.contains(expected),
+            normalized.contains(expected),
             "expected Go outer wrapper json tag `{expected}` in generated Go client:\n{go}"
         );
     }
+}
+
+#[test]
+fn generated_go_client_emits_named_projection_rows_gofmt_and_error_details_json_tags() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let (contract, module) = compile_fixture();
+    let go = generate_go_application_client(&module, &contract, &[]);
+
+    // 1. Named exported struct for projected query rows (no anonymous inline struct { ... }).
+    assert!(
+        go.contains("type OrdersByStatusFoundOrdersRow struct {"),
+        "expected named projected row struct OrdersByStatusFoundOrdersRow:\n{go}"
+    );
+    assert!(
+        go.contains("[]OrdersByStatusFoundOrdersRow"),
+        "expected OrdersByStatusFound.Orders to use []OrdersByStatusFoundOrdersRow:\n{go}"
+    );
+    assert!(
+        !go.contains("[]struct {"),
+        "generated Go client must not emit inline anonymous []struct {{ ... }} row types:\n{go}"
+    );
+
+    // 2. Generated Go client is gofmt-clean (multi-line structs/functions, zero gofmt diff).
+    let mut child = Command::new("gofmt")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gofmt");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(go.as_bytes())
+        .expect("write go source to gofmt");
+    let output = child.wait_with_output().expect("wait for gofmt");
+    assert!(
+        output.status.success(),
+        "gofmt failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let formatted = String::from_utf8(output.stdout).expect("utf8 gofmt output");
+    if formatted != go {
+        let mut diffs = String::new();
+        for (idx, (actual, expected)) in go.lines().zip(formatted.lines()).enumerate() {
+            if actual != expected {
+                diffs.push_str(&format!(
+                    "line {}:\n  actual:   {actual:?}\n  expected: {expected:?}\n",
+                    idx + 1
+                ));
+                if diffs.len() > 2000 {
+                    break;
+                }
+            }
+        }
+        panic!(
+            "generated Go client must be gofmt-clean (actual {} lines vs gofmt {} lines):\n{diffs}",
+            go.lines().count(),
+            formatted.lines().count()
+        );
+    }
+
+    // 3. clients/go/runtime/runtime.go ErrorDetails has snake_case json tags.
+    let runtime_go = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../clients/go/runtime/runtime.go"),
+    )
+    .expect("read runtime.go");
+    for expected in [
+        r#"`json:"code"`"#,
+        r#"`json:"authorization_diagnostic,omitempty"`"#,
+        r#"`json:"outcome_uncertain"`"#,
+    ] {
+        assert!(
+            runtime_go.contains(expected),
+            "expected ErrorDetails json tag {expected} in clients/go/runtime/runtime.go"
+        );
+    }
+}
+
+#[test]
+fn typescript_driver_errors_match_generated_riffdb_application_error_instanceof() {
+    let (contract, module) = compile_fixture();
+    let ts = generate_typescript_application_client(&module, &contract, &[]);
+
+    assert!(
+        !ts.contains("import ") && !ts.contains("from \"@riffdb/application\""),
+        "generated TypeScript client.ts must remain zero-import"
+    );
+    for expected in [
+        r#"const RIFFDB_APPLICATION_ERROR = Symbol.for("riffdb.application.error");"#,
+        "public static override [Symbol.hasInstance](value: unknown): value is RiffDbApplicationError",
+        "Object.defineProperty(this, RIFFDB_APPLICATION_ERROR, { value: true });",
+    ] {
+        assert!(
+            ts.contains(expected),
+            "generated TypeScript client missing error parity snippet `{expected}`:\n{ts}"
+        );
+    }
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let driver_ts = std::fs::read_to_string(root.join("clients/typescript/runtime/src/driver.ts"))
+        .expect("read driver.ts");
+    assert!(
+        driver_ts.contains(r#"Symbol.for("riffdb.application.error")"#)
+            && driver_ts.contains("public static override [Symbol.hasInstance]"),
+        "DriverApplicationError must share Symbol.for(\"riffdb.application.error\") and [Symbol.hasInstance]"
+    );
+    let index_ts = std::fs::read_to_string(root.join("clients/typescript/runtime/src/index.ts"))
+        .expect("read index.ts");
+    assert!(
+        index_ts.contains("DriverApplicationError as RiffDbApplicationError"),
+        "@riffdb/application must re-export DriverApplicationError as RiffDbApplicationError"
+    );
 }

@@ -10,6 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::QueryModule;
+use crate::go_format::format_generated_go;
 use crate::template_generation::{generate_canonical_generation_model, render_go_client_header};
 
 /// Generates one dependency-light Go package for all named queries and commands.
@@ -34,7 +35,143 @@ fn generate_go_client_inner(
     reactive_modules: &[ReactiveModulePlanV1],
 ) -> String {
     let model = generate_canonical_generation_model(module, contract, reactive_modules);
-    render_go_client_header(&model).expect("static Go template and model")
+    let raw = render_go_client_header(&model).expect("static Go template and model");
+    format_generated_go(&raw)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GoNamedRecordField {
+    pub(crate) name: String,
+    pub(crate) ty: String,
+    pub(crate) wire_name: String,
+    pub(crate) decode: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GoNamedRecordDef {
+    pub(crate) name: String,
+    pub(crate) fields: Vec<GoNamedRecordField>,
+}
+
+/// Resolves a `NamedTypeSchema` to a Go type name, extracting any `Record` projections
+/// into named exported structs (`<prefix>Row` inside lists/sets, `<prefix>` otherwise)
+/// instead of emitting anonymous inline `struct { ... }` types.
+pub(crate) fn go_named_type_with_records(
+    value: &NamedTypeSchema,
+    contract: &ContractBundle,
+    prefix: &str,
+    in_collection: bool,
+    records: &mut Vec<GoNamedRecordDef>,
+) -> String {
+    match value {
+        NamedTypeSchema::Optional(inner) => format!(
+            "*{}",
+            go_named_type_with_records(inner, contract, prefix, in_collection, records)
+        ),
+        NamedTypeSchema::Set(inner)
+        | NamedTypeSchema::BoundedSet { element: inner, .. }
+        | NamedTypeSchema::List { element: inner, .. } => format!(
+            "[]{}",
+            go_named_type_with_records(inner, contract, prefix, true, records)
+        ),
+        NamedTypeSchema::Record(fields) => {
+            let struct_name = if in_collection {
+                format!("{prefix}Row")
+            } else {
+                prefix.to_owned()
+            };
+            let mut record_fields = Vec::with_capacity(fields.len());
+            for field in fields {
+                let go_field = go_public(field.name());
+                let child_prefix = format!("{struct_name}{go_field}");
+                let field_ty = go_named_type_with_records(
+                    field.value_type(),
+                    contract,
+                    &child_prefix,
+                    false,
+                    records,
+                );
+                let field_decode = decode_named_expr_with_records(
+                    "raw",
+                    field.value_type(),
+                    contract,
+                    &child_prefix,
+                    false,
+                );
+                record_fields.push(GoNamedRecordField {
+                    name: go_field,
+                    ty: field_ty,
+                    wire_name: format!("{:?}", field.name()),
+                    decode: field_decode,
+                });
+            }
+            records.push(GoNamedRecordDef {
+                name: struct_name.clone(),
+                fields: record_fields,
+            });
+            struct_name
+        }
+        _ => go_named_type(value, contract),
+    }
+}
+
+pub(crate) fn decode_named_expr_with_records(
+    value: &str,
+    ty: &NamedTypeSchema,
+    contract: &ContractBundle,
+    prefix: &str,
+    in_collection: bool,
+) -> String {
+    match ty {
+        NamedTypeSchema::Optional(inner) => {
+            if matches!(inner.as_ref(), NamedTypeSchema::Record(_)) {
+                let struct_name = if in_collection {
+                    format!("{prefix}Row")
+                } else {
+                    prefix.to_owned()
+                };
+                format!("riffdb.DecodeOptional({value}, decode{struct_name})")
+            } else {
+                let mut scratch = Vec::new();
+                let inner_ty = go_named_type_with_records(
+                    inner,
+                    contract,
+                    prefix,
+                    in_collection,
+                    &mut scratch,
+                );
+                format!(
+                    "riffdb.DecodeOptional({value}, func(item riffdb.Value) ({inner_ty}, error) {{ return {} }})",
+                    decode_named_expr_with_records("item", inner, contract, prefix, in_collection)
+                )
+            }
+        }
+        NamedTypeSchema::Set(inner)
+        | NamedTypeSchema::BoundedSet { element: inner, .. }
+        | NamedTypeSchema::List { element: inner, .. } => {
+            if matches!(inner.as_ref(), NamedTypeSchema::Record(_)) {
+                let struct_name = format!("{prefix}Row");
+                format!("riffdb.DecodeValues({value}, decode{struct_name})")
+            } else {
+                let mut scratch = Vec::new();
+                let inner_ty =
+                    go_named_type_with_records(inner, contract, prefix, true, &mut scratch);
+                format!(
+                    "riffdb.DecodeValues({value}, func(item riffdb.Value) ({inner_ty}, error) {{ return {} }})",
+                    decode_named_expr_with_records("item", inner, contract, prefix, true)
+                )
+            }
+        }
+        NamedTypeSchema::Record(_) => {
+            let struct_name = if in_collection {
+                format!("{prefix}Row")
+            } else {
+                prefix.to_owned()
+            };
+            format!("decode{struct_name}({value})")
+        }
+        _ => decode_named_expr(value, ty, contract),
+    }
 }
 
 // Template helper expressions used while assembling the canonical model.

@@ -95,7 +95,7 @@ impl LocalDiagnostic {
                     "pass a nonempty --deployment-dir or RIFFDB_DEPLOYMENT_DIR path other than -"
                 }
                 DeploymentDirectoryCause::ParentMissing => {
-                    "create the parent directory of the deployment directory first"
+                    "create the parent directory of the deployment directory first (for example with mkdir -p and chmod 0700)"
                 }
                 DeploymentDirectoryCause::Symlink => {
                     "replace the symlink with a regular directory, or pass the canonical non-symlink path"
@@ -106,7 +106,7 @@ impl LocalDiagnostic {
                 DeploymentDirectoryCause::Uninspectable
                 | DeploymentDirectoryCause::CreateFailed
                 | DeploymentDirectoryCause::PermissionsFailed => {
-                    "grant the operator ownership and write permission on the deployment directory and its parent"
+                    "grant the operator ownership and mode 0700 permission on the deployment directory and its parent (for example chmod 0700)"
                 }
             },
             Self::DeploymentState(cause) => match cause {

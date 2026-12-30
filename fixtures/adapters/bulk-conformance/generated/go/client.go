@@ -15,73 +15,124 @@ const ContractVersion uint64 = 1
 const ContractBundleHash = "9bed2579aabacebfc35aeac1191dfeeea0727c10464000b9ca726d68b135401c"
 
 type QueryOptions = riffdb.Options
-type QueryIdentity struct { ContractLineage string `json:"contract_lineage"`; ContractVersion uint64 `json:"contract_version"`; ContractBundleHash string `json:"contract_bundle_hash"`; ModuleHash string `json:"module_hash"`; QueryName string `json:"query_name"`; PlanHash string `json:"plan_hash"` }
-type QueryResult[T any] struct { Value T `json:"value"`; Identity QueryIdentity `json:"identity"`; ApplicationHead uint64 `json:"application_head"`; NextCursor string `json:"next_cursor,omitempty"`; Disposition riffdb.QueryPageDisposition `json:"disposition"` }
-type WorkflowSuccessorRevision struct { Binding string `json:"binding"`; Revision uint64 `json:"revision"` }
-type CommandResult[T any] struct { Outcome T `json:"outcome"`; CommitSequence *uint64 `json:"commit_sequence,omitempty"`; ContractVersion uint64 `json:"contract_version"`; PlanHash string `json:"plan_hash"`; Replayed bool `json:"replayed"`; OutcomeURI string `json:"outcome_uri,omitempty"`; WorkflowRevisions []WorkflowSuccessorRevision `json:"workflow_revisions,omitempty"` }
-type BatchItem[T any] struct { Index uint32 `json:"index"`; Result *CommandResult[T] `json:"result,omitempty"`; Error error `json:"error,omitempty"` }
-type BatchResult[T any] struct { Items []BatchItem[T] `json:"items"`; Checkpoint uint32 `json:"checkpoint"`; Total uint32 `json:"total"` }
+type QueryIdentity struct {
+	ContractLineage    string `json:"contract_lineage"`
+	ContractVersion    uint64 `json:"contract_version"`
+	ContractBundleHash string `json:"contract_bundle_hash"`
+	ModuleHash         string `json:"module_hash"`
+	QueryName          string `json:"query_name"`
+	PlanHash           string `json:"plan_hash"`
+}
+
+type QueryResult[T any] struct {
+	Value           T                           `json:"value"`
+	Identity        QueryIdentity               `json:"identity"`
+	ApplicationHead uint64                      `json:"application_head"`
+	NextCursor      string                      `json:"next_cursor,omitempty"`
+	Disposition     riffdb.QueryPageDisposition `json:"disposition"`
+}
+
+type WorkflowSuccessorRevision struct {
+	Binding  string `json:"binding"`
+	Revision uint64 `json:"revision"`
+}
+
+type CommandResult[T any] struct {
+	Outcome           T                           `json:"outcome"`
+	CommitSequence    *uint64                     `json:"commit_sequence,omitempty"`
+	ContractVersion   uint64                      `json:"contract_version"`
+	PlanHash          string                      `json:"plan_hash"`
+	Replayed          bool                        `json:"replayed"`
+	OutcomeURI        string                      `json:"outcome_uri,omitempty"`
+	WorkflowRevisions []WorkflowSuccessorRevision `json:"workflow_revisions,omitempty"`
+}
+
+type BatchItem[T any] struct {
+	Index  uint32            `json:"index"`
+	Result *CommandResult[T] `json:"result,omitempty"`
+	Error  error             `json:"error,omitempty"`
+}
+
+type BatchResult[T any] struct {
+	Items      []BatchItem[T] `json:"items"`
+	Checkpoint uint32         `json:"checkpoint"`
+	Total      uint32         `json:"total"`
+}
+
 type InputBudgetCause string
+
 const (
-	CollectionCount InputBudgetCause = "collection_count"
-	IndividualValueBytes InputBudgetCause = "individual_value_bytes"
+	CollectionCount                InputBudgetCause = "collection_count"
+	IndividualValueBytes           InputBudgetCause = "individual_value_bytes"
 	AggregateCanonicalElementBytes InputBudgetCause = "aggregate_canonical_element_bytes"
 )
-type InputBudgetPath struct { Collection string `json:"collection"`; Index *int `json:"index,omitempty"`; Leaf string `json:"leaf"` }
-type InputBudgetError struct { Cause InputBudgetCause; Path InputBudgetPath }
-func (error *InputBudgetError) Error() string { return "generated command input exceeds its compiled budget" }
+
+type InputBudgetPath struct {
+	Collection string `json:"collection"`
+	Index      *int   `json:"index,omitempty"`
+	Leaf       string `json:"leaf"`
+}
+
+type InputBudgetError struct {
+	Cause InputBudgetCause
+	Path  InputBudgetPath
+}
+
+func (error *InputBudgetError) Error() string {
+	return "generated command input exceeds its compiled budget"
+}
 
 type Metric struct {
-	Name string `json:"name"`
-	Step int64 `json:"step"`
-	MetricId string `json:"metric_id"`
-	ValueMicros int64 `json:"value_micros"`
+	Name         string `json:"name"`
+	Step         int64  `json:"step"`
+	MetricId     string `json:"metric_id"`
+	ValueMicros  int64  `json:"value_micros"`
 	ExperimentId string `json:"experiment_id"`
 }
 
 type Document struct {
-	Title string `json:"title"`
-	SiteId string `json:"site_id"`
+	Title      string `json:"title"`
+	SiteId     string `json:"site_id"`
 	DocumentId string `json:"document_id"`
 }
 
 type FgaTuple struct {
-	Object string `json:"object"`
-	Subject string `json:"subject"`
+	Object   string `json:"object"`
+	Subject  string `json:"subject"`
 	Relation string `json:"relation"`
-	StoreId string `json:"store_id"`
-	TupleId string `json:"tuple_id"`
+	StoreId  string `json:"store_id"`
+	TupleId  string `json:"tuple_id"`
 }
 
 type Pipeline struct {
-	Name string `json:"name"`
-	PipelineId string `json:"pipeline_id"`
+	Name           string `json:"name"`
+	PipelineId     string `json:"pipeline_id"`
 	OrganizationId string `json:"organization_id"`
 }
 
 type PipelineStep struct {
-	StepId string `json:"step_id"`
-	RunText string `json:"run_text"`
-	PipelineId string `json:"pipeline_id"`
+	StepId         string `json:"step_id"`
+	RunText        string `json:"run_text"`
+	PipelineId     string `json:"pipeline_id"`
 	OrganizationId string `json:"organization_id"`
 }
 
 type MetricSummary struct {
-	Revision uint64 `json:"revision"`
+	Revision     uint64 `json:"revision"`
 	ExperimentId string `json:"experiment_id"`
 }
 
 type RestrictChild struct {
-	ChildId string `json:"child_id"`
+	ChildId  string `json:"child_id"`
 	ParentId string `json:"parent_id"`
 	TenantId string `json:"tenant_id"`
 }
 
 type PolicyMutation struct {
-	Context *[]byte `json:"context"`
-	Relation string `json:"relation"`
-	MutationId string `json:"mutation_id"`
-	OrganizationId string `json:"organization_id"`
+	Context        *[]byte `json:"context"`
+	Relation       string  `json:"relation"`
+	MutationId     string  `json:"mutation_id"`
+	OrganizationId string  `json:"organization_id"`
 }
 
 type RestrictParent struct {
@@ -90,25 +141,25 @@ type RestrictParent struct {
 }
 
 type DocumentRevision struct {
-	Body string `json:"body"`
-	SiteId string `json:"site_id"`
+	Body       string `json:"body"`
+	SiteId     string `json:"site_id"`
 	DocumentId string `json:"document_id"`
 	RevisionId string `json:"revision_id"`
 }
 
 type DocumentGraphInput struct {
-	Body string `json:"body"`
-	Title string `json:"title"`
-	SiteId string `json:"site_id"`
+	Body       string `json:"body"`
+	Title      string `json:"title"`
+	SiteId     string `json:"site_id"`
 	DocumentId string `json:"document_id"`
 	RevisionId string `json:"revision_id"`
 }
 
 type PipelineGraphInput struct {
-	Name string `json:"name"`
-	StepId string `json:"step_id"`
-	RunText string `json:"run_text"`
-	PipelineId string `json:"pipeline_id"`
+	Name           string `json:"name"`
+	StepId         string `json:"step_id"`
+	RunText        string `json:"run_text"`
+	PipelineId     string `json:"pipeline_id"`
 	OrganizationId string `json:"organization_id"`
 }
 
@@ -117,509 +168,1930 @@ type GetFgaTupleParams struct {
 	TupleId string `json:"tuple_id"`
 }
 
-type GetFgaTupleResult interface { isGetFgaTupleResult() }
-type GetFgaTupleTupleFound struct {
-	Outcome string `json:"outcome"`
-	Tuple struct { StoreId string `json:"store_id"`; TupleId string `json:"tuple_id"`; Object string `json:"object"`; Relation string `json:"relation"`; Subject string `json:"subject"` } `json:"tuple"`
+type GetFgaTupleResult interface {
+	isGetFgaTupleResult()
 }
+
+type GetFgaTupleTupleFoundTuple struct {
+	StoreId  string `json:"store_id"`
+	TupleId  string `json:"tuple_id"`
+	Object   string `json:"object"`
+	Relation string `json:"relation"`
+	Subject  string `json:"subject"`
+}
+
+type GetFgaTupleTupleFound struct {
+	Outcome string                     `json:"outcome"`
+	Tuple   GetFgaTupleTupleFoundTuple `json:"tuple"`
+}
+
 func (GetFgaTupleTupleFound) isGetFgaTupleResult() {}
-func IsGetFgaTupleTupleFound(value GetFgaTupleResult) (GetFgaTupleTupleFound, bool) { branch, ok := value.(GetFgaTupleTupleFound); return branch, ok }
+func IsGetFgaTupleTupleFound(value GetFgaTupleResult) (GetFgaTupleTupleFound, bool) {
+	branch, ok := value.(GetFgaTupleTupleFound)
+	return branch, ok
+}
 
 type GetFgaTupleTupleNotFound struct {
 	Outcome string `json:"outcome"`
 }
+
 func (GetFgaTupleTupleNotFound) isGetFgaTupleResult() {}
-func IsGetFgaTupleTupleNotFound(value GetFgaTupleResult) (GetFgaTupleTupleNotFound, bool) { branch, ok := value.(GetFgaTupleTupleNotFound); return branch, ok }
+func IsGetFgaTupleTupleNotFound(value GetFgaTupleResult) (GetFgaTupleTupleNotFound, bool) {
+	branch, ok := value.(GetFgaTupleTupleNotFound)
+	return branch, ok
+}
 
 type CreateDocumentGraphsInput struct {
 	Documents []DocumentGraphInput `json:"documents"`
-	RequestId string `json:"request_id"`
+	RequestId string               `json:"request_id"`
 }
-type CreateDocumentGraphsOutcome interface { isCreateDocumentGraphsOutcome() }
+
+type CreateDocumentGraphsOutcome interface {
+	isCreateDocumentGraphsOutcome()
+}
+
 type CreateDocumentGraphsDocumentAlreadyExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateDocumentGraphsDocumentAlreadyExists) isCreateDocumentGraphsOutcome() {}
-func IsCreateDocumentGraphsDocumentAlreadyExists(value CreateDocumentGraphsOutcome) (CreateDocumentGraphsDocumentAlreadyExists, bool) { branch, ok := value.(CreateDocumentGraphsDocumentAlreadyExists); return branch, ok }
+func IsCreateDocumentGraphsDocumentAlreadyExists(value CreateDocumentGraphsOutcome) (CreateDocumentGraphsDocumentAlreadyExists, bool) {
+	branch, ok := value.(CreateDocumentGraphsDocumentAlreadyExists)
+	return branch, ok
+}
 
 type CreateDocumentGraphsDocumentGraphsCreated struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateDocumentGraphsDocumentGraphsCreated) isCreateDocumentGraphsOutcome() {}
-func IsCreateDocumentGraphsDocumentGraphsCreated(value CreateDocumentGraphsOutcome) (CreateDocumentGraphsDocumentGraphsCreated, bool) { branch, ok := value.(CreateDocumentGraphsDocumentGraphsCreated); return branch, ok }
+func IsCreateDocumentGraphsDocumentGraphsCreated(value CreateDocumentGraphsOutcome) (CreateDocumentGraphsDocumentGraphsCreated, bool) {
+	branch, ok := value.(CreateDocumentGraphsDocumentGraphsCreated)
+	return branch, ok
+}
 
 type CreateDocumentGraphsRevisionAlreadyExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateDocumentGraphsRevisionAlreadyExists) isCreateDocumentGraphsOutcome() {}
-func IsCreateDocumentGraphsRevisionAlreadyExists(value CreateDocumentGraphsOutcome) (CreateDocumentGraphsRevisionAlreadyExists, bool) { branch, ok := value.(CreateDocumentGraphsRevisionAlreadyExists); return branch, ok }
+func IsCreateDocumentGraphsRevisionAlreadyExists(value CreateDocumentGraphsOutcome) (CreateDocumentGraphsRevisionAlreadyExists, bool) {
+	branch, ok := value.(CreateDocumentGraphsRevisionAlreadyExists)
+	return branch, ok
+}
 
 type CreatePipelinesWithStepsInput struct {
 	Pipelines []PipelineGraphInput `json:"pipelines"`
-	RequestId string `json:"request_id"`
+	RequestId string               `json:"request_id"`
 }
-type CreatePipelinesWithStepsOutcome interface { isCreatePipelinesWithStepsOutcome() }
+
+type CreatePipelinesWithStepsOutcome interface {
+	isCreatePipelinesWithStepsOutcome()
+}
+
 type CreatePipelinesWithStepsPipelinesCreated struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreatePipelinesWithStepsPipelinesCreated) isCreatePipelinesWithStepsOutcome() {}
-func IsCreatePipelinesWithStepsPipelinesCreated(value CreatePipelinesWithStepsOutcome) (CreatePipelinesWithStepsPipelinesCreated, bool) { branch, ok := value.(CreatePipelinesWithStepsPipelinesCreated); return branch, ok }
+func IsCreatePipelinesWithStepsPipelinesCreated(value CreatePipelinesWithStepsOutcome) (CreatePipelinesWithStepsPipelinesCreated, bool) {
+	branch, ok := value.(CreatePipelinesWithStepsPipelinesCreated)
+	return branch, ok
+}
 
 type CreatePipelinesWithStepsStepAlreadyExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreatePipelinesWithStepsStepAlreadyExists) isCreatePipelinesWithStepsOutcome() {}
-func IsCreatePipelinesWithStepsStepAlreadyExists(value CreatePipelinesWithStepsOutcome) (CreatePipelinesWithStepsStepAlreadyExists, bool) { branch, ok := value.(CreatePipelinesWithStepsStepAlreadyExists); return branch, ok }
+func IsCreatePipelinesWithStepsStepAlreadyExists(value CreatePipelinesWithStepsOutcome) (CreatePipelinesWithStepsStepAlreadyExists, bool) {
+	branch, ok := value.(CreatePipelinesWithStepsStepAlreadyExists)
+	return branch, ok
+}
 
 type CreatePipelinesWithStepsPipelineAlreadyExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreatePipelinesWithStepsPipelineAlreadyExists) isCreatePipelinesWithStepsOutcome() {}
-func IsCreatePipelinesWithStepsPipelineAlreadyExists(value CreatePipelinesWithStepsOutcome) (CreatePipelinesWithStepsPipelineAlreadyExists, bool) { branch, ok := value.(CreatePipelinesWithStepsPipelineAlreadyExists); return branch, ok }
+func IsCreatePipelinesWithStepsPipelineAlreadyExists(value CreatePipelinesWithStepsOutcome) (CreatePipelinesWithStepsPipelineAlreadyExists, bool) {
+	branch, ok := value.(CreatePipelinesWithStepsPipelineAlreadyExists)
+	return branch, ok
+}
 
 type CreateRestrictChildrenInput struct {
-	Children []RestrictChild `json:"children"`
-	RequestId string `json:"request_id"`
+	Children  []RestrictChild `json:"children"`
+	RequestId string          `json:"request_id"`
 }
-type CreateRestrictChildrenOutcome interface { isCreateRestrictChildrenOutcome() }
+
+type CreateRestrictChildrenOutcome interface {
+	isCreateRestrictChildrenOutcome()
+}
+
 type CreateRestrictChildrenChildAlreadyExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateRestrictChildrenChildAlreadyExists) isCreateRestrictChildrenOutcome() {}
-func IsCreateRestrictChildrenChildAlreadyExists(value CreateRestrictChildrenOutcome) (CreateRestrictChildrenChildAlreadyExists, bool) { branch, ok := value.(CreateRestrictChildrenChildAlreadyExists); return branch, ok }
+func IsCreateRestrictChildrenChildAlreadyExists(value CreateRestrictChildrenOutcome) (CreateRestrictChildrenChildAlreadyExists, bool) {
+	branch, ok := value.(CreateRestrictChildrenChildAlreadyExists)
+	return branch, ok
+}
 
 type CreateRestrictChildrenRestrictParentRequired struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateRestrictChildrenRestrictParentRequired) isCreateRestrictChildrenOutcome() {}
-func IsCreateRestrictChildrenRestrictParentRequired(value CreateRestrictChildrenOutcome) (CreateRestrictChildrenRestrictParentRequired, bool) { branch, ok := value.(CreateRestrictChildrenRestrictParentRequired); return branch, ok }
+func IsCreateRestrictChildrenRestrictParentRequired(value CreateRestrictChildrenOutcome) (CreateRestrictChildrenRestrictParentRequired, bool) {
+	branch, ok := value.(CreateRestrictChildrenRestrictParentRequired)
+	return branch, ok
+}
 
 type CreateRestrictChildrenRestrictChildrenCreated struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateRestrictChildrenRestrictChildrenCreated) isCreateRestrictChildrenOutcome() {}
-func IsCreateRestrictChildrenRestrictChildrenCreated(value CreateRestrictChildrenOutcome) (CreateRestrictChildrenRestrictChildrenCreated, bool) { branch, ok := value.(CreateRestrictChildrenRestrictChildrenCreated); return branch, ok }
+func IsCreateRestrictChildrenRestrictChildrenCreated(value CreateRestrictChildrenOutcome) (CreateRestrictChildrenRestrictChildrenCreated, bool) {
+	branch, ok := value.(CreateRestrictChildrenRestrictChildrenCreated)
+	return branch, ok
+}
 
 type CreateRestrictParentsInput struct {
-	Parents []RestrictParent `json:"parents"`
-	RequestId string `json:"request_id"`
+	Parents   []RestrictParent `json:"parents"`
+	RequestId string           `json:"request_id"`
 }
-type CreateRestrictParentsOutcome interface { isCreateRestrictParentsOutcome() }
+
+type CreateRestrictParentsOutcome interface {
+	isCreateRestrictParentsOutcome()
+}
+
 type CreateRestrictParentsParentAlreadyExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateRestrictParentsParentAlreadyExists) isCreateRestrictParentsOutcome() {}
-func IsCreateRestrictParentsParentAlreadyExists(value CreateRestrictParentsOutcome) (CreateRestrictParentsParentAlreadyExists, bool) { branch, ok := value.(CreateRestrictParentsParentAlreadyExists); return branch, ok }
+func IsCreateRestrictParentsParentAlreadyExists(value CreateRestrictParentsOutcome) (CreateRestrictParentsParentAlreadyExists, bool) {
+	branch, ok := value.(CreateRestrictParentsParentAlreadyExists)
+	return branch, ok
+}
 
 type CreateRestrictParentsRestrictParentsCreated struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateRestrictParentsRestrictParentsCreated) isCreateRestrictParentsOutcome() {}
-func IsCreateRestrictParentsRestrictParentsCreated(value CreateRestrictParentsOutcome) (CreateRestrictParentsRestrictParentsCreated, bool) { branch, ok := value.(CreateRestrictParentsRestrictParentsCreated); return branch, ok }
+func IsCreateRestrictParentsRestrictParentsCreated(value CreateRestrictParentsOutcome) (CreateRestrictParentsRestrictParentsCreated, bool) {
+	branch, ok := value.(CreateRestrictParentsRestrictParentsCreated)
+	return branch, ok
+}
 
 type DeleteRestrictParentsInput struct {
-	TenantId string `json:"tenant_id"`
+	TenantId  string   `json:"tenant_id"`
 	ParentIds []string `json:"parent_ids"`
-	RequestId string `json:"request_id"`
+	RequestId string   `json:"request_id"`
 }
-type DeleteRestrictParentsOutcome interface { isDeleteRestrictParentsOutcome() }
+
+type DeleteRestrictParentsOutcome interface {
+	isDeleteRestrictParentsOutcome()
+}
+
 type DeleteRestrictParentsParentMissing struct {
 	Outcome string `json:"outcome"`
 }
+
 func (DeleteRestrictParentsParentMissing) isDeleteRestrictParentsOutcome() {}
-func IsDeleteRestrictParentsParentMissing(value DeleteRestrictParentsOutcome) (DeleteRestrictParentsParentMissing, bool) { branch, ok := value.(DeleteRestrictParentsParentMissing); return branch, ok }
+func IsDeleteRestrictParentsParentMissing(value DeleteRestrictParentsOutcome) (DeleteRestrictParentsParentMissing, bool) {
+	branch, ok := value.(DeleteRestrictParentsParentMissing)
+	return branch, ok
+}
 
 type DeleteRestrictParentsParentReferenced struct {
 	Outcome string `json:"outcome"`
 }
+
 func (DeleteRestrictParentsParentReferenced) isDeleteRestrictParentsOutcome() {}
-func IsDeleteRestrictParentsParentReferenced(value DeleteRestrictParentsOutcome) (DeleteRestrictParentsParentReferenced, bool) { branch, ok := value.(DeleteRestrictParentsParentReferenced); return branch, ok }
+func IsDeleteRestrictParentsParentReferenced(value DeleteRestrictParentsOutcome) (DeleteRestrictParentsParentReferenced, bool) {
+	branch, ok := value.(DeleteRestrictParentsParentReferenced)
+	return branch, ok
+}
 
 type DeleteRestrictParentsRestrictParentsDeleted struct {
 	Outcome string `json:"outcome"`
 }
+
 func (DeleteRestrictParentsRestrictParentsDeleted) isDeleteRestrictParentsOutcome() {}
-func IsDeleteRestrictParentsRestrictParentsDeleted(value DeleteRestrictParentsOutcome) (DeleteRestrictParentsRestrictParentsDeleted, bool) { branch, ok := value.(DeleteRestrictParentsRestrictParentsDeleted); return branch, ok }
+func IsDeleteRestrictParentsRestrictParentsDeleted(value DeleteRestrictParentsOutcome) (DeleteRestrictParentsRestrictParentsDeleted, bool) {
+	branch, ok := value.(DeleteRestrictParentsRestrictParentsDeleted)
+	return branch, ok
+}
 
 type LogMetricsInput struct {
-	Metrics []Metric `json:"metrics"`
-	RequestId string `json:"request_id"`
-	ExperimentId string `json:"experiment_id"`
+	Metrics      []Metric `json:"metrics"`
+	RequestId    string   `json:"request_id"`
+	ExperimentId string   `json:"experiment_id"`
 }
-type LogMetricsOutcome interface { isLogMetricsOutcome() }
+
+type LogMetricsOutcome interface {
+	isLogMetricsOutcome()
+}
+
 type LogMetricsMetricsLogged struct {
-	Outcome string `json:"outcome"`
+	Outcome  string `json:"outcome"`
 	Revision uint64 `json:"revision"`
 }
+
 func (LogMetricsMetricsLogged) isLogMetricsOutcome() {}
-func IsLogMetricsMetricsLogged(value LogMetricsOutcome) (LogMetricsMetricsLogged, bool) { branch, ok := value.(LogMetricsMetricsLogged); return branch, ok }
+func IsLogMetricsMetricsLogged(value LogMetricsOutcome) (LogMetricsMetricsLogged, bool) {
+	branch, ok := value.(LogMetricsMetricsLogged)
+	return branch, ok
+}
 
 type LogMetricsMetricAlreadyExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (LogMetricsMetricAlreadyExists) isLogMetricsOutcome() {}
-func IsLogMetricsMetricAlreadyExists(value LogMetricsOutcome) (LogMetricsMetricAlreadyExists, bool) { branch, ok := value.(LogMetricsMetricAlreadyExists); return branch, ok }
+func IsLogMetricsMetricAlreadyExists(value LogMetricsOutcome) (LogMetricsMetricAlreadyExists, bool) {
+	branch, ok := value.(LogMetricsMetricAlreadyExists)
+	return branch, ok
+}
 
 type WritePolicyMutationsInput struct {
 	Mutations []PolicyMutation `json:"mutations"`
-	RequestId string `json:"request_id"`
+	RequestId string           `json:"request_id"`
 }
-type WritePolicyMutationsOutcome interface { isWritePolicyMutationsOutcome() }
+
+type WritePolicyMutationsOutcome interface {
+	isWritePolicyMutationsOutcome()
+}
+
 type WritePolicyMutationsPolicyMutationExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (WritePolicyMutationsPolicyMutationExists) isWritePolicyMutationsOutcome() {}
-func IsWritePolicyMutationsPolicyMutationExists(value WritePolicyMutationsOutcome) (WritePolicyMutationsPolicyMutationExists, bool) { branch, ok := value.(WritePolicyMutationsPolicyMutationExists); return branch, ok }
+func IsWritePolicyMutationsPolicyMutationExists(value WritePolicyMutationsOutcome) (WritePolicyMutationsPolicyMutationExists, bool) {
+	branch, ok := value.(WritePolicyMutationsPolicyMutationExists)
+	return branch, ok
+}
 
 type WritePolicyMutationsPolicyMutationsWritten struct {
 	Outcome string `json:"outcome"`
 }
+
 func (WritePolicyMutationsPolicyMutationsWritten) isWritePolicyMutationsOutcome() {}
-func IsWritePolicyMutationsPolicyMutationsWritten(value WritePolicyMutationsOutcome) (WritePolicyMutationsPolicyMutationsWritten, bool) { branch, ok := value.(WritePolicyMutationsPolicyMutationsWritten); return branch, ok }
+func IsWritePolicyMutationsPolicyMutationsWritten(value WritePolicyMutationsOutcome) (WritePolicyMutationsPolicyMutationsWritten, bool) {
+	branch, ok := value.(WritePolicyMutationsPolicyMutationsWritten)
+	return branch, ok
+}
 
 type WriteTuplesInput struct {
-	Tuples []FgaTuple `json:"tuples"`
-	RequestId string `json:"request_id"`
+	Tuples    []FgaTuple `json:"tuples"`
+	RequestId string     `json:"request_id"`
 }
-type WriteTuplesOutcome interface { isWriteTuplesOutcome() }
+
+type WriteTuplesOutcome interface {
+	isWriteTuplesOutcome()
+}
+
 type WriteTuplesTuplesWritten struct {
 	Outcome string `json:"outcome"`
 }
+
 func (WriteTuplesTuplesWritten) isWriteTuplesOutcome() {}
-func IsWriteTuplesTuplesWritten(value WriteTuplesOutcome) (WriteTuplesTuplesWritten, bool) { branch, ok := value.(WriteTuplesTuplesWritten); return branch, ok }
+func IsWriteTuplesTuplesWritten(value WriteTuplesOutcome) (WriteTuplesTuplesWritten, bool) {
+	branch, ok := value.(WriteTuplesTuplesWritten)
+	return branch, ok
+}
 
 type WriteTuplesTupleAlreadyExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (WriteTuplesTupleAlreadyExists) isWriteTuplesOutcome() {}
-func IsWriteTuplesTupleAlreadyExists(value WriteTuplesOutcome) (WriteTuplesTupleAlreadyExists, bool) { branch, ok := value.(WriteTuplesTupleAlreadyExists); return branch, ok }
+func IsWriteTuplesTupleAlreadyExists(value WriteTuplesOutcome) (WriteTuplesTupleAlreadyExists, bool) {
+	branch, ok := value.(WriteTuplesTupleAlreadyExists)
+	return branch, ok
+}
 
 const DefaultCommandAttempts uint32 = 3
-type Client struct { session *riffdb.Session; commandAttempts uint32; causalMu sync.Mutex; readAfterCommit *uint64; trackCausalWrites bool }
 
-func NewClient(session *riffdb.Session, commandAttempts ...uint32) (*Client, error) { attempts := DefaultCommandAttempts; if len(commandAttempts) > 1 { return nil, errors.New("invalid generated RiffDB client configuration") } else if len(commandAttempts) == 1 { attempts = commandAttempts[0] }; if session == nil || attempts < 1 || attempts > 10 { return nil, errors.New("invalid generated RiffDB client configuration") }; return &Client{session: session, commandAttempts: attempts, trackCausalWrites: true}, nil }
-func DriverIdentity(role string, database ...string) riffdb.Identity { var db string; if len(database) > 0 { db = database[0] }; return riffdb.Identity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, Role: role, Database: db} }
-func Connect(ctx context.Context, socketPath string, role string, database ...string) (*Client, error) { if len(database) > 1 { return nil, errors.New("invalid generated RiffDB client configuration") }; session, err := riffdb.Connect(ctx, socketPath, DriverIdentity(role, database...)); if err != nil { return nil, err }; return NewClient(session) }
-func ConnectFromEnv(ctx context.Context, prefix ...string) (*Client, error) { if len(prefix) > 1 { return nil, errors.New("invalid generated RiffDB client configuration") }; var envPrefix string; if len(prefix) == 1 { envPrefix = prefix[0] }; session, err := riffdb.ConnectFromEnv(ctx, riffdb.Identity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash}, envPrefix); if err != nil { return nil, err }; return NewClient(session) }
-func (client *Client) Close() error { if client == nil || client.session == nil { return nil }; return client.session.Close() }
-func (client *Client) WithReadAfterCommit(commitSequence *uint64) *Client { var copied *uint64; if commitSequence != nil { value := *commitSequence; copied = &value }; return &Client{session: client.session, commandAttempts: client.commandAttempts, readAfterCommit: copied, trackCausalWrites: client.trackCausalWrites} }
-func (client *Client) CausalSession(initialCommitSequence ...uint64) *Client { var copied *uint64; if len(initialCommitSequence) > 0 { value := initialCommitSequence[0]; copied = &value } else { copied = client.LastCommitSequence() }; return &Client{session: client.session, commandAttempts: client.commandAttempts, readAfterCommit: copied, trackCausalWrites: true} }
-func (client *Client) LastCommitSequence() *uint64 { client.causalMu.Lock(); defer client.causalMu.Unlock(); if client.readAfterCommit == nil { return nil }; value := *client.readAfterCommit; return &value }
-func (client *Client) observeCommit(commitSequence *uint64) { if !client.trackCausalWrites || commitSequence == nil || *commitSequence == 0 { return }; client.causalMu.Lock(); if client.readAfterCommit == nil || *commitSequence > *client.readAfterCommit { value := *commitSequence; client.readAfterCommit = &value }; client.causalMu.Unlock() }
+type Client struct {
+	session           *riffdb.Session
+	commandAttempts   uint32
+	causalMu          sync.Mutex
+	readAfterCommit   *uint64
+	trackCausalWrites bool
+}
 
-func encodeMetric(value Metric) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"name": riffdb.String(value.Name),
-	"step": riffdb.I64(value.Step),
-	"metric_id": riffdb.UUID(value.MetricId),
-	"value_micros": riffdb.I64(value.ValueMicros),
-	"experiment_id": riffdb.UUID(value.ExperimentId),
-}) }
-func decodeMetric(value riffdb.Value) (Metric, error) { fields, err := riffdb.RecordFields(value); if err != nil { return Metric{}, err }; var result Metric; var raw riffdb.Value
-raw, err = requiredField(fields, "name"); if err != nil { return result, err }; result.Name, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "step"); if err != nil { return result, err }; result.Step, err = riffdb.I64Value(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "metric_id"); if err != nil { return result, err }; result.MetricId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "value_micros"); if err != nil { return result, err }; result.ValueMicros, err = riffdb.I64Value(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "experiment_id"); if err != nil { return result, err }; result.ExperimentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func NewClient(session *riffdb.Session, commandAttempts ...uint32) (*Client, error) {
+	attempts := DefaultCommandAttempts
+	if len(commandAttempts) > 1 {
+		return nil, errors.New("invalid generated RiffDB client configuration")
+	} else if len(commandAttempts) == 1 {
+		attempts = commandAttempts[0]
+	}
+	if session == nil || attempts < 1 || attempts > 10 {
+		return nil, errors.New("invalid generated RiffDB client configuration")
+	}
+	return &Client{session: session, commandAttempts: attempts, trackCausalWrites: true}, nil
+}
 
-func encodeDocument(value Document) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"title": riffdb.String(value.Title),
-	"site_id": riffdb.UUID(value.SiteId),
-	"document_id": riffdb.UUID(value.DocumentId),
-}) }
-func decodeDocument(value riffdb.Value) (Document, error) { fields, err := riffdb.RecordFields(value); if err != nil { return Document{}, err }; var result Document; var raw riffdb.Value
-raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "site_id"); if err != nil { return result, err }; result.SiteId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "document_id"); if err != nil { return result, err }; result.DocumentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func DriverIdentity(role string, database ...string) riffdb.Identity {
+	var db string
+	if len(database) > 0 {
+		db = database[0]
+	}
+	return riffdb.Identity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, Role: role, Database: db}
+}
 
-func encodeFgaTuple(value FgaTuple) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"object": riffdb.String(value.Object),
-	"subject": riffdb.String(value.Subject),
-	"relation": riffdb.String(value.Relation),
-	"store_id": riffdb.UUID(value.StoreId),
-	"tuple_id": riffdb.UUID(value.TupleId),
-}) }
-func decodeFgaTuple(value riffdb.Value) (FgaTuple, error) { fields, err := riffdb.RecordFields(value); if err != nil { return FgaTuple{}, err }; var result FgaTuple; var raw riffdb.Value
-raw, err = requiredField(fields, "object"); if err != nil { return result, err }; result.Object, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "subject"); if err != nil { return result, err }; result.Subject, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "relation"); if err != nil { return result, err }; result.Relation, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "store_id"); if err != nil { return result, err }; result.StoreId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "tuple_id"); if err != nil { return result, err }; result.TupleId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func Connect(ctx context.Context, socketPath string, role string, database ...string) (*Client, error) {
+	if len(database) > 1 {
+		return nil, errors.New("invalid generated RiffDB client configuration")
+	}
+	session, err := riffdb.Connect(ctx, socketPath, DriverIdentity(role, database...))
+	if err != nil {
+		return nil, err
+	}
+	return NewClient(session)
+}
 
-func encodePipeline(value Pipeline) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"name": riffdb.String(value.Name),
-	"pipeline_id": riffdb.UUID(value.PipelineId),
-	"organization_id": riffdb.UUID(value.OrganizationId),
-}) }
-func decodePipeline(value riffdb.Value) (Pipeline, error) { fields, err := riffdb.RecordFields(value); if err != nil { return Pipeline{}, err }; var result Pipeline; var raw riffdb.Value
-raw, err = requiredField(fields, "name"); if err != nil { return result, err }; result.Name, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "pipeline_id"); if err != nil { return result, err }; result.PipelineId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func ConnectFromEnv(ctx context.Context, prefix ...string) (*Client, error) {
+	if len(prefix) > 1 {
+		return nil, errors.New("invalid generated RiffDB client configuration")
+	}
+	var envPrefix string
+	if len(prefix) == 1 {
+		envPrefix = prefix[0]
+	}
+	session, err := riffdb.ConnectFromEnv(ctx, riffdb.Identity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash}, envPrefix)
+	if err != nil {
+		return nil, err
+	}
+	return NewClient(session)
+}
 
-func encodePipelineStep(value PipelineStep) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"step_id": riffdb.UUID(value.StepId),
-	"run_text": riffdb.String(value.RunText),
-	"pipeline_id": riffdb.UUID(value.PipelineId),
-	"organization_id": riffdb.UUID(value.OrganizationId),
-}) }
-func decodePipelineStep(value riffdb.Value) (PipelineStep, error) { fields, err := riffdb.RecordFields(value); if err != nil { return PipelineStep{}, err }; var result PipelineStep; var raw riffdb.Value
-raw, err = requiredField(fields, "step_id"); if err != nil { return result, err }; result.StepId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "run_text"); if err != nil { return result, err }; result.RunText, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "pipeline_id"); if err != nil { return result, err }; result.PipelineId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func (client *Client) Close() error {
+	if client == nil || client.session == nil {
+		return nil
+	}
+	return client.session.Close()
+}
 
-func encodeMetricSummary(value MetricSummary) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"revision": riffdb.U64(value.Revision),
-	"experiment_id": riffdb.UUID(value.ExperimentId),
-}) }
-func decodeMetricSummary(value riffdb.Value) (MetricSummary, error) { fields, err := riffdb.RecordFields(value); if err != nil { return MetricSummary{}, err }; var result MetricSummary; var raw riffdb.Value
-raw, err = requiredField(fields, "revision"); if err != nil { return result, err }; result.Revision, err = riffdb.U64Value(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "experiment_id"); if err != nil { return result, err }; result.ExperimentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func (client *Client) WithReadAfterCommit(commitSequence *uint64) *Client {
+	var copied *uint64
+	if commitSequence != nil {
+		value := *commitSequence
+		copied = &value
+	}
+	return &Client{session: client.session, commandAttempts: client.commandAttempts, readAfterCommit: copied, trackCausalWrites: client.trackCausalWrites}
+}
 
-func encodeRestrictChild(value RestrictChild) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"child_id": riffdb.UUID(value.ChildId),
-	"parent_id": riffdb.UUID(value.ParentId),
-	"tenant_id": riffdb.UUID(value.TenantId),
-}) }
-func decodeRestrictChild(value riffdb.Value) (RestrictChild, error) { fields, err := riffdb.RecordFields(value); if err != nil { return RestrictChild{}, err }; var result RestrictChild; var raw riffdb.Value
-raw, err = requiredField(fields, "child_id"); if err != nil { return result, err }; result.ChildId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "parent_id"); if err != nil { return result, err }; result.ParentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "tenant_id"); if err != nil { return result, err }; result.TenantId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func (client *Client) CausalSession(initialCommitSequence ...uint64) *Client {
+	var copied *uint64
+	if len(initialCommitSequence) > 0 {
+		value := initialCommitSequence[0]
+		copied = &value
+	} else {
+		copied = client.LastCommitSequence()
+	}
+	return &Client{session: client.session, commandAttempts: client.commandAttempts, readAfterCommit: copied, trackCausalWrites: true}
+}
 
-func encodePolicyMutation(value PolicyMutation) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"context": riffdb.Optional(value.Context, func(item []byte) riffdb.Value { return riffdb.BytesFrom(item) }),
-	"relation": riffdb.String(value.Relation),
-	"mutation_id": riffdb.UUID(value.MutationId),
-	"organization_id": riffdb.UUID(value.OrganizationId),
-}) }
-func decodePolicyMutation(value riffdb.Value) (PolicyMutation, error) { fields, err := riffdb.RecordFields(value); if err != nil { return PolicyMutation{}, err }; var result PolicyMutation; var raw riffdb.Value
-raw, err = requiredField(fields, "context"); if err != nil { return result, err }; result.Context, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) ([]byte, error) { return riffdb.BytesValue(item) }); if err != nil { return result, err }
-raw, err = requiredField(fields, "relation"); if err != nil { return result, err }; result.Relation, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "mutation_id"); if err != nil { return result, err }; result.MutationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func (client *Client) LastCommitSequence() *uint64 {
+	client.causalMu.Lock()
+	defer client.causalMu.Unlock()
+	if client.readAfterCommit == nil {
+		return nil
+	}
+	value := *client.readAfterCommit
+	return &value
+}
 
-func encodeRestrictParent(value RestrictParent) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"parent_id": riffdb.UUID(value.ParentId),
-	"tenant_id": riffdb.UUID(value.TenantId),
-}) }
-func decodeRestrictParent(value riffdb.Value) (RestrictParent, error) { fields, err := riffdb.RecordFields(value); if err != nil { return RestrictParent{}, err }; var result RestrictParent; var raw riffdb.Value
-raw, err = requiredField(fields, "parent_id"); if err != nil { return result, err }; result.ParentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "tenant_id"); if err != nil { return result, err }; result.TenantId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func (client *Client) observeCommit(commitSequence *uint64) {
+	if !client.trackCausalWrites || commitSequence == nil || *commitSequence == 0 {
+		return
+	}
+	client.causalMu.Lock()
+	if client.readAfterCommit == nil || *commitSequence > *client.readAfterCommit {
+		value := *commitSequence
+		client.readAfterCommit = &value
+	}
+	client.causalMu.Unlock()
+}
 
-func encodeDocumentRevision(value DocumentRevision) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"body": riffdb.String(value.Body),
-	"site_id": riffdb.UUID(value.SiteId),
-	"document_id": riffdb.UUID(value.DocumentId),
-	"revision_id": riffdb.UUID(value.RevisionId),
-}) }
-func decodeDocumentRevision(value riffdb.Value) (DocumentRevision, error) { fields, err := riffdb.RecordFields(value); if err != nil { return DocumentRevision{}, err }; var result DocumentRevision; var raw riffdb.Value
-raw, err = requiredField(fields, "body"); if err != nil { return result, err }; result.Body, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "site_id"); if err != nil { return result, err }; result.SiteId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "document_id"); if err != nil { return result, err }; result.DocumentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "revision_id"); if err != nil { return result, err }; result.RevisionId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func encodeMetric(value Metric) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"name":          riffdb.String(value.Name),
+		"step":          riffdb.I64(value.Step),
+		"metric_id":     riffdb.UUID(value.MetricId),
+		"value_micros":  riffdb.I64(value.ValueMicros),
+		"experiment_id": riffdb.UUID(value.ExperimentId),
+	})
+}
 
-func encodeDocumentGraphInput(value DocumentGraphInput) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"body": riffdb.String(value.Body),
-	"title": riffdb.String(value.Title),
-	"site_id": riffdb.UUID(value.SiteId),
-	"document_id": riffdb.UUID(value.DocumentId),
-	"revision_id": riffdb.UUID(value.RevisionId),
-}) }
-func decodeDocumentGraphInput(value riffdb.Value) (DocumentGraphInput, error) { fields, err := riffdb.RecordFields(value); if err != nil { return DocumentGraphInput{}, err }; var result DocumentGraphInput; var raw riffdb.Value
-raw, err = requiredField(fields, "body"); if err != nil { return result, err }; result.Body, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "site_id"); if err != nil { return result, err }; result.SiteId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "document_id"); if err != nil { return result, err }; result.DocumentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "revision_id"); if err != nil { return result, err }; result.RevisionId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func decodeMetric(value riffdb.Value) (Metric, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return Metric{}, err
+	}
+	var result Metric
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "name")
+	if err != nil {
+		return result, err
+	}
+	result.Name, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "step")
+	if err != nil {
+		return result, err
+	}
+	result.Step, err = riffdb.I64Value(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "metric_id")
+	if err != nil {
+		return result, err
+	}
+	result.MetricId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "value_micros")
+	if err != nil {
+		return result, err
+	}
+	result.ValueMicros, err = riffdb.I64Value(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "experiment_id")
+	if err != nil {
+		return result, err
+	}
+	result.ExperimentId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
 
-func encodePipelineGraphInput(value PipelineGraphInput) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"name": riffdb.String(value.Name),
-	"step_id": riffdb.UUID(value.StepId),
-	"run_text": riffdb.String(value.RunText),
-	"pipeline_id": riffdb.UUID(value.PipelineId),
-	"organization_id": riffdb.UUID(value.OrganizationId),
-}) }
-func decodePipelineGraphInput(value riffdb.Value) (PipelineGraphInput, error) { fields, err := riffdb.RecordFields(value); if err != nil { return PipelineGraphInput{}, err }; var result PipelineGraphInput; var raw riffdb.Value
-raw, err = requiredField(fields, "name"); if err != nil { return result, err }; result.Name, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "step_id"); if err != nil { return result, err }; result.StepId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "run_text"); if err != nil { return result, err }; result.RunText, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "pipeline_id"); if err != nil { return result, err }; result.PipelineId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func encodeDocument(value Document) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"title":       riffdb.String(value.Title),
+		"site_id":     riffdb.UUID(value.SiteId),
+		"document_id": riffdb.UUID(value.DocumentId),
+	})
+}
+
+func decodeDocument(value riffdb.Value) (Document, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return Document{}, err
+	}
+	var result Document
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "site_id")
+	if err != nil {
+		return result, err
+	}
+	result.SiteId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "document_id")
+	if err != nil {
+		return result, err
+	}
+	result.DocumentId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodeFgaTuple(value FgaTuple) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"object":   riffdb.String(value.Object),
+		"subject":  riffdb.String(value.Subject),
+		"relation": riffdb.String(value.Relation),
+		"store_id": riffdb.UUID(value.StoreId),
+		"tuple_id": riffdb.UUID(value.TupleId),
+	})
+}
+
+func decodeFgaTuple(value riffdb.Value) (FgaTuple, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return FgaTuple{}, err
+	}
+	var result FgaTuple
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "object")
+	if err != nil {
+		return result, err
+	}
+	result.Object, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "subject")
+	if err != nil {
+		return result, err
+	}
+	result.Subject, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "relation")
+	if err != nil {
+		return result, err
+	}
+	result.Relation, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "store_id")
+	if err != nil {
+		return result, err
+	}
+	result.StoreId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "tuple_id")
+	if err != nil {
+		return result, err
+	}
+	result.TupleId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodePipeline(value Pipeline) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"name":            riffdb.String(value.Name),
+		"pipeline_id":     riffdb.UUID(value.PipelineId),
+		"organization_id": riffdb.UUID(value.OrganizationId),
+	})
+}
+
+func decodePipeline(value riffdb.Value) (Pipeline, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return Pipeline{}, err
+	}
+	var result Pipeline
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "name")
+	if err != nil {
+		return result, err
+	}
+	result.Name, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "pipeline_id")
+	if err != nil {
+		return result, err
+	}
+	result.PipelineId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodePipelineStep(value PipelineStep) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"step_id":         riffdb.UUID(value.StepId),
+		"run_text":        riffdb.String(value.RunText),
+		"pipeline_id":     riffdb.UUID(value.PipelineId),
+		"organization_id": riffdb.UUID(value.OrganizationId),
+	})
+}
+
+func decodePipelineStep(value riffdb.Value) (PipelineStep, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return PipelineStep{}, err
+	}
+	var result PipelineStep
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "step_id")
+	if err != nil {
+		return result, err
+	}
+	result.StepId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "run_text")
+	if err != nil {
+		return result, err
+	}
+	result.RunText, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "pipeline_id")
+	if err != nil {
+		return result, err
+	}
+	result.PipelineId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodeMetricSummary(value MetricSummary) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"revision":      riffdb.U64(value.Revision),
+		"experiment_id": riffdb.UUID(value.ExperimentId),
+	})
+}
+
+func decodeMetricSummary(value riffdb.Value) (MetricSummary, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return MetricSummary{}, err
+	}
+	var result MetricSummary
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "revision")
+	if err != nil {
+		return result, err
+	}
+	result.Revision, err = riffdb.U64Value(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "experiment_id")
+	if err != nil {
+		return result, err
+	}
+	result.ExperimentId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodeRestrictChild(value RestrictChild) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"child_id":  riffdb.UUID(value.ChildId),
+		"parent_id": riffdb.UUID(value.ParentId),
+		"tenant_id": riffdb.UUID(value.TenantId),
+	})
+}
+
+func decodeRestrictChild(value riffdb.Value) (RestrictChild, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return RestrictChild{}, err
+	}
+	var result RestrictChild
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "child_id")
+	if err != nil {
+		return result, err
+	}
+	result.ChildId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "parent_id")
+	if err != nil {
+		return result, err
+	}
+	result.ParentId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "tenant_id")
+	if err != nil {
+		return result, err
+	}
+	result.TenantId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodePolicyMutation(value PolicyMutation) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"context":         riffdb.Optional(value.Context, func(item []byte) riffdb.Value { return riffdb.BytesFrom(item) }),
+		"relation":        riffdb.String(value.Relation),
+		"mutation_id":     riffdb.UUID(value.MutationId),
+		"organization_id": riffdb.UUID(value.OrganizationId),
+	})
+}
+
+func decodePolicyMutation(value riffdb.Value) (PolicyMutation, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return PolicyMutation{}, err
+	}
+	var result PolicyMutation
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "context")
+	if err != nil {
+		return result, err
+	}
+	result.Context, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) ([]byte, error) { return riffdb.BytesValue(item) })
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "relation")
+	if err != nil {
+		return result, err
+	}
+	result.Relation, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "mutation_id")
+	if err != nil {
+		return result, err
+	}
+	result.MutationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodeRestrictParent(value RestrictParent) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"parent_id": riffdb.UUID(value.ParentId),
+		"tenant_id": riffdb.UUID(value.TenantId),
+	})
+}
+
+func decodeRestrictParent(value riffdb.Value) (RestrictParent, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return RestrictParent{}, err
+	}
+	var result RestrictParent
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "parent_id")
+	if err != nil {
+		return result, err
+	}
+	result.ParentId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "tenant_id")
+	if err != nil {
+		return result, err
+	}
+	result.TenantId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodeDocumentRevision(value DocumentRevision) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"body":        riffdb.String(value.Body),
+		"site_id":     riffdb.UUID(value.SiteId),
+		"document_id": riffdb.UUID(value.DocumentId),
+		"revision_id": riffdb.UUID(value.RevisionId),
+	})
+}
+
+func decodeDocumentRevision(value riffdb.Value) (DocumentRevision, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return DocumentRevision{}, err
+	}
+	var result DocumentRevision
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "body")
+	if err != nil {
+		return result, err
+	}
+	result.Body, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "site_id")
+	if err != nil {
+		return result, err
+	}
+	result.SiteId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "document_id")
+	if err != nil {
+		return result, err
+	}
+	result.DocumentId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "revision_id")
+	if err != nil {
+		return result, err
+	}
+	result.RevisionId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodeDocumentGraphInput(value DocumentGraphInput) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"body":        riffdb.String(value.Body),
+		"title":       riffdb.String(value.Title),
+		"site_id":     riffdb.UUID(value.SiteId),
+		"document_id": riffdb.UUID(value.DocumentId),
+		"revision_id": riffdb.UUID(value.RevisionId),
+	})
+}
+
+func decodeDocumentGraphInput(value riffdb.Value) (DocumentGraphInput, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return DocumentGraphInput{}, err
+	}
+	var result DocumentGraphInput
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "body")
+	if err != nil {
+		return result, err
+	}
+	result.Body, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "title")
+	if err != nil {
+		return result, err
+	}
+	result.Title, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "site_id")
+	if err != nil {
+		return result, err
+	}
+	result.SiteId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "document_id")
+	if err != nil {
+		return result, err
+	}
+	result.DocumentId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "revision_id")
+	if err != nil {
+		return result, err
+	}
+	result.RevisionId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodePipelineGraphInput(value PipelineGraphInput) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"name":            riffdb.String(value.Name),
+		"step_id":         riffdb.UUID(value.StepId),
+		"run_text":        riffdb.String(value.RunText),
+		"pipeline_id":     riffdb.UUID(value.PipelineId),
+		"organization_id": riffdb.UUID(value.OrganizationId),
+	})
+}
+
+func decodePipelineGraphInput(value riffdb.Value) (PipelineGraphInput, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return PipelineGraphInput{}, err
+	}
+	var result PipelineGraphInput
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "name")
+	if err != nil {
+		return result, err
+	}
+	result.Name, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "step_id")
+	if err != nil {
+		return result, err
+	}
+	result.StepId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "run_text")
+	if err != nil {
+		return result, err
+	}
+	result.RunText, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "pipeline_id")
+	if err != nil {
+		return result, err
+	}
+	result.PipelineId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
 
 const GetFgaTupleQueryPlanHash = "f54262ddcf7bc4f3d4b397600e8b376caf3de27878ead0de53ad789870548451"
+
 var GetFgaTupleOperation = riffdb.Operation{Name: "adapter_bulk_conformance_get_fga_tuple", InputSchemaHash: "d1ed12683e4b201d0275a92df8f2ca3800bf0d7659a2f7b87b092134d69555d2"}
-func decodeGetFgaTupleResult(value riffdb.Value) (GetFgaTupleResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
-case "TupleFound": result := GetFgaTupleTupleFound{Outcome: outcome}
-raw, err = requiredField(fields, "tuple"); if err != nil { return nil, err }; result.Tuple, err = func() (struct { StoreId string `json:"store_id"`; TupleId string `json:"tuple_id"`; Object string `json:"object"`; Relation string `json:"relation"`; Subject string `json:"subject"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { StoreId string `json:"store_id"`; TupleId string `json:"tuple_id"`; Object string `json:"object"`; Relation string `json:"relation"`; Subject string `json:"subject"` }{}, err }; var result struct { StoreId string `json:"store_id"`; TupleId string `json:"tuple_id"`; Object string `json:"object"`; Relation string `json:"relation"`; Subject string `json:"subject"` }; var raw riffdb.Value; raw, err = requiredField(fields, "store_id"); if err != nil { return result, err }; result.StoreId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "tuple_id"); if err != nil { return result, err }; result.TupleId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "object"); if err != nil { return result, err }; result.Object, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "relation"); if err != nil { return result, err }; result.Relation, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "subject"); if err != nil { return result, err }; result.Subject, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
-return result, nil
-case "TupleNotFound": result := GetFgaTupleTupleNotFound{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
-func (client *Client) GetFgaTuple(ctx context.Context, parameters GetFgaTupleParams, optionsList ...QueryOptions) (QueryResult[GetFgaTupleResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[GetFgaTupleResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
-input["store_id"] = riffdb.UUID(parameters.StoreId)
-input["tuple_id"] = riffdb.UUID(parameters.TupleId)
-response, err := client.session.Invoke(ctx, GetFgaTupleOperation, input, options); if err != nil { return QueryResult[GetFgaTupleResult]{}, err }; if response.ApplicationHead == nil { return QueryResult[GetFgaTupleResult]{}, errors.New("RiffDB driver omitted query frontier") }; value, err := decodeGetFgaTupleResult(response.Value); if err != nil { return QueryResult[GetFgaTupleResult]{}, err }; identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "GetFgaTuple", PlanHash: GetFgaTupleQueryPlanHash}; return QueryResult[GetFgaTupleResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil }
-func (client *Client) GetFgaTupleAfterCommit(ctx context.Context, parameters GetFgaTupleParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[GetFgaTupleResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[GetFgaTupleResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; options.ReadAfterCommit = &commitSequence; return client.GetFgaTuple(ctx, parameters, options) }
+
+func decodeGetFgaTupleTupleFoundTuple(value riffdb.Value) (GetFgaTupleTupleFoundTuple, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return GetFgaTupleTupleFoundTuple{}, err
+	}
+	var result GetFgaTupleTupleFoundTuple
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "store_id")
+	if err != nil {
+		return result, err
+	}
+	result.StoreId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "tuple_id")
+	if err != nil {
+		return result, err
+	}
+	result.TupleId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "object")
+	if err != nil {
+		return result, err
+	}
+	result.Object, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "relation")
+	if err != nil {
+		return result, err
+	}
+	result.Relation, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "subject")
+	if err != nil {
+		return result, err
+	}
+	result.Subject, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeGetFgaTupleResult(value riffdb.Value) (GetFgaTupleResult, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	var raw riffdb.Value
+	switch outcome {
+	case "TupleFound":
+		result := GetFgaTupleTupleFound{Outcome: outcome}
+		raw, err = requiredField(fields, "tuple")
+		if err != nil {
+			return nil, err
+		}
+		result.Tuple, err = decodeGetFgaTupleTupleFoundTuple(raw)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	case "TupleNotFound":
+		result := GetFgaTupleTupleNotFound{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown query outcome")
+	}
+}
+
+func (client *Client) GetFgaTuple(ctx context.Context, parameters GetFgaTupleParams, optionsList ...QueryOptions) (QueryResult[GetFgaTupleResult], error) {
+	var options QueryOptions
+	if len(optionsList) > 1 {
+		return QueryResult[GetFgaTupleResult]{}, errors.New("invalid generated RiffDB query options")
+	} else if len(optionsList) == 1 {
+		options = optionsList[0]
+	}
+	if options.ReadAfterCommit == nil {
+		options.ReadAfterCommit = client.LastCommitSequence()
+	}
+	input := map[string]riffdb.Value{}
+	input["store_id"] = riffdb.UUID(parameters.StoreId)
+	input["tuple_id"] = riffdb.UUID(parameters.TupleId)
+	response, err := client.session.Invoke(ctx, GetFgaTupleOperation, input, options)
+	if err != nil {
+		return QueryResult[GetFgaTupleResult]{}, err
+	}
+	if response.ApplicationHead == nil {
+		return QueryResult[GetFgaTupleResult]{}, errors.New("RiffDB driver omitted query frontier")
+	}
+	value, err := decodeGetFgaTupleResult(response.Value)
+	if err != nil {
+		return QueryResult[GetFgaTupleResult]{}, err
+	}
+	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "GetFgaTuple", PlanHash: GetFgaTupleQueryPlanHash}
+	return QueryResult[GetFgaTupleResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
+}
+
+func (client *Client) GetFgaTupleAfterCommit(ctx context.Context, parameters GetFgaTupleParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[GetFgaTupleResult], error) {
+	var options QueryOptions
+	if len(optionsList) > 1 {
+		return QueryResult[GetFgaTupleResult]{}, errors.New("invalid generated RiffDB query options")
+	} else if len(optionsList) == 1 {
+		options = optionsList[0]
+	}
+	options.ReadAfterCommit = &commitSequence
+	return client.GetFgaTuple(ctx, parameters, options)
+}
 
 const CreateDocumentGraphsPlanHash = "fc646a4f5db5bd9683af3a1aa90e0c1a423a9a1c1d71562cbb5853a194ffe4b9"
-var CreateDocumentGraphsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_create_document_graphs", InputSchemaHash: "052a7e3925121730604597dd5c2ed19afc02f0d7716fe42a86d005a29dfd46d5"}
-func encodeCreateDocumentGraphsInput(input CreateDocumentGraphsInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"documents": riffdb.Values(input.Documents, func(item DocumentGraphInput) riffdb.Value { return encodeDocumentGraphInput(item) }),
-	"request_id": riffdb.UUID(input.RequestId),
-} }
-func validateCreateDocumentGraphsInput(input CreateDocumentGraphsInput) error { if len(input.Documents) < 1 || len(input.Documents) > 64 { return errors.New("invalid bounded collection length for CreateDocumentGraphs.documents") }; return nil }
-func decodeCreateDocumentGraphsOutcome(value riffdb.Value) (CreateDocumentGraphsOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; switch outcome {
-case "DocumentAlreadyExists": result := CreateDocumentGraphsDocumentAlreadyExists{Outcome: outcome}
-return result, nil
-case "DocumentGraphsCreated": result := CreateDocumentGraphsDocumentGraphsCreated{Outcome: outcome}
-return result, nil
-case "RevisionAlreadyExists": result := CreateDocumentGraphsRevisionAlreadyExists{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) CreateDocumentGraphs(ctx context.Context, input CreateDocumentGraphsInput) (CommandResult[CreateDocumentGraphsOutcome], error) { if err := validateCreateDocumentGraphsInput(input); err != nil { return CommandResult[CreateDocumentGraphsOutcome]{}, err }; response, err := client.session.Invoke(ctx, CreateDocumentGraphsOperation, encodeCreateDocumentGraphsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[CreateDocumentGraphsOutcome]{}, err }; outcome, err := decodeCreateDocumentGraphsOutcome(response.Value); if err != nil { return CommandResult[CreateDocumentGraphsOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[CreateDocumentGraphsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateDocumentGraphsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) CreateDocumentGraphsBatch(ctx context.Context, inputs []CreateDocumentGraphsInput, concurrency, checkpoint uint32) (BatchResult[CreateDocumentGraphsOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { if err := validateCreateDocumentGraphsInput(input); err != nil { return BatchResult[CreateDocumentGraphsOutcome]{}, err }; encoded[index] = encodeCreateDocumentGraphsInput(input) }; response, err := client.session.Batch(ctx, CreateDocumentGraphsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[CreateDocumentGraphsOutcome]{}, err }; result := BatchResult[CreateDocumentGraphsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[CreateDocumentGraphsOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[CreateDocumentGraphsOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeCreateDocumentGraphsOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[CreateDocumentGraphsOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[CreateDocumentGraphsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: CreateDocumentGraphsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var CreateDocumentGraphsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_create_document_graphs", InputSchemaHash: "052a7e3925121730604597dd5c2ed19afc02f0d7716fe42a86d005a29dfd46d5"}
+
+func encodeCreateDocumentGraphsInput(input CreateDocumentGraphsInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"documents":  riffdb.Values(input.Documents, func(item DocumentGraphInput) riffdb.Value { return encodeDocumentGraphInput(item) }),
+		"request_id": riffdb.UUID(input.RequestId),
+	}
+}
+
+func validateCreateDocumentGraphsInput(input CreateDocumentGraphsInput) error {
+	if len(input.Documents) < 1 || len(input.Documents) > 64 {
+		return errors.New("invalid bounded collection length for CreateDocumentGraphs.documents")
+	}
+	return nil
+}
+
+func decodeCreateDocumentGraphsOutcome(value riffdb.Value) (CreateDocumentGraphsOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	switch outcome {
+	case "DocumentAlreadyExists":
+		result := CreateDocumentGraphsDocumentAlreadyExists{Outcome: outcome}
+		return result, nil
+	case "DocumentGraphsCreated":
+		result := CreateDocumentGraphsDocumentGraphsCreated{Outcome: outcome}
+		return result, nil
+	case "RevisionAlreadyExists":
+		result := CreateDocumentGraphsRevisionAlreadyExists{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) CreateDocumentGraphs(ctx context.Context, input CreateDocumentGraphsInput) (CommandResult[CreateDocumentGraphsOutcome], error) {
+	if err := validateCreateDocumentGraphsInput(input); err != nil {
+		return CommandResult[CreateDocumentGraphsOutcome]{}, err
+	}
+	response, err := client.session.Invoke(ctx, CreateDocumentGraphsOperation, encodeCreateDocumentGraphsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[CreateDocumentGraphsOutcome]{}, err
+	}
+	outcome, err := decodeCreateDocumentGraphsOutcome(response.Value)
+	if err != nil {
+		return CommandResult[CreateDocumentGraphsOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[CreateDocumentGraphsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateDocumentGraphsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) CreateDocumentGraphsBatch(ctx context.Context, inputs []CreateDocumentGraphsInput, concurrency, checkpoint uint32) (BatchResult[CreateDocumentGraphsOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		if err := validateCreateDocumentGraphsInput(input); err != nil {
+			return BatchResult[CreateDocumentGraphsOutcome]{}, err
+		}
+		encoded[index] = encodeCreateDocumentGraphsInput(input)
+	}
+	response, err := client.session.Batch(ctx, CreateDocumentGraphsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[CreateDocumentGraphsOutcome]{}, err
+	}
+	result := BatchResult[CreateDocumentGraphsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[CreateDocumentGraphsOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[CreateDocumentGraphsOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeCreateDocumentGraphsOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[CreateDocumentGraphsOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[CreateDocumentGraphsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: CreateDocumentGraphsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const CreatePipelinesWithStepsPlanHash = "05393691334d1968513e5153f2a47d28ed564f51ae270d91986fe1bc6aa387ae"
-var CreatePipelinesWithStepsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_create_pipelines_with_steps", InputSchemaHash: "8b0c9a105a674fef6d037d3d8b0174ea86d74fd5fb24b875bddc5c69e9ce6281"}
-func encodeCreatePipelinesWithStepsInput(input CreatePipelinesWithStepsInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"pipelines": riffdb.Values(input.Pipelines, func(item PipelineGraphInput) riffdb.Value { return encodePipelineGraphInput(item) }),
-	"request_id": riffdb.UUID(input.RequestId),
-} }
-func validateCreatePipelinesWithStepsInput(input CreatePipelinesWithStepsInput) error { if len(input.Pipelines) < 1 || len(input.Pipelines) > 64 { return errors.New("invalid bounded collection length for CreatePipelinesWithSteps.pipelines") }; return nil }
-func decodeCreatePipelinesWithStepsOutcome(value riffdb.Value) (CreatePipelinesWithStepsOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; switch outcome {
-case "PipelinesCreated": result := CreatePipelinesWithStepsPipelinesCreated{Outcome: outcome}
-return result, nil
-case "StepAlreadyExists": result := CreatePipelinesWithStepsStepAlreadyExists{Outcome: outcome}
-return result, nil
-case "PipelineAlreadyExists": result := CreatePipelinesWithStepsPipelineAlreadyExists{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) CreatePipelinesWithSteps(ctx context.Context, input CreatePipelinesWithStepsInput) (CommandResult[CreatePipelinesWithStepsOutcome], error) { if err := validateCreatePipelinesWithStepsInput(input); err != nil { return CommandResult[CreatePipelinesWithStepsOutcome]{}, err }; response, err := client.session.Invoke(ctx, CreatePipelinesWithStepsOperation, encodeCreatePipelinesWithStepsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[CreatePipelinesWithStepsOutcome]{}, err }; outcome, err := decodeCreatePipelinesWithStepsOutcome(response.Value); if err != nil { return CommandResult[CreatePipelinesWithStepsOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[CreatePipelinesWithStepsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreatePipelinesWithStepsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) CreatePipelinesWithStepsBatch(ctx context.Context, inputs []CreatePipelinesWithStepsInput, concurrency, checkpoint uint32) (BatchResult[CreatePipelinesWithStepsOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { if err := validateCreatePipelinesWithStepsInput(input); err != nil { return BatchResult[CreatePipelinesWithStepsOutcome]{}, err }; encoded[index] = encodeCreatePipelinesWithStepsInput(input) }; response, err := client.session.Batch(ctx, CreatePipelinesWithStepsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[CreatePipelinesWithStepsOutcome]{}, err }; result := BatchResult[CreatePipelinesWithStepsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[CreatePipelinesWithStepsOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[CreatePipelinesWithStepsOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeCreatePipelinesWithStepsOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[CreatePipelinesWithStepsOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[CreatePipelinesWithStepsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: CreatePipelinesWithStepsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var CreatePipelinesWithStepsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_create_pipelines_with_steps", InputSchemaHash: "8b0c9a105a674fef6d037d3d8b0174ea86d74fd5fb24b875bddc5c69e9ce6281"}
+
+func encodeCreatePipelinesWithStepsInput(input CreatePipelinesWithStepsInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"pipelines":  riffdb.Values(input.Pipelines, func(item PipelineGraphInput) riffdb.Value { return encodePipelineGraphInput(item) }),
+		"request_id": riffdb.UUID(input.RequestId),
+	}
+}
+
+func validateCreatePipelinesWithStepsInput(input CreatePipelinesWithStepsInput) error {
+	if len(input.Pipelines) < 1 || len(input.Pipelines) > 64 {
+		return errors.New("invalid bounded collection length for CreatePipelinesWithSteps.pipelines")
+	}
+	return nil
+}
+
+func decodeCreatePipelinesWithStepsOutcome(value riffdb.Value) (CreatePipelinesWithStepsOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	switch outcome {
+	case "PipelinesCreated":
+		result := CreatePipelinesWithStepsPipelinesCreated{Outcome: outcome}
+		return result, nil
+	case "StepAlreadyExists":
+		result := CreatePipelinesWithStepsStepAlreadyExists{Outcome: outcome}
+		return result, nil
+	case "PipelineAlreadyExists":
+		result := CreatePipelinesWithStepsPipelineAlreadyExists{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) CreatePipelinesWithSteps(ctx context.Context, input CreatePipelinesWithStepsInput) (CommandResult[CreatePipelinesWithStepsOutcome], error) {
+	if err := validateCreatePipelinesWithStepsInput(input); err != nil {
+		return CommandResult[CreatePipelinesWithStepsOutcome]{}, err
+	}
+	response, err := client.session.Invoke(ctx, CreatePipelinesWithStepsOperation, encodeCreatePipelinesWithStepsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[CreatePipelinesWithStepsOutcome]{}, err
+	}
+	outcome, err := decodeCreatePipelinesWithStepsOutcome(response.Value)
+	if err != nil {
+		return CommandResult[CreatePipelinesWithStepsOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[CreatePipelinesWithStepsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreatePipelinesWithStepsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) CreatePipelinesWithStepsBatch(ctx context.Context, inputs []CreatePipelinesWithStepsInput, concurrency, checkpoint uint32) (BatchResult[CreatePipelinesWithStepsOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		if err := validateCreatePipelinesWithStepsInput(input); err != nil {
+			return BatchResult[CreatePipelinesWithStepsOutcome]{}, err
+		}
+		encoded[index] = encodeCreatePipelinesWithStepsInput(input)
+	}
+	response, err := client.session.Batch(ctx, CreatePipelinesWithStepsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[CreatePipelinesWithStepsOutcome]{}, err
+	}
+	result := BatchResult[CreatePipelinesWithStepsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[CreatePipelinesWithStepsOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[CreatePipelinesWithStepsOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeCreatePipelinesWithStepsOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[CreatePipelinesWithStepsOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[CreatePipelinesWithStepsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: CreatePipelinesWithStepsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const CreateRestrictChildrenPlanHash = "01a982e5aaa6127009c8191dbe6420f5ab42557a672cd6c05f3bd0fabc0271d7"
-var CreateRestrictChildrenOperation = riffdb.Operation{Name: "adapter_bulk_conformance_create_restrict_children", InputSchemaHash: "68585052edd08ca0d4be2a6b57b5a6ebda2aa48020f6ef7c3aaeadae545f7398"}
-func encodeCreateRestrictChildrenInput(input CreateRestrictChildrenInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"children": riffdb.Values(input.Children, func(item RestrictChild) riffdb.Value { return encodeRestrictChild(item) }),
-	"request_id": riffdb.UUID(input.RequestId),
-} }
-func validateCreateRestrictChildrenInput(input CreateRestrictChildrenInput) error { if len(input.Children) < 1 || len(input.Children) > 8 { return errors.New("invalid bounded collection length for CreateRestrictChildren.children") }; return nil }
-func decodeCreateRestrictChildrenOutcome(value riffdb.Value) (CreateRestrictChildrenOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; switch outcome {
-case "ChildAlreadyExists": result := CreateRestrictChildrenChildAlreadyExists{Outcome: outcome}
-return result, nil
-case "RestrictParentRequired": result := CreateRestrictChildrenRestrictParentRequired{Outcome: outcome}
-return result, nil
-case "RestrictChildrenCreated": result := CreateRestrictChildrenRestrictChildrenCreated{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) CreateRestrictChildren(ctx context.Context, input CreateRestrictChildrenInput) (CommandResult[CreateRestrictChildrenOutcome], error) { if err := validateCreateRestrictChildrenInput(input); err != nil { return CommandResult[CreateRestrictChildrenOutcome]{}, err }; response, err := client.session.Invoke(ctx, CreateRestrictChildrenOperation, encodeCreateRestrictChildrenInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[CreateRestrictChildrenOutcome]{}, err }; outcome, err := decodeCreateRestrictChildrenOutcome(response.Value); if err != nil { return CommandResult[CreateRestrictChildrenOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[CreateRestrictChildrenOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateRestrictChildrenPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) CreateRestrictChildrenBatch(ctx context.Context, inputs []CreateRestrictChildrenInput, concurrency, checkpoint uint32) (BatchResult[CreateRestrictChildrenOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { if err := validateCreateRestrictChildrenInput(input); err != nil { return BatchResult[CreateRestrictChildrenOutcome]{}, err }; encoded[index] = encodeCreateRestrictChildrenInput(input) }; response, err := client.session.Batch(ctx, CreateRestrictChildrenOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[CreateRestrictChildrenOutcome]{}, err }; result := BatchResult[CreateRestrictChildrenOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[CreateRestrictChildrenOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[CreateRestrictChildrenOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeCreateRestrictChildrenOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[CreateRestrictChildrenOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[CreateRestrictChildrenOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: CreateRestrictChildrenPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var CreateRestrictChildrenOperation = riffdb.Operation{Name: "adapter_bulk_conformance_create_restrict_children", InputSchemaHash: "68585052edd08ca0d4be2a6b57b5a6ebda2aa48020f6ef7c3aaeadae545f7398"}
+
+func encodeCreateRestrictChildrenInput(input CreateRestrictChildrenInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"children":   riffdb.Values(input.Children, func(item RestrictChild) riffdb.Value { return encodeRestrictChild(item) }),
+		"request_id": riffdb.UUID(input.RequestId),
+	}
+}
+
+func validateCreateRestrictChildrenInput(input CreateRestrictChildrenInput) error {
+	if len(input.Children) < 1 || len(input.Children) > 8 {
+		return errors.New("invalid bounded collection length for CreateRestrictChildren.children")
+	}
+	return nil
+}
+
+func decodeCreateRestrictChildrenOutcome(value riffdb.Value) (CreateRestrictChildrenOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	switch outcome {
+	case "ChildAlreadyExists":
+		result := CreateRestrictChildrenChildAlreadyExists{Outcome: outcome}
+		return result, nil
+	case "RestrictParentRequired":
+		result := CreateRestrictChildrenRestrictParentRequired{Outcome: outcome}
+		return result, nil
+	case "RestrictChildrenCreated":
+		result := CreateRestrictChildrenRestrictChildrenCreated{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) CreateRestrictChildren(ctx context.Context, input CreateRestrictChildrenInput) (CommandResult[CreateRestrictChildrenOutcome], error) {
+	if err := validateCreateRestrictChildrenInput(input); err != nil {
+		return CommandResult[CreateRestrictChildrenOutcome]{}, err
+	}
+	response, err := client.session.Invoke(ctx, CreateRestrictChildrenOperation, encodeCreateRestrictChildrenInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[CreateRestrictChildrenOutcome]{}, err
+	}
+	outcome, err := decodeCreateRestrictChildrenOutcome(response.Value)
+	if err != nil {
+		return CommandResult[CreateRestrictChildrenOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[CreateRestrictChildrenOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateRestrictChildrenPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) CreateRestrictChildrenBatch(ctx context.Context, inputs []CreateRestrictChildrenInput, concurrency, checkpoint uint32) (BatchResult[CreateRestrictChildrenOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		if err := validateCreateRestrictChildrenInput(input); err != nil {
+			return BatchResult[CreateRestrictChildrenOutcome]{}, err
+		}
+		encoded[index] = encodeCreateRestrictChildrenInput(input)
+	}
+	response, err := client.session.Batch(ctx, CreateRestrictChildrenOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[CreateRestrictChildrenOutcome]{}, err
+	}
+	result := BatchResult[CreateRestrictChildrenOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[CreateRestrictChildrenOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[CreateRestrictChildrenOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeCreateRestrictChildrenOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[CreateRestrictChildrenOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[CreateRestrictChildrenOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: CreateRestrictChildrenPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const CreateRestrictParentsPlanHash = "a52db4ec80b4442fa410e0f561567bcc74c21b63b9d48d312392a9c1d8f84569"
-var CreateRestrictParentsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_create_restrict_parents", InputSchemaHash: "eac1672e816cb6e468d102bcd57de1a896abe5eedce7bfaac93ea696c9869f1c"}
-func encodeCreateRestrictParentsInput(input CreateRestrictParentsInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"parents": riffdb.Values(input.Parents, func(item RestrictParent) riffdb.Value { return encodeRestrictParent(item) }),
-	"request_id": riffdb.UUID(input.RequestId),
-} }
-func validateCreateRestrictParentsInput(input CreateRestrictParentsInput) error { if len(input.Parents) < 1 || len(input.Parents) > 8 { return errors.New("invalid bounded collection length for CreateRestrictParents.parents") }; return nil }
-func decodeCreateRestrictParentsOutcome(value riffdb.Value) (CreateRestrictParentsOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; switch outcome {
-case "ParentAlreadyExists": result := CreateRestrictParentsParentAlreadyExists{Outcome: outcome}
-return result, nil
-case "RestrictParentsCreated": result := CreateRestrictParentsRestrictParentsCreated{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) CreateRestrictParents(ctx context.Context, input CreateRestrictParentsInput) (CommandResult[CreateRestrictParentsOutcome], error) { if err := validateCreateRestrictParentsInput(input); err != nil { return CommandResult[CreateRestrictParentsOutcome]{}, err }; response, err := client.session.Invoke(ctx, CreateRestrictParentsOperation, encodeCreateRestrictParentsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[CreateRestrictParentsOutcome]{}, err }; outcome, err := decodeCreateRestrictParentsOutcome(response.Value); if err != nil { return CommandResult[CreateRestrictParentsOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[CreateRestrictParentsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateRestrictParentsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) CreateRestrictParentsBatch(ctx context.Context, inputs []CreateRestrictParentsInput, concurrency, checkpoint uint32) (BatchResult[CreateRestrictParentsOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { if err := validateCreateRestrictParentsInput(input); err != nil { return BatchResult[CreateRestrictParentsOutcome]{}, err }; encoded[index] = encodeCreateRestrictParentsInput(input) }; response, err := client.session.Batch(ctx, CreateRestrictParentsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[CreateRestrictParentsOutcome]{}, err }; result := BatchResult[CreateRestrictParentsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[CreateRestrictParentsOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[CreateRestrictParentsOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeCreateRestrictParentsOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[CreateRestrictParentsOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[CreateRestrictParentsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: CreateRestrictParentsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var CreateRestrictParentsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_create_restrict_parents", InputSchemaHash: "eac1672e816cb6e468d102bcd57de1a896abe5eedce7bfaac93ea696c9869f1c"}
+
+func encodeCreateRestrictParentsInput(input CreateRestrictParentsInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"parents":    riffdb.Values(input.Parents, func(item RestrictParent) riffdb.Value { return encodeRestrictParent(item) }),
+		"request_id": riffdb.UUID(input.RequestId),
+	}
+}
+
+func validateCreateRestrictParentsInput(input CreateRestrictParentsInput) error {
+	if len(input.Parents) < 1 || len(input.Parents) > 8 {
+		return errors.New("invalid bounded collection length for CreateRestrictParents.parents")
+	}
+	return nil
+}
+
+func decodeCreateRestrictParentsOutcome(value riffdb.Value) (CreateRestrictParentsOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	switch outcome {
+	case "ParentAlreadyExists":
+		result := CreateRestrictParentsParentAlreadyExists{Outcome: outcome}
+		return result, nil
+	case "RestrictParentsCreated":
+		result := CreateRestrictParentsRestrictParentsCreated{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) CreateRestrictParents(ctx context.Context, input CreateRestrictParentsInput) (CommandResult[CreateRestrictParentsOutcome], error) {
+	if err := validateCreateRestrictParentsInput(input); err != nil {
+		return CommandResult[CreateRestrictParentsOutcome]{}, err
+	}
+	response, err := client.session.Invoke(ctx, CreateRestrictParentsOperation, encodeCreateRestrictParentsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[CreateRestrictParentsOutcome]{}, err
+	}
+	outcome, err := decodeCreateRestrictParentsOutcome(response.Value)
+	if err != nil {
+		return CommandResult[CreateRestrictParentsOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[CreateRestrictParentsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateRestrictParentsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) CreateRestrictParentsBatch(ctx context.Context, inputs []CreateRestrictParentsInput, concurrency, checkpoint uint32) (BatchResult[CreateRestrictParentsOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		if err := validateCreateRestrictParentsInput(input); err != nil {
+			return BatchResult[CreateRestrictParentsOutcome]{}, err
+		}
+		encoded[index] = encodeCreateRestrictParentsInput(input)
+	}
+	response, err := client.session.Batch(ctx, CreateRestrictParentsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[CreateRestrictParentsOutcome]{}, err
+	}
+	result := BatchResult[CreateRestrictParentsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[CreateRestrictParentsOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[CreateRestrictParentsOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeCreateRestrictParentsOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[CreateRestrictParentsOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[CreateRestrictParentsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: CreateRestrictParentsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const DeleteRestrictParentsPlanHash = "eb1c87ff834b675b1d248ca145913e209080fc3b4d69724205ce2b04366d2a2c"
-var DeleteRestrictParentsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_delete_restrict_parents", InputSchemaHash: "a40c9880c2e15cec0633a016e2a969dbddcd53c8bd56c49d284eac9ea866f213"}
-func encodeDeleteRestrictParentsInput(input DeleteRestrictParentsInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"tenant_id": riffdb.UUID(input.TenantId),
-	"parent_ids": riffdb.Values(input.ParentIds, func(item string) riffdb.Value { return riffdb.UUID(item) }),
-	"request_id": riffdb.UUID(input.RequestId),
-} }
-func validateDeleteRestrictParentsInput(input DeleteRestrictParentsInput) error { if len(input.ParentIds) < 1 || len(input.ParentIds) > 8 { return errors.New("invalid bounded collection length for DeleteRestrictParents.parent_ids") }; return nil }
-func decodeDeleteRestrictParentsOutcome(value riffdb.Value) (DeleteRestrictParentsOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; switch outcome {
-case "ParentMissing": result := DeleteRestrictParentsParentMissing{Outcome: outcome}
-return result, nil
-case "ParentReferenced": result := DeleteRestrictParentsParentReferenced{Outcome: outcome}
-return result, nil
-case "RestrictParentsDeleted": result := DeleteRestrictParentsRestrictParentsDeleted{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) DeleteRestrictParents(ctx context.Context, input DeleteRestrictParentsInput) (CommandResult[DeleteRestrictParentsOutcome], error) { if err := validateDeleteRestrictParentsInput(input); err != nil { return CommandResult[DeleteRestrictParentsOutcome]{}, err }; response, err := client.session.Invoke(ctx, DeleteRestrictParentsOperation, encodeDeleteRestrictParentsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[DeleteRestrictParentsOutcome]{}, err }; outcome, err := decodeDeleteRestrictParentsOutcome(response.Value); if err != nil { return CommandResult[DeleteRestrictParentsOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[DeleteRestrictParentsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: DeleteRestrictParentsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) DeleteRestrictParentsBatch(ctx context.Context, inputs []DeleteRestrictParentsInput, concurrency, checkpoint uint32) (BatchResult[DeleteRestrictParentsOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { if err := validateDeleteRestrictParentsInput(input); err != nil { return BatchResult[DeleteRestrictParentsOutcome]{}, err }; encoded[index] = encodeDeleteRestrictParentsInput(input) }; response, err := client.session.Batch(ctx, DeleteRestrictParentsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[DeleteRestrictParentsOutcome]{}, err }; result := BatchResult[DeleteRestrictParentsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[DeleteRestrictParentsOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[DeleteRestrictParentsOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeDeleteRestrictParentsOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[DeleteRestrictParentsOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[DeleteRestrictParentsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: DeleteRestrictParentsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var DeleteRestrictParentsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_delete_restrict_parents", InputSchemaHash: "a40c9880c2e15cec0633a016e2a969dbddcd53c8bd56c49d284eac9ea866f213"}
+
+func encodeDeleteRestrictParentsInput(input DeleteRestrictParentsInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"tenant_id":  riffdb.UUID(input.TenantId),
+		"parent_ids": riffdb.Values(input.ParentIds, func(item string) riffdb.Value { return riffdb.UUID(item) }),
+		"request_id": riffdb.UUID(input.RequestId),
+	}
+}
+
+func validateDeleteRestrictParentsInput(input DeleteRestrictParentsInput) error {
+	if len(input.ParentIds) < 1 || len(input.ParentIds) > 8 {
+		return errors.New("invalid bounded collection length for DeleteRestrictParents.parent_ids")
+	}
+	return nil
+}
+
+func decodeDeleteRestrictParentsOutcome(value riffdb.Value) (DeleteRestrictParentsOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	switch outcome {
+	case "ParentMissing":
+		result := DeleteRestrictParentsParentMissing{Outcome: outcome}
+		return result, nil
+	case "ParentReferenced":
+		result := DeleteRestrictParentsParentReferenced{Outcome: outcome}
+		return result, nil
+	case "RestrictParentsDeleted":
+		result := DeleteRestrictParentsRestrictParentsDeleted{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) DeleteRestrictParents(ctx context.Context, input DeleteRestrictParentsInput) (CommandResult[DeleteRestrictParentsOutcome], error) {
+	if err := validateDeleteRestrictParentsInput(input); err != nil {
+		return CommandResult[DeleteRestrictParentsOutcome]{}, err
+	}
+	response, err := client.session.Invoke(ctx, DeleteRestrictParentsOperation, encodeDeleteRestrictParentsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[DeleteRestrictParentsOutcome]{}, err
+	}
+	outcome, err := decodeDeleteRestrictParentsOutcome(response.Value)
+	if err != nil {
+		return CommandResult[DeleteRestrictParentsOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[DeleteRestrictParentsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: DeleteRestrictParentsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) DeleteRestrictParentsBatch(ctx context.Context, inputs []DeleteRestrictParentsInput, concurrency, checkpoint uint32) (BatchResult[DeleteRestrictParentsOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		if err := validateDeleteRestrictParentsInput(input); err != nil {
+			return BatchResult[DeleteRestrictParentsOutcome]{}, err
+		}
+		encoded[index] = encodeDeleteRestrictParentsInput(input)
+	}
+	response, err := client.session.Batch(ctx, DeleteRestrictParentsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[DeleteRestrictParentsOutcome]{}, err
+	}
+	result := BatchResult[DeleteRestrictParentsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[DeleteRestrictParentsOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[DeleteRestrictParentsOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeDeleteRestrictParentsOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[DeleteRestrictParentsOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[DeleteRestrictParentsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: DeleteRestrictParentsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const LogMetricsPlanHash = "bcda9b60dca5d73af3e42b5d0c5309406f4ff0165044957c57433930f5b94684"
-var LogMetricsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_log_metrics", InputSchemaHash: "9207e4fadddd765165c98994d90a96a63070bbb865a6dff5230698c7019fd78a"}
-func encodeLogMetricsInput(input LogMetricsInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"metrics": riffdb.Values(input.Metrics, func(item Metric) riffdb.Value { return encodeMetric(item) }),
-	"request_id": riffdb.UUID(input.RequestId),
-	"experiment_id": riffdb.UUID(input.ExperimentId),
-} }
-func validateLogMetricsInput(input LogMetricsInput) error { if len(input.Metrics) < 1 || len(input.Metrics) > 1000 { return &InputBudgetError{Cause: CollectionCount, Path: InputBudgetPath{Collection: "metrics"}} }; for index, item := range input.Metrics { if len(item.Name) > 128 { return &InputBudgetError{Cause: IndividualValueBytes, Path: InputBudgetPath{Collection: "metrics", Index: &index, Leaf: "name"}} }; _ = index; _ = item }; aggregateElementBytes := 0; for _, item := range input.Metrics { encoded := encodeMetric(item); length, err := riffdb.CanonicalValueEncodedLength(encoded); if err != nil || length > 1048576-aggregateElementBytes { return &InputBudgetError{Cause: AggregateCanonicalElementBytes, Path: InputBudgetPath{Collection: "metrics"}} }; aggregateElementBytes += length }; return nil }
-func decodeLogMetricsOutcome(value riffdb.Value) (LogMetricsOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
-case "MetricsLogged": result := LogMetricsMetricsLogged{Outcome: outcome}
-raw, err = requiredField(fields, "revision"); if err != nil { return nil, err }; result.Revision, err = riffdb.U64Value(raw); if err != nil { return nil, err }
-return result, nil
-case "MetricAlreadyExists": result := LogMetricsMetricAlreadyExists{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) LogMetrics(ctx context.Context, input LogMetricsInput) (CommandResult[LogMetricsOutcome], error) { if err := validateLogMetricsInput(input); err != nil { return CommandResult[LogMetricsOutcome]{}, err }; response, err := client.session.Invoke(ctx, LogMetricsOperation, encodeLogMetricsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[LogMetricsOutcome]{}, err }; outcome, err := decodeLogMetricsOutcome(response.Value); if err != nil { return CommandResult[LogMetricsOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[LogMetricsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: LogMetricsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) LogMetricsBatch(ctx context.Context, inputs []LogMetricsInput, concurrency, checkpoint uint32) (BatchResult[LogMetricsOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { if err := validateLogMetricsInput(input); err != nil { return BatchResult[LogMetricsOutcome]{}, err }; encoded[index] = encodeLogMetricsInput(input) }; response, err := client.session.Batch(ctx, LogMetricsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[LogMetricsOutcome]{}, err }; result := BatchResult[LogMetricsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[LogMetricsOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[LogMetricsOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeLogMetricsOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[LogMetricsOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[LogMetricsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: LogMetricsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var LogMetricsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_log_metrics", InputSchemaHash: "9207e4fadddd765165c98994d90a96a63070bbb865a6dff5230698c7019fd78a"}
+
+func encodeLogMetricsInput(input LogMetricsInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"metrics":       riffdb.Values(input.Metrics, func(item Metric) riffdb.Value { return encodeMetric(item) }),
+		"request_id":    riffdb.UUID(input.RequestId),
+		"experiment_id": riffdb.UUID(input.ExperimentId),
+	}
+}
+
+func validateLogMetricsInput(input LogMetricsInput) error {
+	if len(input.Metrics) < 1 || len(input.Metrics) > 1000 {
+		return &InputBudgetError{Cause: CollectionCount, Path: InputBudgetPath{Collection: "metrics"}}
+	}
+	for index, item := range input.Metrics {
+		if len(item.Name) > 128 {
+			return &InputBudgetError{Cause: IndividualValueBytes, Path: InputBudgetPath{Collection: "metrics", Index: &index, Leaf: "name"}}
+		}
+		_ = index
+		_ = item
+	}
+	aggregateElementBytes := 0
+	for _, item := range input.Metrics {
+		encoded := encodeMetric(item)
+		length, err := riffdb.CanonicalValueEncodedLength(encoded)
+		if err != nil || length > 1048576-aggregateElementBytes {
+			return &InputBudgetError{Cause: AggregateCanonicalElementBytes, Path: InputBudgetPath{Collection: "metrics"}}
+		}
+		aggregateElementBytes += length
+	}
+	return nil
+}
+
+func decodeLogMetricsOutcome(value riffdb.Value) (LogMetricsOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	var raw riffdb.Value
+	switch outcome {
+	case "MetricsLogged":
+		result := LogMetricsMetricsLogged{Outcome: outcome}
+		raw, err = requiredField(fields, "revision")
+		if err != nil {
+			return nil, err
+		}
+		result.Revision, err = riffdb.U64Value(raw)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	case "MetricAlreadyExists":
+		result := LogMetricsMetricAlreadyExists{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) LogMetrics(ctx context.Context, input LogMetricsInput) (CommandResult[LogMetricsOutcome], error) {
+	if err := validateLogMetricsInput(input); err != nil {
+		return CommandResult[LogMetricsOutcome]{}, err
+	}
+	response, err := client.session.Invoke(ctx, LogMetricsOperation, encodeLogMetricsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[LogMetricsOutcome]{}, err
+	}
+	outcome, err := decodeLogMetricsOutcome(response.Value)
+	if err != nil {
+		return CommandResult[LogMetricsOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[LogMetricsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: LogMetricsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) LogMetricsBatch(ctx context.Context, inputs []LogMetricsInput, concurrency, checkpoint uint32) (BatchResult[LogMetricsOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		if err := validateLogMetricsInput(input); err != nil {
+			return BatchResult[LogMetricsOutcome]{}, err
+		}
+		encoded[index] = encodeLogMetricsInput(input)
+	}
+	response, err := client.session.Batch(ctx, LogMetricsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[LogMetricsOutcome]{}, err
+	}
+	result := BatchResult[LogMetricsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[LogMetricsOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[LogMetricsOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeLogMetricsOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[LogMetricsOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[LogMetricsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: LogMetricsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const WritePolicyMutationsPlanHash = "b1e8abbd14d897069fdcb322f3ad39c2fcb57c0ac8e1fe7fd182cb3a9eec2cf9"
-var WritePolicyMutationsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_write_policy_mutations", InputSchemaHash: "ba2997d742db78a7dabca330fce3c282480b6c02b32397b658868aba87fb1e53"}
-func encodeWritePolicyMutationsInput(input WritePolicyMutationsInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"mutations": riffdb.Values(input.Mutations, func(item PolicyMutation) riffdb.Value { return encodePolicyMutation(item) }),
-	"request_id": riffdb.UUID(input.RequestId),
-} }
-func validateWritePolicyMutationsInput(input WritePolicyMutationsInput) error { if len(input.Mutations) < 1 || len(input.Mutations) > 100 { return &InputBudgetError{Cause: CollectionCount, Path: InputBudgetPath{Collection: "mutations"}} }; for index, item := range input.Mutations { if item.Context != nil && len(*item.Context) > 524288 { return &InputBudgetError{Cause: IndividualValueBytes, Path: InputBudgetPath{Collection: "mutations", Index: &index, Leaf: "context"}} }; if len(item.Relation) > 64 { return &InputBudgetError{Cause: IndividualValueBytes, Path: InputBudgetPath{Collection: "mutations", Index: &index, Leaf: "relation"}} }; _ = index; _ = item }; aggregateElementBytes := 0; for _, item := range input.Mutations { encoded := encodePolicyMutation(item); length, err := riffdb.CanonicalValueEncodedLength(encoded); if err != nil || length > 900000-aggregateElementBytes { return &InputBudgetError{Cause: AggregateCanonicalElementBytes, Path: InputBudgetPath{Collection: "mutations"}} }; aggregateElementBytes += length }; return nil }
-func decodeWritePolicyMutationsOutcome(value riffdb.Value) (WritePolicyMutationsOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; switch outcome {
-case "PolicyMutationExists": result := WritePolicyMutationsPolicyMutationExists{Outcome: outcome}
-return result, nil
-case "PolicyMutationsWritten": result := WritePolicyMutationsPolicyMutationsWritten{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) WritePolicyMutations(ctx context.Context, input WritePolicyMutationsInput) (CommandResult[WritePolicyMutationsOutcome], error) { if err := validateWritePolicyMutationsInput(input); err != nil { return CommandResult[WritePolicyMutationsOutcome]{}, err }; response, err := client.session.Invoke(ctx, WritePolicyMutationsOperation, encodeWritePolicyMutationsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[WritePolicyMutationsOutcome]{}, err }; outcome, err := decodeWritePolicyMutationsOutcome(response.Value); if err != nil { return CommandResult[WritePolicyMutationsOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[WritePolicyMutationsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: WritePolicyMutationsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) WritePolicyMutationsBatch(ctx context.Context, inputs []WritePolicyMutationsInput, concurrency, checkpoint uint32) (BatchResult[WritePolicyMutationsOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { if err := validateWritePolicyMutationsInput(input); err != nil { return BatchResult[WritePolicyMutationsOutcome]{}, err }; encoded[index] = encodeWritePolicyMutationsInput(input) }; response, err := client.session.Batch(ctx, WritePolicyMutationsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[WritePolicyMutationsOutcome]{}, err }; result := BatchResult[WritePolicyMutationsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[WritePolicyMutationsOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[WritePolicyMutationsOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeWritePolicyMutationsOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[WritePolicyMutationsOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[WritePolicyMutationsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: WritePolicyMutationsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var WritePolicyMutationsOperation = riffdb.Operation{Name: "adapter_bulk_conformance_write_policy_mutations", InputSchemaHash: "ba2997d742db78a7dabca330fce3c282480b6c02b32397b658868aba87fb1e53"}
+
+func encodeWritePolicyMutationsInput(input WritePolicyMutationsInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"mutations":  riffdb.Values(input.Mutations, func(item PolicyMutation) riffdb.Value { return encodePolicyMutation(item) }),
+		"request_id": riffdb.UUID(input.RequestId),
+	}
+}
+
+func validateWritePolicyMutationsInput(input WritePolicyMutationsInput) error {
+	if len(input.Mutations) < 1 || len(input.Mutations) > 100 {
+		return &InputBudgetError{Cause: CollectionCount, Path: InputBudgetPath{Collection: "mutations"}}
+	}
+	for index, item := range input.Mutations {
+		if item.Context != nil && len(*item.Context) > 524288 {
+			return &InputBudgetError{Cause: IndividualValueBytes, Path: InputBudgetPath{Collection: "mutations", Index: &index, Leaf: "context"}}
+		}
+		if len(item.Relation) > 64 {
+			return &InputBudgetError{Cause: IndividualValueBytes, Path: InputBudgetPath{Collection: "mutations", Index: &index, Leaf: "relation"}}
+		}
+		_ = index
+		_ = item
+	}
+	aggregateElementBytes := 0
+	for _, item := range input.Mutations {
+		encoded := encodePolicyMutation(item)
+		length, err := riffdb.CanonicalValueEncodedLength(encoded)
+		if err != nil || length > 900000-aggregateElementBytes {
+			return &InputBudgetError{Cause: AggregateCanonicalElementBytes, Path: InputBudgetPath{Collection: "mutations"}}
+		}
+		aggregateElementBytes += length
+	}
+	return nil
+}
+
+func decodeWritePolicyMutationsOutcome(value riffdb.Value) (WritePolicyMutationsOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	switch outcome {
+	case "PolicyMutationExists":
+		result := WritePolicyMutationsPolicyMutationExists{Outcome: outcome}
+		return result, nil
+	case "PolicyMutationsWritten":
+		result := WritePolicyMutationsPolicyMutationsWritten{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) WritePolicyMutations(ctx context.Context, input WritePolicyMutationsInput) (CommandResult[WritePolicyMutationsOutcome], error) {
+	if err := validateWritePolicyMutationsInput(input); err != nil {
+		return CommandResult[WritePolicyMutationsOutcome]{}, err
+	}
+	response, err := client.session.Invoke(ctx, WritePolicyMutationsOperation, encodeWritePolicyMutationsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[WritePolicyMutationsOutcome]{}, err
+	}
+	outcome, err := decodeWritePolicyMutationsOutcome(response.Value)
+	if err != nil {
+		return CommandResult[WritePolicyMutationsOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[WritePolicyMutationsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: WritePolicyMutationsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) WritePolicyMutationsBatch(ctx context.Context, inputs []WritePolicyMutationsInput, concurrency, checkpoint uint32) (BatchResult[WritePolicyMutationsOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		if err := validateWritePolicyMutationsInput(input); err != nil {
+			return BatchResult[WritePolicyMutationsOutcome]{}, err
+		}
+		encoded[index] = encodeWritePolicyMutationsInput(input)
+	}
+	response, err := client.session.Batch(ctx, WritePolicyMutationsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[WritePolicyMutationsOutcome]{}, err
+	}
+	result := BatchResult[WritePolicyMutationsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[WritePolicyMutationsOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[WritePolicyMutationsOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeWritePolicyMutationsOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[WritePolicyMutationsOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[WritePolicyMutationsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: WritePolicyMutationsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const WriteTuplesPlanHash = "e78d8361f05ae0574e887e38d00efb731569f70fa236a2d57022c1bdc8bb349f"
+
 var WriteTuplesOperation = riffdb.Operation{Name: "adapter_bulk_conformance_write_tuples", InputSchemaHash: "c4742fe683af805b75ea61b9be6c045adeba7ae9f1038ca7bb4812bac8149aa9"}
-func encodeWriteTuplesInput(input WriteTuplesInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"tuples": riffdb.Values(input.Tuples, func(item FgaTuple) riffdb.Value { return encodeFgaTuple(item) }),
-	"request_id": riffdb.UUID(input.RequestId),
-} }
-func validateWriteTuplesInput(input WriteTuplesInput) error { if len(input.Tuples) < 1 || len(input.Tuples) > 128 { return errors.New("invalid bounded collection length for WriteTuples.tuples") }; return nil }
-func decodeWriteTuplesOutcome(value riffdb.Value) (WriteTuplesOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; switch outcome {
-case "TuplesWritten": result := WriteTuplesTuplesWritten{Outcome: outcome}
-return result, nil
-case "TupleAlreadyExists": result := WriteTuplesTupleAlreadyExists{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) WriteTuples(ctx context.Context, input WriteTuplesInput) (CommandResult[WriteTuplesOutcome], error) { if err := validateWriteTuplesInput(input); err != nil { return CommandResult[WriteTuplesOutcome]{}, err }; response, err := client.session.Invoke(ctx, WriteTuplesOperation, encodeWriteTuplesInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[WriteTuplesOutcome]{}, err }; outcome, err := decodeWriteTuplesOutcome(response.Value); if err != nil { return CommandResult[WriteTuplesOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[WriteTuplesOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: WriteTuplesPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) WriteTuplesBatch(ctx context.Context, inputs []WriteTuplesInput, concurrency, checkpoint uint32) (BatchResult[WriteTuplesOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { if err := validateWriteTuplesInput(input); err != nil { return BatchResult[WriteTuplesOutcome]{}, err }; encoded[index] = encodeWriteTuplesInput(input) }; response, err := client.session.Batch(ctx, WriteTuplesOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[WriteTuplesOutcome]{}, err }; result := BatchResult[WriteTuplesOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[WriteTuplesOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[WriteTuplesOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeWriteTuplesOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[WriteTuplesOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[WriteTuplesOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: WriteTuplesPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+func encodeWriteTuplesInput(input WriteTuplesInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"tuples":     riffdb.Values(input.Tuples, func(item FgaTuple) riffdb.Value { return encodeFgaTuple(item) }),
+		"request_id": riffdb.UUID(input.RequestId),
+	}
+}
 
-func requiredString(fields map[string]riffdb.Value, name string) (string, error) { value, err := requiredField(fields, name); if err != nil { return "", err }; return riffdb.StringValue(value) }
-func requiredU64(fields map[string]riffdb.Value, name string) (uint64, error) { value, err := requiredField(fields, name); if err != nil { return 0, err }; return riffdb.U64Value(value) }
-func requiredU32(fields map[string]riffdb.Value, name string) (uint32, error) { value, err := requiredU64(fields, name); if err != nil || value > uint64(^uint32(0)) { return 0, errors.New("invalid RiffDB driver u32") }; return uint32(value), nil }
-func requiredField(fields map[string]riffdb.Value, name string) (riffdb.Value, error) { value, ok := fields[name]; if !ok { return riffdb.Value{}, errors.New("RiffDB driver result is missing a generated field") }; return value, nil }
+func validateWriteTuplesInput(input WriteTuplesInput) error {
+	if len(input.Tuples) < 1 || len(input.Tuples) > 128 {
+		return errors.New("invalid bounded collection length for WriteTuples.tuples")
+	}
+	return nil
+}
+
+func decodeWriteTuplesOutcome(value riffdb.Value) (WriteTuplesOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	switch outcome {
+	case "TuplesWritten":
+		result := WriteTuplesTuplesWritten{Outcome: outcome}
+		return result, nil
+	case "TupleAlreadyExists":
+		result := WriteTuplesTupleAlreadyExists{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) WriteTuples(ctx context.Context, input WriteTuplesInput) (CommandResult[WriteTuplesOutcome], error) {
+	if err := validateWriteTuplesInput(input); err != nil {
+		return CommandResult[WriteTuplesOutcome]{}, err
+	}
+	response, err := client.session.Invoke(ctx, WriteTuplesOperation, encodeWriteTuplesInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[WriteTuplesOutcome]{}, err
+	}
+	outcome, err := decodeWriteTuplesOutcome(response.Value)
+	if err != nil {
+		return CommandResult[WriteTuplesOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[WriteTuplesOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: WriteTuplesPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) WriteTuplesBatch(ctx context.Context, inputs []WriteTuplesInput, concurrency, checkpoint uint32) (BatchResult[WriteTuplesOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		if err := validateWriteTuplesInput(input); err != nil {
+			return BatchResult[WriteTuplesOutcome]{}, err
+		}
+		encoded[index] = encodeWriteTuplesInput(input)
+	}
+	response, err := client.session.Batch(ctx, WriteTuplesOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[WriteTuplesOutcome]{}, err
+	}
+	result := BatchResult[WriteTuplesOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[WriteTuplesOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[WriteTuplesOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeWriteTuplesOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[WriteTuplesOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[WriteTuplesOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: WriteTuplesPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
+
+func requiredString(fields map[string]riffdb.Value, name string) (string, error) {
+	value, err := requiredField(fields, name)
+	if err != nil {
+		return "", err
+	}
+	return riffdb.StringValue(value)
+}
+
+func requiredU64(fields map[string]riffdb.Value, name string) (uint64, error) {
+	value, err := requiredField(fields, name)
+	if err != nil {
+		return 0, err
+	}
+	return riffdb.U64Value(value)
+}
+
+func requiredU32(fields map[string]riffdb.Value, name string) (uint32, error) {
+	value, err := requiredU64(fields, name)
+	if err != nil || value > uint64(^uint32(0)) {
+		return 0, errors.New("invalid RiffDB driver u32")
+	}
+	return uint32(value), nil
+}
+
+func requiredField(fields map[string]riffdb.Value, name string) (riffdb.Value, error) {
+	value, ok := fields[name]
+	if !ok {
+		return riffdb.Value{}, errors.New("RiffDB driver result is missing a generated field")
+	}
+	return value, nil
+}

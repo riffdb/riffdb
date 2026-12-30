@@ -110,6 +110,7 @@ fn v6_lock_pins_the_exact_go_reactive_facade_without_rotating_v4() {
     assert_eq!(manifest.generation().go(), Some("generated/go/client.go"));
     let go =
         generate_go_application_client(&query_module, &contract, std::slice::from_ref(&reactive));
+    let go_compact = go.split_whitespace().collect::<Vec<_>>().join(" ");
     for required in [
         "type RowChangesIterator struct",
         "func (iterator *RowChangesIterator) Next",
@@ -123,7 +124,10 @@ fn v6_lock_pins_the_exact_go_reactive_facade_without_rotating_v4() {
         "func (consumer *RowAgentConsumer) ReactChange",
         "riffdb.UUID(parameters.OrganizationId)",
     ] {
-        assert!(go.contains(required), "missing Go surface: {required}");
+        assert!(
+            go_compact.contains(required),
+            "missing Go surface: {required}"
+        );
     }
     assert!(!go.contains("google.golang.org/grpc"));
 

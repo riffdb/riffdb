@@ -135,6 +135,7 @@ def all_cargo_dependency_manifests(root: Path) -> list[Path]:
         sorted((root / "crates").glob("*/Cargo.toml"))
         + sorted((root / "examples").rglob("Cargo.toml"))
         + sorted((root / "benchmarks").glob("*/Cargo.toml"))
+        + sorted((root / "templates").glob("*/Cargo.toml"))
     ):
         if "target" not in candidate.parts and candidate.is_file():
             manifests.add(candidate)
@@ -226,6 +227,18 @@ def check_root(root: Path) -> list[str]:
             if dep_version != version:
                 errors.append(
                     f"{rel_path} retains riffdb-* dependency assertion version {dep_version!r} != {version!r}"
+                )
+                break
+
+    template_lock = root / "templates/application/Cargo.lock"
+    if template_lock.is_file():
+        lock_text = template_lock.read_text(encoding="utf-8")
+        for pkg_name, pkg_ver in re.findall(
+            r'name = "(riffdb-[a-z0-9-]+)"\nversion = "([^"]+)"', lock_text
+        ):
+            if pkg_ver != version:
+                errors.append(
+                    f"templates/application/Cargo.lock retains {pkg_name} version {pkg_ver!r} != {version!r}"
                 )
                 break
 
@@ -384,6 +397,16 @@ def bump_root(root: Path, new_version: str) -> None:
         )
         if updated != text:
             target.write_text(updated, encoding="utf-8", newline="\n")
+
+    template_lock = root / "templates/application/Cargo.lock"
+    if template_lock.is_file():
+        lock_text = template_lock.read_text(encoding="utf-8")
+        lock_text = re.sub(
+            rf'(name = "riffdb-[a-z0-9-]+"\nversion = "){escaped_old}(")',
+            rf"\g<1>{new_version}\2",
+            lock_text,
+        )
+        template_lock.write_text(lock_text, encoding="utf-8", newline="\n")
 
     for chart_rel in ("release/helm/riffdb/Chart.yaml", "release/helm/riffdb-operator/Chart.yaml"):
         chart_path = root / chart_rel

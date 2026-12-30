@@ -51,10 +51,15 @@ export function exactMoney(currency, value) {
         throw new Error("invalid exact money currency");
     return { currency, amount: exactDecimal(value, 38, 2) };
 }
+const RIFFDB_APPLICATION_ERROR = Symbol.for("riffdb.application.error");
 /** Checked public error returned by the Rust driver host. */
 export class DriverApplicationError extends Error {
     details;
     name = "DriverApplicationError";
+    static [Symbol.hasInstance](value) {
+        return (value instanceof Error &&
+            value[RIFFDB_APPLICATION_ERROR] === true);
+    }
     constructor(details) {
         let text = `${details.code}: ${details.message}`;
         if (details.symbolPath.length > 0) {
@@ -66,6 +71,7 @@ export class DriverApplicationError extends Error {
         }
         super(text);
         this.details = details;
+        Object.defineProperty(this, RIFFDB_APPLICATION_ERROR, { value: true });
     }
 }
 /**

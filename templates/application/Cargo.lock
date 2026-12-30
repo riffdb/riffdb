@@ -653,9 +653,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "riffdb-client-rust"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddce645311cbaa9cac7af93a5a8ac7e14b7c4475e94b1ebea5bd2d3b73da9207"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "getrandom 0.3.4",
@@ -673,24 +671,18 @@ dependencies = [
 
 [[package]]
 name = "riffdb-config"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aafac1310f49e58a8ac623b012acaaca881e95378e19c62e39cf21b7b7e7b9a1"
+version = "0.3.0"
 
 [[package]]
 name = "riffdb-errors"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d38dfe478980f3984b8e4c04555f63df95ab849688e86bd8a3c4bfaacd4a35a8"
+version = "0.3.0"
 dependencies = [
  "riffdb-types",
 ]
 
 [[package]]
 name = "riffdb-proto"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "040dba02227a5fad9d9816a93d4ac67d97128f1d4bacf5bf4d78dccd0ece4e52"
+version = "0.3.0"
 dependencies = [
  "base64",
  "crc32c",
@@ -705,9 +697,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-types"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84e5d9e9fe1c24afab8f487ae155760f2358e2a5630e1082da17106e6df22aa1"
+version = "0.3.0"
 dependencies = [
  "caseless",
  "hmac",

@@ -14,66 +14,107 @@ const ContractLineage = "BetterAuthAcceptance"
 const ContractVersion uint64 = 1
 const ContractBundleHash = "136f8814368e08bae8ecdb09b7b10d7f3d2d92ce5b8b67054e61cebba9d2041e"
 
-type QuerySecretOutput struct { Query string `json:"query"`; Entity string `json:"entity"`; Field string `json:"field"` }
+type QuerySecretOutput struct {
+	Query  string `json:"query"`
+	Entity string `json:"entity"`
+	Field  string `json:"field"`
+}
 
 type QueryOptions = riffdb.Options
-type QueryIdentity struct { ContractLineage string `json:"contract_lineage"`; ContractVersion uint64 `json:"contract_version"`; ContractBundleHash string `json:"contract_bundle_hash"`; ModuleHash string `json:"module_hash"`; QueryName string `json:"query_name"`; PlanHash string `json:"plan_hash"` }
-type QueryResult[T any] struct { Value T `json:"value"`; Identity QueryIdentity `json:"identity"`; ApplicationHead uint64 `json:"application_head"`; NextCursor string `json:"next_cursor,omitempty"`; Disposition riffdb.QueryPageDisposition `json:"disposition"` }
-type WorkflowSuccessorRevision struct { Binding string `json:"binding"`; Revision uint64 `json:"revision"` }
-type CommandResult[T any] struct { Outcome T `json:"outcome"`; CommitSequence *uint64 `json:"commit_sequence,omitempty"`; ContractVersion uint64 `json:"contract_version"`; PlanHash string `json:"plan_hash"`; Replayed bool `json:"replayed"`; OutcomeURI string `json:"outcome_uri,omitempty"`; WorkflowRevisions []WorkflowSuccessorRevision `json:"workflow_revisions,omitempty"` }
-type BatchItem[T any] struct { Index uint32 `json:"index"`; Result *CommandResult[T] `json:"result,omitempty"`; Error error `json:"error,omitempty"` }
-type BatchResult[T any] struct { Items []BatchItem[T] `json:"items"`; Checkpoint uint32 `json:"checkpoint"`; Total uint32 `json:"total"` }
+type QueryIdentity struct {
+	ContractLineage    string `json:"contract_lineage"`
+	ContractVersion    uint64 `json:"contract_version"`
+	ContractBundleHash string `json:"contract_bundle_hash"`
+	ModuleHash         string `json:"module_hash"`
+	QueryName          string `json:"query_name"`
+	PlanHash           string `json:"plan_hash"`
+}
+
+type QueryResult[T any] struct {
+	Value           T                           `json:"value"`
+	Identity        QueryIdentity               `json:"identity"`
+	ApplicationHead uint64                      `json:"application_head"`
+	NextCursor      string                      `json:"next_cursor,omitempty"`
+	Disposition     riffdb.QueryPageDisposition `json:"disposition"`
+}
+
+type WorkflowSuccessorRevision struct {
+	Binding  string `json:"binding"`
+	Revision uint64 `json:"revision"`
+}
+
+type CommandResult[T any] struct {
+	Outcome           T                           `json:"outcome"`
+	CommitSequence    *uint64                     `json:"commit_sequence,omitempty"`
+	ContractVersion   uint64                      `json:"contract_version"`
+	PlanHash          string                      `json:"plan_hash"`
+	Replayed          bool                        `json:"replayed"`
+	OutcomeURI        string                      `json:"outcome_uri,omitempty"`
+	WorkflowRevisions []WorkflowSuccessorRevision `json:"workflow_revisions,omitempty"`
+}
+
+type BatchItem[T any] struct {
+	Index  uint32            `json:"index"`
+	Result *CommandResult[T] `json:"result,omitempty"`
+	Error  error             `json:"error,omitempty"`
+}
+
+type BatchResult[T any] struct {
+	Items      []BatchItem[T] `json:"items"`
+	Checkpoint uint32         `json:"checkpoint"`
+	Total      uint32         `json:"total"`
+}
 
 type SessionState string
 
 const (
-	SessionStateActive SessionState = "Active"
+	SessionStateActive  SessionState = "Active"
 	SessionStateRevoked SessionState = "Revoked"
 )
 
 type User struct {
-	Email string `json:"email"`
-	UserId string `json:"user_id"`
+	Email          string `json:"email"`
+	UserId         string `json:"user_id"`
 	OrganizationId string `json:"organization_id"`
 }
 
 type Account struct {
-	UserId string `json:"user_id"`
-	Provider string `json:"provider"`
-	AccountId string `json:"account_id"`
-	OrganizationId string `json:"organization_id"`
+	UserId            string `json:"user_id"`
+	Provider          string `json:"provider"`
+	AccountId         string `json:"account_id"`
+	OrganizationId    string `json:"organization_id"`
 	ProviderAccountId string `json:"provider_account_id"`
 }
 
 type Session struct {
-	State SessionState `json:"state"`
-	UserId string `json:"user_id"`
-	ExpiresAt riffdb.Instant `json:"expires_at"`
-	SessionId string `json:"session_id"`
-	TokenDigest string `json:"token_digest"`
-	OrganizationId string `json:"organization_id"`
+	State          SessionState   `json:"state"`
+	UserId         string         `json:"user_id"`
+	ExpiresAt      riffdb.Instant `json:"expires_at"`
+	SessionId      string         `json:"session_id"`
+	TokenDigest    string         `json:"token_digest"`
+	OrganizationId string         `json:"organization_id"`
 }
 
 type SignupGraphInput struct {
-	Email string `json:"email"`
-	UserId string `json:"user_id"`
-	Provider string `json:"provider"`
-	AccountId string `json:"account_id"`
-	ExpiresAt riffdb.Instant `json:"expires_at"`
-	SessionId string `json:"session_id"`
-	TokenDigest string `json:"token_digest"`
-	OrganizationId string `json:"organization_id"`
-	ProviderAccountId string `json:"provider_account_id"`
+	Email             string         `json:"email"`
+	UserId            string         `json:"user_id"`
+	Provider          string         `json:"provider"`
+	AccountId         string         `json:"account_id"`
+	ExpiresAt         riffdb.Instant `json:"expires_at"`
+	SessionId         string         `json:"session_id"`
+	TokenDigest       string         `json:"token_digest"`
+	OrganizationId    string         `json:"organization_id"`
+	ProviderAccountId string         `json:"provider_account_id"`
 }
 
 type VerificationToken struct {
-	UserId string `json:"user_id"`
-	Consumed bool `json:"consumed"`
-	IssuedAt riffdb.Instant `json:"issued_at"`
-	ExpiresAt riffdb.Instant `json:"expires_at"`
-	TokenDigest string `json:"token_digest"`
-	OrganizationId string `json:"organization_id"`
-	VerificationTokenId string `json:"verification_token_id"`
+	UserId              string         `json:"user_id"`
+	Consumed            bool           `json:"consumed"`
+	IssuedAt            riffdb.Instant `json:"issued_at"`
+	ExpiresAt           riffdb.Instant `json:"expires_at"`
+	TokenDigest         string         `json:"token_digest"`
+	OrganizationId      string         `json:"organization_id"`
+	VerificationTokenId string         `json:"verification_token_id"`
 }
 
 var GetSessionSecretOutputs = []QuerySecretOutput{
@@ -82,531 +123,1806 @@ var GetSessionSecretOutputs = []QuerySecretOutput{
 
 type GetSessionParams struct {
 	OrganizationId string `json:"organization_id"`
-	UserId string `json:"user_id"`
-	SessionId string `json:"session_id"`
+	UserId         string `json:"user_id"`
+	SessionId      string `json:"session_id"`
 }
 
-type GetSessionResult interface { isGetSessionResult() }
+type GetSessionResult interface {
+	isGetSessionResult()
+}
+
+type GetSessionFoundSession struct {
+	OrganizationId string         `json:"organization_id"`
+	UserId         string         `json:"user_id"`
+	SessionId      string         `json:"session_id"`
+	State          SessionState   `json:"state"`
+	TokenDigest    string         `json:"token_digest"`
+	ExpiresAt      riffdb.Instant `json:"expires_at"`
+}
+
 type GetSessionFound struct {
-	Outcome string `json:"outcome"`
-	Session struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; SessionId string `json:"session_id"`; State SessionState `json:"state"`; TokenDigest string `json:"token_digest"`; ExpiresAt riffdb.Instant `json:"expires_at"` } `json:"session"`
+	Outcome string                 `json:"outcome"`
+	Session GetSessionFoundSession `json:"session"`
 }
-func (GetSessionFound) isGetSessionResult() {}
-func IsGetSessionFound(value GetSessionResult) (GetSessionFound, bool) { branch, ok := value.(GetSessionFound); return branch, ok }
 
-func (GetSessionFound) String() string { return "GetSessionFound{<secret outputs redacted>}" }
-func (GetSessionFound) GoString() string { return "GetSessionFound{<secret outputs redacted>}" }
+func (GetSessionFound) isGetSessionResult() {}
+func IsGetSessionFound(value GetSessionResult) (GetSessionFound, bool) {
+	branch, ok := value.(GetSessionFound)
+	return branch, ok
+}
+
+func (GetSessionFound) String() string {
+	return "GetSessionFound{<secret outputs redacted>}"
+}
+
+func (GetSessionFound) GoString() string {
+	return "GetSessionFound{<secret outputs redacted>}"
+}
 
 type GetSessionMissing struct {
 	Outcome string `json:"outcome"`
 }
+
 func (GetSessionMissing) isGetSessionResult() {}
-func IsGetSessionMissing(value GetSessionResult) (GetSessionMissing, bool) { branch, ok := value.(GetSessionMissing); return branch, ok }
+func IsGetSessionMissing(value GetSessionResult) (GetSessionMissing, bool) {
+	branch, ok := value.(GetSessionMissing)
+	return branch, ok
+}
 
-func (GetSessionMissing) String() string { return "GetSessionMissing{<secret outputs redacted>}" }
-func (GetSessionMissing) GoString() string { return "GetSessionMissing{<secret outputs redacted>}" }
+func (GetSessionMissing) String() string {
+	return "GetSessionMissing{<secret outputs redacted>}"
+}
 
-func UnwrapGetSessionFound(value GetSessionResult) (GetSessionFound, error) { if branch, ok := value.(GetSessionFound); ok { return branch, nil }; return GetSessionFound{}, errors.New("expected GetSession outcome found") }
+func (GetSessionMissing) GoString() string {
+	return "GetSessionMissing{<secret outputs redacted>}"
+}
+
+func UnwrapGetSessionFound(value GetSessionResult) (GetSessionFound, error) {
+	if branch, ok := value.(GetSessionFound); ok {
+		return branch, nil
+	}
+	return GetSessionFound{}, errors.New("expected GetSession outcome found")
+}
+
 type GetUserParams struct {
 	OrganizationId string `json:"organization_id"`
-	UserId string `json:"user_id"`
+	UserId         string `json:"user_id"`
 }
 
-type GetUserResult interface { isGetUserResult() }
-type GetUserFound struct {
-	Outcome string `json:"outcome"`
-	User struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; Email string `json:"email"` } `json:"user"`
+type GetUserResult interface {
+	isGetUserResult()
 }
+
+type GetUserFoundUser struct {
+	OrganizationId string `json:"organization_id"`
+	UserId         string `json:"user_id"`
+	Email          string `json:"email"`
+}
+
+type GetUserFound struct {
+	Outcome string           `json:"outcome"`
+	User    GetUserFoundUser `json:"user"`
+}
+
 func (GetUserFound) isGetUserResult() {}
-func IsGetUserFound(value GetUserResult) (GetUserFound, bool) { branch, ok := value.(GetUserFound); return branch, ok }
+func IsGetUserFound(value GetUserResult) (GetUserFound, bool) {
+	branch, ok := value.(GetUserFound)
+	return branch, ok
+}
 
 type GetUserMissing struct {
 	Outcome string `json:"outcome"`
 }
-func (GetUserMissing) isGetUserResult() {}
-func IsGetUserMissing(value GetUserResult) (GetUserMissing, bool) { branch, ok := value.(GetUserMissing); return branch, ok }
 
-func UnwrapGetUserFound(value GetUserResult) (GetUserFound, error) { if branch, ok := value.(GetUserFound); ok { return branch, nil }; return GetUserFound{}, errors.New("expected GetUser outcome found") }
+func (GetUserMissing) isGetUserResult() {}
+func IsGetUserMissing(value GetUserResult) (GetUserMissing, bool) {
+	branch, ok := value.(GetUserMissing)
+	return branch, ok
+}
+
+func UnwrapGetUserFound(value GetUserResult) (GetUserFound, error) {
+	if branch, ok := value.(GetUserFound); ok {
+		return branch, nil
+	}
+	return GetUserFound{}, errors.New("expected GetUser outcome found")
+}
+
 type ConsumeVerificationTokenInput struct {
-	UserId string `json:"user_id"`
-	RequestId string `json:"request_id"`
-	OrganizationId string `json:"organization_id"`
+	UserId              string `json:"user_id"`
+	RequestId           string `json:"request_id"`
+	OrganizationId      string `json:"organization_id"`
 	VerificationTokenId string `json:"verification_token_id"`
 }
-type ConsumeVerificationTokenOutcome interface { isConsumeVerificationTokenOutcome() }
+
+type ConsumeVerificationTokenOutcome interface {
+	isConsumeVerificationTokenOutcome()
+}
+
 type ConsumeVerificationTokenVerificationTokenExpired struct {
 	Outcome string `json:"outcome"`
 }
+
 func (ConsumeVerificationTokenVerificationTokenExpired) isConsumeVerificationTokenOutcome() {}
-func IsConsumeVerificationTokenVerificationTokenExpired(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenExpired, bool) { branch, ok := value.(ConsumeVerificationTokenVerificationTokenExpired); return branch, ok }
+func IsConsumeVerificationTokenVerificationTokenExpired(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenExpired, bool) {
+	branch, ok := value.(ConsumeVerificationTokenVerificationTokenExpired)
+	return branch, ok
+}
 
 type ConsumeVerificationTokenVerificationTokenMissing struct {
 	Outcome string `json:"outcome"`
 }
+
 func (ConsumeVerificationTokenVerificationTokenMissing) isConsumeVerificationTokenOutcome() {}
-func IsConsumeVerificationTokenVerificationTokenMissing(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenMissing, bool) { branch, ok := value.(ConsumeVerificationTokenVerificationTokenMissing); return branch, ok }
+func IsConsumeVerificationTokenVerificationTokenMissing(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenMissing, bool) {
+	branch, ok := value.(ConsumeVerificationTokenVerificationTokenMissing)
+	return branch, ok
+}
 
 type ConsumeVerificationTokenVerificationTokenConsumed struct {
-	Outcome string `json:"outcome"`
-	UserId string `json:"user_id"`
+	Outcome             string `json:"outcome"`
+	UserId              string `json:"user_id"`
 	VerificationTokenId string `json:"verification_token_id"`
 }
+
 func (ConsumeVerificationTokenVerificationTokenConsumed) isConsumeVerificationTokenOutcome() {}
-func IsConsumeVerificationTokenVerificationTokenConsumed(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenConsumed, bool) { branch, ok := value.(ConsumeVerificationTokenVerificationTokenConsumed); return branch, ok }
+func IsConsumeVerificationTokenVerificationTokenConsumed(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenConsumed, bool) {
+	branch, ok := value.(ConsumeVerificationTokenVerificationTokenConsumed)
+	return branch, ok
+}
 
 type ConsumeVerificationTokenVerificationTokenAlreadyConsumed struct {
 	Outcome string `json:"outcome"`
 }
+
 func (ConsumeVerificationTokenVerificationTokenAlreadyConsumed) isConsumeVerificationTokenOutcome() {}
-func IsConsumeVerificationTokenVerificationTokenAlreadyConsumed(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenAlreadyConsumed, bool) { branch, ok := value.(ConsumeVerificationTokenVerificationTokenAlreadyConsumed); return branch, ok }
+func IsConsumeVerificationTokenVerificationTokenAlreadyConsumed(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenAlreadyConsumed, bool) {
+	branch, ok := value.(ConsumeVerificationTokenVerificationTokenAlreadyConsumed)
+	return branch, ok
+}
 
 type CreateUserAccountSessionsInput struct {
-	Signups []SignupGraphInput `json:"signups"`
-	RequestId string `json:"request_id"`
+	Signups   []SignupGraphInput `json:"signups"`
+	RequestId string             `json:"request_id"`
 }
-type CreateUserAccountSessionsOutcome interface { isCreateUserAccountSessionsOutcome() }
+
+type CreateUserAccountSessionsOutcome interface {
+	isCreateUserAccountSessionsOutcome()
+}
+
 type CreateUserAccountSessionsSignupUserExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateUserAccountSessionsSignupUserExists) isCreateUserAccountSessionsOutcome() {}
-func IsCreateUserAccountSessionsSignupUserExists(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsSignupUserExists, bool) { branch, ok := value.(CreateUserAccountSessionsSignupUserExists); return branch, ok }
+func IsCreateUserAccountSessionsSignupUserExists(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsSignupUserExists, bool) {
+	branch, ok := value.(CreateUserAccountSessionsSignupUserExists)
+	return branch, ok
+}
 
 type CreateUserAccountSessionsSignupAccountExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateUserAccountSessionsSignupAccountExists) isCreateUserAccountSessionsOutcome() {}
-func IsCreateUserAccountSessionsSignupAccountExists(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsSignupAccountExists, bool) { branch, ok := value.(CreateUserAccountSessionsSignupAccountExists); return branch, ok }
+func IsCreateUserAccountSessionsSignupAccountExists(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsSignupAccountExists, bool) {
+	branch, ok := value.(CreateUserAccountSessionsSignupAccountExists)
+	return branch, ok
+}
 
 type CreateUserAccountSessionsSignupSessionExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateUserAccountSessionsSignupSessionExists) isCreateUserAccountSessionsOutcome() {}
-func IsCreateUserAccountSessionsSignupSessionExists(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsSignupSessionExists, bool) { branch, ok := value.(CreateUserAccountSessionsSignupSessionExists); return branch, ok }
+func IsCreateUserAccountSessionsSignupSessionExists(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsSignupSessionExists, bool) {
+	branch, ok := value.(CreateUserAccountSessionsSignupSessionExists)
+	return branch, ok
+}
 
 type CreateUserAccountSessionsUserAccountSessionsCreated struct {
 	Outcome string `json:"outcome"`
 }
+
 func (CreateUserAccountSessionsUserAccountSessionsCreated) isCreateUserAccountSessionsOutcome() {}
-func IsCreateUserAccountSessionsUserAccountSessionsCreated(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsUserAccountSessionsCreated, bool) { branch, ok := value.(CreateUserAccountSessionsUserAccountSessionsCreated); return branch, ok }
+func IsCreateUserAccountSessionsUserAccountSessionsCreated(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsUserAccountSessionsCreated, bool) {
+	branch, ok := value.(CreateUserAccountSessionsUserAccountSessionsCreated)
+	return branch, ok
+}
 
 type DeleteUsersInput struct {
-	UserIds []string `json:"user_ids"`
-	RequestId string `json:"request_id"`
-	OrganizationId string `json:"organization_id"`
+	UserIds        []string `json:"user_ids"`
+	RequestId      string   `json:"request_id"`
+	OrganizationId string   `json:"organization_id"`
 }
-type DeleteUsersOutcome interface { isDeleteUsersOutcome() }
+
+type DeleteUsersOutcome interface {
+	isDeleteUsersOutcome()
+}
+
 type DeleteUsersDeleteUserMissing struct {
 	Outcome string `json:"outcome"`
 }
+
 func (DeleteUsersDeleteUserMissing) isDeleteUsersOutcome() {}
-func IsDeleteUsersDeleteUserMissing(value DeleteUsersOutcome) (DeleteUsersDeleteUserMissing, bool) { branch, ok := value.(DeleteUsersDeleteUserMissing); return branch, ok }
+func IsDeleteUsersDeleteUserMissing(value DeleteUsersOutcome) (DeleteUsersDeleteUserMissing, bool) {
+	branch, ok := value.(DeleteUsersDeleteUserMissing)
+	return branch, ok
+}
 
 type DeleteUsersUserAccountsDeleted struct {
 	Outcome string `json:"outcome"`
 }
+
 func (DeleteUsersUserAccountsDeleted) isDeleteUsersOutcome() {}
-func IsDeleteUsersUserAccountsDeleted(value DeleteUsersOutcome) (DeleteUsersUserAccountsDeleted, bool) { branch, ok := value.(DeleteUsersUserAccountsDeleted); return branch, ok }
+func IsDeleteUsersUserAccountsDeleted(value DeleteUsersOutcome) (DeleteUsersUserAccountsDeleted, bool) {
+	branch, ok := value.(DeleteUsersUserAccountsDeleted)
+	return branch, ok
+}
 
 type DeleteUsersCascadeLimitExceeded struct {
 	Outcome string `json:"outcome"`
 }
+
 func (DeleteUsersCascadeLimitExceeded) isDeleteUsersOutcome() {}
-func IsDeleteUsersCascadeLimitExceeded(value DeleteUsersOutcome) (DeleteUsersCascadeLimitExceeded, bool) { branch, ok := value.(DeleteUsersCascadeLimitExceeded); return branch, ok }
+func IsDeleteUsersCascadeLimitExceeded(value DeleteUsersOutcome) (DeleteUsersCascadeLimitExceeded, bool) {
+	branch, ok := value.(DeleteUsersCascadeLimitExceeded)
+	return branch, ok
+}
 
 type IssueVerificationTokenInput struct {
-	UserId string `json:"user_id"`
-	ExpiresAt riffdb.Instant `json:"expires_at"`
-	RequestId string `json:"request_id"`
-	TokenDigest string `json:"token_digest"`
-	OrganizationId string `json:"organization_id"`
-	VerificationTokenId string `json:"verification_token_id"`
+	UserId              string         `json:"user_id"`
+	ExpiresAt           riffdb.Instant `json:"expires_at"`
+	RequestId           string         `json:"request_id"`
+	TokenDigest         string         `json:"token_digest"`
+	OrganizationId      string         `json:"organization_id"`
+	VerificationTokenId string         `json:"verification_token_id"`
 }
-type IssueVerificationTokenOutcome interface { isIssueVerificationTokenOutcome() }
+
+type IssueVerificationTokenOutcome interface {
+	isIssueVerificationTokenOutcome()
+}
+
 type IssueVerificationTokenVerificationTokenExists struct {
 	Outcome string `json:"outcome"`
 }
+
 func (IssueVerificationTokenVerificationTokenExists) isIssueVerificationTokenOutcome() {}
-func IsIssueVerificationTokenVerificationTokenExists(value IssueVerificationTokenOutcome) (IssueVerificationTokenVerificationTokenExists, bool) { branch, ok := value.(IssueVerificationTokenVerificationTokenExists); return branch, ok }
+func IsIssueVerificationTokenVerificationTokenExists(value IssueVerificationTokenOutcome) (IssueVerificationTokenVerificationTokenExists, bool) {
+	branch, ok := value.(IssueVerificationTokenVerificationTokenExists)
+	return branch, ok
+}
 
 type IssueVerificationTokenVerificationTokenIssued struct {
-	Outcome string `json:"outcome"`
-	IssuedAt riffdb.Instant `json:"issued_at"`
-	IssuanceId string `json:"issuance_id"`
-	VerificationTokenId string `json:"verification_token_id"`
+	Outcome             string         `json:"outcome"`
+	IssuedAt            riffdb.Instant `json:"issued_at"`
+	IssuanceId          string         `json:"issuance_id"`
+	VerificationTokenId string         `json:"verification_token_id"`
 }
+
 func (IssueVerificationTokenVerificationTokenIssued) isIssueVerificationTokenOutcome() {}
-func IsIssueVerificationTokenVerificationTokenIssued(value IssueVerificationTokenOutcome) (IssueVerificationTokenVerificationTokenIssued, bool) { branch, ok := value.(IssueVerificationTokenVerificationTokenIssued); return branch, ok }
+func IsIssueVerificationTokenVerificationTokenIssued(value IssueVerificationTokenOutcome) (IssueVerificationTokenVerificationTokenIssued, bool) {
+	branch, ok := value.(IssueVerificationTokenVerificationTokenIssued)
+	return branch, ok
+}
 
 type IssueVerificationTokenVerificationTokenUserMissing struct {
 	Outcome string `json:"outcome"`
 }
-func (IssueVerificationTokenVerificationTokenUserMissing) isIssueVerificationTokenOutcome() {}
-func IsIssueVerificationTokenVerificationTokenUserMissing(value IssueVerificationTokenOutcome) (IssueVerificationTokenVerificationTokenUserMissing, bool) { branch, ok := value.(IssueVerificationTokenVerificationTokenUserMissing); return branch, ok }
 
-var RefreshSessionSecretOutputs = []struct { Outcome, Field, Entity, SourceField string }{
+func (IssueVerificationTokenVerificationTokenUserMissing) isIssueVerificationTokenOutcome() {}
+func IsIssueVerificationTokenVerificationTokenUserMissing(value IssueVerificationTokenOutcome) (IssueVerificationTokenVerificationTokenUserMissing, bool) {
+	branch, ok := value.(IssueVerificationTokenVerificationTokenUserMissing)
+	return branch, ok
+}
+
+var RefreshSessionSecretOutputs = []struct {
+	Outcome, Field, Entity, SourceField string
+}{
 	{Outcome: "SessionRefreshed", Field: "session", Entity: "Session", SourceField: "token_digest"},
 }
 
 type RefreshSessionInput struct {
-	UserId string `json:"user_id"`
-	RequestId string `json:"request_id"`
-	SessionId string `json:"session_id"`
-	OrganizationId string `json:"organization_id"`
-	ExpectedRevision uint64 `json:"expected_revision"`
+	UserId               string `json:"user_id"`
+	RequestId            string `json:"request_id"`
+	SessionId            string `json:"session_id"`
+	OrganizationId       string `json:"organization_id"`
+	ExpectedRevision     uint64 `json:"expected_revision"`
 	SuccessorTokenDigest string `json:"successor_token_digest"`
 }
-type RefreshSessionOutcome interface { isRefreshSessionOutcome() }
+
+type RefreshSessionOutcome interface {
+	isRefreshSessionOutcome()
+}
+
 type RefreshSessionSessionRefreshed struct {
-	Outcome string `json:"outcome"`
+	Outcome string  `json:"outcome"`
 	Session Session `json:"session"`
 }
-func (RefreshSessionSessionRefreshed) isRefreshSessionOutcome() {}
-func IsRefreshSessionSessionRefreshed(value RefreshSessionOutcome) (RefreshSessionSessionRefreshed, bool) { branch, ok := value.(RefreshSessionSessionRefreshed); return branch, ok }
 
-func (RefreshSessionSessionRefreshed) String() string { return "RefreshSessionSessionRefreshed{<secret outputs redacted>}" }
-func (RefreshSessionSessionRefreshed) GoString() string { return "RefreshSessionSessionRefreshed{<secret outputs redacted>}" }
+func (RefreshSessionSessionRefreshed) isRefreshSessionOutcome() {}
+func IsRefreshSessionSessionRefreshed(value RefreshSessionOutcome) (RefreshSessionSessionRefreshed, bool) {
+	branch, ok := value.(RefreshSessionSessionRefreshed)
+	return branch, ok
+}
+
+func (RefreshSessionSessionRefreshed) String() string {
+	return "RefreshSessionSessionRefreshed{<secret outputs redacted>}"
+}
+
+func (RefreshSessionSessionRefreshed) GoString() string {
+	return "RefreshSessionSessionRefreshed{<secret outputs redacted>}"
+}
 
 type RefreshSessionRefreshSessionStale struct {
 	Outcome string `json:"outcome"`
 }
+
 func (RefreshSessionRefreshSessionStale) isRefreshSessionOutcome() {}
-func IsRefreshSessionRefreshSessionStale(value RefreshSessionOutcome) (RefreshSessionRefreshSessionStale, bool) { branch, ok := value.(RefreshSessionRefreshSessionStale); return branch, ok }
+func IsRefreshSessionRefreshSessionStale(value RefreshSessionOutcome) (RefreshSessionRefreshSessionStale, bool) {
+	branch, ok := value.(RefreshSessionRefreshSessionStale)
+	return branch, ok
+}
 
 type RefreshSessionRefreshSessionExpired struct {
 	Outcome string `json:"outcome"`
 }
+
 func (RefreshSessionRefreshSessionExpired) isRefreshSessionOutcome() {}
-func IsRefreshSessionRefreshSessionExpired(value RefreshSessionOutcome) (RefreshSessionRefreshSessionExpired, bool) { branch, ok := value.(RefreshSessionRefreshSessionExpired); return branch, ok }
+func IsRefreshSessionRefreshSessionExpired(value RefreshSessionOutcome) (RefreshSessionRefreshSessionExpired, bool) {
+	branch, ok := value.(RefreshSessionRefreshSessionExpired)
+	return branch, ok
+}
 
 type RefreshSessionRefreshSessionMissing struct {
 	Outcome string `json:"outcome"`
 }
+
 func (RefreshSessionRefreshSessionMissing) isRefreshSessionOutcome() {}
-func IsRefreshSessionRefreshSessionMissing(value RefreshSessionOutcome) (RefreshSessionRefreshSessionMissing, bool) { branch, ok := value.(RefreshSessionRefreshSessionMissing); return branch, ok }
+func IsRefreshSessionRefreshSessionMissing(value RefreshSessionOutcome) (RefreshSessionRefreshSessionMissing, bool) {
+	branch, ok := value.(RefreshSessionRefreshSessionMissing)
+	return branch, ok
+}
 
 type RefreshSessionRefreshSessionRevoked struct {
 	Outcome string `json:"outcome"`
 }
-func (RefreshSessionRefreshSessionRevoked) isRefreshSessionOutcome() {}
-func IsRefreshSessionRefreshSessionRevoked(value RefreshSessionOutcome) (RefreshSessionRefreshSessionRevoked, bool) { branch, ok := value.(RefreshSessionRefreshSessionRevoked); return branch, ok }
 
-var RevokeSessionSecretOutputs = []struct { Outcome, Field, Entity, SourceField string }{
+func (RefreshSessionRefreshSessionRevoked) isRefreshSessionOutcome() {}
+func IsRefreshSessionRefreshSessionRevoked(value RefreshSessionOutcome) (RefreshSessionRefreshSessionRevoked, bool) {
+	branch, ok := value.(RefreshSessionRefreshSessionRevoked)
+	return branch, ok
+}
+
+var RevokeSessionSecretOutputs = []struct {
+	Outcome, Field, Entity, SourceField string
+}{
 	{Outcome: "SessionRevoked", Field: "session", Entity: "Session", SourceField: "token_digest"},
 }
 
 type RevokeSessionInput struct {
-	UserId string `json:"user_id"`
-	RequestId string `json:"request_id"`
-	SessionId string `json:"session_id"`
-	OrganizationId string `json:"organization_id"`
+	UserId           string `json:"user_id"`
+	RequestId        string `json:"request_id"`
+	SessionId        string `json:"session_id"`
+	OrganizationId   string `json:"organization_id"`
 	ExpectedRevision uint64 `json:"expected_revision"`
 }
-type RevokeSessionOutcome interface { isRevokeSessionOutcome() }
+
+type RevokeSessionOutcome interface {
+	isRevokeSessionOutcome()
+}
+
 type RevokeSessionSessionRevoked struct {
-	Outcome string `json:"outcome"`
+	Outcome string  `json:"outcome"`
 	Session Session `json:"session"`
 }
-func (RevokeSessionSessionRevoked) isRevokeSessionOutcome() {}
-func IsRevokeSessionSessionRevoked(value RevokeSessionOutcome) (RevokeSessionSessionRevoked, bool) { branch, ok := value.(RevokeSessionSessionRevoked); return branch, ok }
 
-func (RevokeSessionSessionRevoked) String() string { return "RevokeSessionSessionRevoked{<secret outputs redacted>}" }
-func (RevokeSessionSessionRevoked) GoString() string { return "RevokeSessionSessionRevoked{<secret outputs redacted>}" }
+func (RevokeSessionSessionRevoked) isRevokeSessionOutcome() {}
+func IsRevokeSessionSessionRevoked(value RevokeSessionOutcome) (RevokeSessionSessionRevoked, bool) {
+	branch, ok := value.(RevokeSessionSessionRevoked)
+	return branch, ok
+}
+
+func (RevokeSessionSessionRevoked) String() string {
+	return "RevokeSessionSessionRevoked{<secret outputs redacted>}"
+}
+
+func (RevokeSessionSessionRevoked) GoString() string {
+	return "RevokeSessionSessionRevoked{<secret outputs redacted>}"
+}
 
 type RevokeSessionRevokeSessionStale struct {
 	Outcome string `json:"outcome"`
 }
+
 func (RevokeSessionRevokeSessionStale) isRevokeSessionOutcome() {}
-func IsRevokeSessionRevokeSessionStale(value RevokeSessionOutcome) (RevokeSessionRevokeSessionStale, bool) { branch, ok := value.(RevokeSessionRevokeSessionStale); return branch, ok }
+func IsRevokeSessionRevokeSessionStale(value RevokeSessionOutcome) (RevokeSessionRevokeSessionStale, bool) {
+	branch, ok := value.(RevokeSessionRevokeSessionStale)
+	return branch, ok
+}
 
 type RevokeSessionRevokeSessionMissing struct {
 	Outcome string `json:"outcome"`
 }
+
 func (RevokeSessionRevokeSessionMissing) isRevokeSessionOutcome() {}
-func IsRevokeSessionRevokeSessionMissing(value RevokeSessionOutcome) (RevokeSessionRevokeSessionMissing, bool) { branch, ok := value.(RevokeSessionRevokeSessionMissing); return branch, ok }
+func IsRevokeSessionRevokeSessionMissing(value RevokeSessionOutcome) (RevokeSessionRevokeSessionMissing, bool) {
+	branch, ok := value.(RevokeSessionRevokeSessionMissing)
+	return branch, ok
+}
 
 type RevokeSessionSessionAlreadyRevoked struct {
 	Outcome string `json:"outcome"`
 }
+
 func (RevokeSessionSessionAlreadyRevoked) isRevokeSessionOutcome() {}
-func IsRevokeSessionSessionAlreadyRevoked(value RevokeSessionOutcome) (RevokeSessionSessionAlreadyRevoked, bool) { branch, ok := value.(RevokeSessionSessionAlreadyRevoked); return branch, ok }
+func IsRevokeSessionSessionAlreadyRevoked(value RevokeSessionOutcome) (RevokeSessionSessionAlreadyRevoked, bool) {
+	branch, ok := value.(RevokeSessionSessionAlreadyRevoked)
+	return branch, ok
+}
 
 const DefaultCommandAttempts uint32 = 3
-type Client struct { session *riffdb.Session; commandAttempts uint32; causalMu sync.Mutex; readAfterCommit *uint64; trackCausalWrites bool }
 
-func NewClient(session *riffdb.Session, commandAttempts ...uint32) (*Client, error) { attempts := DefaultCommandAttempts; if len(commandAttempts) > 1 { return nil, errors.New("invalid generated RiffDB client configuration") } else if len(commandAttempts) == 1 { attempts = commandAttempts[0] }; if session == nil || attempts < 1 || attempts > 10 { return nil, errors.New("invalid generated RiffDB client configuration") }; return &Client{session: session, commandAttempts: attempts, trackCausalWrites: true}, nil }
-func DriverIdentity(role string, database ...string) riffdb.Identity { var db string; if len(database) > 0 { db = database[0] }; return riffdb.Identity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, Role: role, Database: db} }
-func Connect(ctx context.Context, socketPath string, role string, database ...string) (*Client, error) { if len(database) > 1 { return nil, errors.New("invalid generated RiffDB client configuration") }; session, err := riffdb.Connect(ctx, socketPath, DriverIdentity(role, database...)); if err != nil { return nil, err }; return NewClient(session) }
-func ConnectFromEnv(ctx context.Context, prefix ...string) (*Client, error) { if len(prefix) > 1 { return nil, errors.New("invalid generated RiffDB client configuration") }; var envPrefix string; if len(prefix) == 1 { envPrefix = prefix[0] }; session, err := riffdb.ConnectFromEnv(ctx, riffdb.Identity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash}, envPrefix); if err != nil { return nil, err }; return NewClient(session) }
-func (client *Client) Close() error { if client == nil || client.session == nil { return nil }; return client.session.Close() }
-func (client *Client) WithReadAfterCommit(commitSequence *uint64) *Client { var copied *uint64; if commitSequence != nil { value := *commitSequence; copied = &value }; return &Client{session: client.session, commandAttempts: client.commandAttempts, readAfterCommit: copied, trackCausalWrites: client.trackCausalWrites} }
-func (client *Client) CausalSession(initialCommitSequence ...uint64) *Client { var copied *uint64; if len(initialCommitSequence) > 0 { value := initialCommitSequence[0]; copied = &value } else { copied = client.LastCommitSequence() }; return &Client{session: client.session, commandAttempts: client.commandAttempts, readAfterCommit: copied, trackCausalWrites: true} }
-func (client *Client) LastCommitSequence() *uint64 { client.causalMu.Lock(); defer client.causalMu.Unlock(); if client.readAfterCommit == nil { return nil }; value := *client.readAfterCommit; return &value }
-func (client *Client) observeCommit(commitSequence *uint64) { if !client.trackCausalWrites || commitSequence == nil || *commitSequence == 0 { return }; client.causalMu.Lock(); if client.readAfterCommit == nil || *commitSequence > *client.readAfterCommit { value := *commitSequence; client.readAfterCommit = &value }; client.causalMu.Unlock() }
+type Client struct {
+	session           *riffdb.Session
+	commandAttempts   uint32
+	causalMu          sync.Mutex
+	readAfterCommit   *uint64
+	trackCausalWrites bool
+}
 
-func encodeUser(value User) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"email": riffdb.String(value.Email),
-	"user_id": riffdb.UUID(value.UserId),
-	"organization_id": riffdb.UUID(value.OrganizationId),
-}) }
-func decodeUser(value riffdb.Value) (User, error) { fields, err := riffdb.RecordFields(value); if err != nil { return User{}, err }; var result User; var raw riffdb.Value
-raw, err = requiredField(fields, "email"); if err != nil { return result, err }; result.Email, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "user_id"); if err != nil { return result, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func NewClient(session *riffdb.Session, commandAttempts ...uint32) (*Client, error) {
+	attempts := DefaultCommandAttempts
+	if len(commandAttempts) > 1 {
+		return nil, errors.New("invalid generated RiffDB client configuration")
+	} else if len(commandAttempts) == 1 {
+		attempts = commandAttempts[0]
+	}
+	if session == nil || attempts < 1 || attempts > 10 {
+		return nil, errors.New("invalid generated RiffDB client configuration")
+	}
+	return &Client{session: session, commandAttempts: attempts, trackCausalWrites: true}, nil
+}
 
-func encodeAccount(value Account) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"user_id": riffdb.UUID(value.UserId),
-	"provider": riffdb.String(value.Provider),
-	"account_id": riffdb.UUID(value.AccountId),
-	"organization_id": riffdb.UUID(value.OrganizationId),
-	"provider_account_id": riffdb.String(value.ProviderAccountId),
-}) }
-func decodeAccount(value riffdb.Value) (Account, error) { fields, err := riffdb.RecordFields(value); if err != nil { return Account{}, err }; var result Account; var raw riffdb.Value
-raw, err = requiredField(fields, "user_id"); if err != nil { return result, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "provider"); if err != nil { return result, err }; result.Provider, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "account_id"); if err != nil { return result, err }; result.AccountId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "provider_account_id"); if err != nil { return result, err }; result.ProviderAccountId, err = riffdb.StringValue(raw); if err != nil { return result, err }
-return result, nil }
+func DriverIdentity(role string, database ...string) riffdb.Identity {
+	var db string
+	if len(database) > 0 {
+		db = database[0]
+	}
+	return riffdb.Identity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, Role: role, Database: db}
+}
 
-func encodeSession(value Session) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"state": riffdb.Enum(string(value.State)),
-	"user_id": riffdb.UUID(value.UserId),
-	"expires_at": riffdb.TimestampFrom(value.ExpiresAt),
-	"session_id": riffdb.UUID(value.SessionId),
-	"token_digest": riffdb.String(value.TokenDigest),
-	"organization_id": riffdb.UUID(value.OrganizationId),
-}) }
-func decodeSession(value riffdb.Value) (Session, error) { fields, err := riffdb.RecordFields(value); if err != nil { return Session{}, err }; var result Session; var raw riffdb.Value
-raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (SessionState, error) { raw, err := riffdb.EnumValue(raw); return SessionState(raw), err }(); if err != nil { return result, err }
-raw, err = requiredField(fields, "user_id"); if err != nil { return result, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "expires_at"); if err != nil { return result, err }; result.ExpiresAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "session_id"); if err != nil { return result, err }; result.SessionId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "token_digest"); if err != nil { return result, err }; result.TokenDigest, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func Connect(ctx context.Context, socketPath string, role string, database ...string) (*Client, error) {
+	if len(database) > 1 {
+		return nil, errors.New("invalid generated RiffDB client configuration")
+	}
+	session, err := riffdb.Connect(ctx, socketPath, DriverIdentity(role, database...))
+	if err != nil {
+		return nil, err
+	}
+	return NewClient(session)
+}
 
-func encodeSignupGraphInput(value SignupGraphInput) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"email": riffdb.String(value.Email),
-	"user_id": riffdb.UUID(value.UserId),
-	"provider": riffdb.String(value.Provider),
-	"account_id": riffdb.UUID(value.AccountId),
-	"expires_at": riffdb.TimestampFrom(value.ExpiresAt),
-	"session_id": riffdb.UUID(value.SessionId),
-	"token_digest": riffdb.String(value.TokenDigest),
-	"organization_id": riffdb.UUID(value.OrganizationId),
-	"provider_account_id": riffdb.String(value.ProviderAccountId),
-}) }
-func decodeSignupGraphInput(value riffdb.Value) (SignupGraphInput, error) { fields, err := riffdb.RecordFields(value); if err != nil { return SignupGraphInput{}, err }; var result SignupGraphInput; var raw riffdb.Value
-raw, err = requiredField(fields, "email"); if err != nil { return result, err }; result.Email, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "user_id"); if err != nil { return result, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "provider"); if err != nil { return result, err }; result.Provider, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "account_id"); if err != nil { return result, err }; result.AccountId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "expires_at"); if err != nil { return result, err }; result.ExpiresAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "session_id"); if err != nil { return result, err }; result.SessionId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "token_digest"); if err != nil { return result, err }; result.TokenDigest, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "provider_account_id"); if err != nil { return result, err }; result.ProviderAccountId, err = riffdb.StringValue(raw); if err != nil { return result, err }
-return result, nil }
+func ConnectFromEnv(ctx context.Context, prefix ...string) (*Client, error) {
+	if len(prefix) > 1 {
+		return nil, errors.New("invalid generated RiffDB client configuration")
+	}
+	var envPrefix string
+	if len(prefix) == 1 {
+		envPrefix = prefix[0]
+	}
+	session, err := riffdb.ConnectFromEnv(ctx, riffdb.Identity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash}, envPrefix)
+	if err != nil {
+		return nil, err
+	}
+	return NewClient(session)
+}
 
-func encodeVerificationToken(value VerificationToken) riffdb.Value { return riffdb.Record(map[string]riffdb.Value{
-	"user_id": riffdb.UUID(value.UserId),
-	"consumed": riffdb.Bool(value.Consumed),
-	"issued_at": riffdb.TimestampFrom(value.IssuedAt),
-	"expires_at": riffdb.TimestampFrom(value.ExpiresAt),
-	"token_digest": riffdb.String(value.TokenDigest),
-	"organization_id": riffdb.UUID(value.OrganizationId),
-	"verification_token_id": riffdb.UUID(value.VerificationTokenId),
-}) }
-func decodeVerificationToken(value riffdb.Value) (VerificationToken, error) { fields, err := riffdb.RecordFields(value); if err != nil { return VerificationToken{}, err }; var result VerificationToken; var raw riffdb.Value
-raw, err = requiredField(fields, "user_id"); if err != nil { return result, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "consumed"); if err != nil { return result, err }; result.Consumed, err = riffdb.BoolValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "issued_at"); if err != nil { return result, err }; result.IssuedAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "expires_at"); if err != nil { return result, err }; result.ExpiresAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "token_digest"); if err != nil { return result, err }; result.TokenDigest, err = riffdb.StringValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-raw, err = requiredField(fields, "verification_token_id"); if err != nil { return result, err }; result.VerificationTokenId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }
-return result, nil }
+func (client *Client) Close() error {
+	if client == nil || client.session == nil {
+		return nil
+	}
+	return client.session.Close()
+}
+
+func (client *Client) WithReadAfterCommit(commitSequence *uint64) *Client {
+	var copied *uint64
+	if commitSequence != nil {
+		value := *commitSequence
+		copied = &value
+	}
+	return &Client{session: client.session, commandAttempts: client.commandAttempts, readAfterCommit: copied, trackCausalWrites: client.trackCausalWrites}
+}
+
+func (client *Client) CausalSession(initialCommitSequence ...uint64) *Client {
+	var copied *uint64
+	if len(initialCommitSequence) > 0 {
+		value := initialCommitSequence[0]
+		copied = &value
+	} else {
+		copied = client.LastCommitSequence()
+	}
+	return &Client{session: client.session, commandAttempts: client.commandAttempts, readAfterCommit: copied, trackCausalWrites: true}
+}
+
+func (client *Client) LastCommitSequence() *uint64 {
+	client.causalMu.Lock()
+	defer client.causalMu.Unlock()
+	if client.readAfterCommit == nil {
+		return nil
+	}
+	value := *client.readAfterCommit
+	return &value
+}
+
+func (client *Client) observeCommit(commitSequence *uint64) {
+	if !client.trackCausalWrites || commitSequence == nil || *commitSequence == 0 {
+		return
+	}
+	client.causalMu.Lock()
+	if client.readAfterCommit == nil || *commitSequence > *client.readAfterCommit {
+		value := *commitSequence
+		client.readAfterCommit = &value
+	}
+	client.causalMu.Unlock()
+}
+
+func encodeUser(value User) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"email":           riffdb.String(value.Email),
+		"user_id":         riffdb.UUID(value.UserId),
+		"organization_id": riffdb.UUID(value.OrganizationId),
+	})
+}
+
+func decodeUser(value riffdb.Value) (User, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return User{}, err
+	}
+	var result User
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "email")
+	if err != nil {
+		return result, err
+	}
+	result.Email, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodeAccount(value Account) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"user_id":             riffdb.UUID(value.UserId),
+		"provider":            riffdb.String(value.Provider),
+		"account_id":          riffdb.UUID(value.AccountId),
+		"organization_id":     riffdb.UUID(value.OrganizationId),
+		"provider_account_id": riffdb.String(value.ProviderAccountId),
+	})
+}
+
+func decodeAccount(value riffdb.Value) (Account, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return Account{}, err
+	}
+	var result Account
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "provider")
+	if err != nil {
+		return result, err
+	}
+	result.Provider, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "account_id")
+	if err != nil {
+		return result, err
+	}
+	result.AccountId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "provider_account_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProviderAccountId, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodeSession(value Session) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"state":           riffdb.Enum(string(value.State)),
+		"user_id":         riffdb.UUID(value.UserId),
+		"expires_at":      riffdb.TimestampFrom(value.ExpiresAt),
+		"session_id":      riffdb.UUID(value.SessionId),
+		"token_digest":    riffdb.String(value.TokenDigest),
+		"organization_id": riffdb.UUID(value.OrganizationId),
+	})
+}
+
+func decodeSession(value riffdb.Value) (Session, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return Session{}, err
+	}
+	var result Session
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "state")
+	if err != nil {
+		return result, err
+	}
+	result.State, err = func() (SessionState, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return SessionState(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "expires_at")
+	if err != nil {
+		return result, err
+	}
+	result.ExpiresAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "session_id")
+	if err != nil {
+		return result, err
+	}
+	result.SessionId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "token_digest")
+	if err != nil {
+		return result, err
+	}
+	result.TokenDigest, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodeSignupGraphInput(value SignupGraphInput) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"email":               riffdb.String(value.Email),
+		"user_id":             riffdb.UUID(value.UserId),
+		"provider":            riffdb.String(value.Provider),
+		"account_id":          riffdb.UUID(value.AccountId),
+		"expires_at":          riffdb.TimestampFrom(value.ExpiresAt),
+		"session_id":          riffdb.UUID(value.SessionId),
+		"token_digest":        riffdb.String(value.TokenDigest),
+		"organization_id":     riffdb.UUID(value.OrganizationId),
+		"provider_account_id": riffdb.String(value.ProviderAccountId),
+	})
+}
+
+func decodeSignupGraphInput(value riffdb.Value) (SignupGraphInput, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return SignupGraphInput{}, err
+	}
+	var result SignupGraphInput
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "email")
+	if err != nil {
+		return result, err
+	}
+	result.Email, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "provider")
+	if err != nil {
+		return result, err
+	}
+	result.Provider, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "account_id")
+	if err != nil {
+		return result, err
+	}
+	result.AccountId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "expires_at")
+	if err != nil {
+		return result, err
+	}
+	result.ExpiresAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "session_id")
+	if err != nil {
+		return result, err
+	}
+	result.SessionId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "token_digest")
+	if err != nil {
+		return result, err
+	}
+	result.TokenDigest, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "provider_account_id")
+	if err != nil {
+		return result, err
+	}
+	result.ProviderAccountId, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func encodeVerificationToken(value VerificationToken) riffdb.Value {
+	return riffdb.Record(map[string]riffdb.Value{
+		"user_id":               riffdb.UUID(value.UserId),
+		"consumed":              riffdb.Bool(value.Consumed),
+		"issued_at":             riffdb.TimestampFrom(value.IssuedAt),
+		"expires_at":            riffdb.TimestampFrom(value.ExpiresAt),
+		"token_digest":          riffdb.String(value.TokenDigest),
+		"organization_id":       riffdb.UUID(value.OrganizationId),
+		"verification_token_id": riffdb.UUID(value.VerificationTokenId),
+	})
+}
+
+func decodeVerificationToken(value riffdb.Value) (VerificationToken, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return VerificationToken{}, err
+	}
+	var result VerificationToken
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "consumed")
+	if err != nil {
+		return result, err
+	}
+	result.Consumed, err = riffdb.BoolValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "issued_at")
+	if err != nil {
+		return result, err
+	}
+	result.IssuedAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "expires_at")
+	if err != nil {
+		return result, err
+	}
+	result.ExpiresAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "token_digest")
+	if err != nil {
+		return result, err
+	}
+	result.TokenDigest, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "verification_token_id")
+	if err != nil {
+		return result, err
+	}
+	result.VerificationTokenId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
 
 const GetSessionQueryPlanHash = "b1f7609e9c9ab7b7c7740375ab261ea4cccb5e0db3101208415bc6e1832ca3af"
+
 var GetSessionOperation = riffdb.Operation{Name: "better_auth_acceptance_get_session", InputSchemaHash: "a55572d0b3289623e7ca9f5303a08fe2ab6d96a74525e9cd89996d56b0335eb9"}
-func decodeGetSessionResult(value riffdb.Value) (GetSessionResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
-case "Found": result := GetSessionFound{Outcome: outcome}
-raw, err = requiredField(fields, "session"); if err != nil { return nil, err }; result.Session, err = func() (struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; SessionId string `json:"session_id"`; State SessionState `json:"state"`; TokenDigest string `json:"token_digest"`; ExpiresAt riffdb.Instant `json:"expires_at"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; SessionId string `json:"session_id"`; State SessionState `json:"state"`; TokenDigest string `json:"token_digest"`; ExpiresAt riffdb.Instant `json:"expires_at"` }{}, err }; var result struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; SessionId string `json:"session_id"`; State SessionState `json:"state"`; TokenDigest string `json:"token_digest"`; ExpiresAt riffdb.Instant `json:"expires_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "user_id"); if err != nil { return result, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "session_id"); if err != nil { return result, err }; result.SessionId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (SessionState, error) { raw, err := riffdb.EnumValue(raw); return SessionState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "token_digest"); if err != nil { return result, err }; result.TokenDigest, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "expires_at"); if err != nil { return result, err }; result.ExpiresAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
-return result, nil
-case "Missing": result := GetSessionMissing{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
-func (client *Client) GetSession(ctx context.Context, parameters GetSessionParams, optionsList ...QueryOptions) (QueryResult[GetSessionResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[GetSessionResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
-input["organization_id"] = riffdb.UUID(parameters.OrganizationId)
-input["user_id"] = riffdb.UUID(parameters.UserId)
-input["session_id"] = riffdb.UUID(parameters.SessionId)
-response, err := client.session.Invoke(ctx, GetSessionOperation, input, options); if err != nil { return QueryResult[GetSessionResult]{}, err }; if response.ApplicationHead == nil { return QueryResult[GetSessionResult]{}, errors.New("RiffDB driver omitted query frontier") }; value, err := decodeGetSessionResult(response.Value); if err != nil { return QueryResult[GetSessionResult]{}, err }; identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "GetSession", PlanHash: GetSessionQueryPlanHash}; return QueryResult[GetSessionResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil }
-func (client *Client) GetSessionAfterCommit(ctx context.Context, parameters GetSessionParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[GetSessionResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[GetSessionResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; options.ReadAfterCommit = &commitSequence; return client.GetSession(ctx, parameters, options) }
+
+func decodeGetSessionFoundSession(value riffdb.Value) (GetSessionFoundSession, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return GetSessionFoundSession{}, err
+	}
+	var result GetSessionFoundSession
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "session_id")
+	if err != nil {
+		return result, err
+	}
+	result.SessionId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "state")
+	if err != nil {
+		return result, err
+	}
+	result.State, err = func() (SessionState, error) {
+		raw, err := riffdb.EnumValue(raw)
+		return SessionState(raw), err
+	}()
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "token_digest")
+	if err != nil {
+		return result, err
+	}
+	result.TokenDigest, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "expires_at")
+	if err != nil {
+		return result, err
+	}
+	result.ExpiresAt, err = riffdb.TimestampValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeGetSessionResult(value riffdb.Value) (GetSessionResult, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	var raw riffdb.Value
+	switch outcome {
+	case "Found":
+		result := GetSessionFound{Outcome: outcome}
+		raw, err = requiredField(fields, "session")
+		if err != nil {
+			return nil, err
+		}
+		result.Session, err = decodeGetSessionFoundSession(raw)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	case "Missing":
+		result := GetSessionMissing{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown query outcome")
+	}
+}
+
+func (client *Client) GetSession(ctx context.Context, parameters GetSessionParams, optionsList ...QueryOptions) (QueryResult[GetSessionResult], error) {
+	var options QueryOptions
+	if len(optionsList) > 1 {
+		return QueryResult[GetSessionResult]{}, errors.New("invalid generated RiffDB query options")
+	} else if len(optionsList) == 1 {
+		options = optionsList[0]
+	}
+	if options.ReadAfterCommit == nil {
+		options.ReadAfterCommit = client.LastCommitSequence()
+	}
+	input := map[string]riffdb.Value{}
+	input["organization_id"] = riffdb.UUID(parameters.OrganizationId)
+	input["user_id"] = riffdb.UUID(parameters.UserId)
+	input["session_id"] = riffdb.UUID(parameters.SessionId)
+	response, err := client.session.Invoke(ctx, GetSessionOperation, input, options)
+	if err != nil {
+		return QueryResult[GetSessionResult]{}, err
+	}
+	if response.ApplicationHead == nil {
+		return QueryResult[GetSessionResult]{}, errors.New("RiffDB driver omitted query frontier")
+	}
+	value, err := decodeGetSessionResult(response.Value)
+	if err != nil {
+		return QueryResult[GetSessionResult]{}, err
+	}
+	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "GetSession", PlanHash: GetSessionQueryPlanHash}
+	return QueryResult[GetSessionResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
+}
+
+func (client *Client) GetSessionAfterCommit(ctx context.Context, parameters GetSessionParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[GetSessionResult], error) {
+	var options QueryOptions
+	if len(optionsList) > 1 {
+		return QueryResult[GetSessionResult]{}, errors.New("invalid generated RiffDB query options")
+	} else if len(optionsList) == 1 {
+		options = optionsList[0]
+	}
+	options.ReadAfterCommit = &commitSequence
+	return client.GetSession(ctx, parameters, options)
+}
 
 const GetUserQueryPlanHash = "9a69862ff21a6b286ef70498f48fdd96a58a0f9f0055744336b96ab410028730"
+
 var GetUserOperation = riffdb.Operation{Name: "better_auth_acceptance_get_user", InputSchemaHash: "55fc1b8b0854edb2d5cffb1ed6f3ac0f4b562e81f48c8dac7cd955339ebb0a60"}
-func decodeGetUserResult(value riffdb.Value) (GetUserResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
-case "Found": result := GetUserFound{Outcome: outcome}
-raw, err = requiredField(fields, "user"); if err != nil { return nil, err }; result.User, err = func() (struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; Email string `json:"email"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; Email string `json:"email"` }{}, err }; var result struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; Email string `json:"email"` }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "user_id"); if err != nil { return result, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "email"); if err != nil { return result, err }; result.Email, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
-return result, nil
-case "Missing": result := GetUserMissing{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
-func (client *Client) GetUser(ctx context.Context, parameters GetUserParams, optionsList ...QueryOptions) (QueryResult[GetUserResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[GetUserResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
-input["organization_id"] = riffdb.UUID(parameters.OrganizationId)
-input["user_id"] = riffdb.UUID(parameters.UserId)
-response, err := client.session.Invoke(ctx, GetUserOperation, input, options); if err != nil { return QueryResult[GetUserResult]{}, err }; if response.ApplicationHead == nil { return QueryResult[GetUserResult]{}, errors.New("RiffDB driver omitted query frontier") }; value, err := decodeGetUserResult(response.Value); if err != nil { return QueryResult[GetUserResult]{}, err }; identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "GetUser", PlanHash: GetUserQueryPlanHash}; return QueryResult[GetUserResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil }
-func (client *Client) GetUserAfterCommit(ctx context.Context, parameters GetUserParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[GetUserResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[GetUserResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; options.ReadAfterCommit = &commitSequence; return client.GetUser(ctx, parameters, options) }
+
+func decodeGetUserFoundUser(value riffdb.Value) (GetUserFoundUser, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return GetUserFoundUser{}, err
+	}
+	var result GetUserFoundUser
+	var raw riffdb.Value
+	raw, err = requiredField(fields, "organization_id")
+	if err != nil {
+		return result, err
+	}
+	result.OrganizationId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "user_id")
+	if err != nil {
+		return result, err
+	}
+	result.UserId, err = riffdb.UUIDValue(raw)
+	if err != nil {
+		return result, err
+	}
+	raw, err = requiredField(fields, "email")
+	if err != nil {
+		return result, err
+	}
+	result.Email, err = riffdb.StringValue(raw)
+	if err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func decodeGetUserResult(value riffdb.Value) (GetUserResult, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	var raw riffdb.Value
+	switch outcome {
+	case "Found":
+		result := GetUserFound{Outcome: outcome}
+		raw, err = requiredField(fields, "user")
+		if err != nil {
+			return nil, err
+		}
+		result.User, err = decodeGetUserFoundUser(raw)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	case "Missing":
+		result := GetUserMissing{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown query outcome")
+	}
+}
+
+func (client *Client) GetUser(ctx context.Context, parameters GetUserParams, optionsList ...QueryOptions) (QueryResult[GetUserResult], error) {
+	var options QueryOptions
+	if len(optionsList) > 1 {
+		return QueryResult[GetUserResult]{}, errors.New("invalid generated RiffDB query options")
+	} else if len(optionsList) == 1 {
+		options = optionsList[0]
+	}
+	if options.ReadAfterCommit == nil {
+		options.ReadAfterCommit = client.LastCommitSequence()
+	}
+	input := map[string]riffdb.Value{}
+	input["organization_id"] = riffdb.UUID(parameters.OrganizationId)
+	input["user_id"] = riffdb.UUID(parameters.UserId)
+	response, err := client.session.Invoke(ctx, GetUserOperation, input, options)
+	if err != nil {
+		return QueryResult[GetUserResult]{}, err
+	}
+	if response.ApplicationHead == nil {
+		return QueryResult[GetUserResult]{}, errors.New("RiffDB driver omitted query frontier")
+	}
+	value, err := decodeGetUserResult(response.Value)
+	if err != nil {
+		return QueryResult[GetUserResult]{}, err
+	}
+	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "GetUser", PlanHash: GetUserQueryPlanHash}
+	return QueryResult[GetUserResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
+}
+
+func (client *Client) GetUserAfterCommit(ctx context.Context, parameters GetUserParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[GetUserResult], error) {
+	var options QueryOptions
+	if len(optionsList) > 1 {
+		return QueryResult[GetUserResult]{}, errors.New("invalid generated RiffDB query options")
+	} else if len(optionsList) == 1 {
+		options = optionsList[0]
+	}
+	options.ReadAfterCommit = &commitSequence
+	return client.GetUser(ctx, parameters, options)
+}
 
 const ConsumeVerificationTokenPlanHash = "d3eb6e22e8c5b85778d5480c8ace53b88807c0c8abf1942c17e1844fdc74ea24"
-var ConsumeVerificationTokenOperation = riffdb.Operation{Name: "better_auth_acceptance_consume_verification_token", InputSchemaHash: "99592bb05172d3a751ee82da7570c23ee9b5ab1da254c5b9cd57dc8132995eb0"}
-func encodeConsumeVerificationTokenInput(input ConsumeVerificationTokenInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"user_id": riffdb.UUID(input.UserId),
-	"request_id": riffdb.UUID(input.RequestId),
-	"organization_id": riffdb.UUID(input.OrganizationId),
-	"verification_token_id": riffdb.UUID(input.VerificationTokenId),
-} }
-func decodeConsumeVerificationTokenOutcome(value riffdb.Value) (ConsumeVerificationTokenOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
-case "VerificationTokenExpired": result := ConsumeVerificationTokenVerificationTokenExpired{Outcome: outcome}
-return result, nil
-case "VerificationTokenMissing": result := ConsumeVerificationTokenVerificationTokenMissing{Outcome: outcome}
-return result, nil
-case "VerificationTokenConsumed": result := ConsumeVerificationTokenVerificationTokenConsumed{Outcome: outcome}
-raw, err = requiredField(fields, "user_id"); if err != nil { return nil, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return nil, err }
-raw, err = requiredField(fields, "verification_token_id"); if err != nil { return nil, err }; result.VerificationTokenId, err = riffdb.UUIDValue(raw); if err != nil { return nil, err }
-return result, nil
-case "VerificationTokenAlreadyConsumed": result := ConsumeVerificationTokenVerificationTokenAlreadyConsumed{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) ConsumeVerificationToken(ctx context.Context, input ConsumeVerificationTokenInput) (CommandResult[ConsumeVerificationTokenOutcome], error) { response, err := client.session.Invoke(ctx, ConsumeVerificationTokenOperation, encodeConsumeVerificationTokenInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[ConsumeVerificationTokenOutcome]{}, err }; outcome, err := decodeConsumeVerificationTokenOutcome(response.Value); if err != nil { return CommandResult[ConsumeVerificationTokenOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[ConsumeVerificationTokenOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: ConsumeVerificationTokenPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) ConsumeVerificationTokenBatch(ctx context.Context, inputs []ConsumeVerificationTokenInput, concurrency, checkpoint uint32) (BatchResult[ConsumeVerificationTokenOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { encoded[index] = encodeConsumeVerificationTokenInput(input) }; response, err := client.session.Batch(ctx, ConsumeVerificationTokenOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[ConsumeVerificationTokenOutcome]{}, err }; result := BatchResult[ConsumeVerificationTokenOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[ConsumeVerificationTokenOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[ConsumeVerificationTokenOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeConsumeVerificationTokenOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[ConsumeVerificationTokenOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[ConsumeVerificationTokenOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: ConsumeVerificationTokenPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var ConsumeVerificationTokenOperation = riffdb.Operation{Name: "better_auth_acceptance_consume_verification_token", InputSchemaHash: "99592bb05172d3a751ee82da7570c23ee9b5ab1da254c5b9cd57dc8132995eb0"}
+
+func encodeConsumeVerificationTokenInput(input ConsumeVerificationTokenInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"user_id":               riffdb.UUID(input.UserId),
+		"request_id":            riffdb.UUID(input.RequestId),
+		"organization_id":       riffdb.UUID(input.OrganizationId),
+		"verification_token_id": riffdb.UUID(input.VerificationTokenId),
+	}
+}
+
+func decodeConsumeVerificationTokenOutcome(value riffdb.Value) (ConsumeVerificationTokenOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	var raw riffdb.Value
+	switch outcome {
+	case "VerificationTokenExpired":
+		result := ConsumeVerificationTokenVerificationTokenExpired{Outcome: outcome}
+		return result, nil
+	case "VerificationTokenMissing":
+		result := ConsumeVerificationTokenVerificationTokenMissing{Outcome: outcome}
+		return result, nil
+	case "VerificationTokenConsumed":
+		result := ConsumeVerificationTokenVerificationTokenConsumed{Outcome: outcome}
+		raw, err = requiredField(fields, "user_id")
+		if err != nil {
+			return nil, err
+		}
+		result.UserId, err = riffdb.UUIDValue(raw)
+		if err != nil {
+			return nil, err
+		}
+		raw, err = requiredField(fields, "verification_token_id")
+		if err != nil {
+			return nil, err
+		}
+		result.VerificationTokenId, err = riffdb.UUIDValue(raw)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	case "VerificationTokenAlreadyConsumed":
+		result := ConsumeVerificationTokenVerificationTokenAlreadyConsumed{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) ConsumeVerificationToken(ctx context.Context, input ConsumeVerificationTokenInput) (CommandResult[ConsumeVerificationTokenOutcome], error) {
+	response, err := client.session.Invoke(ctx, ConsumeVerificationTokenOperation, encodeConsumeVerificationTokenInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[ConsumeVerificationTokenOutcome]{}, err
+	}
+	outcome, err := decodeConsumeVerificationTokenOutcome(response.Value)
+	if err != nil {
+		return CommandResult[ConsumeVerificationTokenOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[ConsumeVerificationTokenOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: ConsumeVerificationTokenPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) ConsumeVerificationTokenBatch(ctx context.Context, inputs []ConsumeVerificationTokenInput, concurrency, checkpoint uint32) (BatchResult[ConsumeVerificationTokenOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		encoded[index] = encodeConsumeVerificationTokenInput(input)
+	}
+	response, err := client.session.Batch(ctx, ConsumeVerificationTokenOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[ConsumeVerificationTokenOutcome]{}, err
+	}
+	result := BatchResult[ConsumeVerificationTokenOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[ConsumeVerificationTokenOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[ConsumeVerificationTokenOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeConsumeVerificationTokenOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[ConsumeVerificationTokenOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[ConsumeVerificationTokenOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: ConsumeVerificationTokenPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const CreateUserAccountSessionsPlanHash = "17a6684beab818b87785af41090f036b3b18d01dbcdeb2e46b7daec9eb7e04c0"
-var CreateUserAccountSessionsOperation = riffdb.Operation{Name: "better_auth_acceptance_create_user_account_sessions", InputSchemaHash: "ecc40870ced695867932de59871071b71532bd48403707a83c097c4516cb41c7"}
-func encodeCreateUserAccountSessionsInput(input CreateUserAccountSessionsInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"signups": riffdb.Values(input.Signups, func(item SignupGraphInput) riffdb.Value { return encodeSignupGraphInput(item) }),
-	"request_id": riffdb.UUID(input.RequestId),
-} }
-func validateCreateUserAccountSessionsInput(input CreateUserAccountSessionsInput) error { if len(input.Signups) < 1 || len(input.Signups) > 8 { return errors.New("invalid bounded collection length for CreateUserAccountSessions.signups") }; return nil }
-func decodeCreateUserAccountSessionsOutcome(value riffdb.Value) (CreateUserAccountSessionsOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; switch outcome {
-case "SignupUserExists": result := CreateUserAccountSessionsSignupUserExists{Outcome: outcome}
-return result, nil
-case "SignupAccountExists": result := CreateUserAccountSessionsSignupAccountExists{Outcome: outcome}
-return result, nil
-case "SignupSessionExists": result := CreateUserAccountSessionsSignupSessionExists{Outcome: outcome}
-return result, nil
-case "UserAccountSessionsCreated": result := CreateUserAccountSessionsUserAccountSessionsCreated{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) CreateUserAccountSessions(ctx context.Context, input CreateUserAccountSessionsInput) (CommandResult[CreateUserAccountSessionsOutcome], error) { if err := validateCreateUserAccountSessionsInput(input); err != nil { return CommandResult[CreateUserAccountSessionsOutcome]{}, err }; response, err := client.session.Invoke(ctx, CreateUserAccountSessionsOperation, encodeCreateUserAccountSessionsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[CreateUserAccountSessionsOutcome]{}, err }; outcome, err := decodeCreateUserAccountSessionsOutcome(response.Value); if err != nil { return CommandResult[CreateUserAccountSessionsOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[CreateUserAccountSessionsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateUserAccountSessionsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) CreateUserAccountSessionsBatch(ctx context.Context, inputs []CreateUserAccountSessionsInput, concurrency, checkpoint uint32) (BatchResult[CreateUserAccountSessionsOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { if err := validateCreateUserAccountSessionsInput(input); err != nil { return BatchResult[CreateUserAccountSessionsOutcome]{}, err }; encoded[index] = encodeCreateUserAccountSessionsInput(input) }; response, err := client.session.Batch(ctx, CreateUserAccountSessionsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[CreateUserAccountSessionsOutcome]{}, err }; result := BatchResult[CreateUserAccountSessionsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[CreateUserAccountSessionsOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[CreateUserAccountSessionsOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeCreateUserAccountSessionsOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[CreateUserAccountSessionsOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[CreateUserAccountSessionsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: CreateUserAccountSessionsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var CreateUserAccountSessionsOperation = riffdb.Operation{Name: "better_auth_acceptance_create_user_account_sessions", InputSchemaHash: "ecc40870ced695867932de59871071b71532bd48403707a83c097c4516cb41c7"}
+
+func encodeCreateUserAccountSessionsInput(input CreateUserAccountSessionsInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"signups":    riffdb.Values(input.Signups, func(item SignupGraphInput) riffdb.Value { return encodeSignupGraphInput(item) }),
+		"request_id": riffdb.UUID(input.RequestId),
+	}
+}
+
+func validateCreateUserAccountSessionsInput(input CreateUserAccountSessionsInput) error {
+	if len(input.Signups) < 1 || len(input.Signups) > 8 {
+		return errors.New("invalid bounded collection length for CreateUserAccountSessions.signups")
+	}
+	return nil
+}
+
+func decodeCreateUserAccountSessionsOutcome(value riffdb.Value) (CreateUserAccountSessionsOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	switch outcome {
+	case "SignupUserExists":
+		result := CreateUserAccountSessionsSignupUserExists{Outcome: outcome}
+		return result, nil
+	case "SignupAccountExists":
+		result := CreateUserAccountSessionsSignupAccountExists{Outcome: outcome}
+		return result, nil
+	case "SignupSessionExists":
+		result := CreateUserAccountSessionsSignupSessionExists{Outcome: outcome}
+		return result, nil
+	case "UserAccountSessionsCreated":
+		result := CreateUserAccountSessionsUserAccountSessionsCreated{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) CreateUserAccountSessions(ctx context.Context, input CreateUserAccountSessionsInput) (CommandResult[CreateUserAccountSessionsOutcome], error) {
+	if err := validateCreateUserAccountSessionsInput(input); err != nil {
+		return CommandResult[CreateUserAccountSessionsOutcome]{}, err
+	}
+	response, err := client.session.Invoke(ctx, CreateUserAccountSessionsOperation, encodeCreateUserAccountSessionsInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[CreateUserAccountSessionsOutcome]{}, err
+	}
+	outcome, err := decodeCreateUserAccountSessionsOutcome(response.Value)
+	if err != nil {
+		return CommandResult[CreateUserAccountSessionsOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[CreateUserAccountSessionsOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: CreateUserAccountSessionsPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) CreateUserAccountSessionsBatch(ctx context.Context, inputs []CreateUserAccountSessionsInput, concurrency, checkpoint uint32) (BatchResult[CreateUserAccountSessionsOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		if err := validateCreateUserAccountSessionsInput(input); err != nil {
+			return BatchResult[CreateUserAccountSessionsOutcome]{}, err
+		}
+		encoded[index] = encodeCreateUserAccountSessionsInput(input)
+	}
+	response, err := client.session.Batch(ctx, CreateUserAccountSessionsOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[CreateUserAccountSessionsOutcome]{}, err
+	}
+	result := BatchResult[CreateUserAccountSessionsOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[CreateUserAccountSessionsOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[CreateUserAccountSessionsOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeCreateUserAccountSessionsOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[CreateUserAccountSessionsOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[CreateUserAccountSessionsOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: CreateUserAccountSessionsPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const DeleteUsersPlanHash = "8b97f43474cf0ff07c3831985bf5150af485762356d05ecef79dc666b6431307"
-var DeleteUsersOperation = riffdb.Operation{Name: "better_auth_acceptance_delete_users", InputSchemaHash: "d205fb3d81b9876ce1f6447639440fec6aa78fcb7cb5165bd963e01301b90030"}
-func encodeDeleteUsersInput(input DeleteUsersInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"user_ids": riffdb.Values(input.UserIds, func(item string) riffdb.Value { return riffdb.UUID(item) }),
-	"request_id": riffdb.UUID(input.RequestId),
-	"organization_id": riffdb.UUID(input.OrganizationId),
-} }
-func validateDeleteUsersInput(input DeleteUsersInput) error { if len(input.UserIds) < 1 || len(input.UserIds) > 8 { return errors.New("invalid bounded collection length for DeleteUsers.user_ids") }; return nil }
-func decodeDeleteUsersOutcome(value riffdb.Value) (DeleteUsersOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; switch outcome {
-case "DeleteUserMissing": result := DeleteUsersDeleteUserMissing{Outcome: outcome}
-return result, nil
-case "UserAccountsDeleted": result := DeleteUsersUserAccountsDeleted{Outcome: outcome}
-return result, nil
-case "CascadeLimitExceeded": result := DeleteUsersCascadeLimitExceeded{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) DeleteUsers(ctx context.Context, input DeleteUsersInput) (CommandResult[DeleteUsersOutcome], error) { if err := validateDeleteUsersInput(input); err != nil { return CommandResult[DeleteUsersOutcome]{}, err }; response, err := client.session.Invoke(ctx, DeleteUsersOperation, encodeDeleteUsersInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[DeleteUsersOutcome]{}, err }; outcome, err := decodeDeleteUsersOutcome(response.Value); if err != nil { return CommandResult[DeleteUsersOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[DeleteUsersOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: DeleteUsersPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) DeleteUsersBatch(ctx context.Context, inputs []DeleteUsersInput, concurrency, checkpoint uint32) (BatchResult[DeleteUsersOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { if err := validateDeleteUsersInput(input); err != nil { return BatchResult[DeleteUsersOutcome]{}, err }; encoded[index] = encodeDeleteUsersInput(input) }; response, err := client.session.Batch(ctx, DeleteUsersOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[DeleteUsersOutcome]{}, err }; result := BatchResult[DeleteUsersOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[DeleteUsersOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[DeleteUsersOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeDeleteUsersOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[DeleteUsersOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[DeleteUsersOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: DeleteUsersPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var DeleteUsersOperation = riffdb.Operation{Name: "better_auth_acceptance_delete_users", InputSchemaHash: "d205fb3d81b9876ce1f6447639440fec6aa78fcb7cb5165bd963e01301b90030"}
+
+func encodeDeleteUsersInput(input DeleteUsersInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"user_ids":        riffdb.Values(input.UserIds, func(item string) riffdb.Value { return riffdb.UUID(item) }),
+		"request_id":      riffdb.UUID(input.RequestId),
+		"organization_id": riffdb.UUID(input.OrganizationId),
+	}
+}
+
+func validateDeleteUsersInput(input DeleteUsersInput) error {
+	if len(input.UserIds) < 1 || len(input.UserIds) > 8 {
+		return errors.New("invalid bounded collection length for DeleteUsers.user_ids")
+	}
+	return nil
+}
+
+func decodeDeleteUsersOutcome(value riffdb.Value) (DeleteUsersOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	switch outcome {
+	case "DeleteUserMissing":
+		result := DeleteUsersDeleteUserMissing{Outcome: outcome}
+		return result, nil
+	case "UserAccountsDeleted":
+		result := DeleteUsersUserAccountsDeleted{Outcome: outcome}
+		return result, nil
+	case "CascadeLimitExceeded":
+		result := DeleteUsersCascadeLimitExceeded{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) DeleteUsers(ctx context.Context, input DeleteUsersInput) (CommandResult[DeleteUsersOutcome], error) {
+	if err := validateDeleteUsersInput(input); err != nil {
+		return CommandResult[DeleteUsersOutcome]{}, err
+	}
+	response, err := client.session.Invoke(ctx, DeleteUsersOperation, encodeDeleteUsersInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[DeleteUsersOutcome]{}, err
+	}
+	outcome, err := decodeDeleteUsersOutcome(response.Value)
+	if err != nil {
+		return CommandResult[DeleteUsersOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[DeleteUsersOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: DeleteUsersPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) DeleteUsersBatch(ctx context.Context, inputs []DeleteUsersInput, concurrency, checkpoint uint32) (BatchResult[DeleteUsersOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		if err := validateDeleteUsersInput(input); err != nil {
+			return BatchResult[DeleteUsersOutcome]{}, err
+		}
+		encoded[index] = encodeDeleteUsersInput(input)
+	}
+	response, err := client.session.Batch(ctx, DeleteUsersOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[DeleteUsersOutcome]{}, err
+	}
+	result := BatchResult[DeleteUsersOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[DeleteUsersOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[DeleteUsersOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeDeleteUsersOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[DeleteUsersOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[DeleteUsersOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: DeleteUsersPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const IssueVerificationTokenPlanHash = "de7410e8a99c62a397b99b7d13c6c46616084f924281e0ab2623921541c37d43"
-var IssueVerificationTokenOperation = riffdb.Operation{Name: "better_auth_acceptance_issue_verification_token", InputSchemaHash: "0d89455f768b4c1f6b66451afe240efdb35ff336a75a099d00164fafd4980235"}
-func encodeIssueVerificationTokenInput(input IssueVerificationTokenInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"user_id": riffdb.UUID(input.UserId),
-	"expires_at": riffdb.TimestampFrom(input.ExpiresAt),
-	"request_id": riffdb.UUID(input.RequestId),
-	"token_digest": riffdb.String(input.TokenDigest),
-	"organization_id": riffdb.UUID(input.OrganizationId),
-	"verification_token_id": riffdb.UUID(input.VerificationTokenId),
-} }
-func decodeIssueVerificationTokenOutcome(value riffdb.Value) (IssueVerificationTokenOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
-case "VerificationTokenExists": result := IssueVerificationTokenVerificationTokenExists{Outcome: outcome}
-return result, nil
-case "VerificationTokenIssued": result := IssueVerificationTokenVerificationTokenIssued{Outcome: outcome}
-raw, err = requiredField(fields, "issued_at"); if err != nil { return nil, err }; result.IssuedAt, err = riffdb.TimestampValue(raw); if err != nil { return nil, err }
-raw, err = requiredField(fields, "issuance_id"); if err != nil { return nil, err }; result.IssuanceId, err = riffdb.UUIDValue(raw); if err != nil { return nil, err }
-raw, err = requiredField(fields, "verification_token_id"); if err != nil { return nil, err }; result.VerificationTokenId, err = riffdb.UUIDValue(raw); if err != nil { return nil, err }
-return result, nil
-case "VerificationTokenUserMissing": result := IssueVerificationTokenVerificationTokenUserMissing{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func (client *Client) IssueVerificationToken(ctx context.Context, input IssueVerificationTokenInput) (CommandResult[IssueVerificationTokenOutcome], error) { response, err := client.session.Invoke(ctx, IssueVerificationTokenOperation, encodeIssueVerificationTokenInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[IssueVerificationTokenOutcome]{}, err }; outcome, err := decodeIssueVerificationTokenOutcome(response.Value); if err != nil { return CommandResult[IssueVerificationTokenOutcome]{}, err }; client.observeCommit(response.ApplicationHead); return CommandResult[IssueVerificationTokenOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: IssueVerificationTokenPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil }
-func (client *Client) IssueVerificationTokenBatch(ctx context.Context, inputs []IssueVerificationTokenInput, concurrency, checkpoint uint32) (BatchResult[IssueVerificationTokenOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { encoded[index] = encodeIssueVerificationTokenInput(input) }; response, err := client.session.Batch(ctx, IssueVerificationTokenOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[IssueVerificationTokenOutcome]{}, err }; result := BatchResult[IssueVerificationTokenOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[IssueVerificationTokenOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[IssueVerificationTokenOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeIssueVerificationTokenOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[IssueVerificationTokenOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); converted.Result = &CommandResult[IssueVerificationTokenOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: IssueVerificationTokenPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var IssueVerificationTokenOperation = riffdb.Operation{Name: "better_auth_acceptance_issue_verification_token", InputSchemaHash: "0d89455f768b4c1f6b66451afe240efdb35ff336a75a099d00164fafd4980235"}
+
+func encodeIssueVerificationTokenInput(input IssueVerificationTokenInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"user_id":               riffdb.UUID(input.UserId),
+		"expires_at":            riffdb.TimestampFrom(input.ExpiresAt),
+		"request_id":            riffdb.UUID(input.RequestId),
+		"token_digest":          riffdb.String(input.TokenDigest),
+		"organization_id":       riffdb.UUID(input.OrganizationId),
+		"verification_token_id": riffdb.UUID(input.VerificationTokenId),
+	}
+}
+
+func decodeIssueVerificationTokenOutcome(value riffdb.Value) (IssueVerificationTokenOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	var raw riffdb.Value
+	switch outcome {
+	case "VerificationTokenExists":
+		result := IssueVerificationTokenVerificationTokenExists{Outcome: outcome}
+		return result, nil
+	case "VerificationTokenIssued":
+		result := IssueVerificationTokenVerificationTokenIssued{Outcome: outcome}
+		raw, err = requiredField(fields, "issued_at")
+		if err != nil {
+			return nil, err
+		}
+		result.IssuedAt, err = riffdb.TimestampValue(raw)
+		if err != nil {
+			return nil, err
+		}
+		raw, err = requiredField(fields, "issuance_id")
+		if err != nil {
+			return nil, err
+		}
+		result.IssuanceId, err = riffdb.UUIDValue(raw)
+		if err != nil {
+			return nil, err
+		}
+		raw, err = requiredField(fields, "verification_token_id")
+		if err != nil {
+			return nil, err
+		}
+		result.VerificationTokenId, err = riffdb.UUIDValue(raw)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	case "VerificationTokenUserMissing":
+		result := IssueVerificationTokenVerificationTokenUserMissing{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func (client *Client) IssueVerificationToken(ctx context.Context, input IssueVerificationTokenInput) (CommandResult[IssueVerificationTokenOutcome], error) {
+	response, err := client.session.Invoke(ctx, IssueVerificationTokenOperation, encodeIssueVerificationTokenInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[IssueVerificationTokenOutcome]{}, err
+	}
+	outcome, err := decodeIssueVerificationTokenOutcome(response.Value)
+	if err != nil {
+		return CommandResult[IssueVerificationTokenOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	return CommandResult[IssueVerificationTokenOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: IssueVerificationTokenPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor}, nil
+}
+
+func (client *Client) IssueVerificationTokenBatch(ctx context.Context, inputs []IssueVerificationTokenInput, concurrency, checkpoint uint32) (BatchResult[IssueVerificationTokenOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		encoded[index] = encodeIssueVerificationTokenInput(input)
+	}
+	response, err := client.session.Batch(ctx, IssueVerificationTokenOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[IssueVerificationTokenOutcome]{}, err
+	}
+	result := BatchResult[IssueVerificationTokenOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[IssueVerificationTokenOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[IssueVerificationTokenOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeIssueVerificationTokenOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[IssueVerificationTokenOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			converted.Result = &CommandResult[IssueVerificationTokenOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: IssueVerificationTokenPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const RefreshSessionPlanHash = "507c4765d254e284d1ac6bf4ff043a1e4a99363ffac85581984045878f0db613"
-var RefreshSessionOperation = riffdb.Operation{Name: "better_auth_acceptance_refresh_session", InputSchemaHash: "5acde7d9aa31c3336d9977db360cbf28e1edb1d1eb2b1a29cdc2044e50df0efe"}
-func encodeRefreshSessionInput(input RefreshSessionInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"user_id": riffdb.UUID(input.UserId),
-	"request_id": riffdb.UUID(input.RequestId),
-	"session_id": riffdb.UUID(input.SessionId),
-	"organization_id": riffdb.UUID(input.OrganizationId),
-	"expected_revision": riffdb.U64(input.ExpectedRevision),
-	"successor_token_digest": riffdb.String(input.SuccessorTokenDigest),
-} }
-func decodeRefreshSessionOutcome(value riffdb.Value) (RefreshSessionOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
-case "SessionRefreshed": result := RefreshSessionSessionRefreshed{Outcome: outcome}
-raw, err = requiredField(fields, "session"); if err != nil { return nil, err }; result.Session, err = decodeSession(raw); if err != nil { return nil, err }
-return result, nil
-case "RefreshSessionStale": result := RefreshSessionRefreshSessionStale{Outcome: outcome}
-return result, nil
-case "RefreshSessionExpired": result := RefreshSessionRefreshSessionExpired{Outcome: outcome}
-return result, nil
-case "RefreshSessionMissing": result := RefreshSessionRefreshSessionMissing{Outcome: outcome}
-return result, nil
-case "RefreshSessionRevoked": result := RefreshSessionRefreshSessionRevoked{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func workflowRefreshSessionRevisions(input RefreshSessionInput, outcome RefreshSessionOutcome) ([]WorkflowSuccessorRevision, error) { if _, ok := outcome.(RefreshSessionSessionRefreshed); !ok { return nil, nil }
-if input.ExpectedRevision == ^uint64(0) { return nil, errors.New("RiffDB workflow successor revision overflow") }
-return []WorkflowSuccessorRevision{{Binding: "session", Revision: input.ExpectedRevision + 1},}, nil }
-func (client *Client) RefreshSession(ctx context.Context, input RefreshSessionInput) (CommandResult[RefreshSessionOutcome], error) { response, err := client.session.Invoke(ctx, RefreshSessionOperation, encodeRefreshSessionInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[RefreshSessionOutcome]{}, err }; outcome, err := decodeRefreshSessionOutcome(response.Value); if err != nil { return CommandResult[RefreshSessionOutcome]{}, err }; client.observeCommit(response.ApplicationHead); workflowRevisions, err := workflowRefreshSessionRevisions(input, outcome); if err != nil { return CommandResult[RefreshSessionOutcome]{}, err }; return CommandResult[RefreshSessionOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: RefreshSessionPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor, WorkflowRevisions: workflowRevisions}, nil }
-func (client *Client) RefreshSessionBatch(ctx context.Context, inputs []RefreshSessionInput, concurrency, checkpoint uint32) (BatchResult[RefreshSessionOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { encoded[index] = encodeRefreshSessionInput(input) }; response, err := client.session.Batch(ctx, RefreshSessionOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[RefreshSessionOutcome]{}, err }; result := BatchResult[RefreshSessionOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[RefreshSessionOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[RefreshSessionOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeRefreshSessionOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[RefreshSessionOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); if item.Index >= uint32(len(inputs)) { return BatchResult[RefreshSessionOutcome]{}, errors.New("RiffDB driver returned invalid batch index") }; workflowRevisions, revisionErr := workflowRefreshSessionRevisions(inputs[item.Index], outcome); if revisionErr != nil { return BatchResult[RefreshSessionOutcome]{}, revisionErr }; converted.Result = &CommandResult[RefreshSessionOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: RefreshSessionPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI, WorkflowRevisions: workflowRevisions} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+var RefreshSessionOperation = riffdb.Operation{Name: "better_auth_acceptance_refresh_session", InputSchemaHash: "5acde7d9aa31c3336d9977db360cbf28e1edb1d1eb2b1a29cdc2044e50df0efe"}
+
+func encodeRefreshSessionInput(input RefreshSessionInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"user_id":                riffdb.UUID(input.UserId),
+		"request_id":             riffdb.UUID(input.RequestId),
+		"session_id":             riffdb.UUID(input.SessionId),
+		"organization_id":        riffdb.UUID(input.OrganizationId),
+		"expected_revision":      riffdb.U64(input.ExpectedRevision),
+		"successor_token_digest": riffdb.String(input.SuccessorTokenDigest),
+	}
+}
+
+func decodeRefreshSessionOutcome(value riffdb.Value) (RefreshSessionOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	var raw riffdb.Value
+	switch outcome {
+	case "SessionRefreshed":
+		result := RefreshSessionSessionRefreshed{Outcome: outcome}
+		raw, err = requiredField(fields, "session")
+		if err != nil {
+			return nil, err
+		}
+		result.Session, err = decodeSession(raw)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	case "RefreshSessionStale":
+		result := RefreshSessionRefreshSessionStale{Outcome: outcome}
+		return result, nil
+	case "RefreshSessionExpired":
+		result := RefreshSessionRefreshSessionExpired{Outcome: outcome}
+		return result, nil
+	case "RefreshSessionMissing":
+		result := RefreshSessionRefreshSessionMissing{Outcome: outcome}
+		return result, nil
+	case "RefreshSessionRevoked":
+		result := RefreshSessionRefreshSessionRevoked{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func workflowRefreshSessionRevisions(input RefreshSessionInput, outcome RefreshSessionOutcome) ([]WorkflowSuccessorRevision, error) {
+	if _, ok := outcome.(RefreshSessionSessionRefreshed); !ok {
+		return nil, nil
+	}
+	if input.ExpectedRevision == ^uint64(0) {
+		return nil, errors.New("RiffDB workflow successor revision overflow")
+	}
+	return []WorkflowSuccessorRevision{{Binding: "session", Revision: input.ExpectedRevision + 1}}, nil
+}
+
+func (client *Client) RefreshSession(ctx context.Context, input RefreshSessionInput) (CommandResult[RefreshSessionOutcome], error) {
+	response, err := client.session.Invoke(ctx, RefreshSessionOperation, encodeRefreshSessionInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[RefreshSessionOutcome]{}, err
+	}
+	outcome, err := decodeRefreshSessionOutcome(response.Value)
+	if err != nil {
+		return CommandResult[RefreshSessionOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	workflowRevisions, err := workflowRefreshSessionRevisions(input, outcome)
+	if err != nil {
+		return CommandResult[RefreshSessionOutcome]{}, err
+	}
+	return CommandResult[RefreshSessionOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: RefreshSessionPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor, WorkflowRevisions: workflowRevisions}, nil
+}
+
+func (client *Client) RefreshSessionBatch(ctx context.Context, inputs []RefreshSessionInput, concurrency, checkpoint uint32) (BatchResult[RefreshSessionOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		encoded[index] = encodeRefreshSessionInput(input)
+	}
+	response, err := client.session.Batch(ctx, RefreshSessionOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[RefreshSessionOutcome]{}, err
+	}
+	result := BatchResult[RefreshSessionOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[RefreshSessionOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[RefreshSessionOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeRefreshSessionOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[RefreshSessionOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			if item.Index >= uint32(len(inputs)) {
+				return BatchResult[RefreshSessionOutcome]{}, errors.New("RiffDB driver returned invalid batch index")
+			}
+			workflowRevisions, revisionErr := workflowRefreshSessionRevisions(inputs[item.Index], outcome)
+			if revisionErr != nil {
+				return BatchResult[RefreshSessionOutcome]{}, revisionErr
+			}
+			converted.Result = &CommandResult[RefreshSessionOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: RefreshSessionPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI, WorkflowRevisions: workflowRevisions}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
 
 const RevokeSessionPlanHash = "309062f50ee35eea4b2ab7393c8a3be74547a3d7e05995eb6b8c6cecc9f39813"
+
 var RevokeSessionOperation = riffdb.Operation{Name: "better_auth_acceptance_revoke_session", InputSchemaHash: "cbb8361967884077966a49854a9ff1aacc546494a87b782ce6914c97ac02156b"}
-func encodeRevokeSessionInput(input RevokeSessionInput) map[string]riffdb.Value { return map[string]riffdb.Value{
-	"user_id": riffdb.UUID(input.UserId),
-	"request_id": riffdb.UUID(input.RequestId),
-	"session_id": riffdb.UUID(input.SessionId),
-	"organization_id": riffdb.UUID(input.OrganizationId),
-	"expected_revision": riffdb.U64(input.ExpectedRevision),
-} }
-func decodeRevokeSessionOutcome(value riffdb.Value) (RevokeSessionOutcome, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
-case "SessionRevoked": result := RevokeSessionSessionRevoked{Outcome: outcome}
-raw, err = requiredField(fields, "session"); if err != nil { return nil, err }; result.Session, err = decodeSession(raw); if err != nil { return nil, err }
-return result, nil
-case "RevokeSessionStale": result := RevokeSessionRevokeSessionStale{Outcome: outcome}
-return result, nil
-case "RevokeSessionMissing": result := RevokeSessionRevokeSessionMissing{Outcome: outcome}
-return result, nil
-case "SessionAlreadyRevoked": result := RevokeSessionSessionAlreadyRevoked{Outcome: outcome}
-return result, nil
-default: return nil, errors.New("RiffDB driver returned unknown command outcome") } }
-func workflowRevokeSessionRevisions(input RevokeSessionInput, outcome RevokeSessionOutcome) ([]WorkflowSuccessorRevision, error) { if _, ok := outcome.(RevokeSessionSessionRevoked); !ok { return nil, nil }
-if input.ExpectedRevision == ^uint64(0) { return nil, errors.New("RiffDB workflow successor revision overflow") }
-return []WorkflowSuccessorRevision{{Binding: "session", Revision: input.ExpectedRevision + 1},}, nil }
-func (client *Client) RevokeSession(ctx context.Context, input RevokeSessionInput) (CommandResult[RevokeSessionOutcome], error) { response, err := client.session.Invoke(ctx, RevokeSessionOperation, encodeRevokeSessionInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return CommandResult[RevokeSessionOutcome]{}, err }; outcome, err := decodeRevokeSessionOutcome(response.Value); if err != nil { return CommandResult[RevokeSessionOutcome]{}, err }; client.observeCommit(response.ApplicationHead); workflowRevisions, err := workflowRevokeSessionRevisions(input, outcome); if err != nil { return CommandResult[RevokeSessionOutcome]{}, err }; return CommandResult[RevokeSessionOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: RevokeSessionPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor, WorkflowRevisions: workflowRevisions}, nil }
-func (client *Client) RevokeSessionBatch(ctx context.Context, inputs []RevokeSessionInput, concurrency, checkpoint uint32) (BatchResult[RevokeSessionOutcome], error) { encoded := make([]map[string]riffdb.Value, len(inputs)); for index, input := range inputs { encoded[index] = encodeRevokeSessionInput(input) }; response, err := client.session.Batch(ctx, RevokeSessionOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return BatchResult[RevokeSessionOutcome]{}, err }; result := BatchResult[RevokeSessionOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[RevokeSessionOutcome], 0, len(response.Items))}; for _, item := range response.Items { converted := BatchItem[RevokeSessionOutcome]{Index: item.Index}; if item.Error != nil { converted.Error = item.Error } else if item.Result != nil { outcome, decodeErr := decodeRevokeSessionOutcome(item.Result.Value); if decodeErr != nil { return BatchResult[RevokeSessionOutcome]{}, decodeErr }; client.observeCommit(item.Result.CommitSequence); if item.Index >= uint32(len(inputs)) { return BatchResult[RevokeSessionOutcome]{}, errors.New("RiffDB driver returned invalid batch index") }; workflowRevisions, revisionErr := workflowRevokeSessionRevisions(inputs[item.Index], outcome); if revisionErr != nil { return BatchResult[RevokeSessionOutcome]{}, revisionErr }; converted.Result = &CommandResult[RevokeSessionOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: RevokeSessionPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI, WorkflowRevisions: workflowRevisions} }; result.Items = append(result.Items, converted) }; return result, nil }
 
+func encodeRevokeSessionInput(input RevokeSessionInput) map[string]riffdb.Value {
+	return map[string]riffdb.Value{
+		"user_id":           riffdb.UUID(input.UserId),
+		"request_id":        riffdb.UUID(input.RequestId),
+		"session_id":        riffdb.UUID(input.SessionId),
+		"organization_id":   riffdb.UUID(input.OrganizationId),
+		"expected_revision": riffdb.U64(input.ExpectedRevision),
+	}
+}
 
-func requiredString(fields map[string]riffdb.Value, name string) (string, error) { value, err := requiredField(fields, name); if err != nil { return "", err }; return riffdb.StringValue(value) }
-func requiredU64(fields map[string]riffdb.Value, name string) (uint64, error) { value, err := requiredField(fields, name); if err != nil { return 0, err }; return riffdb.U64Value(value) }
-func requiredU32(fields map[string]riffdb.Value, name string) (uint32, error) { value, err := requiredU64(fields, name); if err != nil || value > uint64(^uint32(0)) { return 0, errors.New("invalid RiffDB driver u32") }; return uint32(value), nil }
-func requiredField(fields map[string]riffdb.Value, name string) (riffdb.Value, error) { value, ok := fields[name]; if !ok { return riffdb.Value{}, errors.New("RiffDB driver result is missing a generated field") }; return value, nil }
+func decodeRevokeSessionOutcome(value riffdb.Value) (RevokeSessionOutcome, error) {
+	fields, err := riffdb.RecordFields(value)
+	if err != nil {
+		return nil, err
+	}
+	outcomeValue, err := requiredField(fields, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := riffdb.EnumValue(outcomeValue)
+	if err != nil {
+		return nil, err
+	}
+	var raw riffdb.Value
+	switch outcome {
+	case "SessionRevoked":
+		result := RevokeSessionSessionRevoked{Outcome: outcome}
+		raw, err = requiredField(fields, "session")
+		if err != nil {
+			return nil, err
+		}
+		result.Session, err = decodeSession(raw)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	case "RevokeSessionStale":
+		result := RevokeSessionRevokeSessionStale{Outcome: outcome}
+		return result, nil
+	case "RevokeSessionMissing":
+		result := RevokeSessionRevokeSessionMissing{Outcome: outcome}
+		return result, nil
+	case "SessionAlreadyRevoked":
+		result := RevokeSessionSessionAlreadyRevoked{Outcome: outcome}
+		return result, nil
+	default:
+		return nil, errors.New("RiffDB driver returned unknown command outcome")
+	}
+}
+
+func workflowRevokeSessionRevisions(input RevokeSessionInput, outcome RevokeSessionOutcome) ([]WorkflowSuccessorRevision, error) {
+	if _, ok := outcome.(RevokeSessionSessionRevoked); !ok {
+		return nil, nil
+	}
+	if input.ExpectedRevision == ^uint64(0) {
+		return nil, errors.New("RiffDB workflow successor revision overflow")
+	}
+	return []WorkflowSuccessorRevision{{Binding: "session", Revision: input.ExpectedRevision + 1}}, nil
+}
+
+func (client *Client) RevokeSession(ctx context.Context, input RevokeSessionInput) (CommandResult[RevokeSessionOutcome], error) {
+	response, err := client.session.Invoke(ctx, RevokeSessionOperation, encodeRevokeSessionInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return CommandResult[RevokeSessionOutcome]{}, err
+	}
+	outcome, err := decodeRevokeSessionOutcome(response.Value)
+	if err != nil {
+		return CommandResult[RevokeSessionOutcome]{}, err
+	}
+	client.observeCommit(response.ApplicationHead)
+	workflowRevisions, err := workflowRevokeSessionRevisions(input, outcome)
+	if err != nil {
+		return CommandResult[RevokeSessionOutcome]{}, err
+	}
+	return CommandResult[RevokeSessionOutcome]{Outcome: outcome, CommitSequence: response.ApplicationHead, ContractVersion: ContractVersion, PlanHash: RevokeSessionPlanHash, Replayed: response.Replayed, OutcomeURI: response.Cursor, WorkflowRevisions: workflowRevisions}, nil
+}
+
+func (client *Client) RevokeSessionBatch(ctx context.Context, inputs []RevokeSessionInput, concurrency, checkpoint uint32) (BatchResult[RevokeSessionOutcome], error) {
+	encoded := make([]map[string]riffdb.Value, len(inputs))
+	for index, input := range inputs {
+		encoded[index] = encodeRevokeSessionInput(input)
+	}
+	response, err := client.session.Batch(ctx, RevokeSessionOperation, encoded, concurrency, checkpoint, riffdb.Options{MaximumAttempts: client.commandAttempts})
+	if err != nil {
+		return BatchResult[RevokeSessionOutcome]{}, err
+	}
+	result := BatchResult[RevokeSessionOutcome]{Checkpoint: response.Checkpoint, Total: response.Total, Items: make([]BatchItem[RevokeSessionOutcome], 0, len(response.Items))}
+	for _, item := range response.Items {
+		converted := BatchItem[RevokeSessionOutcome]{Index: item.Index}
+		if item.Error != nil {
+			converted.Error = item.Error
+		} else if item.Result != nil {
+			outcome, decodeErr := decodeRevokeSessionOutcome(item.Result.Value)
+			if decodeErr != nil {
+				return BatchResult[RevokeSessionOutcome]{}, decodeErr
+			}
+			client.observeCommit(item.Result.CommitSequence)
+			if item.Index >= uint32(len(inputs)) {
+				return BatchResult[RevokeSessionOutcome]{}, errors.New("RiffDB driver returned invalid batch index")
+			}
+			workflowRevisions, revisionErr := workflowRevokeSessionRevisions(inputs[item.Index], outcome)
+			if revisionErr != nil {
+				return BatchResult[RevokeSessionOutcome]{}, revisionErr
+			}
+			converted.Result = &CommandResult[RevokeSessionOutcome]{Outcome: outcome, CommitSequence: item.Result.CommitSequence, ContractVersion: ContractVersion, PlanHash: RevokeSessionPlanHash, Replayed: item.Result.Replayed, OutcomeURI: item.Result.OutcomeURI, WorkflowRevisions: workflowRevisions}
+		}
+		result.Items = append(result.Items, converted)
+	}
+	return result, nil
+}
+
+func requiredString(fields map[string]riffdb.Value, name string) (string, error) {
+	value, err := requiredField(fields, name)
+	if err != nil {
+		return "", err
+	}
+	return riffdb.StringValue(value)
+}
+
+func requiredU64(fields map[string]riffdb.Value, name string) (uint64, error) {
+	value, err := requiredField(fields, name)
+	if err != nil {
+		return 0, err
+	}
+	return riffdb.U64Value(value)
+}
+
+func requiredU32(fields map[string]riffdb.Value, name string) (uint32, error) {
+	value, err := requiredU64(fields, name)
+	if err != nil || value > uint64(^uint32(0)) {
+		return 0, errors.New("invalid RiffDB driver u32")
+	}
+	return uint32(value), nil
+}
+
+func requiredField(fields map[string]riffdb.Value, name string) (riffdb.Value, error) {
+	value, ok := fields[name]
+	if !ok {
+		return riffdb.Value{}, errors.New("RiffDB driver result is missing a generated field")
+	}
+	return value, nil
+}

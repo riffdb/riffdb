@@ -16,9 +16,10 @@ use crate::generation::{
     workflow_success_outcome_name,
 };
 use crate::go_generation::{
-    decode_expr, decode_named_expr, encode_expr, encode_named_expr, go_decode_compact_expr,
-    go_named_type, go_public, go_reactive_decode_expr, go_reactive_encode_expr, go_reactive_type,
-    go_snake, go_type, is_cursor, schema_hash,
+    decode_expr, decode_named_expr_with_records, encode_expr, encode_named_expr,
+    go_decode_compact_expr, go_named_type, go_named_type_with_records, go_public,
+    go_reactive_decode_expr, go_reactive_encode_expr, go_reactive_type, go_snake, go_type,
+    is_cursor, schema_hash,
 };
 use crate::python_generation::{
     python_contract_type, python_generation_model, python_identifier,
@@ -369,6 +370,7 @@ pub fn generate_canonical_generation_model(
                 "maximum_rows": shape.maximum_rows,
                 "expected": shape.fields.iter().map(|field| format!("{:?}", field.name)).collect::<Vec<_>>(),
                 "branch": format!("{}{}", name, go_public(&shape.outcome)),
+                "row_type": format!("{}{}{}Row", name, go_public(&shape.outcome), go_public(&shape.result_name)),
                 "row_fields": shape.result_fields.iter().map(|field| json!({
                     "name": go_public(&field.name),
                     "type": go_type(&field.value_type, contract),
@@ -404,6 +406,55 @@ pub fn generate_canonical_generation_model(
             let has_pages = cursor.is_some() && go_claimed_methods.insert(format!("{name}Pages"));
             let has_all =
                 set_chunking.is_some() && go_claimed_methods.insert(format!("{name}All"));
+            let mut record_defs = Vec::new();
+            let results_json = schemas
+                .results()
+                .iter()
+                .map(|branch| {
+                    let branch_name = format!("{}{}", name, go_public(branch.name()));
+                    json!({
+                        "name": branch_name,
+                        "is_found": branch.name().eq_ignore_ascii_case("found"),
+                        "wire_name": format!("{:?}", branch.name()),
+                        "fields": branch.fields().iter().map(|field| {
+                            let prefix = format!("{}{}", branch_name, go_public(field.name()));
+                            json!({
+                                "name": go_public(field.name()),
+                                "type": go_named_type_with_records(
+                                    field.value_type(),
+                                    contract,
+                                    &prefix,
+                                    false,
+                                    &mut record_defs,
+                                ),
+                                "wire_name": format!("{:?}", field.name()),
+                                "decode": decode_named_expr_with_records(
+                                    "raw",
+                                    field.value_type(),
+                                    contract,
+                                    &prefix,
+                                    false,
+                                ),
+                            })
+                        }).collect::<Vec<_>>(),
+                        "redacted": redacted,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let record_defs_json = record_defs
+                .into_iter()
+                .map(|def| {
+                    json!({
+                        "name": def.name,
+                        "fields": def.fields.into_iter().map(|field| json!({
+                            "name": field.name,
+                            "type": field.ty,
+                            "wire_name": field.wire_name,
+                            "decode": field.decode,
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect::<Vec<_>>();
             json!({
                 "name": name,
                 "has_after_commit": has_after_commit,
@@ -435,18 +486,8 @@ pub fn generate_canonical_generation_model(
                     })
                 }).collect::<Vec<_>>(),
                 "has_found": schemas.results().iter().any(|branch| branch.name().eq_ignore_ascii_case("found")),
-                "results": schemas.results().iter().map(|branch| json!({
-                    "name": format!("{}{}", name, go_public(branch.name())),
-                    "is_found": branch.name().eq_ignore_ascii_case("found"),
-                    "wire_name": format!("{:?}", branch.name()),
-                    "fields": branch.fields().iter().map(|field| json!({
-                        "name": go_public(field.name()),
-                        "type": go_named_type(field.value_type(), contract),
-                        "wire_name": format!("{:?}", field.name()),
-                        "decode": decode_named_expr("raw", field.value_type(), contract),
-                    })).collect::<Vec<_>>(),
-                    "redacted": redacted,
-                })).collect::<Vec<_>>(),
+                "record_defs": record_defs_json,
+                "results": results_json,
                 "limit_checks": schemas.parameters().iter().filter_map(|parameter| {
                     let riffdb_query_ir::NamedTypeSchema::BoundedLimit { maximum } = parameter.value_type() else {
                         return None;

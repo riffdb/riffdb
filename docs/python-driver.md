@@ -1,9 +1,10 @@
 # Python Application Driver
 
 RiffDB's Python package is `riffdb-application`; application code imports
-`riffdb_application`. Wheels use the stable `cp311-abi3` interface (`CPython 3.11+`), so
-installing a wheel does not require Rust. Building the source distribution
-requires Rust 1.99.1.
+`riffdb_application`. Wheels target the stable `cp311-abi3` ABI tag, and the
+`0.3.0` release-tested interpreter matrix is CPython 3.13 and 3.14 (installing a
+wheel does not require Rust; hosts running CPython 3.11 or 3.12 can use `uv` as
+shown below). Building the source distribution requires Rust 1.99.1.
 
 The `0.3.0` release matrix is deliberately finite:
 
