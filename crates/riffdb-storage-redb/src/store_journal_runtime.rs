@@ -1123,10 +1123,12 @@ impl SharedRedb {
             .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
             .spawn(move || {
                 #[cfg(feature = "test-fixtures")]
-                crate::journal::hold_first_checkpoint(
-                    worker_shared.journal_media.as_ref(),
-                    &worker_shared.path,
-                );
+                if cut.is_none() {
+                    crate::journal::hold_first_checkpoint(
+                        worker_shared.journal_media.as_ref(),
+                        &worker_shared.path,
+                    );
+                }
                 #[cfg(feature = "test-fixtures")]
                 crate::capacity_fixture::hold_checkpoint_while_requested();
                 if let Some(cut) = &cut {

@@ -381,6 +381,20 @@ impl<'work> SourceCheckpointDriverBackend for NativeSourceCheckpointBackend<'wor
                     if !crate::store::changelog_source_control::drained_for_validation(
                         &actual.ports.shared,
                     )? {
+                        // ADR-0420 decision 8: never hold `mutation_gate`
+                        // across a blocking join of an in-flight asynchronous
+                        // checkpoint; yield retryably so foreground writers
+                        // keep exact admission headroom and deadline behavior.
+                        if actual.ports.shared.async_checkpoint_in_flight()? {
+                            actual.ports.shared.poll_async_checkpoint_locked(false)?;
+                        }
+                        if actual
+                            .ports
+                            .shared
+                            .source_checkpoint_publication_pending()?
+                        {
+                            return Err(crate::error::storage_error(StorageErrorKind::Unavailable));
+                        }
                         actual.ports.shared.publish_pending_journal_prefix()?;
                         actual
                             .ports

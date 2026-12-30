@@ -1149,13 +1149,14 @@ impl RedbStore {
                 && follower_attached_ok
                 && (registry.completed_for(database_id, incarnation, current_digest)
                     || fork_predecessor_certified
-                    || crate::validated_prefix::load_active_checkpoint(
-                        transaction,
-                        database_id,
-                        incarnation,
-                        &full_structural_counts,
-                    )
-                    .is_ok())
+                    || (!self.shared.is_follower_mode()
+                        && crate::validated_prefix::load_active_checkpoint(
+                            transaction,
+                            database_id,
+                            incarnation,
+                            &full_structural_counts,
+                        )
+                        .is_ok()))
         };
         if purpose.is_restore_readiness()
             && (!v3_active || !checkpoint_admits_bounded || self.shared.is_follower_mode())

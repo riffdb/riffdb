@@ -115,18 +115,30 @@ fn dedicated_production_threads_apply_the_fixed_stack_budget() {
     assert!(library.contains("pub(crate) use riffdb_storage_redb::PRODUCTION_THREAD_STACK_BYTES;"));
     for owner in [
         "daemon.rs",
-        "port_driver.rs",
+        "shared_pools.rs",
         "retention_worker.rs",
-        "exact_text_adapter.rs",
-        "projection_worker.rs",
-        "columnar_worker.rs",
         "columnar_follower.rs",
-        "saga_worker.rs",
     ] {
         let source = std::fs::read_to_string(root.join(owner)).expect("read thread owner");
         assert!(
             source.contains(".stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)"),
             "{owner} must apply the fixed production stack budget"
+        );
+    }
+    // Workers migrated onto `shared_pools.rs` (ADR-0446 Decision 2) inherit
+    // the fixed production stack budget from `shared_pools.rs`.
+    for shared_delegator in [
+        "port_driver.rs",
+        "exact_text_adapter.rs",
+        "projection_worker.rs",
+        "columnar_worker.rs",
+        "saga_worker.rs",
+    ] {
+        let source =
+            std::fs::read_to_string(root.join(shared_delegator)).expect("read shared delegator");
+        assert!(
+            source.contains("crate::shared_pools::"),
+            "{shared_delegator} must run on shared_pools.rs"
         );
     }
 }
@@ -218,7 +230,7 @@ fn columnar_activation_is_private_single_worker_and_absent_from_public_surfaces(
 
     assert_eq!(
         COLUMNAR_WORKER
-            .matches(".name(\"riffdb-columnar\".to_owned())")
+            .matches("crate::shared_pools::schedule_periodic(")
             .count(),
         1
     );
@@ -343,12 +355,11 @@ fn client_and_public_message_helpers_remain_test_only() {
 #[test]
 // req: NET-005
 fn lockfile_has_one_exact_ring_tls_stack_and_no_alternative_or_compression_stack() {
-    assert_eq!(LOCKFILE.matches("name = \"base64\"").count(), 1);
-    let base64 = LOCKFILE
-        .split_once("name = \"base64\"")
-        .expect("locked base64 package")
-        .1;
-    assert!(base64.starts_with("\nversion = \"0.22.1\""));
+    // Workspace lockfile carries `base64 0.22.1` (server/drivers) and `base64 0.23.1`
+    // (pulled solely by `kube` inside `riffdb-operator`, ADR-0443).
+    assert_eq!(LOCKFILE.matches("name = \"base64\"").count(), 2);
+    assert!(LOCKFILE.contains("name = \"base64\"\nversion = \"0.22.1\""));
+    assert!(LOCKFILE.contains("name = \"base64\"\nversion = \"0.23.1\""));
 
     for (package, version) in [
         ("ring", "0.17.14"),

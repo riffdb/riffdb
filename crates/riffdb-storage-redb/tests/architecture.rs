@@ -465,18 +465,24 @@ fn redb_startup_produces_evidence_only_and_drives_no_migration() {
 // req: PERF-019
 #[test]
 fn production_redb_cache_is_explicitly_bounded_on_every_authoritative_open() {
+    let cache_profile = read(crate_root().join("src/cache_profile.rs"));
     let source = format!(
         "{}\n{}",
         read(crate_root().join("src/store.rs")),
         read(crate_root().join("src/store_open.rs")),
     );
     assert!(
-        source.contains("const REDB_CACHE_SIZE_BYTES: usize = 4 * 1024 * 1024;"),
-        "the derived sidecar retains its fixed small cache budget"
+        cache_profile.contains("const STANDARD_DERIVED_REDB_CACHE_BYTES: usize = 4 * 1024 * 1024;")
+            && cache_profile
+                .contains("const COMPACT_DERIVED_REDB_CACHE_BYTES: usize = 512 * 1024;"),
+        "the derived sidecar retains its fixed small cache budgets across Standard and Compact profiles"
     );
     assert!(
-        source.contains("const PRIMARY_REDB_CACHE_SIZE_BYTES: usize = 12 * 1024 * 1024;"),
-        "the primary cache stays fixed and bounded under the unchanged PERF-019 lifecycle gates"
+        cache_profile
+            .contains("const STANDARD_PRIMARY_REDB_CACHE_BYTES: usize = 12 * 1024 * 1024;")
+            && cache_profile
+                .contains("const COMPACT_PRIMARY_REDB_CACHE_BYTES: usize = 2 * 1024 * 1024;"),
+        "the primary cache stays fixed and bounded across Standard and Compact profiles under PERF-019"
     );
     assert_eq!(
         source.matches("let mut builder = Builder::new();").count(),
@@ -485,16 +491,10 @@ fn production_redb_cache_is_explicitly_bounded_on_every_authoritative_open() {
     );
     assert_eq!(
         source
-            .matches("builder.set_cache_size(PRIMARY_REDB_CACHE_SIZE_BYTES);")
+            .matches("builder.set_cache_size(cache_profile.primary_redb_cache_bytes());")
             .count(),
         1,
-        "the authoritative redb builder must apply exactly one fixed cache budget"
-    );
-    assert_eq!(
-        source
-            .matches("let sidecar_cache = REDB_CACHE_SIZE_BYTES;")
-            .count(),
-        1
+        "the authoritative redb builder must apply the bounded RedbCacheProfile budget"
     );
     assert_eq!(
         source
@@ -2900,7 +2900,7 @@ fn only_commit_durable_advances_a_root_an_operational_reader_can_select() {
         // Sidecar create for rebuildable derived state (ADR-0240). It is a
         // separate redb engine; operational readers of the primary never
         // select its roots, and command commits never wait on it.
-        ("store.rs", "open_derived_database"),
+        ("store.rs", "open_derived_database_with_cache"),
         // ADR-0387 decision 11: the node-local control store is a separate
         // redb engine committed with immediate durability; database readers
         // never select its roots and command commits never wait on it.

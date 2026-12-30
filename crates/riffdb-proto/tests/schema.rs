@@ -557,7 +557,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
         }
     }
     methods.sort();
-    assert_eq!(methods.len(), 84);
+    assert_eq!(methods.len(), 85);
     let descriptor_order = descriptors
         .file
         .iter()
@@ -581,6 +581,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             "CheckQuery",
             "ExplainQuery",
             "ExecuteQuery",
+            "StreamQuery",
             "DeployQueryModule",
             "DeployReactiveModule",
             "GetQueryModule",
@@ -722,6 +723,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             .map(|method| (method.0.as_str(), method.1.as_str()))
             .collect::<Vec<_>>(),
         vec![
+            ("ApplicationQueryService", "StreamQuery"),
             ("ApplicationSessionService", "Open"),
             ("CommitService", "SubscribeCommits"),
             ("EventService", "StreamEventConsumer"),
@@ -923,7 +925,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             .keys()
             .filter(|name| name.starts_with("riffdb.v1."))
             .count(),
-        351
+        352
     );
     assert_eq!(
         messages

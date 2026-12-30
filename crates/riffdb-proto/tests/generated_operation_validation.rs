@@ -94,6 +94,9 @@ fn every_public_operation_has_exactly_one_registry_declaration() {
         [
             "riffdb.app.v1.ApplicationQueryService/GetApplicationCatalog",
             "riffdb.app.v1.ApplicationQueryService/GetQueryModule",
+            // ADR-0436: bounded server-streaming wrapper over `ExecuteQuery`
+            // (authorizes and validates via `ExecuteQuery` semantics).
+            "riffdb.app.v1.ApplicationQueryService/StreamQuery",
             "riffdb.v1.AdminService/CheckContractMigration",
             "riffdb.v1.AdminService/GetContractMigrationOperation",
             "riffdb.v1.ApplicationSessionService/Open",

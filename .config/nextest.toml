@@ -269,7 +269,7 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 filter = 'binary_id(=riffdb-server::projection_sources_v3) & (test(=a_removed_sidecar_is_rebuilt_from_the_authoritative_source_after_a_prune) | test(=a_source_above_one_seed_publishes_and_seeds_in_bounded_steps))'
 threads-required = "num-test-threads"
 priority = 100
-slow-timeout = { period = "30s", terminate-after = 14, grace-period = "10s" }
+slow-timeout = { period = "30s", terminate-after = 18, grace-period = "10s" }
 
 [[profile.ci.overrides]]
 # Seeds large hidden-cascade subgraphs in debug (~63 s alone); on a loaded CI

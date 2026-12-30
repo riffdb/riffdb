@@ -1352,14 +1352,23 @@ pub(crate) fn derived_projection_live_base_floor(
     Ok(min_base)
 }
 
+/// Lookahead window (commits) before the projection source closure fence at
+/// which online retention requests a source rollover. Requesting rollover only
+/// when `closure <= current + RETENTION_ROLLOVER_LOOKAHEAD` prevents continuous
+/// source/checkpoint thrashing while the live closure is already far ahead of
+/// the current retention watermark.
+const RETENTION_ROLLOVER_LOOKAHEAD: u64 = 256;
+
 /// Applies in-process generation-closure pins and persisted live generation
 /// bases to `fences.min_projection_source_closure` for online retention, and
-/// records `retention_rollover_demand` when `target` exceeds the current closure.
+/// records `retention_rollover_demand` when `target` exceeds the current
+/// closure and `current` is approaching or held by that closure.
 pub(crate) fn apply_online_source_closure_pins(
     shared: &crate::store::SharedRedb,
     derived: &redb::ReadTransaction,
     holds: &StoredRetentionHoldsV1,
     incarnation: u64,
+    current: u64,
     target: u64,
     fences: &mut RetentionFencingInputs,
 ) -> Result<(), StorageError> {
@@ -1383,6 +1392,7 @@ pub(crate) fn apply_online_source_closure_pins(
     }
     if let Some(closure) = fences.min_projection_source_closure
         && target > closure
+        && closure <= current.saturating_add(RETENTION_ROLLOVER_LOOKAHEAD)
     {
         shared
             .retention_rollover_demand

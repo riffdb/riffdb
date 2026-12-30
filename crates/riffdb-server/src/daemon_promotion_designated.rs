@@ -523,32 +523,40 @@ pub(crate) fn spawn_follower_restart(
     let maintenance_lifecycle = Arc::clone(&graph.maintenance_lifecycle);
     let sender = event_sender.clone();
     let alias = graph.alias.clone();
-    monitors.push(tokio::spawn(crate::seam_node_state::scope_database(
-        alias,
-        async move {
-            let outcome = match (database, maintenance) {
-                (Some(database), Some(maintenance)) => {
-                    build_restored_follower(&config, &database, maintenance, maintenance_lifecycle)
+    monitors.extend(
+        riffdb_commit::seam_ports::spawn(crate::seam_node_state::scope_database(
+            alias,
+            async move {
+                let outcome = match (database, maintenance) {
+                    (Some(database), Some(maintenance)) => {
+                        build_restored_follower(
+                            &config,
+                            &database,
+                            maintenance,
+                            maintenance_lifecycle,
+                        )
                         .await
+                    }
+                    _ => Err(DaemonError::MaintenanceDriver),
+                };
+                if let Err(tokio::sync::mpsc::error::SendError(
+                    MultiDatabaseEvent::FollowerRestartCompleted { outcome, .. },
+                )) = sender
+                    .send(MultiDatabaseEvent::FollowerRestartCompleted {
+                        database_index,
+                        generation,
+                        attempt,
+                        outcome: Box::new(outcome),
+                    })
+                    .await
+                    && let Ok(restored) = *outcome
+                {
+                    let _ = restored.shutdown().await;
                 }
-                _ => Err(DaemonError::MaintenanceDriver),
-            };
-            if let Err(tokio::sync::mpsc::error::SendError(
-                MultiDatabaseEvent::FollowerRestartCompleted { outcome, .. },
-            )) = sender
-                .send(MultiDatabaseEvent::FollowerRestartCompleted {
-                    database_index,
-                    generation,
-                    attempt,
-                    outcome: Box::new(outcome),
-                })
-                .await
-                && let Ok(restored) = *outcome
-            {
-                let _ = restored.shutdown().await;
-            }
-        },
-    )));
+            },
+        ))
+        .into_tokio_handle(),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -594,20 +602,23 @@ pub(crate) async fn finish_follower_restart(
         Ok(()) => {
             if let Some(mut promo_rx) = graph.promotion_receiver.take() {
                 let sender = event_sender.clone();
-                monitors.push(tokio::spawn(async move {
-                    while let Some(trigger) = promo_rx.recv().await {
-                        if sender
-                            .send(MultiDatabaseEvent::Promotion {
-                                database_index,
-                                trigger,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
+                monitors.extend(
+                    riffdb_commit::seam_ports::spawn(async move {
+                        while let Some(trigger) = promo_rx.recv().await {
+                            if sender
+                                .send(MultiDatabaseEvent::Promotion {
+                                    database_index,
+                                    trigger,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
-                    }
-                }));
+                    })
+                    .into_tokio_handle(),
+                );
                 monitors.push(spawn_multi_runtime_monitor(
                     database_index,
                     graph.generation,
@@ -621,16 +632,19 @@ pub(crate) async fn finish_follower_restart(
                 .saturating_mul(2_u32.saturating_pow(attempt.min(8)))
                 .min(FOLLOWER_RESTART_RETRY_MAXIMUM);
             let (sender, generation) = (event_sender.clone(), graph.generation);
-            monitors.push(tokio::spawn(async move {
-                tokio::time::sleep(wait).await;
-                let _ = sender
-                    .send(MultiDatabaseEvent::RetryFollowerRestart {
-                        database_index,
-                        generation,
-                        attempt: attempt.saturating_add(1),
-                    })
-                    .await;
-            }));
+            monitors.extend(
+                riffdb_commit::seam_ports::spawn(async move {
+                    riffdb_commit::seam_ports::sleep(wait).await;
+                    let _ = sender
+                        .send(MultiDatabaseEvent::RetryFollowerRestart {
+                            database_index,
+                            generation,
+                            attempt: attempt.saturating_add(1),
+                        })
+                        .await;
+                })
+                .into_tokio_handle(),
+            );
         }
         Err(_) => {}
     }
@@ -786,10 +800,10 @@ async fn execute(
         .ok_or(Failure::StorageUnavailable)?
         .clone();
     let owner = maintenance.storage();
-    let total_started = std::time::Instant::now();
+    let total_started = riffdb_commit::seam_ports::now();
     take_offline(generation, routes, hosted_mcp, hosted_http, &owner, attempt).await?;
     let drain_ms = u64::try_from(total_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let read_started = std::time::Instant::now();
+    let read_started = riffdb_commit::seam_ports::now();
     let path = database.database_path().to_path_buf();
     let commit_profile = config.redb_commit_profile();
     let extent_profile = database.limits().extent_profile();

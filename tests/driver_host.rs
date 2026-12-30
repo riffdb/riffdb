@@ -377,12 +377,19 @@ fn generated_go_results_carry_exact_compiler_owned_operation_identity() {
     assert!(generated.contains("type QueryIdentity struct"));
     assert!(generated.contains("Identity QueryIdentity"));
     let command_result = generated
-        .lines()
-        .find(|line| line.starts_with("type CommandResult[T any] struct {"))
-        .expect("generated command result");
-    assert!(command_result.contains(
-        r#"ContractVersion uint64 `json:"contract_version"`; PlanHash string `json:"plan_hash"`"#
-    ));
+        .split_once("type CommandResult[T any] struct {")
+        .and_then(|(_, rest)| rest.split_once("\n}"))
+        .map(|(body, _)| body)
+        .expect("generated command result struct body");
+    assert!(
+        command_result.contains("ContractVersion")
+            && command_result.contains("uint64")
+            && command_result.contains(r#"`json:"contract_version"`"#)
+            && command_result.contains("PlanHash")
+            && command_result.contains("string")
+            && command_result.contains(r#"`json:"plan_hash"`"#),
+        "CommandResult struct missing ContractVersion/PlanHash JSON fields: {command_result}"
+    );
     assert!(generated.contains(&format!("const ItemPageQueryPlanHash = \"{query_hash}\"")));
     assert!(generated.contains(&format!("const CreateItemPlanHash = \"{command_hash}\"")));
     assert!(generated.contains("PlanHash: ItemPageQueryPlanHash"));

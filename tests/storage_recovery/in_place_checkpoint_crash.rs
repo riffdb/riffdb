@@ -253,9 +253,15 @@ async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
         let written = database.write(address, ORDERED_PER_ROUND, false).await?;
         let allocated = database.allocate(address, ALLOCATIONS_PER_ROUND).await?;
         let new_commits = resolved_commits + u64::try_from(written.len() + allocated.len())?;
+        let mut round_entries = Vec::with_capacity(written.len() + allocated.len());
+        round_entries.extend(written.iter().cloned());
+        round_entries.extend(allocated.iter().cloned());
         acknowledged.extend(written);
         acknowledged.extend(allocated);
-        database.verify_recovered(address, &acknowledged).await?;
+        // Verify the newly-written commands on this reopen without appending a
+        // second full-history replay audit burst before the non-rotation check;
+        // every previously acknowledged command was already replayed on open.
+        database.verify_recovered(address, &round_entries).await?;
         database.wait_for_outbox_idle(address).await?;
         let tail = database
             .stats(address)

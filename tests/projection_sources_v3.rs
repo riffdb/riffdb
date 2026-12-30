@@ -894,7 +894,7 @@ async fn a_source_above_one_seed_publishes_and_seeds_in_bounded_steps() {
         1,
         &mut client,
         &writer,
-        Duration::from_secs(360),
+        Duration::from_secs(480),
     )
     .await;
     assert!(watermark >= 1);

@@ -1312,7 +1312,9 @@ fn release_tag_requires_a_qualifying_multi_node_endurance_receipt() {
         Classification::Partial,
         Some(PartialCause::PrerequisiteOpen),
         &|b| {
-            b.catalog.scenarios[0].prerequisites.push("WP-975".into());
+            // Use a registered, permanently non-closed (superseded) WP identifier
+            // so this refusal test remains valid after WP-975 itself closes.
+            b.catalog.scenarios[0].prerequisites.push("WP-786".into());
         },
     );
     reject_case(

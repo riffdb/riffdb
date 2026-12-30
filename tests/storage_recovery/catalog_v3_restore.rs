@@ -437,12 +437,13 @@ fn equal_retry_refuses_an_anchor_without_its_successor_inheritance_fact() {
 }
 
 /// ADR-0326 decisions 12 and 16: a catalog V3 restore writes an empty witness
-/// list, so a predecessor with any record in one of the four source
-/// namespaces is refused before a write; no candidate resumes across an
-/// incarnation.
+/// ADR-0392 D13 / ADR-0324 D21: catalog V3 restore preserves populated
+/// authoritative projection source namespaces verbatim without rewriting
+/// inherited source IDs while advancing `history_incarnation` and resetting
+/// the new incarnation's `ProjectionSourceAllocator` to `Next(1)`.
 #[test]
-fn restore_refuses_any_populated_source_namespace_before_writing() {
-    let origin = TestDatabasePath::new("cvt004-source-refusal");
+fn restore_preserves_populated_source_namespaces_and_advances_incarnation() {
+    let origin = TestDatabasePath::new("cvt004-source-preserve");
     committed_pruned_origin(&origin.0);
     let root = origin.0.parent().expect("scope").to_path_buf();
     for namespace in [
@@ -462,22 +463,33 @@ fn restore_refuses_any_populated_source_namespace_before_writing() {
                 .expect("insert");
             write.commit().expect("commit");
         }
-        let before = image(&restored);
-        assert_eq!(
-            stamp_history_incarnation(
-                &restored,
-                2,
-                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
-                    .unwrap()
+        stamp_history_incarnation(
+            &restored,
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "ADR-0392 D13 restore must preserve populated {}: {error:?}",
+                namespace.table()
             )
-            .expect_err("a populated source namespace refuses the restore")
-            .kind(),
-            riffdb_storage_api::StorageErrorKind::Unavailable,
-            "{}",
+        });
+        assert_eq!(read_history_incarnation(&restored).unwrap(), Some(2));
+        let database = Database::open(&restored).expect("reopen restored");
+        let read = database.begin_read().expect("read");
+        let table = read
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(namespace.table()))
+            .expect("source table");
+        assert_eq!(
+            table
+                .get(b"populated".as_slice())
+                .expect("get")
+                .map(|value| value.value().to_vec()),
+            Some(b"record".to_vec()),
+            "populated {} row must survive restore verbatim",
             namespace.table()
         );
-        assert!(image(&restored) == before, "the refusal writes nothing");
-        assert_eq!(read_history_incarnation(&restored).unwrap(), Some(1));
     }
 }
 

@@ -54,7 +54,7 @@ const MIGRATION: &[u8] = include_bytes!(concat!(
     "/../../fixtures/migrations/bundle/v1/required-field.migration.bundle"
 ));
 const CANDIDATE_SHA256: &str = "d3ef04f8a5639e1aa48b2aea0a12176bda81e03dd5bc659f79e2452a4a57cd6e";
-const MIGRATION_SHA256: &str = "c8e99cc980607bae9955f50742d8a1cea248a59e81ab3cdd3870a2318c62de73";
+const MIGRATION_SHA256: &str = "12ab16ff54cdc0a6074e3a8c602a9cad58cac95b4246b6c2f5476c4aaecb58c2";
 const CAPABILITY_KEYS: &[u8] = b"riffdb-capability-digest-keys-v1\n7:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n";
 const IDEMPOTENCY_KEYS: &[u8] = b"riffdb-idempotency-digest-keys-v1\n9:202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\n";
 const ENVIRONMENT: &str = "wp408-migration-recovery";

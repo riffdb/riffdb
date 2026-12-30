@@ -894,6 +894,7 @@ impl RedbOperationalPorts {
             &derived.transaction,
             &holds,
             prepared.incarnation,
+            prepared.first.saturating_sub(1),
             target,
             &mut fences,
         )?;
@@ -1269,6 +1270,7 @@ fn plan_step(
         &derived.transaction,
         &holds,
         incarnation,
+        current,
         target,
         &mut fencing,
     )?;

@@ -904,10 +904,7 @@ async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_workin
         client.retire_offline_backup_with_retry(&retire, one_attempt(), &authenticated),
     )
     .await?;
-    // Retirement is offline: the listener closes and reopens around it.
-    drop(client);
-    let address = process.wait_for_ready_address(MAINTENANCE_TIMEOUT)?;
-    let mut client = connect_eventually(address).await?;
+    // Retirement executes online without restarting the listener.
     let operation = poll_until_terminal(&mut client, retire.operation_id(), &authenticated).await?;
     if operation.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
         return Err(test_failure("the backup was not retired"));
@@ -1061,9 +1058,6 @@ async fn a_retirement_failed_before_its_move_leaves_the_backup_restorable_and_re
         client.retire_offline_backup_with_retry(&retire, one_attempt(), &authenticated),
     )
     .await?;
-    drop(client);
-    let address = process.wait_for_ready_address(MAINTENANCE_TIMEOUT)?;
-    let mut client = connect_eventually(address).await?;
     let retired = poll_until_terminal(&mut client, retire.operation_id(), &authenticated).await?;
     if retired.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
         return Err(test_failure(format!(
@@ -1615,10 +1609,7 @@ async fn retire_of_a_missing_or_retired_name_is_a_typed_refusal_that_keeps_servi
         client.retire_offline_backup_with_retry(&retire, one_attempt(), &authenticated),
     )
     .await?;
-    // Retirement is offline: the listener closes and reopens around it.
-    drop(client);
-    let address = process.wait_for_ready_address(MAINTENANCE_TIMEOUT)?;
-    let mut client = connect_eventually(address).await?;
+    // Retirement executes online without restarting the listener.
     let retired = poll_until_terminal(&mut client, retire.operation_id(), &authenticated).await?;
     if retired.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
         return Err(test_failure("the published backup was not retired"));

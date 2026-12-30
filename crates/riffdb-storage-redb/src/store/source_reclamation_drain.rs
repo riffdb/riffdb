@@ -427,6 +427,24 @@ impl SharedRedb {
             }
             if self.source_checkpoint_publication_pending()? {
                 drop(lease);
+                if !started_any {
+                    // Another lane already has an asynchronous checkpoint in
+                    // flight (e.g. foreground extent rotation or a held
+                    // checkpoint). Wait briefly off-lease (dropping the
+                    // `journal_checkpoint` mutex first!), then yield instead
+                    // of spinning for the full multi-round budget.
+                    let deadline = std::time::Instant::now() + WAIT_SLICE;
+                    let completion = self
+                        .journal_checkpoint
+                        .lock()
+                        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+                        .as_ref()
+                        .and_then(|checkpoint| checkpoint.completion.clone());
+                    if let Some(completion) = completion {
+                        completion.wait_until(deadline);
+                    }
+                    break;
+                }
                 wait_off_lease(self, &stop)?;
                 continue;
             }

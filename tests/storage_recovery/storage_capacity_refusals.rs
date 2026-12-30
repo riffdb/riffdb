@@ -1080,7 +1080,21 @@ async fn standard_deferred_rows_count_toward_overlay_ceiling_and_fold_under_pres
         ],
     )?;
     let address = daemon.address()?;
-    database.bootstrap_and_deploy(address).await?;
+    // Strip the unused `BudgetUtilizationDaily` history projection so
+    // `source_worker` does not run a one-time initial barrier fold mid-setup
+    // while this test intentionally keeps `deferred_rows` (~112 KiB) unfolded.
+    let contract_without_projection = support::BUDGET_CONTRACT.replace(
+        "  projection BudgetUtilizationDaily {\n    source event BudgetAllocated\n    key (organization_id, fiscal_year, tx.date)\n    measure allocated = sum(amount)\n    frontier transactionally_ordered\n  }\n",
+        "",
+    );
+    assert_ne!(
+        contract_without_projection,
+        support::BUDGET_CONTRACT,
+        "expected BudgetUtilizationDaily block to be removed"
+    );
+    database
+        .bootstrap_and_deploy_source(address, &contract_without_projection)
+        .await?;
     // 200 commands (~112 KiB of locator rows in `deferred_rows`, below the 128 KiB
     // fold start, while checkpoints every 8 transitions keep `composite_overlay` tiny).
     let mut acknowledged = database.write(address, 200, false).await?;

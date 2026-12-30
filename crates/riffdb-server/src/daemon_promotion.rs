@@ -413,10 +413,10 @@ async fn execute(
     if frozen.is_none() {
         designated_epoch(initial.evidence().fence().lineage().leadership_epoch())?;
     }
-    let total_started = std::time::Instant::now();
+    let total_started = riffdb_commit::seam_ports::now();
     take_offline(generation, routes, hosted_mcp, hosted_http, &owner, attempt).await?;
     let drain_ms = u64::try_from(total_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let read_started = std::time::Instant::now();
+    let read_started = riffdb_commit::seam_ports::now();
     let path = database.database_path().to_path_buf();
     let commit_profile = config.redb_commit_profile();
     let extent_profile = database.limits().extent_profile();
@@ -612,7 +612,7 @@ async fn cut_over(
         riffdb_types::ContractMigrationOperationId,
         Option<riffdb_types::ContractBundleHash>,
     )>,
-    (drain_ms, read_state_ms, total_started): (u64, u64, std::time::Instant),
+    (drain_ms, read_state_ms, total_started): (u64, u64, riffdb_commit::seam_ports::SeamInstant),
 ) -> Result<riffdb_storage_api::StoredPromotionAdministrationV1, Failure> {
     let owner = maintenance.storage();
     let designated = selection.is_designated();
@@ -663,7 +663,7 @@ async fn cut_over(
             let mut owner = owner_slot
                 .ordinary_mut()
                 .map_err(|_| Failure::StorageUnavailable)?;
-            let cutover_started = std::time::Instant::now();
+            let cutover_started = riffdb_commit::seam_ports::now();
             owner.apply_promotion_cutover(&record).map_err(|error| {
                 emit_promotion_failed(
                     designated,
@@ -687,7 +687,7 @@ async fn cut_over(
                 );
                 Failure::StorageUnavailable
             })?;
-            let reconcile_started = std::time::Instant::now();
+            let reconcile_started = riffdb_commit::seam_ports::now();
             let startup = crate::startup::promotion::reconcile_promoted_redb_startup(
                 &mut owner,
                 &record,

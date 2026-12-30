@@ -119,9 +119,14 @@ jobs:
         with:
           path: target
           key: target-${{ runner.os }}-${{ env.RUST_TARGET }}-${{ env.RUST_TOOLCHAIN }}-test-d0-${{ matrix.partition }}-${{ hashFiles('Cargo.lock') }}
-      - name: Install pinned cargo-nextest
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.7.0"
+      - name: Install pinned TypeScript runtime tools and cargo-nextest
         run: |
           source scripts/tool-versions
+          npm ci --prefix clients/typescript/runtime --ignore-scripts
           cargo install --locked --version "$RIFFDB_CARGO_NEXTEST_VERSION" cargo-nextest
       - name: Run whole-target partition
         env:

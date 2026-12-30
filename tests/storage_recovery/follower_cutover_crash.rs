@@ -58,9 +58,27 @@ fn sentinel_path(database: &Path) -> PathBuf {
     )
 }
 
-fn stamp_derived(database: &Path, origin: &str) {
+fn stamp_derived(
+    database: &Path,
+    origin: &str,
+    database_id: riffdb_types::DatabaseId,
+    history_incarnation: u64,
+) {
+    let binding =
+        riffdb_storage_api::StoredSidecarBindingV1::new(database_id, history_incarnation).unwrap();
+    let encoded = riffdb_storage_api::encode_sidecar_binding_v1(binding);
     let derived = Database::create(derived_path(database)).unwrap();
     let write = derived.begin_write().unwrap();
+    write
+        .open_table(TableDefinition::<&str, &[u8]>::new("meta"))
+        .unwrap()
+        .insert("sidecar_binding/v1", encoded.as_slice())
+        .unwrap();
+    drop(
+        write
+            .open_table(TableDefinition::<&[u8], &[u8]>::new("projection_frontier"))
+            .unwrap(),
+    );
     write
         .open_table(ORIGIN)
         .unwrap()
@@ -123,15 +141,28 @@ impl Template {
         }
         let path = template_dir.join("db.redb");
         let _ = bootstrap(&ports, &path);
-        drop(open_follower(&path));
-        stamp_derived(&path, "predecessor");
+        let lineage = open_follower(&path)
+            .journal_tail_history()
+            .unwrap()
+            .lineage();
+        stamp_derived(
+            &path,
+            "predecessor",
+            lineage.database_id(),
+            lineage.history_incarnation(),
+        );
 
         // The stage is the real snapshot, opened the way stage preparation
         // opens it.
         let stage = snapshot_follower_for_online_migration(&path, operation()).unwrap();
         drop(RedbFollowerStore::open(&stage).expect("open follower stage"));
         if stage_has_derived {
-            stamp_derived(&stage, "stage");
+            stamp_derived(
+                &stage,
+                "stage",
+                lineage.database_id(),
+                lineage.history_incarnation(),
+            );
         } else {
             match std::fs::remove_file(derived_path(&stage)) {
                 Ok(()) => {}

@@ -165,6 +165,15 @@ impl RedbOperationalPorts {
         let Some(_lease) = self.shared.mutation_gate.acquire_source()? else {
             return Ok(false);
         };
+        // ADR-0420 decision 8: never block on `mutation_gate` waiting for an
+        // in-flight asynchronous checkpoint; yield cleanly if one is pending
+        // so foreground admission deadlines and capacity refusals never stall.
+        if self.shared.async_checkpoint_in_flight()? {
+            self.shared.poll_async_checkpoint_locked(false)?;
+        }
+        if self.shared.source_checkpoint_publication_pending()? {
+            return Ok(false);
+        }
         match self.shared.publish_pending_journal_prefix().and_then(|()| {
             self.shared
                 .checkpoint_published_journal_suffix_for_barrier()

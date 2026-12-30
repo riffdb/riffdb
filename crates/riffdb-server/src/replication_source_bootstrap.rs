@@ -117,7 +117,7 @@ impl PublishedReplicationSource {
         {
             return Err(invalid());
         }
-        let build_started = std::time::Instant::now();
+        let build_started = seam_ports::now();
         let build = if expected.is_some() {
             self.bootstrap.resume_managed(id).await
         } else {
@@ -156,7 +156,7 @@ struct PendingBootstrapBuild {
     current: ChangelogLineageV3,
     expected: Option<Manifest>,
     after_page: u32,
-    build_started: std::time::Instant,
+    build_started: SeamInstant,
 }
 struct StreamingBootstrap {
     held: HeldBootstrapSourceJob,

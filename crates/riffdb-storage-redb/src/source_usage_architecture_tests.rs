@@ -647,10 +647,12 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     (
         // Renewed for WP-978 (ADR-0399): the test's file lost the removed
         // catalog-V1 activation test; its own body and writer are unchanged.
+        // Renewed for ADR-0442: test body updated for bounded dirty follower
+        // startup assertions; its raw write is unchanged.
         "startup_v3_tests.rs",
         "follower_uses_existing_structural_and_catalog_validators_without_local_receipts",
         1,
-        &["afc5d39d8aac43ab24f5f0522a37e2443e9ead2730d3ad216f533d4c07f2999f"],
+        &["856b3ffa79e6cd710b0f9c3f04b10988cf3828e74de462165b9c362bce52b6f5"],
     ),
     (
         // Renewed for WP-978 (ADR-0399): the verified-CLEAN predecessor
@@ -750,10 +752,13 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["e94efc10fa296475b684d225509f878c2532c5d30682ddddcc6949ce5cf44d0e"],
     ),
     (
+        // Renewed for ADR-0438: oversized prefix fallback emits a
+        // registry-only completion receipt over the same single durable commit;
+        // opens no Source table.
         "validated_prefix.rs",
         "write_checkpoint_with_completion",
         1,
-        &["b373f0d69e07b7c329d191013c75ebd518fe70bfa7650d97e299e41d340c8236"],
+        &["a4e6bafb452086655ca502e659a9ab6cca4e9b488d3877eae573acd82ce71b10"],
     ),
     (
         "vector_projection_control.rs",
@@ -849,8 +854,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // threads `drained_journal: bool` into `vote_fence::require_permitted_for_origin`
         // so already-durable journaled maintenance frames drain cleanly while
         // direct writes remain strictly vote-fenced; no source-table recipe changed.
+        // Renewed for ADR-0439 / WP-975: added `apply_bootstrap_page` helper
+        // for streamed bootstrap materialization; no source-table recipe changed.
         "changelog_v3_write.rs",
-        "b81e2b9aa4f844154645fa4aafd9503198f4b27160a6bbe3f40fe860605a551b",
+        "022fb9362a3773b56979ddf24690adef045ef98221422ff3d43eb551dd3e94eb",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
@@ -1043,8 +1050,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-992 (ADR-0392 decision 9): added `derived_binding_written`
         // and sidecar-only `META_SIDECAR_BINDING` write inside `<db>.derived` on
         // first open/capture; no primary source-table write recipe changed.
+        // Renewed for ADR-0442 / WP-1059: added `is_private_promotion_mode` and
+        // `RedbCacheProfile` cache sizing plumbing; no source-table write recipe changed.
         "store.rs",
-        "79f0de39db0c6c0c7c1dcaf2375428dc749ece800be7032d6808beb862d03483",
+        "b07de860ad91af8c4ee359f2933896dd64c41ce6573e01b1a97e815e8e6fd841",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
@@ -1099,7 +1108,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-1014 (ADR-0419): `std::convert::identity` drops the
         // `None`-arm borrow of `meta`, and two read ranges drop their key
         // turbofish; no table recipe changed.
+        // Renewed for ADR-0438 / ADR-0442: added `plan_registry_only_completion_receipt`
+        // and `write_registry_only_completion` for registry-only completion without
+        // fabricating a validated-prefix checkpoint; no source-table recipe changed.
         "validated_prefix.rs",
-        "b05368a17305aed6146ac1ac3dca104226ac191ebbccb79ebdac6af805355427",
+        "5d312a5ae4bd37ba239c62e36bcb2c32384449296f75005f492f9c8cd7348fc7",
     ),
 ];

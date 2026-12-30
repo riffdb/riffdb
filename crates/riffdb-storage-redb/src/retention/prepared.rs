@@ -183,6 +183,7 @@ impl PreparedPrune {
             &derived.transaction,
             &holds,
             incarnation,
+            current,
             target,
             &mut fences,
         )?;

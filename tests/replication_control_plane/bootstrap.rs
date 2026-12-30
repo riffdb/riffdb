@@ -1174,15 +1174,31 @@ async fn a_bootstrap_from_a_sender_the_vote_does_not_admit_writes_nothing() {
             ("RIFFDB_TEST_BOOTSTRAP_HOLD", source_path.as_str()),
         ]
     };
+    // Start LEARNER genuinely empty before the control plane forms so it holds
+    // zero acknowledged progress while its control store survives (ADR-0387
+    // Amendment 10).
+    let round = root.join("round.hold");
+    std::fs::write(&round, b"").unwrap();
+    let round_path = round.to_str().unwrap().to_owned();
+    let initial_first = format!(
+        "1:{}:{}",
+        hex(voters.lineage.database_id().as_bytes()),
+        voters.lineage.history_incarnation()
+    );
+    super::designee_view::empty_store(&voters, LEARNER);
+    voters.learner_environment = vec![
+        ("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP".into(), initial_first),
+        ("RIFFDB_TEST_JOIN_ROUND_HOLD".into(), round_path),
+    ];
     voters
         .form_each(&cut_of(1), [&cut_of(2), &cut_of(3)], deadline)
         .await;
     released_on(&voters, 1, 0x72, deadline).await;
-    // The learner's store is lost before the `Fork`, so the designee
-    // registers it at its anchor and it acknowledges nothing past it. Its
-    // control store survives, so its vote maps to an epoch throughout.
-    voters.stop(LEARNER);
-    super::designee_view::empty_store(&voters, LEARNER);
+    // The learner starts empty before the `Fork`, so the designee registers it
+    // at its anchor and it acknowledges nothing past it. Its control store
+    // survives, so its vote maps to an epoch throughout.
+    voters.kill(LEARNER);
+    std::fs::remove_file(&round).unwrap();
     voters.kill(1);
     let (designee, _) = await_designee(&voters, None, deadline);
     let other = 5 - designee;
@@ -1191,6 +1207,8 @@ async fn a_bootstrap_from_a_sender_the_vote_does_not_admit_writes_nothing() {
     // than D serve and can designate one of them.
     voters.start(1, &cut_of(1));
     expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
+    super::failover::applied_through(&voters, 1, acknowledged.commit_sequence.unwrap(), deadline)
+        .await;
 
     // The joiner makes a page of the artifact D cut at E durable and is
     // killed there.

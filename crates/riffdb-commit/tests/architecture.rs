@@ -21,6 +21,7 @@ const MIGRATION_SOURCE: &str = include_str!("../src/migration.rs");
 const NOTIFICATION_SOURCE: &str = include_str!("../src/notification.rs");
 const OUTCOME_SOURCE: &str = include_str!("../src/outcome.rs");
 const PROVENANCE_SOURCE: &str = include_str!("../src/provenance.rs");
+const SHARED_POOL_SOURCE: &str = include_str!("../src/shared_pool.rs");
 
 fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -651,13 +652,12 @@ fn production_group_collection_uses_no_submillisecond_tokio_timer() {
         );
     }
     for required in [
-        "receiver.blocking_recv()",
+        "receiver.recv().await",
         "receiver.try_recv()",
         "OLDEST_GROUPABLE_TRANSITION_MAX_AGE",
         "collect_until_group_deadline(",
         "collect_until_coalesce_deadline(",
         "std::hint::spin_loop()",
-        ".enable_time()",
         "CommitGroupDispatchReason::QueueDrained",
     ] {
         assert!(
@@ -665,6 +665,10 @@ fn production_group_collection_uses_no_submillisecond_tokio_timer() {
             "bounded grouping is missing reviewed mechanism {required}"
         );
     }
+    assert!(
+        SHARED_POOL_SOURCE.contains(".enable_time()"),
+        "shared coordinator runtime lost the reviewed `.enable_time()` surface"
+    );
     assert!(
         production.contains("self.monotonic_clock.sleep_until(")
             || production.contains("clock.sleep_until("),
@@ -1716,6 +1720,9 @@ fn reviewed_tokio_owner_and_lock_graph_are_frozen() {
             // application client.
             "riffdb-driver-host",
             "riffdb-mcp-stdio",
+            // ADR-0443 / WP-1053: Kubernetes operator reconciler built on
+            // `kube` and Tokio.
+            "riffdb-operator",
             // ADR-0387 decision 1: the control plane runs OpenRaft on its
             // `tokio-rt` runtime. The crate names `rt`, `sync` and `time`;
             // `openraft-rt-tokio` also enables `rt-multi-thread` on non-wasm
@@ -1851,7 +1858,6 @@ fn coordinator_actor_uses_only_the_reviewed_current_thread_channel_surface() {
 
     for required in [
         "enum CoordinatorMessage",
-        "runtime::Builder::new_current_thread()",
         "mpsc::channel(channel_capacity)",
         ".try_reserve_owned()",
         ".reserve_owned()",
@@ -1859,15 +1865,23 @@ fn coordinator_actor_uses_only_the_reviewed_current_thread_channel_surface() {
         "permit.send(CoordinatorMessage::Shutdown)",
         "self.receiver.close()",
         "(!is_fenced(current)).then_some(fenced)",
-        "thread::Builder::new()",
         "use std::time::Instant;",
         "Instant::now()",
         "CommitGroupDispatchReason::QueueDrained",
-        "receiver.blocking_recv()",
+        "receiver.recv().await",
     ] {
         assert!(
             production_source.contains(required),
             "coordinator actor is missing reviewed mechanism {required}"
+        );
+    }
+    for shared_required in [
+        "runtime::Builder::new_current_thread()",
+        "thread::Builder::new()",
+    ] {
+        assert!(
+            SHARED_POOL_SOURCE.contains(shared_required),
+            "shared coordinator pool is missing reviewed mechanism {shared_required}"
         );
     }
     for forbidden in [
@@ -2167,7 +2181,7 @@ fn prepared_command_workers_carry_no_commit_or_storage_authority() {
         .split_once("enum CommandEvaluationTask {")
         .expect("preparation task")
         .1
-        .split_once("/// Fixed-size read/evaluation workers")
+        .split_once("pub(super) struct CommandEvaluationPool {")
         .expect("preparation task end")
         .0;
     for forbidden in [

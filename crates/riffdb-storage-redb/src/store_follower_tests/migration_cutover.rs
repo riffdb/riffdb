@@ -24,8 +24,19 @@ const STEPS: [Step; 5] = [
 const ORIGIN: redb::TableDefinition<&str, &str> = redb::TableDefinition::new("cutover-test-origin");
 
 fn stamp_derived(database: &Path, origin: &str) {
+    let primary = redb::Database::open(database).unwrap();
+    let binding = crate::derived::binding::read_primary_binding(&primary)
+        .unwrap()
+        .expect("primary sidecar binding");
+    drop(primary);
     let derived = redb::Database::create(crate::store::derived_store_path(database)).unwrap();
     let write = derived.begin_write().unwrap();
+    crate::derived::binding::write_sidecar_binding(&write, binding).unwrap();
+    drop(
+        write
+            .open_table(crate::layout::PROJECTION_FRONTIER)
+            .unwrap(),
+    );
     write
         .open_table(ORIGIN)
         .unwrap()

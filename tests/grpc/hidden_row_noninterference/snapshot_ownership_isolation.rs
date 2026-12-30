@@ -383,7 +383,20 @@ async fn query_until_selected_with_telemetry(
 // req: RAP-006, RAP-007, FTS-007
 pub(super) async fn idle_provider_slot_releases_uncheckpointed_overlay_after_selection()
 -> TestResult<()> {
-    let mut h = Harness::boot(IDLE_RELEASE_BOOT).await?;
+    // Strip the unrelated history projection `PublicTotals` so `source_worker`
+    // does not trigger an off-lease barrier checkpoint mid-burst while this
+    // test intentionally builds an uncheckpointed >40 MiB overlay.
+    let contract = super::CONTRACT_SOURCE.replace(
+        "  projection PublicTotals {\n    source event PublicRecorded\n    key (org_id)\n    measure total = sum(amount)\n    frontier transactionally_ordered\n  }\n",
+        "",
+    );
+    assert_ne!(
+        contract,
+        super::CONTRACT_SOURCE,
+        "expected PublicTotals block to be removed from idle-release test contract"
+    );
+    let mut h =
+        Harness::boot_with_contract(IDLE_RELEASE_BOOT, super::RPC_TIMEOUT, contract, false).await?;
     let selections = tokio::net::UnixListener::bind(h.temp.path.join(SELECTION_SOCKET))?;
     let full_reads = tokio::net::UnixListener::bind(h.temp.path.join(FULL_READ_SOCKET))?;
     let caller = h.issue_capability(CALLER_C, 0x21, true, 10).await?;

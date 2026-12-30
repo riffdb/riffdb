@@ -1106,7 +1106,7 @@ pub(super) async fn open_managed_with_maintenance(
         maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: MAX_STAGED_COMMANDS as u64,
     };
-    let transfer_started = std::time::Instant::now();
+    let transfer_started = riffdb_commit::seam_ports::now();
     let mut transfer = jobs.connect_managed(peer, request).await?;
     let pages = transfer.progress()?.manifest().page_count();
     let mut transfer_commits = 0_u64;
@@ -1114,7 +1114,7 @@ pub(super) async fn open_managed_with_maintenance(
         transfer_commits = transfer_commits.saturating_add(1);
     }
     let transfer_ms = u64::try_from(transfer_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let materialize_started = std::time::Instant::now();
+    let materialize_started = riffdb_commit::seam_ports::now();
     let mut build = transfer
         .finish()?
         .materialize_managed(inputs, store_instance)
@@ -1128,14 +1128,14 @@ pub(super) async fn open_managed_with_maintenance(
         if was_copying {
             materialize_commits = materialize_commits.saturating_add(1);
             if !build.is_copying() {
-                rebuild_started = Some(std::time::Instant::now());
+                rebuild_started = Some(riffdb_commit::seam_ports::now());
             }
         }
         if done {
             break;
         }
     }
-    let now = std::time::Instant::now();
+    let now = riffdb_commit::seam_ports::now();
     let materialize_ms = u64::try_from(
         rebuild_started
             .unwrap_or(now)
@@ -1146,7 +1146,7 @@ pub(super) async fn open_managed_with_maintenance(
     let rebuild_ms = rebuild_started.map_or(0, |s| {
         u64::try_from(now.saturating_duration_since(s).as_millis()).unwrap_or(u64::MAX)
     });
-    let activate_started = std::time::Instant::now();
+    let activate_started = riffdb_commit::seam_ports::now();
     let follower = build.publish_and_follow(path).await.map_err(storage)?;
     let activate_ms = u64::try_from(activate_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     crate::operational_logging::diagnostics::emit(
@@ -1218,7 +1218,7 @@ async fn rebuild_from_designee(
         maximum_transitions: MAX_STAGED_COMMANDS as u64,
     };
     let failed = RebuildFailure::Failed;
-    let transfer_started = std::time::Instant::now();
+    let transfer_started = riffdb_commit::seam_ports::now();
     let mut transfer = jobs.connect_managed(peer, request).await.map_err(failed)?;
     let pages = transfer.progress().map_err(failed)?.manifest().page_count();
     let mut transfer_commits = 0_u64;
@@ -1226,7 +1226,7 @@ async fn rebuild_from_designee(
         transfer_commits = transfer_commits.saturating_add(1);
     }
     let transfer_ms = u64::try_from(transfer_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let materialize_started = std::time::Instant::now();
+    let materialize_started = riffdb_commit::seam_ports::now();
     let build = transfer
         .finish()
         .map_err(failed)?
@@ -1255,14 +1255,14 @@ async fn rebuild_from_designee(
         if was_copying {
             materialize_commits = materialize_commits.saturating_add(1);
             if !build.is_copying() {
-                rebuild_started = Some(std::time::Instant::now());
+                rebuild_started = Some(riffdb_commit::seam_ports::now());
             }
         }
         if done {
             break;
         }
     }
-    let now = std::time::Instant::now();
+    let now = riffdb_commit::seam_ports::now();
     let materialize_ms = u64::try_from(
         rebuild_started
             .unwrap_or(now)
@@ -1289,7 +1289,7 @@ async fn rebuild_from_designee(
     remove_role_state(&path, &source.database)
         .await
         .map_err(failed)?;
-    let activate_started = std::time::Instant::now();
+    let activate_started = riffdb_commit::seam_ports::now();
     let follower = build
         .publish_and_follow(path)
         .await
