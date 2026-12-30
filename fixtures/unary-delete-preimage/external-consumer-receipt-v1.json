@@ -29,7 +29,7 @@
     "runner_source_hashes": {
       "go": "a3e4488c3190e76b06f41dbb40b324aae7d3eaa4a87524b666e1cfef7383af1a",
       "python": "9db36bf074e16c713220ea0a5b60b05e6fb08fe15eeb529369a57e2f581c0db4",
-      "rust": "a3999ba35476adf6fd29ed9c08b01de44a8826b976978799eb1e57678c7e0c60",
+      "rust": "5a8251d0e610fe7102ac6c74fd21902a4e4fda50f9ca89b0f942d668b4399729",
       "typescript": "9fea89f4a5181a806f52a2f77ece110550d094752603ba2a9262e3b8393b7bcc"
     },
     "workspace": "temporary_directory_outside_repository"

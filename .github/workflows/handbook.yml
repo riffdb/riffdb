@@ -33,7 +33,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
       - name: Install Graphviz and protobuf compiler
         run: |
           sudo apt-get update

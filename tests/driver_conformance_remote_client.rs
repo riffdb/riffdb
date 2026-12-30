@@ -131,9 +131,9 @@ async fn run_async() -> TestResult<()> {
         let key_reuse_refused = match &reuse {
             Err(ApplicationClientError::Client(error)) => {
                 error.public_error().is_some_and(|error| {
-                    error.kind() == riffdb_errors::PublicErrorKind::IdempotencyKeyReuse
+                    error.kind() == riffdb_client_rust::PublicErrorKind::IdempotencyKeyReuse
                 }) || error.application_error().is_some_and(|error| {
-                    error.code() == riffdb_errors::ApplicationErrorCode::IdempotencyKeyReuse
+                    error.code() == riffdb_client_rust::ApplicationErrorCode::IdempotencyKeyReuse
                 })
             }
             _ => false,

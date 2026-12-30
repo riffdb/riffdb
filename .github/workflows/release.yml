@@ -41,8 +41,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y graphviz ripgrep protobuf-compiler
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+          ./scripts/install-pinned-helm
+      - name: Install pinned Rust toolchain and Helm 4
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+          ./scripts/install-pinned-helm
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -126,8 +129,10 @@ jobs:
           "$RUNNER_TEMP/riffdb-ci-bin/uuidgen" --time-v7 \
             | grep -E '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
           printf '%s\n' "$RUNNER_TEMP/riffdb-ci-bin" >>"$GITHUB_PATH"
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+      - name: Install pinned Rust toolchain and Helm 4
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+          ./scripts/install-pinned-helm
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -186,8 +191,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+      - name: Install pinned Rust toolchain and Helm 4
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+          ./scripts/install-pinned-helm
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -279,8 +286,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+      - name: Install pinned Rust toolchain and Helm 4
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+          ./scripts/install-pinned-helm
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -426,8 +435,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+      - name: Install pinned Rust toolchain and Helm 4
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+          ./scripts/install-pinned-helm
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -514,8 +525,10 @@ jobs:
         with:
           name: riffdb-driver-distribution-aarch64-apple-darwin
           path: target/wp728-inputs/drivers/aarch64-apple-darwin
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+      - name: Install pinned Rust toolchain and Helm 4
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+          ./scripts/install-pinned-helm
       - name: Cache Cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

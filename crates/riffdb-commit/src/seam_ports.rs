@@ -5,12 +5,12 @@
 //!
 //! - In production builds (`not(feature = "test-fixtures")`), every function
 //!   dispatches statically to the unchanged production implementation in
-//!   [`prod`]: no simulated clock, runtime, or entropy source is compiled in
+//!   `prod`: no simulated clock, runtime, or entropy source is compiled in
 //!   or selectable (`SIM-007`, `SIM-008`).
 //! - Under `feature = "test-fixtures"`, a deterministic simulator may install
-//!   per-node [`SeamPorts`] for the duration of a single-threaded task poll;
+//!   per-node `SeamPorts` for the duration of a single-threaded task poll;
 //!   when none is installed, regular Tokio tests fall straight through to
-//!   [`prod`].
+//!   `prod`.
 
 mod prod;
 
@@ -413,7 +413,7 @@ impl Future for SeamSleep {
     }
 }
 
-/// Sleeps for `duration` on the active [`SeamRuntime`].
+/// Sleeps for `duration` on the active `SeamRuntime`.
 #[must_use]
 pub fn sleep(duration: Duration) -> SeamSleep {
     #[cfg(feature = "test-fixtures")]
@@ -427,7 +427,7 @@ pub fn sleep(duration: Duration) -> SeamSleep {
     }
 }
 
-/// Sleeps until `deadline` on the active [`SeamRuntime`].
+/// Sleeps until `deadline` on the active `SeamRuntime`.
 #[must_use]
 pub fn sleep_until(deadline: SeamInstant) -> SeamSleep {
     #[cfg(feature = "test-fixtures")]
@@ -478,7 +478,7 @@ impl<F: Future> Future for SeamTimeout<F> {
     }
 }
 
-/// Bounds `future` to complete within `duration` on the active [`SeamRuntime`].
+/// Bounds `future` to complete within `duration` on the active `SeamRuntime`.
 #[must_use]
 pub fn timeout<F: Future>(duration: Duration, future: F) -> SeamTimeout<F> {
     #[cfg(feature = "test-fixtures")]
@@ -495,7 +495,7 @@ pub fn timeout<F: Future>(duration: Duration, future: F) -> SeamTimeout<F> {
     }
 }
 
-/// Bounds `future` to complete before `deadline` on the active [`SeamRuntime`].
+/// Bounds `future` to complete before `deadline` on the active `SeamRuntime`.
 #[must_use]
 pub fn timeout_at<F: Future>(deadline: SeamInstant, future: F) -> SeamTimeout<F> {
     #[cfg(feature = "test-fixtures")]
@@ -586,7 +586,7 @@ impl<T> Future for SeamJoinHandle<T> {
     }
 }
 
-/// Spawns `future` on the active [`SeamRuntime`].
+/// Spawns `future` on the active `SeamRuntime`.
 pub fn spawn<F>(future: F) -> SeamJoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -624,7 +624,7 @@ where
     })
 }
 
-/// Runs a blocking closure on the active [`SeamRuntime`] (Tokio's blocking pool
+/// Runs a blocking closure on the active `SeamRuntime` (Tokio's blocking pool
 /// in production; scheduled task on the single-threaded executor in simulation).
 pub fn spawn_blocking<F, T>(f: F) -> SeamJoinHandle<T>
 where

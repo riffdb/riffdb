@@ -99,7 +99,10 @@ if rg -l -F 'riffdb\\.cmd\\.' \
 fi
 
 ./scripts/check-driver-conformance-manifests >/dev/null
-./scripts/publish-release-artifacts --self-test >/dev/null 2>&1
+if ! publish_selftest_output="$(./scripts/publish-release-artifacts --self-test 2>&1)"; then
+    printf '%s\n' "$publish_selftest_output" >&2
+    exit 1
+fi
 
 snapshot "$after"
 if ! diff -r -- "$before" "$after"; then

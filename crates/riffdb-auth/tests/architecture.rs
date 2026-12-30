@@ -130,6 +130,9 @@ fn reviewed_dependency_owners_and_lock_entries_are_frozen() {
                 "riffdb-auth",
                 "riffdb-cli",
                 "riffdb-client-rust",
+                // ADR-0443 / WP-1053: operator zeroizes S3 secret access keys
+                // and Pod bootstrap/replication bearer tokens in memory.
+                "riffdb-operator",
                 "riffdb-server",
             ]
             .as_slice(),
@@ -285,6 +288,7 @@ fn retained_opaque_credential_stays_auth_owned_and_non_exposing() {
         "riffdb-auth",
         "riffdb-cli",
         "riffdb-client-rust",
+        "riffdb-operator",
         "riffdb-server",
     ];
     let actual = production_dependency_owners("zeroize");

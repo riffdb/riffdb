@@ -294,6 +294,9 @@ struct PreparedRoleBinding {
     /// Predecessor whose lineage the new capability joins (ADR-0431).
     rotates: Option<String>,
     credential_output: OsString,
+    /// Set only when resuming a retained idempotent role/rotation binding whose
+    /// protected credential file may already have been retained before an interruption.
+    allow_existing_credential: bool,
 }
 
 /// Why a compiled role binding created no capability. `RotationRefused` is the
@@ -3991,6 +3994,7 @@ async fn application_command(
             );
         }
         if state.role.as_ref().is_none_or(|retained| !retained.bound) {
+            let resuming_retained_role = state.role.is_some();
             let capability_id = match state.role.as_ref() {
                 Some(retained) => retained.capability_id.clone(),
                 None => {
@@ -4044,6 +4048,7 @@ async fn application_command(
                     capability_id: Some(capability_id),
                     rotates: None,
                     credential_output: credential_path.as_os_str().to_owned(),
+                    allow_existing_credential: resuming_retained_role,
                 },
                 identity,
                 config,
@@ -11792,6 +11797,7 @@ async fn rotate_application_credential(
     credential_output: Option<&OsStr>,
 ) -> Result<PathBuf, Terminal> {
     let expected_role_identity = hex(role.identity().as_bytes());
+    let resuming_retained_rotation = state.credential_rotation.is_some();
     if state.credential_rotation.is_none() {
         let predecessor = state.role.as_ref().ok_or_else(|| {
             local_error(
@@ -11881,6 +11887,7 @@ async fn rotate_application_credential(
                 capability_id: Some(successor_id.clone()),
                 rotates,
                 credential_output: successor_path.as_os_str().to_owned(),
+                allow_existing_credential: resuming_retained_rotation,
             },
             identity,
             config,
@@ -12181,6 +12188,7 @@ async fn submit_compiled_role_binding(
         capability_id,
         rotates,
         credential_output,
+        allow_existing_credential,
     } = binding;
     let lifetime_seconds = match parse_nonzero_u32(&lifetime_seconds) {
         Ok(value) => value,
@@ -12215,7 +12223,12 @@ async fn submit_compiled_role_binding(
     {
         return Err(failed(invalid_input(identity)));
     }
-    if preflight_new_credential_output(&credential_output).is_err() {
+    let credential_preflight = if allow_existing_credential {
+        preflight_replace_credential_output(&credential_output)
+    } else {
+        preflight_new_credential_output(&credential_output)
+    };
+    if credential_preflight.is_err() {
         return Err(failed(local_error(
             identity,
             "credential_output_unwritable",
@@ -12395,6 +12408,7 @@ async fn role_command(
                     capability_id,
                     rotates,
                     credential_output,
+                    allow_existing_credential: false,
                 },
                 CommandIdentity::RoleBind,
                 config,
