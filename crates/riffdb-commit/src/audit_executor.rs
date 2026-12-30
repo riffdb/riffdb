@@ -4743,6 +4743,7 @@ impl CommandWriter {
                 panic!("command completion thread unavailable");
             }
         };
+        let turn_started = Instant::now();
         let mut last_edge = Instant::now();
         let mut in_flight = VecDeque::<InFlightWriterUnit>::new();
         let mut journal_suffix_transitions = 0_usize;
@@ -4762,26 +4763,16 @@ impl CommandWriter {
                 drain_ready_started,
             );
             let recv_started = crate::writer_census::stage_start();
-            let unit = if in_flight.is_empty() {
-                match work_rx.recv_timeout(crate::shared_pool::WRITER_IDLE_PARK_TIMEOUT) {
-                    Ok(unit) => {
-                        queued.fetch_sub(1, Ordering::SeqCst);
-                        unit
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        parked = true;
-                        break;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            let unit = match work_rx.recv_timeout(crate::shared_pool::WRITER_IDLE_PARK_TIMEOUT) {
+                Ok(unit) => {
+                    queued.fetch_sub(1, Ordering::SeqCst);
+                    unit
                 }
-            } else {
-                match work_rx.recv() {
-                    Ok(unit) => {
-                        queued.fetch_sub(1, Ordering::SeqCst);
-                        unit
-                    }
-                    Err(_) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    parked = true;
+                    break;
                 }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             };
             crate::writer_census::charge(crate::writer_census::LOOP_WORK_RECV, recv_started);
             #[cfg(feature = "test-fixtures")]
@@ -5011,6 +5002,20 @@ impl CommandWriter {
                 submitted_unit,
             );
             last_edge = Instant::now();
+            if crate::shared_pool::writer_pool_has_waiters()
+                && turn_started.elapsed() >= crate::shared_pool::WRITER_CONTENDED_SLICE
+            {
+                parked = true;
+                break;
+            }
+        }
+        if !in_flight.is_empty() {
+            drain_all_completions(
+                &published_rx,
+                &mut in_flight,
+                &mut journal_suffix_transitions,
+                &self.lifecycle,
+            );
         }
         drop(completion_tx);
         let shutdown_started = Instant::now();

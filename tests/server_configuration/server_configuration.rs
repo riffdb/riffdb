@@ -2363,3 +2363,230 @@ contract SharedPoolProof version 1 {
 
     Ok(())
 }
+
+#[test]
+fn multi_db_shared_writer_and_completion_pools_never_deadlock_across_thirty_writing_databases()
+-> TestResult<()> {
+    use riffdb_auth::bootstrap_secret::{SystemEntropy, generate_bootstrap_credential};
+    use riffdb_client_rust::{
+        BearerCredential, BootstrapCallMetadata,
+        BootstrapCredential as TransportBootstrapCredential, CallMetadata, RiffDbClient,
+        generate_request_id,
+    };
+    use riffdb_proto::v1;
+    use riffdb_types::DatabaseAlias;
+
+    // Exceeds both MAX_SHARED_COMPLETION_WORKERS (16) and MAX_SHARED_WRITER_WORKERS (24)
+    // so both idle-park retention with non-empty `in_flight` and writer-vs-completion
+    // pool starvation are exercised regardless of host core count.
+    const DB_COUNT: usize = 30;
+    const CONTRACT: &str = r#"
+contract SharedPoolLiveness version 1 {
+  entity Note {
+    key (org_id: uuid, note_id: u64)
+    field owner_id: uuid
+    field label: string<64>
+    index by_org (org_id, note_id)
+  }
+
+  event NoteCreated {
+    partition_by (org_id)
+    policy_anchor current Note(org_id: org_id, note_id: note_id)
+    org_id: uuid
+    note_id: u64
+    label: string<64>
+  }
+
+  aggregate Notes {
+    root Note
+    partition_by org_id
+    conflict_key (org_id, note_id)
+  }
+
+  row policy NoteAccess on Note {
+    allow read when owner_id == principal.id
+    allow create when true
+    allow update when owner_id == principal.id
+  }
+
+  command CreateNote {
+    input request_key: string<128>
+    input org_id: uuid
+    input note_id: u64
+    input owner_id: uuid
+    input label: string<64>
+    idempotency_key request_key
+    create Note(org_id, note_id) as note else Exists {}
+    set note.owner_id = owner_id
+    set note.label = label
+    emit NoteCreated { org_id: org_id, note_id: note_id, label: label }
+    return Created {}
+  }
+}
+"#;
+
+    let root = TestRoot::new("wp1060-shared-pool-liveness")?;
+    let paths = ProcessPaths::new(root.path())?;
+    let app_addr = reserve_loopback_address()?;
+    let endpoint = format!("http://{app_addr}");
+
+    let mut config = format!(
+        "[server]\n\
+         audience = \"wp1060-liveness\"\n\
+         capability_keys = {cap:?}\n\
+         idempotency_keys = {idem:?}\n\
+         \n\
+         [server.application_listener]\n\
+         mode = \"loopback_cleartext\"\n\
+         listen = {app:?}\n",
+        cap = paths.capability_keys.to_str().unwrap(),
+        idem = paths.idempotency_keys.to_str().unwrap(),
+        app = app_addr.to_string(),
+    );
+    for idx in 0..DB_COUNT {
+        let alias = format!("db_{idx:03}");
+        let db_path = root.path().join(format!("{alias}.redb"));
+        let backup_root = root.path().join(format!("{alias}-backups"));
+        let projections_root = root.path().join(format!("{alias}-projections"));
+        fs::create_dir_all(&backup_root)?;
+        fs::create_dir_all(&projections_root)?;
+        config.push_str(&format!(
+            "\n\
+             [databases.{alias}]\n\
+             path = {db_path:?}\n\
+             environment = \"test\"\n\
+             backup_root = {backups:?}\n\
+             projections_root = {proj:?}\n\
+             \n\
+             [databases.{alias}.limits]\n\
+             cache_profile = \"compact\"\n\
+             extent_profile = \"compact\"\n",
+            db_path = db_path.to_str().unwrap(),
+            backups = backup_root.to_str().unwrap(),
+            proj = projections_root.to_str().unwrap(),
+        ));
+    }
+    let config_path = root.path().join("riffdbd-liveness.toml");
+    fs::write(&config_path, config)?;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    clear_server_environment(&mut command);
+    command.arg("--config").arg(&config_path);
+
+    run_to_readiness_with_pid(command, Duration::from_secs(90), |_pid| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())?
+                .connect()
+                .await?;
+            let mut handles = Vec::with_capacity(DB_COUNT);
+            for idx in 0..DB_COUNT {
+                let alias = format!("db_{idx:03}");
+                let mut client = RiffDbClient::from_channel(channel.clone());
+                handles.push(tokio::spawn(async move {
+                    let credential = generate_bootstrap_credential(
+                        1_700_000_009_000 + u64::try_from(idx).unwrap_or(0),
+                        &SystemEntropy,
+                    )
+                    .expect("bootstrap credential");
+                    let token = std::str::from_utf8(credential.token().expose_secret())
+                        .expect("utf8 token")
+                        .to_owned();
+                    let cap_id = credential.capability_id().into_bytes().to_vec();
+                    let meta = BootstrapCallMetadata::new(
+                        TransportBootstrapCredential::new(&token).expect("transport bootstrap"),
+                    )
+                    .with_database(DatabaseAlias::new(&alias).unwrap());
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        client.create_bootstrap_capability(
+                            v1::CreateCapabilityRequest {
+                                request_id: generate_request_id()?.into_bytes().to_vec(),
+                                mode: v1::CapabilityCreateMode::Bootstrap as i32,
+                                capability_id: cap_id,
+                                principal_id: format!("admin-{alias}"),
+                                actor_kind: v1::ActorKind::Human as i32,
+                                requested_lifetime_seconds: 3_600,
+                                audiences: vec!["wp1060-liveness".to_owned()],
+                                grant: Some(v1::CapabilityGrant {
+                                    tenant_scope: Some(v1::TenantScope {
+                                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                                    }),
+                                    partition_scope: Some(v1::PartitionScope {
+                                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                                    }),
+                                    permissions: vec![
+                                        v1::CapabilityPermission {
+                                            permission: Some(
+                                                v1::capability_permission::Permission::DeployContract(
+                                                    v1::Unit {},
+                                                ),
+                                            ),
+                                        },
+                                        v1::CapabilityPermission {
+                                            permission: Some(
+                                                v1::capability_permission::Permission::ReadHealth(
+                                                    v1::Unit {},
+                                                ),
+                                            ),
+                                        },
+                                        v1::CapabilityPermission {
+                                            permission: Some(
+                                                v1::capability_permission::Permission::AdministerCapabilities(
+                                                    v1::Unit {},
+                                                ),
+                                            ),
+                                        },
+                                    ],
+                                    max_scan_rows: 100,
+                                    ..v1::CapabilityGrant::default()
+                                }),
+                                rotates_capability_id: None,
+                            },
+                            &meta,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| format!("bootstrap timed out for {alias} (shared pool deadlock)"))?
+                    .map_err(|e| format!("bootstrap failed for {alias}: {e:?}"))?;
+
+                    let auth_meta = CallMetadata::authenticated(BearerCredential::new(&token)?)
+                        .with_database(DatabaseAlias::new(&alias).unwrap());
+                    let deploy = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        client.deploy_contract(
+                            v1::DeployContractRequest {
+                                request_id: generate_request_id()?.into_bytes().to_vec(),
+                                source: CONTRACT.to_owned(),
+                                expected_active_version: None,
+                                expected_active_bundle_hash: Vec::new(),
+                                expected_candidate_bundle_hash: Vec::new(),
+                                retire_serving_versions_before: None,
+                            },
+                            &auth_meta,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| format!("deploy_contract timed out for {alias} (shared pool deadlock)"))?
+                    .map_err(|e| format!("deploy_contract failed for {alias}: {e:?}"))?;
+                    if !matches!(
+                        deploy.result,
+                        Some(v1::deploy_contract_response::Result::Activated(_))
+                    ) {
+                        return Err(format!("deploy_contract for '{alias}' did not activate: {deploy:?}").into());
+                    }
+                    Ok::<(), Box<dyn Error + Send + Sync>>(())
+                }));
+            }
+            for handle in handles {
+                handle.await??;
+            }
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        })
+    })?;
+
+    Ok(())
+}

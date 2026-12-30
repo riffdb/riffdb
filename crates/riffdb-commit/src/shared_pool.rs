@@ -23,7 +23,6 @@ use tokio::runtime::{self, Handle};
 const MAX_SHARED_EVAL_WORKERS: usize = 8;
 const MAX_SHARED_IDEMPOTENCY_WORKERS: usize = 8;
 const MAX_SHARED_WRITER_WORKERS: usize = 24;
-const MAX_SHARED_COMPLETION_WORKERS: usize = 16;
 const MAX_SHARED_COORD_RT_WORKERS: usize = 4;
 const SHARED_JOB_QUEUE_CAPACITY: usize = 4_096;
 
@@ -31,10 +30,16 @@ const SHARED_JOB_QUEUE_CAPACITY: usize = 4_096;
 /// worker thread to the pool.
 pub(crate) const WRITER_IDLE_PARK_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// Maximum continuous turn duration for a `CommandWriter` when another database
+/// is queued waiting for a shared writer worker, guaranteeing fair progress
+/// under >W concurrently active databases with zero overhead when uncontended.
+pub(crate) const WRITER_CONTENDED_SLICE: Duration = Duration::from_millis(10);
+
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 struct SharedJobPool {
     sender: mpsc::SyncSender<Job>,
+    pending_jobs: Arc<AtomicUsize>,
 }
 
 impl SharedJobPool {
@@ -42,8 +47,10 @@ impl SharedJobPool {
         let workers = workers.max(1);
         let (sender, receiver) = mpsc::sync_channel::<Job>(SHARED_JOB_QUEUE_CAPACITY);
         let receiver = Arc::new(Mutex::new(receiver));
+        let pending_jobs = Arc::new(AtomicUsize::new(0));
         for index in 0..workers {
             let receiver = Arc::clone(&receiver);
+            let pending_jobs = Arc::clone(&pending_jobs);
             thread::Builder::new()
                 .name(format!("{prefix}-{index}"))
                 .spawn(move || {
@@ -55,6 +62,7 @@ impl SharedJobPool {
                             let Ok(job) = guard.recv() else {
                                 return;
                             };
+                            pending_jobs.fetch_sub(1, Ordering::AcqRel);
                             job
                         };
                         let _ = panic::catch_unwind(AssertUnwindSafe(job));
@@ -62,11 +70,24 @@ impl SharedJobPool {
                 })
                 .map_err(|_| ())?;
         }
-        Ok(Self { sender })
+        Ok(Self {
+            sender,
+            pending_jobs,
+        })
     }
 
     fn submit(&self, job: impl FnOnce() + Send + 'static) -> Result<(), ()> {
-        self.sender.send(Box::new(job)).map_err(|_| ())
+        self.pending_jobs.fetch_add(1, Ordering::AcqRel);
+        if self.sender.send(Box::new(job)).is_err() {
+            self.pending_jobs.fetch_sub(1, Ordering::AcqRel);
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn has_yieldable_waiters(&self) -> bool {
+        let pending = self.pending_jobs.load(Ordering::Acquire);
+        pending > 0 && pending < SHARED_JOB_QUEUE_CAPACITY / 2
     }
 }
 
@@ -98,13 +119,24 @@ fn idempotency_pool() -> Result<&'static SharedJobPool, ()> {
     }
 }
 
+/// Each active `CommandWriter` turn on `writer_pool()` owns at most one
+/// `CompletionOwner` task on `completion_pool()` and waits synchronously for
+/// its published completions before parking or shutting down. Sizing both
+/// pools identically guarantees `completion_workers >= writer_workers`, so an
+/// active writer can never deadlock waiting for a completion worker.
+fn writer_and_completion_worker_count() -> usize {
+    host_parallelism()
+        .saturating_mul(2)
+        .clamp(4, MAX_SHARED_WRITER_WORKERS)
+}
+
 fn writer_pool() -> Result<&'static SharedJobPool, ()> {
     static POOL: OnceLock<Result<SharedJobPool, ()>> = OnceLock::new();
     match POOL.get_or_init(|| {
-        let count = host_parallelism()
-            .saturating_mul(2)
-            .clamp(4, MAX_SHARED_WRITER_WORKERS);
-        SharedJobPool::start("riffdb-cmd-writer", count)
+        SharedJobPool::start(
+            "riffdb-command-writer",
+            writer_and_completion_worker_count(),
+        )
     }) {
         Ok(pool) => Ok(pool),
         Err(()) => Err(()),
@@ -114,8 +146,7 @@ fn writer_pool() -> Result<&'static SharedJobPool, ()> {
 fn completion_pool() -> Result<&'static SharedJobPool, ()> {
     static POOL: OnceLock<Result<SharedJobPool, ()>> = OnceLock::new();
     match POOL.get_or_init(|| {
-        let count = host_parallelism().clamp(4, MAX_SHARED_COMPLETION_WORKERS);
-        SharedJobPool::start("riffdb-cmd-complete", count)
+        SharedJobPool::start("riffdb-cmd-complete", writer_and_completion_worker_count())
     }) {
         Ok(pool) => Ok(pool),
         Err(()) => Err(()),
@@ -174,6 +205,13 @@ pub(crate) fn coordinator_runtime() -> Result<&'static Handle, ()> {
         Err(()) => return Err(()),
     };
     Ok(rts.pick_handle())
+}
+
+/// Returns `true` when at least one other database writer turn is waiting in
+/// the shared writer pool and the queue has ample capacity to accept a fair
+/// re-enqueue without blocking.
+pub(crate) fn writer_pool_has_waiters() -> bool {
+    writer_pool().is_ok_and(SharedJobPool::has_yieldable_waiters)
 }
 
 pub(crate) fn ensure_eval_pool() -> Result<(), ()> {
@@ -433,8 +471,16 @@ where
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if self.queued.load(Ordering::SeqCst) > 0 && !guard.shutting_down {
-                        current = (writer, rx);
-                        continue;
+                        if !writer_pool_has_waiters() {
+                            current = (writer, rx);
+                            continue;
+                        }
+                        guard.parked = Some((writer, rx));
+                        guard.active = false;
+                        self.idle_cv.notify_all();
+                        drop(guard);
+                        self.ensure_running();
+                        return;
                     }
                     if guard.shutting_down {
                         drop(writer);
