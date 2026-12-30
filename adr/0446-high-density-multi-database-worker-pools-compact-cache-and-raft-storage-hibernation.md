@@ -10,7 +10,7 @@ requires: [ADR-0317, ADR-0387, ADR-0444, ADR-0445]
 amends: [ADR-0444]
 supersedes: []
 requirements: []
-packages: [WP-1059, WP-1060, WP-1061, WP-1062]
+packages: [WP-1059, WP-1060, WP-1061, WP-1062, WP-1063]
 obligations: []
 review_triggers:
   - Any shared worker pool would allow one database's blocking, scrub, retention, or projection workload to starve sibling databases' concurrency permits or leak DatabaseAlias/seam scoping across tasks.
@@ -137,3 +137,26 @@ guarantee-tier review.
 - Deterministic multi-database Raft hibernation + failover/deposition seam
   simulation in `crates/riffdb-sim` verified by `./scripts/seam-sim-sweep`.
 - `./scripts/check-operator-e2e` live `kind` + RustFS acceptance run.
+
+## Amendment 1 (2026-12-29): Shared Conflict Deadline and Telemetry Workers (`WP-1063`)
+
+Extends Decision 2 to `crates/riffdb-conflict` so active writers across all
+512 hosted databases cannot exceed the process-wide `O(1)` thread ceiling:
+
+- **Shared deadline wheel:** Production `ShardedConflictManager` instances
+  register waiter deadlines onto one process-wide `OnceLock`
+  `riffdb-conflict-deadlines` worker keyed by `(Instant, manager_id, waiter_id)`
+  holding only `(Weak<Inner>, Weak<Waiter>)`. Dropping a manager purges its
+  pending entries; deterministic `with_test_scheduler` (Loom/Shuttle/unit)
+  retains its local isolated `TimerQueue` unchanged.
+- **Shared telemetry dispatcher with per-manager fairness:** Production
+  `ConflictTelemetry` routes events through one process-wide `OnceLock`
+  `riffdb-conflict-telemetry` worker with a bounded per-manager in-flight
+  permit count (`DEFAULT_TELEMETRY_QUEUE_CAPACITY`, or explicit test capacity)
+  and a bounded process-wide channel so one noisy database cannot starve
+  sibling observers, while preserving nonblocking lock progress, panic
+  isolation around observer callbacks, and per-manager
+  `dropped_telemetry_events()`.
+- **Invariant preservation:** Conflict key ordering, shard locking, lease
+  cancellation, and waiter wakeup semantics remain strictly per-manager and
+  unchanged.

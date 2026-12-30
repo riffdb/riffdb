@@ -49649,3 +49649,32 @@ work_packages:
     - Extended tests/kubernetes_operator/e2e_harness.py to prove live in kind + RustFS: 3-DB Raft split + auto-balanced primaries (ledger on ha-e2e-1, sessions on ha-e2e-2, unpinned catalog on ha-e2e-3), strict NetworkPolicy (ha-e2e-cluster blocking 169.254.0.0/16), bounded shared-pool OS thread count (<= 256 per ADR-0446), shared multi-DB /metrics + zero-restart online soft-limit reload across Kubernetes ConfigMap symlink swap (512 MiB -> 1 GiB), catalog suspend/resume EndpointSlice withdrawal and restoration, sessions storage-only Raft hibernation (>15s idle with zero spurious failover + authenticated wake health check), zero Pod restarts across online Day-2 transitions, and live RustFS SigV4 backups.
     - Updated docs/operations/KUBERNETES-OPERATOR.md and docs/operations/MULTIPLE-DATABASES.md with packed multi-tenant HA deployment guidance, initAgent, Direct-TLS HTTP/MCP, mTLS clientCaSecretRef, strict NetworkPolicy, automated digest key rotation, online soft-limit reload, primaryBalancing=auto, DeprovisionPolicy Delete/ArchiveThenDelete, cache_profile=compact, shared bounded worker pools, and storage-only Raft hibernation.
     - Verified GREEN: live ./scripts/check-operator-e2e (kind + RustFS), ./scripts/handbook check (90 public pages, 3,742/3,742 links OK), ./scripts/check-allowed-paths --wp WP-1062, ./scripts/check-operator-crds, ./scripts/check-operator-helm-render, ./scripts/check-adr-obligations (508/508 proven), ./scripts/adr-index --check, ./scripts/check-acceptance-commits, ./scripts/check-file-size-guard, ./scripts/check-dead-code-allowances, and cargo fmt --all -- --check.
+
+- id: WP-1063
+  name: Shared process-wide conflict deadline and telemetry workers
+  tier: guarantee
+  depends_on: [WP-1060]
+  objective: Implement ADR-0446 Amendment 1 by replacing per-ShardedConflictManager
+    deadline and telemetry OS threads with shared process-wide OnceLock workers
+    enforcing per-manager fairness and clean drop purging, bounding OS threads to
+    +2 even when all 512 databases write simultaneously.
+  requirements: []
+  required_adrs: [ADR-0446]
+  allowed_paths:
+  - crates/riffdb-conflict/**
+  - crates/riffdb-server/src/shared_pools.rs
+  - tests/server_configuration/**
+  - work_packages.yaml
+  deliverables:
+  - Process-wide OnceLock shared deadline wheel in crates/riffdb-conflict/src/manager.rs keyed by (Instant, manager_id, waiter_id) with clean per-manager purge on drop and isolated local TimerQueue retained for deterministic with_test_scheduler.
+  - Process-wide OnceLock shared telemetry worker in crates/riffdb-conflict/src/telemetry.rs with per-manager bounded in-flight permits, panic isolation, and per-manager dropped_telemetry_events() accounting.
+  - Public-boundary regression test proving 512 simultaneously active ShardedConflictManager instances stay bounded in OS thread count while preserving deadline expiry, drop cleanup, and per-manager telemetry fairness.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1063
+  - cargo test -p riffdb-conflict --all-features
+  - cargo clippy -p riffdb-conflict --all-targets --all-features -- -D warnings
+  exit_gate: 512 concurrently active ShardedConflictManager instances spawn O(1) background OS threads (+2 total instead of +1,024), all deadline/telemetry/concurrency tests pass, and zero lock-ordering or fairness invariants weaken.
+  standing_design_tests:
+    interface_safety: Public conflict API, lock ordering, lease cancellation, and per-manager telemetry drop accounting are unchanged; one noisy database cannot starve sibling observers.
+    scale: Conflict deadline and telemetry background threads remain O(1) (2 total) regardless of active database count up to 512.
+  human_review_triggers: *id001
