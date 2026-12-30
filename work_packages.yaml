@@ -49678,3 +49678,10 @@ work_packages:
     interface_safety: Public conflict API, lock ordering, lease cancellation, and per-manager telemetry drop accounting are unchanged; one noisy database cannot starve sibling observers.
     scale: Conflict deadline and telemetry background threads remain O(1) (2 total) regardless of active database count up to 512.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-29'
+    decisions_taken:
+    - Replaced per-manager riffdb-conflict-deadlines threads in crates/riffdb-conflict/src/manager.rs with one process-wide OnceLock SharedTimerWheel keyed by (Instant, manager_id, waiter_id) holding (Weak<Inner>, Weak<Waiter>), purging manager entries on Drop while retaining isolated local TimerQueue for deterministic with_test_scheduler (Loom/Shuttle/unit).
+    - Replaced per-manager riffdb-conflict-telemetry threads in crates/riffdb-conflict/src/telemetry.rs with one process-wide OnceLock bounded SyncSender (16,384) and RAII-guarded per-manager in_flight permit caps (4,096 default) preserving nonblocking lock progress, panic isolation, and per-manager dropped_telemetry_events().
+    - Verified RED (delta=1,024 OS threads for 512 active managers) then GREEN via crates/riffdb-conflict/tests/shared_workers.rs (<= 8 OS threads added for 512 simultaneous writers, independent deadline expiry, drop cleanup, and telemetry delivery), plus 30/30 unit tests (including per-manager telemetry drop isolation), 2/2 Shuttle tests, 5/5 Loom tests, multi_db_shared_worker_pools_bound_os_threads_across_many_databases, clippy -D warnings, and all repository governance guards.

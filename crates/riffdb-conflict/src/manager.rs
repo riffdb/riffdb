@@ -4,9 +4,9 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use riffdb_types::{
@@ -336,9 +336,9 @@ impl ShardedConflictManager {
             telemetry,
             #[cfg(any(test, feature = "loom", feature = "shuttle"))]
             scheduler: None,
-            timer: TimerQueue::new(),
+            timer: TimerQueue::new_shared()?,
         });
-        inner.timer.start(Arc::downgrade(&inner))?;
+        inner.timer.bind(Arc::downgrade(&inner));
         Ok(Self { inner })
     }
 
@@ -373,7 +373,7 @@ impl ShardedConflictManager {
         scheduler: Arc<dyn DeterministicConflictScheduler>,
         telemetry_capacity: usize,
     ) -> Result<(Self, ConflictTestDriver), ConflictManagerBuildError> {
-        let telemetry = ConflictTelemetry::new(observer, telemetry_capacity)
+        let telemetry = ConflictTelemetry::new_isolated(observer, telemetry_capacity)
             .map_err(|_| ConflictManagerBuildError::TelemetryWorkerUnavailable)?;
         Self::build_test(config, telemetry, scheduler)
     }
@@ -393,7 +393,7 @@ impl ShardedConflictManager {
             next_waiter_id: AtomicU64::new(1),
             telemetry,
             scheduler: Some(scheduler),
-            timer: TimerQueue::new(),
+            timer: TimerQueue::new_local(),
         });
         let driver = ConflictTestDriver {
             inner: Arc::downgrade(&inner),
@@ -1413,132 +1413,230 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-struct TimerQueue {
-    shared: Arc<TimerShared>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+static NEXT_TIMER_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
+
+static SHARED_TIMER_WHEEL: OnceLock<Result<Arc<SharedTimerWheel>, ()>> = OnceLock::new();
+
+type SharedDeadlineKey = (Instant, u64, u64);
+type SharedDeadlineEntry = (Weak<Inner>, Weak<Waiter>);
+
+#[derive(Default)]
+struct SharedTimerWheel {
+    state: Mutex<BTreeMap<SharedDeadlineKey, SharedDeadlineEntry>>,
+    changed: Condvar,
+}
+
+fn shared_timer_wheel() -> Result<Arc<SharedTimerWheel>, ConflictManagerBuildError> {
+    let result = SHARED_TIMER_WHEEL.get_or_init(|| {
+        let wheel = Arc::new(SharedTimerWheel::default());
+        let worker_wheel = Arc::clone(&wheel);
+        thread::Builder::new()
+            .name("riffdb-conflict-deadlines".to_owned())
+            .spawn(move || shared_timer_worker(worker_wheel))
+            .map_err(|_| ())?;
+        Ok(wheel)
+    });
+    match result {
+        Ok(wheel) => Ok(Arc::clone(wheel)),
+        Err(()) => Err(ConflictManagerBuildError::DeadlineWorkerUnavailable),
+    }
+}
+
+fn shared_timer_worker(wheel: Arc<SharedTimerWheel>) {
+    loop {
+        let expired = {
+            let mut deadlines = lock_unpoisoned(&wheel.state);
+            loop {
+                let Some((&(deadline, manager_id, waiter_id), _)) = deadlines.first_key_value()
+                else {
+                    deadlines = wait_unpoisoned(&wheel.changed, deadlines);
+                    continue;
+                };
+                let now = Instant::now();
+                if deadline <= now {
+                    let entry = deadlines.remove(&(deadline, manager_id, waiter_id));
+                    break entry.and_then(|(inner, waiter)| inner.upgrade().zip(waiter.upgrade()));
+                }
+                let duration = deadline.saturating_duration_since(now);
+                let (next, _) = wait_timeout_unpoisoned(&wheel.changed, deadlines, duration);
+                deadlines = next;
+            }
+        };
+
+        if let Some((inner, waiter)) = expired {
+            checkpoint!(inner, ConflictSchedulePoint::DeadlineNotified, waiter.id);
+            inner.abort(&waiter, AbortKind::DeadlineExceeded);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "loom", feature = "shuttle"))]
+#[derive(Default)]
+struct LocalTimerState {
+    deadlines: BTreeMap<(Instant, u64), Weak<Waiter>>,
+}
+
+enum TimerQueue {
+    Shared {
+        manager_id: u64,
+        wheel: Arc<SharedTimerWheel>,
+        inner: OnceLock<Weak<Inner>>,
+    },
+    #[cfg(any(test, feature = "loom", feature = "shuttle"))]
+    Local { state: Mutex<LocalTimerState> },
 }
 
 impl TimerQueue {
-    fn new() -> Self {
-        Self {
-            shared: Arc::new(TimerShared::default()),
-            worker: Mutex::new(None),
+    fn new_shared() -> Result<Self, ConflictManagerBuildError> {
+        let wheel = shared_timer_wheel()?;
+        let manager_id = NEXT_TIMER_MANAGER_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(Self::Shared {
+            manager_id,
+            wheel,
+            inner: OnceLock::new(),
+        })
+    }
+
+    #[cfg(any(test, feature = "loom", feature = "shuttle"))]
+    fn new_local() -> Self {
+        Self::Local {
+            state: Mutex::new(LocalTimerState::default()),
         }
     }
 
-    fn start(&self, inner: Weak<Inner>) -> Result<(), ConflictManagerBuildError> {
-        let worker_shared = Arc::clone(&self.shared);
-        let worker = thread::Builder::new()
-            .name("riffdb-conflict-deadlines".to_owned())
-            .spawn(move || timer_worker(worker_shared, inner))
-            .map_err(|_| ConflictManagerBuildError::DeadlineWorkerUnavailable)?;
-        *lock_unpoisoned(&self.worker) = Some(worker);
-        Ok(())
+    fn bind(&self, owner: Weak<Inner>) {
+        match self {
+            Self::Shared { inner, .. } => {
+                let _ = inner.set(owner);
+            }
+            #[cfg(any(test, feature = "loom", feature = "shuttle"))]
+            Self::Local { .. } => {}
+        }
     }
 
     fn insert(&self, waiter: &Arc<Waiter>) {
-        let mut state = lock_unpoisoned(&self.shared.state);
-        if !state.shutdown {
-            state
-                .deadlines
-                .insert((waiter.deadline, waiter.id), Arc::downgrade(waiter));
-            self.shared.changed.notify_one();
+        match self {
+            Self::Shared {
+                manager_id,
+                wheel,
+                inner,
+            } => {
+                let Some(owner) = inner.get().cloned() else {
+                    return;
+                };
+                let key = (waiter.deadline, *manager_id, waiter.id);
+                let mut deadlines = lock_unpoisoned(&wheel.state);
+                let notify = deadlines
+                    .first_key_value()
+                    .is_none_or(|(&first, _)| key < first);
+                deadlines.insert(key, (owner, Arc::downgrade(waiter)));
+                if notify {
+                    wheel.changed.notify_one();
+                }
+            }
+            #[cfg(any(test, feature = "loom", feature = "shuttle"))]
+            Self::Local { state } => {
+                lock_unpoisoned(state)
+                    .deadlines
+                    .insert((waiter.deadline, waiter.id), Arc::downgrade(waiter));
+            }
         }
     }
 
     fn remove(&self, waiter: &Waiter) {
-        let removed = lock_unpoisoned(&self.shared.state)
-            .deadlines
-            .remove(&(waiter.deadline, waiter.id))
-            .is_some();
-        if removed {
-            self.shared.changed.notify_one();
+        match self {
+            Self::Shared {
+                manager_id, wheel, ..
+            } => {
+                let key = (waiter.deadline, *manager_id, waiter.id);
+                let mut deadlines = lock_unpoisoned(&wheel.state);
+                let was_earliest = deadlines
+                    .first_key_value()
+                    .is_some_and(|(&first, _)| first == key);
+                if deadlines.remove(&key).is_some() && was_earliest {
+                    wheel.changed.notify_one();
+                }
+            }
+            #[cfg(any(test, feature = "loom", feature = "shuttle"))]
+            Self::Local { state } => {
+                lock_unpoisoned(state)
+                    .deadlines
+                    .remove(&(waiter.deadline, waiter.id));
+            }
         }
     }
 
     #[cfg(any(test, feature = "loom", feature = "shuttle"))]
     fn take_waiter(&self, waiter_id: u64) -> Option<Arc<Waiter>> {
-        let mut state = lock_unpoisoned(&self.shared.state);
-        let key = state
-            .deadlines
-            .keys()
-            .find(|(_, id)| *id == waiter_id)
-            .copied()?;
-        state.deadlines.remove(&key).and_then(|weak| weak.upgrade())
+        match self {
+            Self::Shared {
+                manager_id, wheel, ..
+            } => {
+                let mut deadlines = lock_unpoisoned(&wheel.state);
+                let key = deadlines
+                    .keys()
+                    .find(|&&(_, mid, id)| mid == *manager_id && id == waiter_id)
+                    .copied()?;
+                deadlines.remove(&key).and_then(|(_, weak)| weak.upgrade())
+            }
+            Self::Local { state } => {
+                let mut local = lock_unpoisoned(state);
+                let key = local
+                    .deadlines
+                    .keys()
+                    .find(|(_, id)| *id == waiter_id)
+                    .copied()?;
+                local.deadlines.remove(&key).and_then(|weak| weak.upgrade())
+            }
+        }
     }
 
     #[cfg(test)]
     fn expire_now(&self, waiter: &Arc<Waiter>) {
-        let mut state = lock_unpoisoned(&self.shared.state);
-        state.deadlines.remove(&(waiter.deadline, waiter.id));
-        state
-            .deadlines
-            .insert((Instant::now(), waiter.id), Arc::downgrade(waiter));
-        self.shared.changed.notify_one();
+        match self {
+            Self::Shared {
+                manager_id,
+                wheel,
+                inner,
+            } => {
+                let Some(owner) = inner.get().cloned() else {
+                    return;
+                };
+                let mut deadlines = lock_unpoisoned(&wheel.state);
+                deadlines.remove(&(waiter.deadline, *manager_id, waiter.id));
+                deadlines.insert(
+                    (Instant::now(), *manager_id, waiter.id),
+                    (owner, Arc::downgrade(waiter)),
+                );
+                wheel.changed.notify_one();
+            }
+            Self::Local { state } => {
+                let mut local = lock_unpoisoned(state);
+                local.deadlines.remove(&(waiter.deadline, waiter.id));
+                local
+                    .deadlines
+                    .insert((Instant::now(), waiter.id), Arc::downgrade(waiter));
+            }
+        }
     }
 }
 
 impl Drop for TimerQueue {
     fn drop(&mut self) {
-        {
-            let mut state = lock_unpoisoned(&self.shared.state);
-            state.shutdown = true;
-            state.deadlines.clear();
-        }
-        self.shared.changed.notify_one();
-
-        if let Some(worker) = lock_unpoisoned(&self.worker).take()
-            && worker.thread().id() != thread::current().id()
-        {
-            let _ = worker.join();
-        }
-    }
-}
-
-#[derive(Default)]
-struct TimerShared {
-    state: Mutex<TimerState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct TimerState {
-    deadlines: BTreeMap<(Instant, u64), Weak<Waiter>>,
-    shutdown: bool,
-}
-
-fn timer_worker(shared: Arc<TimerShared>, inner: Weak<Inner>) {
-    loop {
-        let waiter = {
-            let mut state = lock_unpoisoned(&shared.state);
-            loop {
-                if state.shutdown {
-                    return;
+        match self {
+            Self::Shared {
+                manager_id, wheel, ..
+            } => {
+                let mut deadlines = lock_unpoisoned(&wheel.state);
+                let before_first = deadlines.first_key_value().map(|(&k, _)| k);
+                deadlines.retain(|&(_, mid, _), _| mid != *manager_id);
+                let after_first = deadlines.first_key_value().map(|(&k, _)| k);
+                if before_first != after_first {
+                    wheel.changed.notify_one();
                 }
-                let Some((&(deadline, id), _)) = state.deadlines.first_key_value() else {
-                    state = wait_unpoisoned(&shared.changed, state);
-                    continue;
-                };
-                let now = Instant::now();
-                if deadline <= now {
-                    let waiter = state
-                        .deadlines
-                        .remove(&(deadline, id))
-                        .and_then(|weak| weak.upgrade());
-                    break waiter;
-                }
-                let duration = deadline.saturating_duration_since(now);
-                let (next, _) = wait_timeout_unpoisoned(&shared.changed, state, duration);
-                state = next;
             }
-        };
-
-        if let Some(waiter) = waiter {
-            let Some(inner) = inner.upgrade() else {
-                return;
-            };
-            checkpoint!(inner, ConflictSchedulePoint::DeadlineNotified, waiter.id);
-            inner.abort(&waiter, AbortKind::DeadlineExceeded);
+            #[cfg(any(test, feature = "loom", feature = "shuttle"))]
+            Self::Local { .. } => {}
         }
     }
 }
