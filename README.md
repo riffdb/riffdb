@@ -1,52 +1,48 @@
 # RiffDB
 
-**Documentation:** Start with the [RiffDB Handbook](docs/README.md) for the
-application tutorial, language guides, MCP cookbook, operations, architecture,
-and reference material. The repository builds the same handbook locally with
-`./scripts/handbook build` and publishes it through GitHub Pages from `main`.
+**The contract-first operational database in Rust for multi-tenant SaaS and AI-agent backends.**
 
-## Build an application
+RiffDB unifies ACID transactions, online schema migrations, bounded analytics, full-text + vector hybrid search, live reactive queries, durable events, compensating sagas, and native MCP exposure inside one single-binary engine — with one total order, one freshness model, and one backup unit.
 
-Start from a new directory (or an existing project) with `riffdb init --starter`:
+[Handbook](docs/README.md) · [60-Second Quickstart](#60-second-quickstart) · [Why RiffDB](#why-riffdb) · [Benchmarks](#verified-performance-v030-vs-native-postgresql-187) · [Kubernetes & HA](#architecture--production-deployment) · [Security](docs/security.md)
 
-```bash
-mkdir task-tracker && cd task-tracker
-riffdb init task-tracker --generator typescript --starter
-riffdb generate
-riffdb dev
-```
+> **Current release:** `0.3.0` (`MIT OR Apache-2.0`) · Linux (`x86_64`, `aarch64`) and Apple Silicon macOS (`aarch64-apple-darwin`) · First-party SDKs for **Rust, TypeScript, Python, and Go** + native **MCP**.
 
-Or scaffold a complete standalone repository with runnable starter code and seed
-data:
+---
 
-```bash
-riffdb new order-desk --language typescript
-cd order-desk
-riffdb dev --seed --run
-```
+## Why RiffDB
 
-This compiles your `.riff` contract and `.riffq` queries, locks their exact
-cryptographic identities, generates typed Rust, TypeScript, Python, Go, and MCP
-bindings offline, and boots an isolated ephemeral `riffdbd` server without
-exposing numeric schema IDs, field masks, encoded keys, protobuf records, or
-kernel RPCs to handwritten application code. Follow the step-by-step
-[Your First Application tutorial](docs/getting-started/FIRST-APPLICATION.md),
-[Database-Shaped Project Workflow](docs/getting-started/DATABASE-WORKFLOW.md),
-[Agent Application Quickstart](docs/getting-started/AGENT-APPLICATION-QUICKSTART.md),
-and [Contract Reference](docs/contracts/README.md). Python applications use the
-[Rust-backed Python driver](docs/python-driver.md).
+Modern SaaS and agent-built backends routinely stitch together five separate systems — an OLTP database, a full-text index, a vector store, a message broker, and an outbox worker — and rely on application glue to keep them consistent. AI coding agents make assembling that glue cheap, but they cannot make the **seams** correct: dual-write races, stale search indexes, lost updates under concurrency, replay storms, and five separate backup and security surfaces remain.
 
-RiffDB is a standalone database written in Rust for contract-first operational
-state. Applications mutate state through compiled, typed commands. The database
-owns invariant evaluation, conflict domains, retry identity, durable outcomes,
-events, provenance, outbox intent, and projection frontiers.
+RiffDB removes the seams by construction: **committed means indexed means deliverable**, inside one total order, behind one typed freshness vocabulary, in one backup unit.
 
-## The Race RiffDB Eliminates: Competing Reservations & Idempotent Retries
+Two boundaries keep the design honest (see [Why RiffDB Exists](docs/VISION.md)):
 
-In a typical application, reserving inventory or spending from a shared budget
-requires coordinating transaction isolation, `SELECT ... FOR UPDATE` lock order,
-idempotency keys, and outbox rows in application code. In RiffDB, you declare
-the conflict boundary and business rule once in your contract:
+- **Opinions live only in the data layer.** RiffDB's capability model governs data authority — what an application principal may read and write. It does not own end-user identity, sessions, sign-in flows, or OAuth. Bring your own framework, language, and auth provider.
+- **Everything is à la carte, and no one is trapped.** Use compiled transactions without search; use events without analytics. When a workload outgrows an opinionated pillar, the changelog and [symbolic export](docs/operations/APPLICATION-EXPORT.md) remain first-party supported surfaces.
+
+---
+
+## What's Built In
+
+| Capability | What You Get Out of the Box |
+|---|---|
+| **Compiled ACID Commands** | Mutations run only through compiled `.riff` contracts. The engine enforces partition-scoped conflict keys, invariants (`checked_by`), idempotent retries, durable outcomes, events, provenance, and outbox intent in one atomic commit. |
+| **Bounded RiffQL & Analytics** | Formal, read-only `.riffq` query modules compiled and locked ahead of time. Explicit page bounds (`take` / `Limit<MAX>`), cursor pagination, causal read-after-commit sessions, conditional aggregates, quantiles, and columnar projections. |
+| **Native Full-Text & Vector Hybrid Search** | Built-in stemmed fuzzy BM25 with snippets, trigram regex search, HNSW vector similarity, and Reciprocal Rank Fusion (RRF) hybrid ranking — updated in the same commit order as authoritative state. |
+| **Reactive Streams, Live Queries & Sagas** | Durable domain events, outbox delivery, [live named queries](docs/reactive/LIVE-QUERIES.md), [contextual agent subscriptions](docs/reactive/CONTEXTUAL-SUBSCRIPTIONS.md), [fenced workflow leases](docs/contracts/WORKFLOWS.md), and compensating sagas. |
+| **Safety by Construction** | Server-side expiring capability records, [compiled row policies](docs/security/ROW-POLICIES.md), [secret field classification](docs/security/SECRET-FIELDS.md) with redaction before logs/metrics/MCP/errors, loopback-or-TLS-only listeners, and `#![forbid(unsafe_code)]` across first-party crates. |
+| **4 First-Party SDKs + Native MCP** | Offline codegen from one locked contract into typed **Rust**, **TypeScript**, **Python**, and **Go** clients (backed by a shared Rust driver boundary — never reimplementing TLS, retries, or causal semantics) plus policy-filtered **MCP** tools and VS Code / LSP / Tree-sitter [editor tooling](docs/getting-started/EDITOR-TOOLING.md). |
+| **Zero-Downtime Online Migrations** | Versioned [contract migrations](docs/contracts/MIGRATIONS.md) with separation-of-duties `push --migrate`, dual-version forward shims, batched backfill gates, and explicit revision retirement fencing. |
+| **HA Clustering, Operator & Multi-DB** | Single-primary async or quorum follower replication, 3- or 5-voter Raft HA clusters with automatic failover, a first-party Rust [Kubernetes Operator](docs/operations/KUBERNETES-OPERATOR.md), standalone [Helm chart](docs/operations/HELM-OPERATIONS.md), S3-compatible backups/PITR, and up to **512 isolated databases** per daemon or HA cluster with idle storage hibernation. |
+
+---
+
+## Show, Don't Tell
+
+In a typical backend, reserving from a shared budget requires coordinating transaction isolation, `SELECT ... FOR UPDATE` lock ordering, idempotency tables, outbox rows, and query pagination across handwritten code. In RiffDB, you declare the rules once in a contract and a named query module.
+
+### 1. Declare the write contract (`.riff`)
 
 ```riff
 command ReserveBudget {
@@ -66,54 +62,203 @@ command ReserveBudget {
 }
 ```
 
-When two callers race for the last `100` units on `(org_id, envelope_id)` and
-one caller retries after a dropped connection, the engine enforces both
-serialization and idempotent replay at the storage boundary:
+### 2. Declare the bounded read (`.riffq`)
 
-```rust
+```riffql
+query ActiveEnvelopes($org_id: uuid, $min_remaining: u64) {
+  many envelopes from BudgetEnvelope
+    where org_id == $org_id && remaining >= $min_remaining
+    order by envelope_id asc
+    take 50
+}
+```
+
+### 3. Call the generated typed client (TypeScript, Python, Go, Rust, or MCP)
+
+When two callers race for the last `100` units on `(org_id, envelope_id)` and one caller retries after a dropped connection, the storage boundary enforces both conflict serialization and idempotent replay identically across every SDK and MCP tool:
+
+```ts
+import { DriverGeneratedApplicationTransport } from "@riffdb/client";
+import { BudgetClient } from "./generated/typescript/client.js";
+
+const db = await BudgetClient.connectFromEnv(DriverGeneratedApplicationTransport);
+const session = db.causalSession();
+
 // Caller A and Caller B race concurrently for the last 100 units:
-let (a, b) = tokio::join!(
-    client_a.reserve_budget(ReserveBudgetInput {
-        request_id: "req-a-001".into(),
-        org_id: org_id.clone(),
-        envelope_id: envelope_id.clone(),
-        amount: 100,
-    }),
-    client_b.reserve_budget(ReserveBudgetInput {
-        request_id: "req-b-001".into(),
-        org_id: org_id.clone(),
-        envelope_id: envelope_id.clone(),
-        amount: 100,
-    }),
-);
-// Exactly one succeeds: Reserved { remaining: 0 } (commit_sequence: 42, replayed: false)
-// The other gets a typed refusal: InsufficientFunds { remaining: 0 }
+const [a, b] = await Promise.all([
+  session.reserveBudget({ request_id: "req-a-001", org_id: orgId, envelope_id: envelopeId, amount: 100n }),
+  session.reserveBudget({ request_id: "req-b-001", org_id: orgId, envelope_id: envelopeId, amount: 100n }),
+]);
+// Exactly one succeeds: { outcome: "Reserved", remaining: 0n } (commitSequence: 42n, replayed: false)
+// The other gets a typed refusal: { outcome: "InsufficientFunds", remaining: 0n }
 
 // Caller A retries after a network timeout with the same request_id:
-let retry = client_a
-    .reserve_budget(ReserveBudgetInput {
-        request_id: "req-a-001".into(),
-        org_id,
-        envelope_id,
-        amount: 100,
-    })
-    .await?;
-assert!(retry.replayed);
-assert_eq!(retry.commit_sequence, a.unwrap().commit_sequence); // Same commit 42, zero double-spend
+const retry = await session.reserveBudget({
+  request_id: "req-a-001",
+  org_id: orgId,
+  envelope_id: envelopeId,
+  amount: 100n,
+});
+// retry.replayed === true && retry.commitSequence === a.commitSequence (same commit 42n, zero double-spend)
+
+// Read back the updated projection with automatic read-after-commit freshness:
+const page = await session.activeEnvelopes({ org_id: orgId, min_remaining: 0n });
+await db.close();
 ```
 
-To run the bundled competing-budget and crash-recovery demonstration from a
-binary release bundle (`./demo --assert`) or from a source checkout:
+The [PostgreSQL budget comparison](examples/budget-comparison/README.md) keeps a correct PostgreSQL implementation alongside RiffDB and tests four deliberately unsafe PostgreSQL variants ([safety report](examples/budget-comparison/fixtures/safety/report-v1.json)). A pattern described as impossible in RiffDB is absent from RiffDB's **supported application mutation surface** — not a claim about malicious administrators, filesystem compromise, defects, or features outside the documented scope. Unsafe PostgreSQL variants are correctness evidence only and are excluded from all benchmarks.
+
+---
+
+## 60-Second Quickstart
+
+### Install the CLI & SDK runtime
+
+| Ecosystem | CLI | Application Runtime |
+|---|---|---|
+| **TypeScript** (Node 20+) | `npm install --save-dev @riffdb/cli@0.3.0` | `npm install @riffdb/client@0.3.0` |
+| **Python** (CPython 3.11+ `abi3`) | `pip install riffdb-cli==0.3.0` | `pip install riffdb==0.3.0` |
+| **Rust** (Rust 1.99.1) | `cargo install riffdb-cli --version 0.3.0` | `cargo add riffdb-client-rust@0.3.0` |
+| **Go** (Go 1.24+) | Prebuilt archive ([Installation](docs/installation.md)) | `go get riffdb.dev/application@v0.3.0` |
+| **Container / Kubernetes** | `ghcr.io/riffdb/riffdb:0.3.0` | Helm (`oci://ghcr.io/riffdb/riffdb/charts/riffdb`) & Operator (`oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator`) |
+
+See [Driver and CLI Packages](docs/getting-started/PACKAGE-INSTALLATION.md) and [Installation](docs/installation.md) for checksum verification, Docker pilots, and systemd services.
+
+### Scaffold and run a live local app
 
 ```bash
-./scripts/demo --assert
+# Create a runnable standalone project (supports: typescript, python, rust, go)
+riffdb new order-desk --language typescript
+cd order-desk
+riffdb dev --seed --run
 ```
 
-RiffDB uses Semantic Versioning (`0.3.0` current release). Default local
-development is safe by construction: public endpoints bind loopback by default
-(or verified direct TLS / protected Unix sockets when configured), and the
-authorization model uses server-side capability records. Release verification
-requires all three commands below to pass from a clean checkout:
+Or initialize inside an existing repository:
+
+```bash
+mkdir task-tracker && cd task-tracker
+riffdb init task-tracker --generator typescript --starter
+riffdb generate
+riffdb dev
+```
+
+`riffdb dev` compiles your `.riff` contract and `.riffq` queries, locks their cryptographic identities, generates typed client bindings offline, and boots an isolated ephemeral `riffdbd` server with seeded data and scoped credentials — without exposing raw schema IDs, field masks, encoded keys, or kernel RPCs to application code.
+
+Next steps: [Your First Application](docs/getting-started/FIRST-APPLICATION.md) · [Database-Shaped Project Workflow](docs/getting-started/DATABASE-WORKFLOW.md) · [Agent Application Quickstart](docs/getting-started/AGENT-APPLICATION-QUICKSTART.md) · [Contract Reference](docs/contracts/README.md) · [RiffQL Reference](docs/riffql/LANGUAGE.md)
+
+---
+
+## Verified Performance (`v0.3.0` vs Native PostgreSQL 18.7)
+
+Measured on an 8-vCPU `AMD EPYC 9B45` host (30 GiB RAM, balanced durable SSD, `same_device: true`) with both RiffDB `0.3.0` (clean release binaries over public gRPC) and native PostgreSQL `18.7` (`fsync = on`, `synchronous_commit = on`) running on host loopback. PostgreSQL `safe-app` adds the same application-level safety checks, tenant scoping, and structured read paths; `minimal` is bare SQL. Full tables and methodology live in [v0.3.0 vs Native PostgreSQL 18.7 on C4D](docs/performance/v0.3.0-native-postgresql-c4d-2026-12.md).
+
+| Workload | RiffDB `0.3.0` (public gRPC) | Native PG `safe-app` | Native PG `minimal` | Takeaway |
+|---|---:|---:|---:|---|
+| **Stemmed fuzzy BM25 + snippets** (`c = 1`) | **8,301 QPS** (`116 µs` p50) | 3,678 QPS (`271 µs`) | 3,948 QPS (`251 µs`) | **2.10×–2.26× faster** than PG |
+| **Hybrid vector (HNSW) + BM25 RRF** (`c = 1`) | **7,132 QPS** (`132 µs` p50) | 3,220 QPS (`308 µs`) | 3,454 QPS (`288 µs`) | **2.06×–2.21× faster** than PG |
+| **SLA quantiles + dispersion + tags** (`c = 8`) | **30,004 QPS** (`527 µs` p99) | 22,669 QPS (`495 µs`) | 23,233 QPS (`480 µs`) | **+29%–32% QPS** over PG |
+| **7-read advanced SaaS mix** (`c = 32`) | **21,694 QPS** (`3,287 µs` p99) | 18,857 QPS (`6,036 µs` p99) | 21,696 QPS (`6,005 µs` p99) | **+15% QPS vs safe-app**, **45% lower p99** |
+| **SaaS analytics mix** (`c = 32`) | **27,338 QPS** (`2,523 µs` p99) | 24,916 QPS (`4,508 µs` p99) | 28,988 QPS (`4,837 µs` p99) | **+9.7% QPS vs safe-app**, **44–48% lower p99** |
+| **OLTP interactive baseline** (85R/15W, `c = 8`) | 12,872 ops/s (`246 µs` p50) | — | **51,302 ops/s** (`26 µs` p50) | Bare PG leads on raw single-row OLTP |
+| **OLTP write-only baseline** (100% writes, `c = 8`) | 2,430 ops/s (`2,097 µs` p50) | — | **8,205 ops/s** (`950 µs` p50) | PG leads on unguarded write-only throughput |
+
+> **Honest scope:** RiffDB is engineered for multi-tenant SaaS workloads where transactions, invariants, search, vectors, analytics, and events live in one boundary. On bare single-row interactive or write-only OLTP without RiffDB's compiled command, idempotency, provenance, and projection envelope, native PostgreSQL is faster. Multi-node partitioned write placement and distributed cross-partition consensus remain outside the `0.3.x` series (see [Compatibility](docs/compatibility.md) and [Multi-Node Release Qualification](docs/operations/MULTI-NODE-QUALIFICATION.md)).
+
+---
+
+## Architecture & Production Deployment
+
+```text
+  Rust SDK    TypeScript / Go SDK    Python SDK    CLI / riffdb-mcp    Hosted MCP
+     |                 |                 |                |                |
+     |           riffdb-driverd      PyO3 Rust            |                |
+     \_________________|_________________|________________/                |
+                       |                                                   |
+                public gRPC adapter                                MCP HTTP adapter
+                       \___________________________________________________/
+                                                 |
+                                          authentication
+                                                 |
+                                  API-neutral application service
+                                                 |
+                                           authorization
+                                  (capabilities + compiled row policies)
+                                                 |
+                             deterministic runtime + conflict manager
+                                                 |
+                                         commit coordinator
+                                                 |
+                             authoritative redb storage + journal
+                              /                  |                  \
+                   projections & search    outbox & reactive     Raft HA / replication
+                  (BM25, HNSW, columnar)   (events, live, saga)   (3/5 voters, failover)
+```
+
+- **Single enforcement path:** Every SDK, CLI, and MCP call traverses the exact same application service, authorization layer, deterministic command runtime, conflict manager, and commit coordinator. MCP is a policy-filtered transport, never a storage bypass.
+- **Deterministic core:** The command runtime performs no network I/O, filesystem I/O, OS clock reads, process-global mutation, or untracked randomness.
+- **Authoritative log, rebuildable derivations:** Entity state and the commit journal are authoritative; search, vector, columnar, and query projections are derived and rebuildable.
+- **Multi-database density:** One `riffdbd` daemon or 3-/5-voter Raft HA cluster can host up to **512 isolated named databases** (each with independent contracts, credentials, sequences, storage, and Raft elections, sharing bounded worker pools and optional idle storage hibernation).
+
+### Deploying on Kubernetes
+
+Choose the packaging path that matches your operational footprint:
+
+- **Single-replica standalone (no CRDs):** `release/helm/riffdb/` ([Helm Operations](docs/operations/HELM-OPERATIONS.md))
+- **Multi-database pools & 3-/5-voter HA Raft clusters:** first-party Rust [Kubernetes Operator](docs/operations/KUBERNETES-OPERATOR.md) (`release/helm/riffdb-operator/`), managing `RiffDBCluster`, `RiffDBDatabase`, `RiffDBBackup`, `RiffDBScheduledBackup`, and `RiffDBRestore` with automated TLS & digest-key rotation, lossless rolling switchover upgrades, primary balancing, and S3-compatible off-cluster backups/PITR.
+
+```bash
+helm install riffdb-operator oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator \
+  --version 0.3.0 \
+  --namespace riffdb-system \
+  --create-namespace
+```
+
+### Documentation & Operations Directory
+
+- **Language SDKs & MCP:** [Rust](docs/sdks/RUST.md) · [TypeScript](docs/getting-started/TYPESCRIPT-APPLICATIONS.md) · [Python](docs/python-driver.md) · [Go](docs/sdks/GO.md) · [MCP Agent Cookbook](docs/mcp/agent-cookbook.md)
+- **Operations:** [Installation](docs/installation.md) · [Configuration](docs/configuration.md) · [Production Systemd](docs/operations/PRODUCTION-DEPLOYMENT.md) · [Kubernetes Operator](docs/operations/KUBERNETES-OPERATOR.md) · [Helm Operations](docs/operations/HELM-OPERATIONS.md) · [Cluster Administration](docs/operations/CLUSTER-ADMINISTRATION.md) · [Multiple Databases](docs/operations/MULTIPLE-DATABASES.md)
+- **Reliability & Security:** [Backup & Restore](docs/backup-restore.md) · [Upgrade & Removal](docs/upgrade-removal.md) · [Security Posture](docs/security.md) · [Compatibility](docs/compatibility.md) · [Release Verification](docs/release.md)
+
+> **Operational note on destructive restore:** Offline destructive restore preserves `DatabaseId`, rotates the durable `history_incarnation` fence, and rewinds sequence allocators. Sequences from the destroyed suffix can later be reused; every locator, cursor, idempotency assumption, and authorization fact from that suffix must be discarded. Read [Backup and Restore](docs/backup-restore.md) before operating it.
+
+---
+
+## Building from Source & Verification
+
+The workspace pins **Rust `1.99.1`**. On Linux (`x86_64` / `aarch64`) or Apple Silicon macOS (`aarch64-apple-darwin`) with `rustup`:
+
+```bash
+cargo build --locked --release \
+  -p riffdb-server --bin riffdbd \
+  -p riffdb-cli --bin riffdb \
+  -p riffdb-driverd --bin riffdb-driverd \
+  -p riffdb-mcp-stdio --bin riffdb-mcp
+```
+
+Shipped binaries:
+
+- **`riffdbd`** — database server, Raft HA control plane, and optional hosted loopback MCP endpoint.
+- **`riffdb`** — project scaffolding, contract/RiffQL compiler, offline SDK generator, local `riffdb dev` supervisor, and admin CLI.
+- **`riffdb-driverd`** — local first-party Rust driver host backing the TypeScript and Go SDKs.
+- **`riffdb-mcp`** — stdio Model Context Protocol bridge over the public gRPC client.
+- **`riffdb-operator`** (`crates/riffdb-operator`) — first-party Rust Kubernetes Operator (`ghcr.io/riffdb/riffdb-operator:0.3.0`).
+
+For a quick source-tree systemd install on Linux:
+
+```bash
+cargo riffdb install --user
+cargo riffdb bootstrap --user
+```
+
+Or try the bundled disposable TicketDesk symbolic app directly from source:
+
+```bash
+cargo run -p riffdb-cli -- dev --seed
+```
+
+### Verification & Release Gates
+
+Release verification requires all three commands to pass from a clean checkout (see [Release Verification](docs/release.md)):
 
 ```bash
 ./scripts/ci-all
@@ -121,237 +266,9 @@ requires all three commands below to pass from a clean checkout:
 ./scripts/release-poc --verify
 ```
 
-The checked-in evidence manifest is a candidate map, not a signed result.
-`scripts/demo --assert` writes the revision-specific result to
-`target/wp200/demo-report.json` only after every selected assertion succeeds.
+`./scripts/demo --assert` runs the end-to-end competing-budget, crash-recovery, and PostgreSQL comparison suite (using either `RIFFDB_BUDGET_POSTGRES_URL` or Docker for an ephemeral digest-pinned PostgreSQL container) and fails closed on any missing or mismatched evidence. Contributors checking docs or generated artifacts can install auxiliary tools with `./scripts/developer-tools install && ./scripts/developer-tools check`.
 
-## Symbolic application quick start
-
-Application and agent development is RiffQL-first. Start a disposable,
-authorized TicketDesk environment with its contract, named query module,
-development role, and 276-row command seed:
-
-```bash
-cargo run -p riffdb-cli -- dev --seed
-```
-
-Every list or detail page is one symbolic query request; mutations remain one
-compiled command invocation. The kernel gRPC API remains supported, but normal
-application code does not construct IDs, masks, keys, or protobuf field maps.
-See [Symbolic applications](docs/getting-started/SYMBOLIC-APPLICATIONS.md) and
-the [safe application profiles](docs/getting-started/SAFE-APPLICATION-PROFILES.md),
-and the [TicketDesk acceptance report](docs/getting-started/TICKETDESK-ACCEPTANCE.md).
-
-## Why RiffDB
-
-RiffDB narrows the application mutation surface. First-party gRPC, MCP, CLI,
-and Rust SDK calls all enter the same API-neutral application service,
-authorization layer, deterministic command runtime, conflict manager, and
-commit coordinator. The commit coordinator is the only component that assigns
-commit sequences or atomically persists authoritative mutations, outcomes,
-events, provenance, and commit records.
-
-The budget comparison keeps a correct PostgreSQL implementation beside RiffDB
-and also demonstrates four deliberately unsafe PostgreSQL variants. The
-qualification matters: a pattern described as impossible in RiffDB is absent
-from RiffDB's **supported application mutation surface**. It is not a claim
-about malicious administrators, filesystem compromise, defects, or features
-outside the documented scope. Unsafe PostgreSQL variants are correctness
-evidence only and are excluded from every performance result.
-
-See [the comparison workspace](examples/budget-comparison/README.md) and its
-checked [safety report](examples/budget-comparison/fixtures/safety/report-v1.json).
-
-## Architecture
-
-```text
-riffdb / Rust SDK / riffdb-mcp       hosted MCP
-               |                         |
-       public gRPC adapter          MCP HTTP adapter
-               \                         /
-                       authentication
-                              |
-                API-neutral application service
-                              |
-                         authorization
-                              |
-               deterministic runtime + conflict manager
-                              |
-                       commit coordinator
-                              |
-                  authoritative redb storage
-                              |
-                 outbox and projection workers
-```
-
-MCP is a policy-filtered transport, never a storage path. Projection state is
-derived and rebuildable; entity state and the commit log are authoritative.
-The deterministic runtime has no filesystem, network, operating-system clock,
-process-global mutation, or untracked randomness.
-
-## Quick Source Install
-
-From the repository root on a Linux systemd host, install a private user
-service and then explicitly bootstrap its database:
-
-```bash
-cargo riffdb install --user
-cargo riffdb bootstrap --user --register-codex
-```
-
-Omit `--register-codex` when Codex MCP registration is not wanted. A
-machine-wide service uses `--system` for both commands. Run both commands as
-the intended operator user: never run Cargo with `sudo`. The system installer
-builds as that user and invokes `sudo` itself for privileged destination
-inspection, publication, account setup, and systemd operations. Treat the
-mutable checkout helper as an interactive administrator tool, not as a command
-to allowlist in `sudoers`.
-
-Install and bootstrap are intentionally separate. Bootstrap creates the first
-durable administrator, creates a generic MCP developer capability, and writes
-private client configuration. It does not deploy an application contract. The
-developer can validate and deploy a contract; exact application command and
-data access is granted afterward through application roles or scoped
-capabilities. Capabilities expire after at most 30 days and are not
-automatically renewed. See [Installation](docs/installation.md) for paths,
-`--no-start`, systemd user manager requirements, rerun limits, and advanced
-bundle/manual procedures.
-
-To install one daemon with multiple isolated databases, name them before the
-first service start and bootstrap each alias independently:
-
-```bash
-cargo riffdb install --user --database ea --database orders
-cargo riffdb bootstrap --user --database ea --register-codex
-cargo riffdb bootstrap --user --database orders --register-codex
-```
-
-The generated MCP registrations are `riffdb_ea` and `riffdb_orders`; each
-credential, client config, contract catalog, sequence, and durable file remains
-bound to only its selected database.
-
-## Manual Build
-
-The workspace pins Rust 1.99.1. On Linux (`x86_64` or `aarch64`) or Apple
-Silicon macOS (`aarch64-apple-darwin`) with rustup:
-
-```bash
-export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-rustup show
-cargo build --locked --release \
-  -p riffdb-server --bin riffdbd \
-  -p riffdb-cli --bin riffdb \
-  -p riffdb-mcp-stdio --bin riffdb-mcp
-```
-
-Contributors running generated-artifact or handbook checks can install and
-verify the exact auxiliary tools with:
-
-```bash
-./scripts/developer-tools install
-./scripts/developer-tools check
-```
-
-The check reports a system `cargo` shadowing the rustup proxy and a Cargo
-configuration that names an unavailable optional `rustc-wrapper`. It never
-rewrites global Cargo configuration.
-
-RiffDB ships three binaries:
-
-- `riffdbd`: the database server and optional hosted loopback MCP endpoint.
-- `riffdb`: the public gRPC administration and application CLI.
-- `riffdb-mcp`: a stdio MCP bridge over the ordinary public gRPC client.
-
-Comparison and safety runners under `examples/` are evidence tools, not product
-binaries.
-
-## Run
-
-For a disposable source-tree smoke test that uses the production server binary,
-closed stdin, and SIGTERM:
-
-```bash
-cargo build --locked -p riffdb-server --bin riffdbd
-./scripts/release-systemd-smoke --binary target/debug/riffdbd
-```
-
-For an installed service, key provisioning, bootstrap, and a first contract
-deployment, follow [Installation](docs/installation.md). The exact server,
-client, hosted MCP, and stdio bridge settings are in
-[Configuration](docs/configuration.md).
-
-One daemon may host up to 512 isolated named databases (standalone or in a
-multi-database Raft HA cluster with shared bounded worker pools and optional
-storage hibernation; see
-[Multiple Databases](docs/operations/MULTIPLE-DATABASES.md)). Select one on
-every public client:
-
-```bash
-riffdb --database ea --config "$HOME/.config/riffdb/client.toml" server health
-riffdb-mcp --database ea --config "$HOME/.config/riffdb/mcp.toml"
-```
-
-For an MCP host using project `.mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "riffdb_ea": {
-      "command": "/home/you/.local/bin/riffdb-mcp",
-      "args": [
-        "--config",
-        "/home/you/.config/riffdb/mcp.toml",
-        "--database",
-        "ea"
-      ]
-    }
-  }
-}
-```
-
-Each alias has its own contract catalog, credentials, command history, commit
-sequence, projections, outbox, and storage. There are no cross-database
-operations.
-
-A verified binary bundle also contains `demo`. From its extracted root,
-`./demo --assert` starts a disposable server, writes and queries the bundled
-budget example through public binaries, and shuts down with SIGTERM. It uses no
-source-tree Cargo command or test harness.
-
-The complete acceptance demonstration is:
-
-```bash
-./scripts/demo --assert
-```
-
-It requires either `RIFFDB_BUDGET_POSTGRES_URL` pointing at a dedicated
-PostgreSQL 18.4 database or Docker for an ephemeral digest-pinned PostgreSQL
-container. The script is fail-closed: unavailable live evidence, a skipped
-recovery matrix, a mismatched fixture, or an unmet engine-comparison dependency
-is an error.
-
-## Operations
-
-For agent-facing value formats, retries, discovery, and command resources, see
-the [MCP agent cookbook](docs/mcp/agent-cookbook.md).
-
-- [Installation](docs/installation.md)
-- [Production systemd deployment](docs/operations/PRODUCTION-DEPLOYMENT.md)
-- [Kubernetes Operator](docs/operations/KUBERNETES-OPERATOR.md) and [Helm Operations](docs/operations/HELM-OPERATIONS.md)
-- [Cluster Administration](docs/operations/CLUSTER-ADMINISTRATION.md) and [Multiple Databases](docs/operations/MULTIPLE-DATABASES.md)
-- [Configuration reference](docs/configuration.md)
-- [Offline backup and restore](docs/backup-restore.md)
-- [Upgrade and removal](docs/upgrade-removal.md)
-- [Security posture and threat model](docs/security.md)
-- [Compatibility](docs/compatibility.md)
-- [Release verification](docs/release.md)
-
-Destructive restore preserves `DatabaseId` and rotates the durable
-`history_incarnation` fence while rewinding sequence allocators. Sequences in
-the destroyed suffix can later be reused, and every locator, cursor,
-idempotency assumption, and authorization fact from that suffix must be
-discarded. Read [Offline Backup and Restore](docs/backup-restore.md) before
-operating it.
+---
 
 ## License
 
