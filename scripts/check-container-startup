@@ -199,6 +199,42 @@ single_cid=""
 # 6. Retained-state container restart preserving all 5 databases, credentials,
 #    committed application state, and idempotent command replay.
 "$runtime" network create "$net" >/dev/null
+network_dns_enabled=1
+if [[ "$runtime" == podman ]]; then
+    if ! "$runtime" network inspect "$net" | python3 -c 'import json, sys; data = json.load(sys.stdin); sys.exit(0 if data and data[0].get("dns_enabled") else 1)'; then
+        network_dns_enabled=0
+        echo "check-container-startup: podman bridge network lacks container DNS (aardvark-dns absent); will pass explicit --add-host for riffdbd" >&2
+    fi
+fi
+
+multi_host_args=()
+resolve_multi_host_args() {
+    local cid="$1"
+    multi_host_args=()
+    if (( network_dns_enabled == 0 )); then
+        local ip
+        ip="$("$runtime" inspect "$cid" | python3 -c '
+import json, sys
+net = sys.argv[1]
+info = json.load(sys.stdin)[0]
+nets = info.get("NetworkSettings", {}).get("Networks") or {}
+ip = (nets.get(net) or {}).get("IPAddress") or ""
+if not ip:
+    for entry in nets.values():
+        candidate = (entry or {}).get("IPAddress") or ""
+        if candidate:
+            ip = candidate
+            break
+print(ip)
+' "$net")"
+        if [[ -z "$ip" ]]; then
+            echo "failed to resolve bridge IP for riffdbd container $cid on network $net" >&2
+            "$runtime" inspect "$cid" >&2 || true
+            exit 1
+        fi
+        multi_host_args=(--add-host "riffdbd:${ip}")
+    fi
+}
 
 multi="$work/multi"
 mkdir -p "$multi/secrets" "$multi/data" "$multi/runtime" "$multi/socket" "$multi/public" "$multi/apps" "$multi/creds/inventory" "$multi/creds/jobs"
@@ -291,29 +327,39 @@ run_bootstrap_pass() {
             for db in todos scheduling conformance inventory jobs; do
                 cred="$OP/$db.credential"
                 if [ -s "$cred" ]; then
-                    riffdb --output json --endpoint https://127.0.0.1:7443 \
+                    if ! health_out="$(riffdb --output json --endpoint https://127.0.0.1:7443 \
                         --tls-trust-root "$CA" --database "$db" \
-                        --credential-file "$cred" server health >/dev/null
+                        --credential-file "$cred" server health 2>&1)"; then
+                        echo "bootstrap health check failed for $db: $health_out" >&2
+                        exit 1
+                    fi
                     continue
                 fi
-                out="$(riffdb --output json --endpoint https://127.0.0.1:7443 \
+                if ! out="$(riffdb --output json --endpoint https://127.0.0.1:7443 \
                     --tls-trust-root "$CA" --database "$db" \
                     capability bootstrap --operator --lifetime-seconds 2592000 \
-                    --bearer-output "$cred")"
+                    --bearer-output "$cred" 2>&1)"; then
+                    rm -f "$cred"
+                    echo "bootstrap failed for $db: $out" >&2
+                    exit 1
+                fi
                 case "$out" in
                     *\"status\":\"created\"*) ;;
-                    *) rm -f "$cred"; echo "$out" >&2; exit 1 ;;
+                    *) rm -f "$cred"; echo "unexpected bootstrap output for $db: $out" >&2; exit 1 ;;
                 esac
-                riffdb --output json --endpoint https://127.0.0.1:7443 \
+                if ! health_out="$(riffdb --output json --endpoint https://127.0.0.1:7443 \
                     --tls-trust-root "$CA" --database "$db" \
-                    --credential-file "$cred" server health >/dev/null
+                    --credential-file "$cred" server health 2>&1)"; then
+                    echo "post-bootstrap health check failed for $db: $health_out" >&2
+                    exit 1
+                fi
             done
         '
 }
 
 run_deploy_pass() {
     "$runtime" run --rm --read-only --user 65532:65532 "${map[@]}" \
-        --network "$net" \
+        --network "$net" "${multi_host_args[@]}" \
         -v "$multi/public:/var/lib/riffdb/public:Z" \
         -v "$multi/runtime:/var/lib/riffdb/runtime:Z" \
         -v "$multi/creds/inventory:/var/lib/riffdb/creds/inventory:Z" \
@@ -330,7 +376,7 @@ run_deploy_pass() {
             chmod 0700 \"\$RT/deployments\" \"\$RT/driver\" \"\$RT/roles\"
             deploy() {
                 db=\"\$1\"; role=\"\$2\"; cred=\"\$3\"
-                riffdb --output json --endpoint https://riffdbd:7443 \
+                if ! deploy_out=\"\$(riffdb --output json --endpoint https://riffdbd:7443 \
                     --tls-trust-root \"\$CA\" --tls-server-name riffdbd \
                     --database \"\$db\" --credential-file \"\$RT/operator/\$db.credential\" \
                     application deploy \"\$APPS/\$db/riffdb.application.json\" \
@@ -340,7 +386,10 @@ run_deploy_pass() {
                     --credential-output \"\$cred\" \
                     --driver-config-output \"\$DRIVER_CONF\" \
                     --driver-socket \"\$SOCKET\" \
-                    --driver-env-output \"\$ENV_OUT/\$db.env\" >/dev/null
+                    --driver-env-output \"\$ENV_OUT/\$db.env\" 2>&1)\"; then
+                    echo \"application deploy failed for \$db: \$deploy_out\" >&2
+                    exit 1
+                fi
             }
             deploy todos       '$role_todos'       \"\$RT/roles/todos.credential\"
             deploy scheduling  '$role_scheduling'  \"\$RT/roles/scheduling.credential\"
@@ -611,19 +660,22 @@ PY
     printf '{"workspace_id":"01900000-0000-7000-8000-000000000102","todo_id":"01900000-0000-7000-8000-000000000103"}\n' > "$multi/public/todo-query.json"
     chmod 0644 "$multi/public/todo-query.json"
     "$runtime" run --rm --read-only --user 65532:65532 "${map[@]}" \
-        --network "$net" \
+        --network "$net" "${multi_host_args[@]}" \
         -v "$multi/public:/var/lib/riffdb/public:ro,Z" \
         -v "$multi/runtime:/var/lib/riffdb/runtime:ro,Z" \
         -v "$multi/apps:/opt/riffdb-apps:ro,Z" \
         "$image" /bin/sh -eu -c '
-            todo_out="$(cd /opt/riffdb-apps/todos && riffdb --output json \
+            if ! todo_out="$(cd /opt/riffdb-apps/todos && riffdb --output json \
                 --endpoint https://riffdbd:7443 \
                 --tls-trust-root /var/lib/riffdb/public/ca.pem \
                 --tls-server-name riffdbd \
                 --database todos \
                 --credential-file /var/lib/riffdb/runtime/roles/todos.credential \
                 query run-named GetTodo \
-                --parameters /var/lib/riffdb/public/todo-query.json)"
+                --parameters /var/lib/riffdb/public/todo-query.json 2>&1)"; then
+                echo "direct-TLS todos query exited non-zero: $todo_out" >&2
+                exit 1
+            fi
             case "$todo_out" in
                 *"\"qualify container topology\""*"\"outcome\":\"Found\""*) ;;
                 *) echo "direct-TLS todos query failed: $todo_out" >&2; exit 1 ;;
@@ -633,7 +685,7 @@ PY
 
 start_multi_driverd() {
     driver_cid="$("$runtime" run -d --read-only --user 65532:65532 "${map[@]}" \
-        --network "$net" \
+        --network "$net" "${multi_host_args[@]}" \
         -v "$multi/public:/var/lib/riffdb/public:ro,Z" \
         -v "$multi/runtime:/var/lib/riffdb/runtime:ro,Z" \
         -v "$multi/creds/inventory:/var/lib/riffdb/creds/inventory:ro,Z" \
@@ -669,6 +721,7 @@ if ! wait_container_ready "$multi_cid" "$multi_log"; then
     cat "$multi_log" >&2
     exit 1
 fi
+resolve_multi_host_args "$multi_cid"
 
 for db in todos scheduling conformance inventory jobs; do
     [[ -d "$multi/data/backups/$db" ]] || {
@@ -713,6 +766,7 @@ if ! wait_container_ready "$multi_cid" "$multi_log"; then
     cat "$multi_log" >&2
     exit 1
 fi
+resolve_multi_host_args "$multi_cid"
 run_bootstrap_pass "$multi_cid"
 run_deploy_pass
 start_multi_driverd
