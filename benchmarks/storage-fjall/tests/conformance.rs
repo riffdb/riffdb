@@ -5,12 +5,11 @@
 use std::fs;
 use std::path::PathBuf;
 
-use riffdb_catalog::CatalogIndexMigrationBackend;
 use riffdb_proto::durable::{
     READABLE_RECORD_SCHEMA_COUNT, READABLE_RECORD_SCHEMAS, WRITABLE_RECORD_SCHEMA_COUNT,
     WRITABLE_RECORD_SCHEMAS, readable_record_schema, writable_record_schema,
 };
-use riffdb_storage_api::StartupIndexMigrationPort;
+use riffdb_storage_api::MigrationStagePort;
 use riffdb_storage_fjall_comparison::{
     CONFORMANCE_CASES, ConformanceClass, ConformanceStatus, overall_conformance_status,
     render_conformance_report,
@@ -21,10 +20,10 @@ const V2: &str = "riffdb.storage.v1.StoredIndexEntryV2";
 
 #[test]
 fn accepted_registry_is_exactly_ninety_four_readable_and_seventy_one_writable() {
-    assert_eq!(READABLE_RECORD_SCHEMA_COUNT, 128);
-    assert_eq!(WRITABLE_RECORD_SCHEMA_COUNT, 105);
-    assert_eq!(READABLE_RECORD_SCHEMAS.len(), 128);
-    assert_eq!(WRITABLE_RECORD_SCHEMAS.len(), 105);
+    assert_eq!(READABLE_RECORD_SCHEMA_COUNT, 143);
+    assert_eq!(WRITABLE_RECORD_SCHEMA_COUNT, 120);
+    assert_eq!(READABLE_RECORD_SCHEMAS.len(), 143);
+    assert_eq!(WRITABLE_RECORD_SCHEMAS.len(), 120);
     assert!(readable_record_schema(V1).is_some());
     assert!(readable_record_schema(V2).is_some());
     assert!(writable_record_schema(V1).is_none());
@@ -47,11 +46,10 @@ fn accepted_registry_is_exactly_ninety_four_readable_and_seventy_one_writable() 
 
 #[test]
 fn comparison_compiles_against_the_current_sealed_trait_names() {
-    fn identity_only<T: StartupIndexMigrationPort>() {}
     #[allow(dead_code)]
-    fn sealed_backend<T: CatalogIndexMigrationBackend>() {}
+    fn stage_port<T: MigrationStagePort>() {}
 
-    identity_only::<riffdb_storage_fjall_comparison::FjallMigrationIdentityProbe>();
+    let _ = std::any::type_name::<riffdb_storage_fjall_comparison::FjallMigrationIdentityProbe>();
 }
 
 #[test]

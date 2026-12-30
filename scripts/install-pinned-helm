@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs the repository-pinned Helm 4 binary on Linux x86_64 CI runners after
-# verifying its SHA-256 digest against scripts/tool-versions.
+# Installs the repository-pinned Helm 4 binary on CI runners after verifying
+# its SHA-256 digest against scripts/tool-versions.
 
 repo_root="$(git rev-parse --show-toplevel)"
 # shellcheck source=scripts/tool-versions
@@ -16,18 +16,43 @@ if command -v helm >/dev/null 2>&1 && helm version --short 2>/dev/null | grep -F
     exit 0
 fi
 
+os="$(uname -s)"
+arch="$(uname -m)"
+case "${os}:${arch}" in
+    Linux:x86_64)
+        platform="linux-amd64"
+        expected_sha256="${RIFFDB_HELM_LINUX_AMD64_SHA256}"
+        ;;
+    Linux:aarch64|Linux:arm64)
+        platform="linux-arm64"
+        expected_sha256="${RIFFDB_HELM_LINUX_ARM64_SHA256}"
+        ;;
+    Darwin:arm64)
+        platform="darwin-arm64"
+        expected_sha256="${RIFFDB_HELM_DARWIN_ARM64_SHA256}"
+        ;;
+    *)
+        echo "install-pinned-helm: unsupported platform ${os}:${arch}" >&2
+        exit 1
+        ;;
+esac
+
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/riffdb-helm-install.XXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 
-archive="helm-${expected_version}-linux-amd64.tar.gz"
+archive="helm-${expected_version}-${platform}.tar.gz"
 curl -fsSL "https://get.helm.sh/${archive}" -o "$tmp/${archive}"
-printf '%s  %s\n' "${RIFFDB_HELM_LINUX_AMD64_SHA256}" "$tmp/${archive}" | sha256sum -c -
-tar -xzf "$tmp/${archive}" -C "$tmp" linux-amd64/helm
+if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s  %s\n' "${expected_sha256}" "$tmp/${archive}" | sha256sum -c -
+else
+    printf '%s  %s\n' "${expected_sha256}" "$tmp/${archive}" | shasum -a 256 -c -
+fi
+tar -xzf "$tmp/${archive}" -C "$tmp" "${platform}/helm"
 
 if [[ -w "$(dirname "$dest")" ]]; then
-    install -m 0755 "$tmp/linux-amd64/helm" "$dest"
+    install -m 0755 "$tmp/${platform}/helm" "$dest"
 else
-    sudo install -m 0755 "$tmp/linux-amd64/helm" "$dest"
+    sudo install -m 0755 "$tmp/${platform}/helm" "$dest"
 fi
 
 "$dest" version --short

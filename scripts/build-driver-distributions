@@ -357,6 +357,7 @@ def go_proxy(output: Path, epoch: int) -> None:
         files = {
             "go.mod": mod,
             "runtime.go": (ROOT / "clients/go/runtime/runtime.go").read_bytes(),
+            "saga.go": (ROOT / "clients/go/runtime/saga.go").read_bytes(),
             "README.md": (ROOT / "clients/go/runtime/README.md").read_bytes(),
             "conformance-manifest-v1.json": (ROOT / "fixtures/driver/manifests/go-v1.json").read_bytes(),
             "LICENSE-MIT": (ROOT / "LICENSE-MIT").read_bytes(),

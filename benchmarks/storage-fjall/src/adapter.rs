@@ -8,7 +8,7 @@ use std::path::Path;
 use fjall::{
     KeyspaceCreateOptions, PersistMode, Readable, SingleWriterTxDatabase, SingleWriterTxKeyspace,
 };
-use riffdb_storage_api::{OpenSessionId, StartupIndexMigrationPort};
+use riffdb_storage_api::OpenSessionId;
 use riffdb_types::DatabaseId;
 
 const MAX_KEY_BYTES: usize = 4 * 1024;
@@ -272,14 +272,16 @@ impl FjallMigrationIdentityProbe {
             open_session_id,
         }
     }
-}
 
-impl StartupIndexMigrationPort for FjallMigrationIdentityProbe {
-    fn database_id(&self) -> DatabaseId {
+    /// Returns the database identity captured for this probe.
+    #[must_use]
+    pub fn database_id(&self) -> DatabaseId {
         self.database_id
     }
 
-    fn open_session_id(&self) -> OpenSessionId {
+    /// Returns the open-session identity captured for this probe.
+    #[must_use]
+    pub fn open_session_id(&self) -> OpenSessionId {
         self.open_session_id
     }
 }

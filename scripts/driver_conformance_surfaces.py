@@ -270,8 +270,8 @@ class McpHttpClient:
             if line.startswith("data:"):
                 candidate = line[5:].strip()
                 if candidate.startswith("{"):
-                    parsed = json.loads(candidate)
-                    return parsed
+                    sse_parsed: dict[str, Any] = json.loads(candidate)
+                    return sse_parsed
         raise RuntimeError(f"unable to parse MCP HTTP body: {text[:400]}")
 
     def initialize(self) -> tuple[int, dict[str, Any] | None]:
