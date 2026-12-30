@@ -1,0 +1,724 @@
+{
+  "schema": "riffdb.multi-node-endurance-catalog/v1",
+  "scenarios": [
+    {
+      "id": "U1",
+      "family": "history",
+      "profile": "a",
+      "timing": "pre-measurement history phase, once",
+      "prerequisites": [
+        "WP-956",
+        "WP-965",
+        "WP-966",
+        "WP-967",
+        "WP-968",
+        "WP-969",
+        "WP-970",
+        "WP-976",
+        "WP-978",
+        "WP-979",
+        "WP-983",
+        "WP-984",
+        "WP-998",
+        "WP-991",
+        "WP-992",
+        "WP-993",
+        "WP-994"
+      ],
+      "witness": "the history pre-phase completed and acknowledged a quorum write within its outage bound",
+      "once_only": true
+    },
+    {
+      "id": "U2",
+      "family": "history",
+      "profile": "a",
+      "timing": "pre-measurement history phase, once",
+      "prerequisites": [
+        "WP-970",
+        "WP-991",
+        "WP-992",
+        "WP-993",
+        "WP-994"
+      ],
+      "witness": "the candidate refused the older peer fail-closed with no corruption on either side",
+      "once_only": true
+    },
+    {
+      "id": "U3",
+      "family": "history",
+      "profile": "a",
+      "timing": "pre-measurement history phase, once",
+      "prerequisites": [
+        "WP-956",
+        "WP-965",
+        "WP-966",
+        "WP-967",
+        "WP-968",
+        "WP-969",
+        "WP-970",
+        "WP-976",
+        "WP-978",
+        "WP-979",
+        "WP-998",
+        "WP-991",
+        "WP-992",
+        "WP-993",
+        "WP-994"
+      ],
+      "witness": "the history oracle verified authoritative state, retired registrations, and stored outcomes",
+      "once_only": true
+    },
+    {
+      "id": "R1",
+      "family": "retention",
+      "profile": "a",
+      "timing": "profile A, retention family, lap minutes 0 to 60",
+      "prerequisites": [
+        "WP-952",
+        "WP-983",
+        "WP-984",
+        "WP-985",
+        "WP-991",
+        "WP-992",
+        "WP-993",
+        "WP-994"
+      ],
+      "witness": "retention watermark advanced on every node before primary kill and new incarnation pruned again",
+      "once_only": false
+    },
+    {
+      "id": "R2",
+      "family": "retention",
+      "profile": "a",
+      "timing": "profile A, retention family, lap minutes 0 to 60",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985",
+        "WP-991",
+        "WP-992",
+        "WP-993",
+        "WP-994"
+      ],
+      "witness": "restarted voter validated and resumed its applied frontier past the retention watermark",
+      "once_only": false
+    },
+    {
+      "id": "R3",
+      "family": "retention",
+      "profile": "a",
+      "timing": "profile A, retention family, lap minutes 0 to 60",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985",
+        "WP-991",
+        "WP-992",
+        "WP-993",
+        "WP-994"
+      ],
+      "witness": "replacement follower bootstrapped empty from the pruned primary and served follower reads",
+      "once_only": false
+    },
+    {
+      "id": "R4",
+      "family": "retention",
+      "profile": "a",
+      "timing": "profile A, retention family, lap minutes 0 to 60",
+      "prerequisites": [],
+      "witness": "primary hold health degraded typed while retention held behind the follower acknowledged frontier",
+      "once_only": false
+    },
+    {
+      "id": "R5",
+      "family": "retention",
+      "profile": "a",
+      "timing": "profile A, retention family, lap minutes 0 to 60",
+      "prerequisites": [
+        "WP-991",
+        "WP-992",
+        "WP-993",
+        "WP-994"
+      ],
+      "witness": "retention on wide held with a typed reason naming the over-bound projection",
+      "once_only": false
+    },
+    {
+      "id": "M1",
+      "family": "contract_migration",
+      "profile": "a",
+      "timing": "profile A, contract migration family, lap minutes 60 to 150",
+      "prerequisites": [
+        "WP-953",
+        "WP-958",
+        "WP-959"
+      ],
+      "witness": "migration status reported prepared members before activation on desk and orders",
+      "once_only": false
+    },
+    {
+      "id": "M2",
+      "family": "contract_migration",
+      "profile": "a",
+      "timing": "profile A, contract migration family, lap minutes 60 to 150",
+      "prerequisites": [
+        "WP-953",
+        "WP-958",
+        "WP-959",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "migration status phase observed before primary kill and clean recovery followed",
+      "once_only": false
+    },
+    {
+      "id": "M3",
+      "family": "contract_migration",
+      "profile": "a",
+      "timing": "profile A, contract migration family, lap minutes 60 to 150",
+      "prerequisites": [
+        "WP-959",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "voter killed during prepare phase recorded the observed phase and recovered cleanly",
+      "once_only": false
+    },
+    {
+      "id": "M4",
+      "family": "contract_migration",
+      "profile": "a",
+      "timing": "profile A, contract migration family, lap minutes 60 to 150",
+      "prerequisites": [
+        "WP-958",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "partitioned proposal withdrew at deadline and retry activated after heal",
+      "once_only": false
+    },
+    {
+      "id": "M5",
+      "family": "contract_migration",
+      "profile": "a",
+      "timing": "profile A, contract migration family, lap minutes 60 to 150",
+      "prerequisites": [
+        "WP-952",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "migration activated on a promoted incarnation live and again after restart",
+      "once_only": false
+    },
+    {
+      "id": "M6",
+      "family": "contract_migration",
+      "profile": "a",
+      "timing": "profile A, contract migration family, lap minutes 60 to 150",
+      "prerequisites": [
+        "WP-950"
+      ],
+      "witness": "role and row-policy narrowing refused typed without acknowledgement and activated with acknowledgement",
+      "once_only": false
+    },
+    {
+      "id": "M7",
+      "family": "contract_migration",
+      "profile": "a",
+      "timing": "profile A, contract migration family, lap minutes 60 to 150",
+      "prerequisites": [
+        "WP-959",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "prepared marker reported before failover and unprepared operator promotion refused typed",
+      "once_only": false
+    },
+    {
+      "id": "M8",
+      "family": "contract_migration",
+      "profile": "a",
+      "timing": "profile A, contract migration family, lap minutes 60 to 150",
+      "prerequisites": [
+        "WP-950"
+      ],
+      "witness": "migration pause, resume, and abort status persisted cleanly across restarts",
+      "once_only": false
+    },
+    {
+      "id": "M9",
+      "family": "contract_migration",
+      "profile": "a",
+      "timing": "profile A, contract migration family, lap minutes 60 to 150",
+      "prerequisites": [
+        "WP-955"
+      ],
+      "witness": "requests stayed refused until quorum members held the offline contract cutover",
+      "once_only": false
+    },
+    {
+      "id": "P1",
+      "family": "promotion",
+      "profile": "a",
+      "timing": "profile A, promotion family, lap minutes 150 to 195",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "lossless transfer switchover receipt and reattached former primary frontier",
+      "once_only": false
+    },
+    {
+      "id": "P2",
+      "family": "promotion",
+      "profile": "b",
+      "timing": "profile B, once",
+      "prerequisites": [],
+      "witness": "pre-fence follower frontier and accepted-loss promotion receipt with matching non-zero RPO",
+      "once_only": true
+    },
+    {
+      "id": "P3",
+      "family": "promotion",
+      "profile": "a",
+      "timing": "profile A, promotion family, lap minutes 150 to 195",
+      "prerequisites": [
+        "WP-950",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "live voter replaced by learner under write load with membership change and retirement receipt",
+      "once_only": false
+    },
+    {
+      "id": "P4",
+      "family": "promotion",
+      "profile": "a",
+      "timing": "profile A, promotion family, lap minutes 150 to 195",
+      "prerequisites": [
+        "WP-950",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "killed voter replaced by learner while writes continue with membership change and retirement receipt",
+      "once_only": false
+    },
+    {
+      "id": "P5",
+      "family": "promotion",
+      "profile": "a",
+      "timing": "profile A, promotion family, lap minutes 150 to 195",
+      "prerequisites": [
+        "WP-952",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "promoted node failed over and restarted with startup reporting no validation walk",
+      "once_only": false
+    },
+    {
+      "id": "P6",
+      "family": "promotion",
+      "profile": "a",
+      "timing": "profile A, promotion family, lap minutes 150 to 195",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "diverged deposed primary refused typed and rejoined via rebootstrap receipt and membership change",
+      "once_only": false
+    },
+    {
+      "id": "S1",
+      "family": "saga",
+      "profile": "a",
+      "timing": "profile A, migration family, minute 70",
+      "prerequisites": [
+        "WP-951"
+      ],
+      "witness": "saga parked on revoked capability before cancel with forward step dropped or compensated",
+      "once_only": false
+    },
+    {
+      "id": "S2",
+      "family": "saga",
+      "profile": "a",
+      "timing": "profile A, migration family, minute 100",
+      "prerequisites": [
+        "WP-950"
+      ],
+      "witness": "saga resume accepted narrowed capability and denied widened capability typed",
+      "once_only": false
+    },
+    {
+      "id": "S3",
+      "family": "saga",
+      "profile": "a",
+      "timing": "profile A, network family, during N6",
+      "prerequisites": [
+        "WP-954"
+      ],
+      "witness": "starting capability expiry observed and pinned compensation completed cleanly",
+      "once_only": false
+    },
+    {
+      "id": "S4",
+      "family": "saga",
+      "profile": "a",
+      "timing": "profile A, backup family, minute 200",
+      "prerequisites": [
+        "WP-954"
+      ],
+      "witness": "uncompensable saga parked and operator abandon recorded its uncompensated steps",
+      "once_only": false
+    },
+    {
+      "id": "S5",
+      "family": "saga",
+      "profile": "a",
+      "timing": "profile A, promotion family, during automatic failover",
+      "prerequisites": [
+        "WP-951",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "superseded saga step committed once across failover incarnations",
+      "once_only": false
+    },
+    {
+      "id": "S6",
+      "family": "saga",
+      "profile": "a",
+      "timing": "profile A, retention family, minute 10",
+      "prerequisites": [
+        "WP-951"
+      ],
+      "witness": "capability naming the reserved saga namespace refused typed",
+      "once_only": false
+    },
+    {
+      "id": "C1",
+      "family": "client",
+      "profile": "a",
+      "timing": "profile A, migration family, minute 120",
+      "prerequisites": [
+        "WP-957"
+      ],
+      "witness": "at least one stored outcome recovered by same-key lookup per language after relay sever",
+      "once_only": false
+    },
+    {
+      "id": "C2",
+      "family": "client",
+      "profile": "a",
+      "timing": "profile A, retention family, minute 30",
+      "prerequisites": [],
+      "witness": "same idempotency key with different input refused typed with no second effect",
+      "once_only": false
+    },
+    {
+      "id": "C3",
+      "family": "client",
+      "profile": "a",
+      "timing": "profile A, promotion family, with automatic failover",
+      "prerequisites": [
+        "WP-957",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "same-key lookup resolved cleanly on the promoted primary after sever and kill",
+      "once_only": false
+    },
+    {
+      "id": "C4",
+      "family": "client",
+      "profile": "a",
+      "timing": "profile A, promotion family, after P1 and failover",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "prior-incarnation token refused typed after failover and honoured after lossless switchover",
+      "once_only": false
+    },
+    {
+      "id": "C5",
+      "family": "client",
+      "profile": "a",
+      "timing": "profile A, promotion family, with automatic failover",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "consumer redelivery after kill and failover replayed the stored outcome",
+      "once_only": false
+    },
+    {
+      "id": "H1",
+      "family": "hosted_mcp",
+      "profile": "a",
+      "timing": "profile A, network family, minute 250",
+      "prerequisites": [],
+      "witness": "hosted MCP session exceeded rate bucket and received typed limit while peers stayed healthy",
+      "once_only": false
+    },
+    {
+      "id": "H2",
+      "family": "hosted_mcp",
+      "profile": "a",
+      "timing": "profile A, backup family, minute 210",
+      "prerequisites": [
+        "WP-950"
+      ],
+      "witness": "five rejected authentication attempts terminated one MCP session while authenticated activity reset count",
+      "once_only": false
+    },
+    {
+      "id": "H3",
+      "family": "hosted_mcp",
+      "profile": "a",
+      "timing": "profile A, whole lap, lifetime-driven",
+      "prerequisites": [],
+      "witness": "idle expiry, lifetime expiry, and explicit deletion each ended a hosted MCP session",
+      "once_only": false
+    },
+    {
+      "id": "H4",
+      "family": "hosted_mcp",
+      "profile": "a",
+      "timing": "profile A, promotion family, with automatic failover",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "hosted MCP sessions failed typed on killed primary and re-established on promoted node",
+      "once_only": false
+    },
+    {
+      "id": "B1",
+      "family": "backup",
+      "profile": "a",
+      "timing": "profile A, backup family, lap minutes 195 to 240",
+      "prerequisites": [],
+      "witness": "online backup restored into empty replacement with restore frontier equal to backup frontier",
+      "once_only": false
+    },
+    {
+      "id": "B2",
+      "family": "backup",
+      "profile": "a",
+      "timing": "profile A, backup family, lap minutes 195 to 240",
+      "prerequisites": [
+        "WP-991",
+        "WP-992",
+        "WP-993",
+        "WP-994"
+      ],
+      "witness": "post-prune online backup restored with retention watermark preserved inside restored store",
+      "once_only": false
+    },
+    {
+      "id": "B3",
+      "family": "backup",
+      "profile": "a",
+      "timing": "profile A, backup family, lap minutes 195 to 240",
+      "prerequisites": [
+        "WP-991",
+        "WP-992",
+        "WP-993",
+        "WP-994"
+      ],
+      "witness": "fresh follower bootstrapped cleanly from the restored node",
+      "once_only": false
+    },
+    {
+      "id": "B4",
+      "family": "backup",
+      "profile": "a",
+      "timing": "profile A, backup family, lap minutes 195 to 240",
+      "prerequisites": [],
+      "witness": "corrupt, incomplete, and foreign backups refused typed before target replacement",
+      "once_only": false
+    },
+    {
+      "id": "B5",
+      "family": "backup",
+      "profile": "a",
+      "timing": "profile A, backup family, lap minutes 195 to 240",
+      "prerequisites": [],
+      "witness": "backup retirement held retained-artifact bound through its receipted operation",
+      "once_only": false
+    },
+    {
+      "id": "T1",
+      "family": "certificate",
+      "profile": "a",
+      "timing": "profile A, lap 3, minutes 300 to 330, once",
+      "prerequisites": [],
+      "witness": "clients observed a new leaf serial under the same CA without daemon restart",
+      "once_only": true
+    },
+    {
+      "id": "T2",
+      "family": "certificate",
+      "profile": "a",
+      "timing": "profile A, lap 3, minutes 300 to 330, once",
+      "prerequisites": [],
+      "witness": "restarted node served the renewed leaf serial under the same CA",
+      "once_only": true
+    },
+    {
+      "id": "T3",
+      "family": "certificate",
+      "profile": "a",
+      "timing": "profile A, lap 3, minutes 300 to 330, once",
+      "prerequisites": [
+        "WP-950"
+      ],
+      "witness": "node with a missing CA file failed closed typed at start",
+      "once_only": true
+    },
+    {
+      "id": "N1",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "isolated minority primary self-fences at lease expiry and surviving voters designate a new incarnation",
+      "once_only": false
+    },
+    {
+      "id": "N2",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "isolated voter frontier stalled below primary head and resumed from its acknowledged sequence after heal",
+      "once_only": false
+    },
+    {
+      "id": "N3",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "non-transitive partition keeps primary incarnation while writes continue and cut voter catches up after heal",
+      "once_only": false
+    },
+    {
+      "id": "N4",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [],
+      "witness": "primary data device stall observed and primary answered health and writes after resuming",
+      "once_only": false
+    },
+    {
+      "id": "N5",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [],
+      "witness": "voter data device stall paused applied frontier and voter caught up after resuming",
+      "once_only": false
+    },
+    {
+      "id": "N6",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [],
+      "witness": "wall clock step left monotonic leases intact and expired capability answered typed expiry",
+      "once_only": false
+    },
+    {
+      "id": "N7",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [],
+      "witness": "added replication link delay caused follower lag to rise and drain back to primary head",
+      "once_only": false
+    },
+    {
+      "id": "N8",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family, lap minutes 240 to 300",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "primary paused beyond lease yields new designation before resume and admits no write after lease expiry",
+      "once_only": false
+    },
+    {
+      "id": "K1",
+      "family": "process",
+      "profile": "a",
+      "timing": "profile A, seeded random kill about every 30 minutes outside final 90 minutes",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "killed daemon exited with SIGKILL status and restarted node reported ready at primary head",
+      "once_only": false
+    },
+    {
+      "id": "K2",
+      "family": "process",
+      "profile": "a",
+      "timing": "profile A, process family, observed status edges",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "public status observed before SIGKILL and node recovered ready after restart",
+      "once_only": false
+    },
+    {
+      "id": "K3",
+      "family": "process",
+      "profile": "a",
+      "timing": "profile A, process family, rolling restart",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "every node completed graceful rolling restart and reported ready",
+      "once_only": false
+    }
+  ]
+}

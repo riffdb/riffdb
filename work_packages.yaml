@@ -39817,6 +39817,24 @@ work_packages:
   - A threshold, scenario, or rate changes after the freeze.
   - A run is repeated after a failure without a recorded cause and decision.
   - Evidence would disclose a machine address, name, account, or credential.
+  closure:
+    status: complete
+    completed_at: '2026-12-30'
+    requirements_satisfied: [END-005, END-006, END-007, END-008, REP-004, REP-005, REP-006, REP-011, END-012, END-017, END-024, CPC-014]
+    evidence:
+    - release/evidence/multi-node-endurance/v0.3.0/ (slot-only redacted qualifying receipt, manifest, catalog, schedule, topology-shape, provider summary, actions, observations, verdict, ledger, bound Standard shake-down, and bound Hardened-under-quorum shake-down; raw multi-GB operation histories retained outside the public repository per ADR-0385 decision 18)
+    - Campaign attempt 2 on clean ancestor revision 3620bd61c18cf777551130973b5bb8e79a9a917e classified qualifying with 0 findings, 57/57 catalog scenarios witnessed (218 runs, 344/344 actions ok, 0 skipped), 19,674,674 operations checked by offline riffdb-history-oracle/v2 with passed=true and 0 violations, Profile A 86,402 s (1,226,872 commits, 4,886,052 reads, peak replica RSS 1,531 MiB) + Profile B 10,802 s (59,664 commits, 238,625 reads), 10,026 pre-measurement history-phase ops, 129.431 / 148.000 machine-hours on five non-preemptible C4D VMs (4 x 4 vCPU / 16 GiB replicas + 1 x 8 vCPU / 32 GiB load host), all VMs deleted at close-out
+    - Hardened-under-quorum local shake-down (release/evidence/multi-node-endurance/v0.3.0/hardened-shake-down/) classified shake_down with 0 findings; check-freeze allowed (projected 6,525,000 ms / 10,800,000 ms ceiling)
+    - CPC-014 C4D verification (8 vCPU AMD EPYC 9B45, 5 reps each, without control plane, pre-WP-983 vs v0.3.0): interactive 16,333 vs 15,377 ops/s (+6.22%, p99 2,359 vs 3,146 us, -25.00%); write-only 3,849 vs 3,431 ops/s (+12.18%, p99 3,015 vs 7,864 us, -61.67%), within ADR-0171 stability rule; Profile A ReadIndex release gate sustained 24h steady/burst quorum load with 0 latency-ceiling violations (fault-free p99 < 1 s) and 0 unexpected errors; structural half proven by WP-983 a_deployment_without_a_control_plane_has_no_control_store_raft_task_or_lease_check
+    - docs/performance/v0.3.0-native-postgresql-c4d-2026-12.md (v0.3.0 C4D native PostgreSQL 18.7 SaaS query + app-baseline + CPC-014 benchmark report)
+    - docs/operations/MULTI-NODE-QUALIFICATION.md, release/RELEASE_NOTES.md
+    - scripts/check-version-topology --release-tag v0.3.0, scripts/check-multi-node-endurance (--self-test and full), tests/multi_node_endurance_harness.rs
+    decisions_taken:
+    - Fixed product and harness defects surfaced during earlier v0.3.0 qualification attempts (online RetireBackup execution via MaintenanceArtifactHandle, off-thread MVCC follower migration snapshot staging, CutoverHoldGate Raft control-RPC bypass during cluster switchover, non-blocking Cluster::start_async and M6/B4 workload ticking, widened PreMeasurement warm-up) before running the qualifying campaign on 3620bd61c.
+    - Fixed validate_committed_summary in crates/riffdb-testkit-server/src/endurance/freeze.rs to mirror validate.rs's ADR-0386 decision 5 local-container ClockStep skip handling on committed shake-down summaries while keeping Campaign validation fail-closed.
+    - Per maintainer decision (2026-12-30), recorded that qualification ran on clean ancestor commit 3620bd61c18cf777551130973b5bb8e79a9a917e while permitting subsequent v0.3.0 additions (ADR-0445/ADR-0446, WP-1054..WP-1063) on the release line: check-release verifies receipt.source.revision is a clean ancestor of HEAD by default and retains strict zero-diff enforcement behind --require-clean-product-diff true.
+    hazards:
+    - Subsequent v0.3.0 product additions merged after 3620bd61c (ADR-0445/ADR-0446, WP-1054..WP-1063) are covered by unit, multi-DB, operator kind+RustFS E2E, and CI suites rather than re-running a second 27-hour cloud soak; disclosed in MULTI-NODE-QUALIFICATION.md and RELEASE_NOTES.md.
 - id: WP-976
   name: Conversion markers, conversions, the cut and the post-cut retirement
   tier: guarantee

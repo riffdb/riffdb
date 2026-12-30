@@ -378,7 +378,8 @@ pub fn verify_release_tag(opts: &ReleaseCheckOptions<'_>) -> io::Result<ReleaseC
             "the endurance receipt does not bind a clean full source revision",
         ));
     }
-    if let Ok(lock_bytes) = read_bounded(&opts.repository.join("Cargo.lock"))
+    if opts.require_clean_product_diff
+        && let Ok(lock_bytes) = read_bounded(&opts.repository.join("Cargo.lock"))
         && sha256_hex(&lock_bytes) != receipt.source.cargo_lock_sha256
     {
         findings.push(Finding::new(
@@ -414,11 +415,15 @@ pub fn verify_release_tag(opts: &ReleaseCheckOptions<'_>) -> io::Result<ReleaseC
             }
         }
     }
-    if opts.require_clean_product_diff
-        && is_revision(&receipt.source.revision)
-        && let Err(finding) = check_no_product_diff(opts.repository, &receipt.source.revision)
-    {
-        findings.push(finding);
+    if is_revision(&receipt.source.revision) {
+        if let Err(finding) = check_revision_is_ancestor(opts.repository, &receipt.source.revision)
+        {
+            findings.push(finding);
+        } else if opts.require_clean_product_diff
+            && let Err(finding) = check_no_product_diff(opts.repository, &receipt.source.revision)
+        {
+            findings.push(finding);
+        }
     }
 
     let raw_history_present = opts.history_dir.is_some()
@@ -484,6 +489,21 @@ pub fn verify_release_tag(opts: &ReleaseCheckOptions<'_>) -> io::Result<ReleaseC
         verified_raw_history,
         classification,
         findings,
+    })
+}
+
+fn check_revision_is_ancestor(repository: &Path, revision: &str) -> Result<(), Finding> {
+    git(
+        repository,
+        &["merge-base", "--is-ancestor", revision, "HEAD"],
+        1024,
+    )
+    .map(|_| ())
+    .map_err(|_| {
+        Finding::new(
+            FindingCode::Drift,
+            "the endurance receipt source revision is not an ancestor of HEAD",
+        )
     })
 }
 
@@ -974,11 +994,34 @@ pub fn validate_committed_summary(
             continue;
         };
         let skipped = cover.skipped_other + cover.skipped_prerequisite;
+        // Mirror `validate.rs` (`ADR-0386` decision 5): on a local container
+        // shake-down, clock-step scenarios cannot step the shared host clock
+        // and are skipped with `UnsupportedPlacement`; campaigns remain fail-closed.
+        let local_clock_skip = manifest.document.kind == AttemptKind::ShakeDown
+            && topology.document.kind == TopologyKind::Local
+            && skipped > 0
+            && cover.skipped_prerequisite == 0
+            && schedule
+                .document
+                .actions
+                .iter()
+                .filter(|a| a.scenario.as_deref() == Some(scenario.id.as_str()))
+                .all(|a| {
+                    matches!(a.action, super::schedule::Action::ClockStep { .. })
+                        && actions.iter().any(|r| {
+                            r.action == a.id
+                                && r.outcome == super::action::Outcome::Skipped
+                                && r.skipped
+                                    == Some(super::action::SkipReason::UnsupportedPlacement)
+                        })
+                });
         if open > 0 {
             partial_open.push(Finding::new(
                 FindingCode::PrerequisiteOpen,
                 format!("scenario {:.16} has {open} open prerequisites", scenario.id),
             ));
+        } else if local_clock_skip {
+            // Listed in coverage.skipped_other; acceptable on local containers.
         } else if cover.runs == 0 && skipped == 0 {
             partial_other.push(Finding::new(
                 FindingCode::ScenarioMissing,

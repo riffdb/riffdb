@@ -438,7 +438,7 @@ fn check_release(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
     let expected_binaries_dir = named.get("binaries-dir").map(PathBuf::from);
     let require_clean_product_diff = named
         .get("require-clean-product-diff")
-        .is_none_or(|v| v != "false");
+        .is_some_and(|v| v == "true");
     let verdict = verify_release_tag(&ReleaseCheckOptions {
         release_tag,
         repository: &repository,

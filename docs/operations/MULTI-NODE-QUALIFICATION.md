@@ -111,6 +111,37 @@ Operators and evaluators should keep these explicit limits in mind:
   only, never hostnames, IP addresses, cloud zones, projects, resource names,
   or credentials.
 
+## Release `0.3.0` qualification record
+
+The committed `v0.3.0` qualification evidence under
+`release/evidence/multi-node-endurance/v0.3.0/` records the uninterrupted 27-hour
+C4D campaign executed on clean ancestor commit `3620bd61c18cf777551130973b5bb8e79a9a917e`:
+
+- **Classification:** `qualifying` (`0` findings, `0` skipped scenarios).
+- **Offline history oracle (`riffdb-history-oracle/v2`):** `19,674,674`
+  operations verified (`passed: true`, `0` violations across `RPO = 0`,
+  linearizability, causal reads, idempotency, and conservation invariants).
+- **Catalog coverage:** `57/57` scenarios witnessed (`218` scenario runs, `344/344`
+  scheduled actions `ok`), plus `10,026` pre-measurement history-phase
+  operations (`seed_and_run`, `promotion`, `rebootstrap`, `retirement`,
+  `prune_and_recycle`).
+- **Measured phases:** Profile A `86,402 s` (`24 h` uninterrupted, `1,226,872`
+  commits and `4,886,052` reads on `a1`–`a5`; peak replica RSS `1,531 MiB`);
+  Profile B `10,802 s` (`3 h` uninterrupted under `hardened` local
+  acknowledgement, `59,664` commits and `238,625` reads on `b1`–`b2`).
+- **Budget & capacity:** `129.431 / 148.000` machine-hours across five
+  non-preemptible C4D machines (`4 × 4 vCPU / 16 GiB` replicas +
+  `1 × 8 vCPU / 32 GiB` load host), with all five machines deleted at close-out
+  and bound by provider creation/deletion summary and independent host boot
+  digests.
+- **Hardened under quorum:** Bound alongside the campaign evidence in
+  `release/evidence/multi-node-endurance/v0.3.0/hardened-shake-down/`
+  (`classification: "shake_down"`, `0` findings).
+- **Post-qualification `0.3.0` additions:** Release `0.3.0` also includes
+  subsequent multi-database operational and high-density changes (`ADR-0445`,
+  `ADR-0446`, `WP-1054`–`WP-1063`) merged on top of the qualified ancestor
+  commit `3620bd61c18cf777551130973b5bb8e79a9a917e`.
+
 ## Verifying release qualification
 
 The full verification battery and the release-tag gate validate committed
@@ -123,8 +154,10 @@ evidence and enforce the `0.3.0` qualifying-receipt requirement:
 ```
 
 `scripts/check-version-topology --release-tag` refuses any release tag at or
-above `v0.3.0` if the qualifying receipt is missing, bound to another artifact
-or lockfile, or classified as anything other than `qualifying` (`shake_down`,
+above `v0.3.0` if the qualifying receipt is missing, bound to a commit that is
+not a clean ancestor of `HEAD` (or mismatched when `--endurance-artifact-sha256`
+/ `--endurance-binaries-dir` or `--require-clean-product-diff true` are
+supplied), or classified as anything other than `qualifying` (`shake_down`,
 `partial`, `failed`, `invalid_host`, `interrupted`, `over_budget`, or rejected).
 Operators holding the offline raw history archive can also re-verify it against
 the committed receipt with `multi-node-endurance check-release --history-dir`.

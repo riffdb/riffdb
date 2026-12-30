@@ -1,0 +1,21 @@
+{
+  "schema": "riffdb.multi-node-endurance-ledger/v1",
+  "entries": [
+    {
+      "attempt": 1,
+      "kind": "shake_down",
+      "candidate_sha256": "0ec60bfdc82dea67ff94bac4cbe8e80f8686ce61d9d15db1301543b6e0d15d54",
+      "registered_ms": 1798530356273,
+      "frozen": {
+        "manifest_sha256": "3bd371849dd4b36da1104c836f8e407aff7b6425a9878311032ea6d6c23a25b4",
+        "catalog_sha256": "6d411671f49ca85351e887129fee143cf4f7bb8762c034b0922a6c69392e7afd",
+        "schedule_sha256": "6f720b88792f19ec1a107b2195dd7920913c2ca4a418c89cd25064cce501912e"
+      },
+      "maintainer_approval": null,
+      "outcome": {
+        "class": "shake_down",
+        "partial_cause": null
+      }
+    }
+  ]
+}

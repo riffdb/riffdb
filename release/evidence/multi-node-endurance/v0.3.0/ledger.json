@@ -1,0 +1,37 @@
+{
+  "schema": "riffdb.multi-node-endurance-ledger/v1",
+  "entries": [
+    {
+      "attempt": 1,
+      "kind": "shake_down",
+      "candidate_sha256": "0ec60bfdc82dea67ff94bac4cbe8e80f8686ce61d9d15db1301543b6e0d15d54",
+      "registered_ms": 1798527569617,
+      "frozen": {
+        "manifest_sha256": "7f3bdf3c54f982f22a3f99eccee18627637e397598315ad9b6f70eadd44b1607",
+        "catalog_sha256": "6d411671f49ca85351e887129fee143cf4f7bb8762c034b0922a6c69392e7afd",
+        "schedule_sha256": "d7ef4a48f33ebb644907ebeb1aa0fbf17ab5369d38f579cba2f504ef8bab73b4"
+      },
+      "maintainer_approval": null,
+      "outcome": {
+        "class": "shake_down",
+        "partial_cause": null
+      }
+    },
+    {
+      "attempt": 2,
+      "kind": "campaign",
+      "candidate_sha256": "0ec60bfdc82dea67ff94bac4cbe8e80f8686ce61d9d15db1301543b6e0d15d54",
+      "registered_ms": 1798533193697,
+      "frozen": {
+        "manifest_sha256": "56f16828f53d2a8141f69aafeff7d5f7e3db32a6ca89bd7eb246f6716ce74f91",
+        "catalog_sha256": "6d411671f49ca85351e887129fee143cf4f7bb8762c034b0922a6c69392e7afd",
+        "schedule_sha256": "91c1240ba1282ba2ac696cb11a662c5428e57d5f02422cb4d7575384ae1a3724"
+      },
+      "maintainer_approval": null,
+      "outcome": {
+        "class": "qualifying",
+        "partial_cause": null
+      }
+    }
+  ]
+}

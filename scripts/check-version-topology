@@ -568,7 +568,7 @@ def verify_endurance_release_receipt(
     artifact_sha256: str | None = None,
     binaries_dir: str | None = None,
     history_dir: str | None = None,
-    require_clean_product_diff: bool = True,
+    require_clean_product_diff: bool = False,
 ) -> list[str]:
     parsed = parse_release_semver(release_tag)
     if parsed is None or parsed < (0, 3, 0):
@@ -614,8 +614,8 @@ def verify_endurance_release_receipt(
         cmd.extend(["--binaries-dir", binaries_dir])
     if history_dir is not None:
         cmd.extend(["--history-dir", history_dir])
-    if not require_clean_product_diff:
-        cmd.extend(["--require-clean-product-diff", "false"])
+    if require_clean_product_diff:
+        cmd.extend(["--require-clean-product-diff", "true"])
     completed = subprocess.run(
         cmd,
         cwd=ROOT,

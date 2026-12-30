@@ -130,6 +130,31 @@ replace the earlier snapshot-blob projection cache (`ADR-0392`, `WP-991`–`WP-9
   / `ArchiveThenDelete`, rolling switchover upgrades, and pure-Rust S3/RustFS
   SigV4 backup and point-in-time restore.
 
+## Multi-node endurance qualification and C4D native PostgreSQL 18.7 benchmarks
+
+- **27-hour multi-node endurance qualification (`WP-975`, `ADR-0385` / `ADR-0386`):**
+  Qualified on clean ancestor commit `3620bd61c18cf777551130973b5bb8e79a9a917e`
+  with `classification: "qualifying"`, `0` findings, `57/57` catalog scenarios
+  witnessed (`218` scenario runs, `344/344` actions `ok`), `19,674,674`
+  operations verified by offline `riffdb-history-oracle/v2` with `0`
+  violations, `86,402 s` measured in Profile A (`standard` quorum Raft) +
+  `10,802 s` measured in Profile B (`hardened` local acknowledgement), `129.431`
+  of `148.000` machine-hours on five non-preemptible C4D machines, plus a clean
+  `hardened`-under-quorum full-catalog shake-down. Slot-only redacted evidence
+  is committed under `release/evidence/multi-node-endurance/v0.3.0/` and
+  verified by `./scripts/check-version-topology --release-tag v0.3.0`. Release
+  `0.3.0` also includes the subsequent `ADR-0445`/`ADR-0446` (`WP-1054`–`WP-1063`)
+  multi-database and operator additions merged after `3620bd61c`.
+- **C4D native PostgreSQL 18.7 benchmark report:** Published in
+  [docs/performance/v0.3.0-native-postgresql-c4d-2026-12.md](../docs/performance/v0.3.0-native-postgresql-c4d-2026-12.md)
+  on an 8-vCPU `AMD EPYC 9B45` host (`native_loopback`, `same_device: true`):
+  at `c = 32`, public gRPC RiffDB delivered `27,678 QPS` (`2,425 µs` p99) on
+  `saas_analytics_mix` (+8.9% QPS / −46.4% p99 vs native PostgreSQL `safe-app`)
+  and `20,520 QPS` (`3,542 µs` p99) on the 7-read `adr_0339` mix (+3.7% QPS /
+  −42.4% p99 vs `safe-app`), while `CPC-014` non-control-plane overhead checks
+  improved by `+6.22%` interactive (`−25.00%` p99) and `+12.18%` write-only
+  (`−61.67%` p99) against pre-`WP-983`.
+
 # RiffDB v0.2.5
 
 ## Deferred-Pipeline Idempotency Disjointness, Commit-Check Diagnostics, and 7-Surface Remote Conformance (`0.2.5`)

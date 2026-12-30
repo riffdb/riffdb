@@ -1,0 +1,1830 @@
+{
+  "schema": "riffdb.multi-node-endurance-receipt/v1",
+  "kind": "campaign",
+  "attempt": 2,
+  "source": {
+    "revision": "3620bd61c18cf777551130973b5bb8e79a9a917e",
+    "clean": true,
+    "cargo_lock_sha256": "165f4b02ef1f46181c1506d239243ced13c2c1859e2cb18beef1be614ca8a656"
+  },
+  "candidate": {
+    "version": "0.3.0",
+    "artifact_sha256": "0ec60bfdc82dea67ff94bac4cbe8e80f8686ce61d9d15db1301543b6e0d15d54",
+    "binaries": {
+      "riffdb": "de933a28ecd2bbf099f84504c21120f3701c096240647fbcbe0b934de53d3f51",
+      "riffdb-driverd": "0fb2c2c3a00278049f127f0fc18f41d40e6d149d95515fee4b7376ccff0d3aba",
+      "riffdbd": "3c98c417b0f2b8aff04dffe22f5c14bcb671431b9c0dc52f79ffa499f9840c2d"
+    }
+  },
+  "bindings": {
+    "manifest_sha256": "56f16828f53d2a8141f69aafeff7d5f7e3db32a6ca89bd7eb246f6716ce74f91",
+    "catalog_sha256": "6d411671f49ca85351e887129fee143cf4f7bb8762c034b0922a6c69392e7afd",
+    "schedule_sha256": "91c1240ba1282ba2ac696cb11a662c5428e57d5f02422cb4d7575384ae1a3724",
+    "topology_shape_sha256": "5cf7e805f87e843cdc9cd6201a7d1a153642840c4905fc2965f274cd0baebed0",
+    "provider_summary_sha256": "d4ed653e33cf536cd83fe6cf6fe08a10d718ebeff791cb411dbbb5ecc0e0add4",
+    "action_results_sha256": "10fb356c45422a796e33871372cf77c02fc4905c59113994dd0b05d3edfa6a82",
+    "observations_sha256": "30df1ffc1682701dbba128d1090148debbc7c853f5f1aac687bedff4f40ffa4b",
+    "history_sha256": "5c0ddb4820db1c5e98756aa32b957f374c02ad22acee424a679403846a26fde8"
+  },
+  "checker": "riffdb-history-oracle/v2",
+  "shake_down_receipt_sha256": "65ab108d43e6e3458a9b416368ea03b209cb3e5d458e7e2a0312dac3556ead8c",
+  "host_validity": [
+    {
+      "machine": "m1",
+      "preflight": {
+        "boot_sha256": "161221a32c91d363c72ce2a2c8656466c439b96a7ae78f7a2042582ccf4577f7",
+        "logical_cpus": 4,
+        "total_ticks": 63085,
+        "steal_ticks": 0
+      },
+      "postflight": {
+        "boot_sha256": "161221a32c91d363c72ce2a2c8656466c439b96a7ae78f7a2042582ccf4577f7",
+        "logical_cpus": 4,
+        "total_ticks": 38904293,
+        "steal_ticks": 0
+      },
+      "interfering_processes": 0
+    },
+    {
+      "machine": "m2",
+      "preflight": {
+        "boot_sha256": "07a6c60fa7e30c98c107c8e549469cafe29663dc6aa7a1824b676be891ed1522",
+        "logical_cpus": 4,
+        "total_ticks": 59247,
+        "steal_ticks": 0
+      },
+      "postflight": {
+        "boot_sha256": "07a6c60fa7e30c98c107c8e549469cafe29663dc6aa7a1824b676be891ed1522",
+        "logical_cpus": 4,
+        "total_ticks": 38919528,
+        "steal_ticks": 0
+      },
+      "interfering_processes": 0
+    },
+    {
+      "machine": "m3",
+      "preflight": {
+        "boot_sha256": "a9d565ee571653f5bbcc650c21928e13c27645214bd893b3d7edec04830ee961",
+        "logical_cpus": 4,
+        "total_ticks": 56134,
+        "steal_ticks": 0
+      },
+      "postflight": {
+        "boot_sha256": "a9d565ee571653f5bbcc650c21928e13c27645214bd893b3d7edec04830ee961",
+        "logical_cpus": 4,
+        "total_ticks": 34577773,
+        "steal_ticks": 0
+      },
+      "interfering_processes": 0
+    },
+    {
+      "machine": "m4",
+      "preflight": {
+        "boot_sha256": "ad6951dfe401638546eb7631d7f0fca27c248ad07f44b817733b660beedec14c",
+        "logical_cpus": 4,
+        "total_ticks": 50638,
+        "steal_ticks": 0
+      },
+      "postflight": {
+        "boot_sha256": "ad6951dfe401638546eb7631d7f0fca27c248ad07f44b817733b660beedec14c",
+        "logical_cpus": 4,
+        "total_ticks": 34584818,
+        "steal_ticks": 0
+      },
+      "interfering_processes": 0
+    },
+    {
+      "machine": "m5",
+      "preflight": {
+        "boot_sha256": "107c97e6bb53d6e86f4d2a97cfcbceacea70dcb8f0507b52e61d4729039140bb",
+        "logical_cpus": 8,
+        "total_ticks": 94250,
+        "steal_ticks": 0
+      },
+      "postflight": {
+        "boot_sha256": "107c97e6bb53d6e86f4d2a97cfcbceacea70dcb8f0507b52e61d4729039140bb",
+        "logical_cpus": 8,
+        "total_ticks": 77758141,
+        "steal_ticks": 0
+      },
+      "interfering_processes": 0
+    }
+  ],
+  "host_record": {
+    "record_sha256": "2aa643e3c35e6065558fcf872ed3982d2ee43af5302f780aaabaf02f63a2eceb",
+    "machines": [
+      {
+        "machine": "m1",
+        "boot_sha256": "161221a32c91d363c72ce2a2c8656466c439b96a7ae78f7a2042582ccf4577f7"
+      },
+      {
+        "machine": "m2",
+        "boot_sha256": "07a6c60fa7e30c98c107c8e549469cafe29663dc6aa7a1824b676be891ed1522"
+      },
+      {
+        "machine": "m3",
+        "boot_sha256": "a9d565ee571653f5bbcc650c21928e13c27645214bd893b3d7edec04830ee961"
+      },
+      {
+        "machine": "m4",
+        "boot_sha256": "ad6951dfe401638546eb7631d7f0fca27c248ad07f44b817733b660beedec14c"
+      },
+      {
+        "machine": "m5",
+        "boot_sha256": "107c97e6bb53d6e86f4d2a97cfcbceacea70dcb8f0507b52e61d4729039140bb"
+      }
+    ]
+  },
+  "phases": [
+    {
+      "phase": "pre_measurement",
+      "started_ms": 1798533373215,
+      "ended_ms": 1798533637466
+    },
+    {
+      "phase": "profile_a",
+      "started_ms": 1798533637466,
+      "ended_ms": 1798619868580
+    },
+    {
+      "phase": "replica_release",
+      "started_ms": 1798619868580,
+      "ended_ms": 1798619894928
+    },
+    {
+      "phase": "profile_a_close_out",
+      "started_ms": 1798619894928,
+      "ended_ms": 1798619957943
+    },
+    {
+      "phase": "profile_b",
+      "started_ms": 1798619957943,
+      "ended_ms": 1798630701403
+    },
+    {
+      "phase": "profile_b_close_out",
+      "started_ms": 1798630701403,
+      "ended_ms": 1798630701646
+    }
+  ],
+  "roles": [
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798533373708
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798533374441
+    },
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798533374916
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798533375186
+    },
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798533375662
+    },
+    {
+      "slot": "a2",
+      "role": "voter",
+      "at_ms": 1798533376597
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798533377635
+    },
+    {
+      "slot": "a4",
+      "role": "learner",
+      "at_ms": 1798533378577
+    },
+    {
+      "slot": "a5",
+      "role": "learner",
+      "at_ms": 1798533378931
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798533396331
+    },
+    {
+      "slot": "a2",
+      "role": "voter",
+      "at_ms": 1798533396814
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798533879030
+    },
+    {
+      "slot": "a2",
+      "role": "primary",
+      "at_ms": 1798533882577
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798533999941
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798534599072
+    },
+    {
+      "slot": "a3",
+      "role": "primary",
+      "at_ms": 1798534602933
+    },
+    {
+      "slot": "a2",
+      "role": "voter",
+      "at_ms": 1798534720360
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798535081672
+    },
+    {
+      "slot": "a5",
+      "role": "learner",
+      "at_ms": 1798535081773
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798536639042
+    },
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798536643835
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798536684518
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798538199009
+    },
+    {
+      "slot": "a3",
+      "role": "primary",
+      "at_ms": 1798538202718
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798538320377
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798538679044
+    },
+    {
+      "slot": "a2",
+      "role": "voter",
+      "at_ms": 1798538799617
+    },
+    {
+      "slot": "a2",
+      "role": "primary",
+      "at_ms": 1798539043272
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798539043272
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798540599018
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798540719871
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798541439312
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798541440303
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798542338981
+    },
+    {
+      "slot": "a4",
+      "role": "learner",
+      "at_ms": 1798542384529
+    },
+    {
+      "slot": "a2",
+      "role": "voter",
+      "at_ms": 1798542761668
+    },
+    {
+      "slot": "a3",
+      "role": "primary",
+      "at_ms": 1798542761668
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798543118637
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798543119026
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798543155641
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798543478996
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798543598647
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798543599039
+    },
+    {
+      "slot": "a1",
+      "role": "learner",
+      "at_ms": 1798543638574
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798543721742
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798543959023
+    },
+    {
+      "slot": "a1",
+      "role": "learner",
+      "at_ms": 1798543959499
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798546598678
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798546598779
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798547739017
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798547784823
+    },
+    {
+      "slot": "a4",
+      "role": "primary",
+      "at_ms": 1798548163760
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798548163760
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798551158993
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798551280940
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798551399048
+    },
+    {
+      "slot": "a1",
+      "role": "learner",
+      "at_ms": 1798551399541
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798551399939
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798551400426
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798551400832
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798551401477
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798551401516
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798551401555
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798551405538
+    },
+    {
+      "slot": "a3",
+      "role": "primary",
+      "at_ms": 1798551405538
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798551409895
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798551410369
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798552539148
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798552585472
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798555478986
+    },
+    {
+      "slot": "a1",
+      "role": "learner",
+      "at_ms": 1798555600533
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798556199041
+    },
+    {
+      "slot": "a4",
+      "role": "primary",
+      "at_ms": 1798556206303
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798556320625
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798556690577
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798556690677
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798558239027
+    },
+    {
+      "slot": "a5",
+      "role": "primary",
+      "at_ms": 1798558245834
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798558286050
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798559799015
+    },
+    {
+      "slot": "a1",
+      "role": "learner",
+      "at_ms": 1798559920461
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798560279060
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798560400549
+    },
+    {
+      "slot": "a4",
+      "role": "primary",
+      "at_ms": 1798560646052
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798560646052
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798562199006
+    },
+    {
+      "slot": "a1",
+      "role": "learner",
+      "at_ms": 1798562320424
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798563039060
+    },
+    {
+      "slot": "a1",
+      "role": "learner",
+      "at_ms": 1798563039548
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798563939001
+    },
+    {
+      "slot": "a5",
+      "role": "primary",
+      "at_ms": 1798563946424
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798563984854
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798564362866
+    },
+    {
+      "slot": "a3",
+      "role": "primary",
+      "at_ms": 1798564362866
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798564718681
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798564719077
+    },
+    {
+      "slot": "a4",
+      "role": "learner",
+      "at_ms": 1798564823861
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798565079050
+    },
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798565086614
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798565198624
+    },
+    {
+      "slot": "a3",
+      "role": "learner",
+      "at_ms": 1798565425427
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798565559013
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798565559503
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798568198700
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798568200829
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798569339124
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798569385948
+    },
+    {
+      "slot": "a4",
+      "role": "primary",
+      "at_ms": 1798569767425
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798569767425
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798572759017
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798572881133
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798572999000
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798573000049
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798573000473
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798573000981
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798573001392
+    },
+    {
+      "slot": "a3",
+      "role": "learner",
+      "at_ms": 1798573001894
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798573001937
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798573002528
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798573007407
+    },
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798573007407
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798573010468
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798573010952
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798574139032
+    },
+    {
+      "slot": "a3",
+      "role": "learner",
+      "at_ms": 1798574185938
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798577079023
+    },
+    {
+      "slot": "a4",
+      "role": "primary",
+      "at_ms": 1798577088592
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798577200656
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798577799009
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798577921235
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798578300884
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798578301187
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798579839058
+    },
+    {
+      "slot": "a3",
+      "role": "learner",
+      "at_ms": 1798579886386
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798581398861
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798581521039
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798581878844
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798582001060
+    },
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798582248200
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798582248200
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798583798884
+    },
+    {
+      "slot": "a4",
+      "role": "primary",
+      "at_ms": 1798583808930
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798583922466
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798584713889
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798584714397
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798585539032
+    },
+    {
+      "slot": "a3",
+      "role": "learner",
+      "at_ms": 1798585586091
+    },
+    {
+      "slot": "a4",
+      "role": "voter",
+      "at_ms": 1798585965668
+    },
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798585965668
+    },
+    {
+      "slot": "a2",
+      "role": "voter",
+      "at_ms": 1798586318652
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798586319050
+    },
+    {
+      "slot": "a4",
+      "role": "learner",
+      "at_ms": 1798586491416
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798586679030
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798586798628
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798587092869
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798587159056
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798587159551
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798589798643
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798589800871
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798590939010
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798590986334
+    },
+    {
+      "slot": "a3",
+      "role": "primary",
+      "at_ms": 1798591369603
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798591369603
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798594359020
+    },
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798594370766
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798594484702
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798594599044
+    },
+    {
+      "slot": "a2",
+      "role": "learner",
+      "at_ms": 1798594599529
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798594599941
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798594600644
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798594601042
+    },
+    {
+      "slot": "a4",
+      "role": "learner",
+      "at_ms": 1798594601537
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798594601586
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798594601849
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798594609739
+    },
+    {
+      "slot": "a5",
+      "role": "primary",
+      "at_ms": 1798594609739
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798594614638
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798594615164
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798595559022
+    },
+    {
+      "slot": "a4",
+      "role": "learner",
+      "at_ms": 1798595559510
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798595739028
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798595787151
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798598619069
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798598712470
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798599159040
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798599252871
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798599549078
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798599550190
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798600689007
+    },
+    {
+      "slot": "a4",
+      "role": "learner",
+      "at_ms": 1798600736837
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798601870094
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798601951555
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798602233839
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798602311557
+    },
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798602501120
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798602501120
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798603671174
+    },
+    {
+      "slot": "a5",
+      "role": "primary",
+      "at_ms": 1798603683220
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798603752862
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798604396439
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798604396957
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798604964009
+    },
+    {
+      "slot": "a3",
+      "role": "voter",
+      "at_ms": 1798605011597
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798605286532
+    },
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798605286532
+    },
+    {
+      "slot": "a2",
+      "role": "voter",
+      "at_ms": 1798605548689
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798605548732
+    },
+    {
+      "slot": "a5",
+      "role": "learner",
+      "at_ms": 1798605778497
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798605818847
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798605908625
+    },
+    {
+      "slot": "a3",
+      "role": "learner",
+      "at_ms": 1798606229246
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798606232610
+    },
+    {
+      "slot": "a2",
+      "role": "voter",
+      "at_ms": 1798606233109
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798608158658
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798608158760
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798609014048
+    },
+    {
+      "slot": "a3",
+      "role": "learner",
+      "at_ms": 1798609061743
+    },
+    {
+      "slot": "a5",
+      "role": "primary",
+      "at_ms": 1798609340969
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798609340969
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798611579033
+    },
+    {
+      "slot": "a2",
+      "role": "voter",
+      "at_ms": 1798611672160
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798611759059
+    },
+    {
+      "slot": "a1",
+      "role": "voter",
+      "at_ms": 1798611760030
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798611760499
+    },
+    {
+      "slot": "a2",
+      "role": "voter",
+      "at_ms": 1798611760996
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798611761407
+    },
+    {
+      "slot": "a3",
+      "role": "learner",
+      "at_ms": 1798611761926
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798611762328
+    },
+    {
+      "slot": "a4",
+      "role": "learner",
+      "at_ms": 1798611762829
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798611772134
+    },
+    {
+      "slot": "a1",
+      "role": "primary",
+      "at_ms": 1798611772134
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798611777799
+    },
+    {
+      "slot": "a5",
+      "role": "voter",
+      "at_ms": 1798611777869
+    },
+    {
+      "slot": "a1",
+      "role": "down",
+      "at_ms": 1798619867575
+    },
+    {
+      "slot": "a2",
+      "role": "down",
+      "at_ms": 1798619867876
+    },
+    {
+      "slot": "a3",
+      "role": "down",
+      "at_ms": 1798619868178
+    },
+    {
+      "slot": "a4",
+      "role": "down",
+      "at_ms": 1798619868484
+    },
+    {
+      "slot": "a5",
+      "role": "down",
+      "at_ms": 1798619868579
+    },
+    {
+      "slot": "b1",
+      "role": "primary",
+      "at_ms": 1798619895559
+    },
+    {
+      "slot": "b1",
+      "role": "down",
+      "at_ms": 1798619896455
+    },
+    {
+      "slot": "b1",
+      "role": "primary",
+      "at_ms": 1798619896920
+    },
+    {
+      "slot": "b2",
+      "role": "follower",
+      "at_ms": 1798619897601
+    },
+    {
+      "slot": "b1",
+      "role": "down",
+      "at_ms": 1798620621731
+    },
+    {
+      "slot": "b2",
+      "role": "primary",
+      "at_ms": 1798620621731
+    },
+    {
+      "slot": "b2",
+      "role": "down",
+      "at_ms": 1798630701402
+    }
+  ],
+  "history_phase": {
+    "operations": 10026,
+    "steps": [
+      "seed_and_run",
+      "promotion",
+      "rebootstrap",
+      "retirement",
+      "prune_and_recycle"
+    ]
+  },
+  "measured": [
+    {
+      "profile": "a",
+      "seconds": 86402
+    },
+    {
+      "profile": "b",
+      "seconds": 10802
+    }
+  ],
+  "history": {
+    "checker": "riffdb-history-oracle/v2",
+    "operations": 19674674,
+    "passed": true,
+    "counts": {},
+    "first_violation": null,
+    "excerpt": []
+  },
+  "scenarios": [
+    {
+      "id": "U1",
+      "runs": 1,
+      "witnessed": 1,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "U2",
+      "runs": 1,
+      "witnessed": 1,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "U3",
+      "runs": 1,
+      "witnessed": 1,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "R1",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "R2",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "R3",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "R4",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "R5",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "M1",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "M2",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "M3",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "M4",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "M5",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "M6",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "M7",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "M8",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "M9",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "P1",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "P2",
+      "runs": 1,
+      "witnessed": 1,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "P3",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "P4",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "P5",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "P6",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "S1",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "S2",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "S3",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "S4",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "S5",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "S6",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "C1",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "C2",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "C3",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "C4",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "C5",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "H1",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "H2",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "H3",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "H4",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "B1",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "B2",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "B3",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "B4",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "B5",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "T1",
+      "runs": 1,
+      "witnessed": 1,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "T2",
+      "runs": 1,
+      "witnessed": 1,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "T3",
+      "runs": 1,
+      "witnessed": 1,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "N1",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "N2",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "N3",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "N4",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "N5",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "N6",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "N7",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "N8",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "K1",
+      "runs": 15,
+      "witnessed": 15,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "K2",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "K3",
+      "runs": 4,
+      "witnessed": 4,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    }
+  ],
+  "stop": null,
+  "classification": "qualifying",
+  "partial_cause": null,
+  "findings": []
+}

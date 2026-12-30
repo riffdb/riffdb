@@ -1,0 +1,107 @@
+{
+  "schema": "riffdb.multi-node-endurance-manifest/v1",
+  "kind": "shake_down",
+  "release_candidate": {
+    "version": "0.3.0",
+    "artifact_sha256": "0ec60bfdc82dea67ff94bac4cbe8e80f8686ce61d9d15db1301543b6e0d15d54",
+    "binaries": {
+      "riffdb": "de933a28ecd2bbf099f84504c21120f3701c096240647fbcbe0b934de53d3f51",
+      "riffdb-driverd": "0fb2c2c3a00278049f127f0fc18f41d40e6d149d95515fee4b7376ccff0d3aba",
+      "riffdbd": "3c98c417b0f2b8aff04dffe22f5c14bcb671431b9c0dc52f79ffa499f9840c2d"
+    }
+  },
+  "topology": {
+    "kind": "local",
+    "shape_sha256": "226f5b2b4364ac6871705a3eef0fff9e4457c39abc84b1bf5beeef8d8c41d1ef"
+  },
+  "profiles": [
+    {
+      "profile": "a",
+      "primary": "a1",
+      "voters": [
+        "a1",
+        "a2",
+        "a3"
+      ],
+      "followers": [
+        "a4",
+        "a5"
+      ],
+      "commit_profile": "hardened",
+      "commit_acknowledgement": "quorum",
+      "quorum_ack_followers": 1,
+      "auto_failover": true,
+      "control_plane": true,
+      "measured_minutes": 35,
+      "max_operation_gap_seconds": 25,
+      "min_commands_per_hour": 300,
+      "min_reads_per_hour": 300
+    },
+    {
+      "profile": "b",
+      "primary": "b1",
+      "voters": [],
+      "followers": [
+        "b2"
+      ],
+      "commit_profile": "hardened",
+      "commit_acknowledgement": "local",
+      "quorum_ack_followers": 0,
+      "auto_failover": false,
+      "control_plane": false,
+      "measured_minutes": 10,
+      "max_operation_gap_seconds": 25,
+      "min_commands_per_hour": 300,
+      "min_reads_per_hour": 300
+    }
+  ],
+  "databases": [
+    {
+      "database": "desk",
+      "profile": "a"
+    },
+    {
+      "database": "orders",
+      "profile": "a"
+    },
+    {
+      "database": "wide",
+      "profile": "a"
+    },
+    {
+      "database": "desk_b",
+      "profile": "b"
+    }
+  ],
+  "history_phase": {
+    "operation_count": 10000,
+    "steps": [
+      "seed_and_run",
+      "promotion",
+      "rebootstrap",
+      "retirement",
+      "prune_and_recycle"
+    ]
+  },
+  "phases": [
+    {
+      "phase": "pre_measurement",
+      "machines": 5,
+      "minutes": 10
+    },
+    {
+      "phase": "profile_a",
+      "machines": 5,
+      "minutes": 40
+    },
+    {
+      "phase": "profile_b",
+      "machines": 3,
+      "minutes": 15
+    }
+  ],
+  "ceiling_machine_minutes": 300,
+  "catalog_sha256": "6d411671f49ca85351e887129fee143cf4f7bb8762c034b0922a6c69392e7afd",
+  "checker": "riffdb-history-oracle/v2",
+  "checkpoint_bound_seconds": 60
+}
