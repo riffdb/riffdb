@@ -49703,3 +49703,149 @@ work_packages:
     - Replaced per-manager riffdb-conflict-deadlines threads in crates/riffdb-conflict/src/manager.rs with one process-wide OnceLock SharedTimerWheel keyed by (Instant, manager_id, waiter_id) holding (Weak<Inner>, Weak<Waiter>), purging manager entries on Drop while retaining isolated local TimerQueue for deterministic with_test_scheduler (Loom/Shuttle/unit).
     - Replaced per-manager riffdb-conflict-telemetry threads in crates/riffdb-conflict/src/telemetry.rs with one process-wide OnceLock bounded SyncSender (16,384) and RAII-guarded per-manager in_flight permit caps (4,096 default) preserving nonblocking lock progress, panic isolation, and per-manager dropped_telemetry_events().
     - Verified RED (delta=1,024 OS threads for 512 active managers) then GREEN via crates/riffdb-conflict/tests/shared_workers.rs (<= 8 OS threads added for 512 simultaneous writers, independent deadline expiry, drop cleanup, and telemetry delivery), plus 30/30 unit tests (including per-manager telemetry drop isolation), 2/2 Shuttle tests, 5/5 Loom tests, multi_db_shared_worker_pools_bound_os_threads_across_many_databases, clippy -D warnings, and all repository governance guards.
+- id: WP-1064
+  name: CLI syntax spans, deployment directory causes, and capability permission diagnostics
+  tier: surface
+  depends_on: [WP-1039]
+  objective: Implement ADR-0447 decision 1. Render bounded code/line:column/expected/help spans in
+    human output for contract validate, contract deploy, and server-preview application lock --write
+    without altering output/v1 JSON bytes; enrich deployment_state_unsafe human and json-v2
+    diagnostics with concrete missing-parent, symlink, and octal-mode (0700) remedies while keeping
+    output/v1 bytes frozen; and report the offending grant.permissions index and sanitized
+    permission token in capability create errors.
+  requirements: []
+  required_adrs: [ADR-0447]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0447-cli-diagnostic-spans-typescript-error-parity-go-codegen-polish-and-scaffold-ergonomics.md
+  - crates/riffdb-cli/**
+  - fixtures/compatibility/operation-adapters-v1/riffdb-cli/**
+  - fixtures/diagnostics/cli-output-v2/**
+  - docs/**
+  deliverables:
+  - Source-aware human diagnostic rendering in crates/riffdb-cli/src/output.rs and app.rs.in preserving output/v1 JSON bytes verbatim.
+  - Enriched deployment_state_unsafe human/json-v2 causes (missing parent, symlink, octal mode vs 0700) and indexed/sanitized capability.create permission errors.
+  - Public-boundary proof OBL-0447-1 in crates/riffdb-cli/tests/dx_polish.rs.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1064
+  - cargo test -p riffdb-cli --test dx_polish
+  - ./scripts/check-generated
+  exit_gate: OBL-0447-1 passes RED-then-GREEN, output/v1 fixtures remain byte-exact, and acceptance checks pass.
+  standing_design_tests:
+    interface_safety: output/v1 JSON bytes stay frozen, json-v2 stays path-free, and capability diagnostics sanitize echoed tokens and never echo secrets.
+    scale: Human diagnostic lines stay bounded by MAX_OUTPUT_BYTES and bounded diagnostic counts.
+  human_review_triggers: *id001
+- id: WP-1065
+  name: TypeScript unified RiffDbApplicationError and DriverApplicationError parity
+  tier: surface
+  depends_on: [WP-1039]
+  objective: Implement ADR-0447 decision 2. Unify runtime instanceof matching between
+    DriverApplicationError and generated RiffDbApplicationError via a cross-module symbol marker
+    and Symbol.hasInstance, re-export DriverApplicationError as RiffDbApplicationError from
+    @riffdb/application, align shared details field types for strict TypeScript, and regenerate
+    runtime dist and client fixtures while keeping generated client.ts zero-import.
+  requirements: []
+  required_adrs: [ADR-0447]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0447-cli-diagnostic-spans-typescript-error-parity-go-codegen-polish-and-scaffold-ergonomics.md
+  - clients/typescript/**
+  - crates/riffdb-query-module/**
+  - crates/riffdb-cli/assets/scaffold/typescript-runtime/**
+  - examples/**
+  - fixtures/**
+  - docs/**
+  deliverables:
+  - Shared Symbol.for("riffdb.application.error") marker, Symbol.hasInstance support, and RiffDbApplicationError re-export in @riffdb/application and TypeScript codegen.
+  - Rebuilt clients/typescript/runtime/dist/, regenerated query client fixtures, and synced CLI scaffold runtime assets.
+  - Public-boundary proof OBL-0447-2 in clients/typescript/runtime/src/driver.test.ts.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1065
+  - ./scripts/check-sdk-runtimes
+  - ./scripts/check-generated
+  exit_gate: OBL-0447-2 passes RED-then-GREEN under strict TypeScript, generated client.ts remains zero-import, and check-sdk-runtimes + check-generated pass.
+  standing_design_tests:
+    interface_safety: Generated client.ts stays zero-import and error validation remains owned by the Rust driver host.
+    scale: Symbol property check is O(1) with zero extra allocations.
+  human_review_triggers: *id001
+- id: WP-1066
+  name: Go ErrorDetails snake_case JSON tags and gofmt-clean named projection rows
+  tier: surface
+  depends_on: [WP-1039]
+  objective: Implement ADR-0447 decision 3. Add canonical snake_case json struct tags to all fields
+    of riffdb.ErrorDetails in clients/go/runtime/runtime.go, emit named exported structs for
+    projected Go query row records instead of inline anonymous struct types, format generated Go
+    bindings as gofmt-clean multi-line code, and regenerate Go client fixtures and CLI scaffold
+    assets.
+  requirements: []
+  required_adrs: [ADR-0447]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0447-cli-diagnostic-spans-typescript-error-parity-go-codegen-polish-and-scaffold-ergonomics.md
+  - clients/go/**
+  - crates/riffdb-query-module/**
+  - crates/riffdb-cli/assets/scaffold/go-runtime/**
+  - examples/**
+  - fixtures/**
+  - docs/**
+  deliverables:
+  - Canonical snake_case json tags on riffdb.ErrorDetails and synced scaffold go-runtime/runtime.go.
+  - Named projected query row structs and gofmt-clean multi-line Go client generation.
+  - Public-boundary proof OBL-0447-3 in crates/riffdb-query-module/tests/dx_ergonomics.rs and clients/go/runtime/runtime_test.go.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1066
+  - cargo test -p riffdb-query-module --test dx_ergonomics
+  - ./scripts/check-sdk-runtimes
+  - ./scripts/check-generated
+  exit_gate: OBL-0447-3 passes RED-then-GREEN, gofmt -d is empty on generated Go fixtures, go test passes offline, and check-sdk-runtimes + check-generated pass.
+  standing_design_tests:
+    interface_safety: Generated Go types remain closed, immutable value wrappers preserving Rust driver validation.
+    scale: Compile-time named struct emission and static JSON tags add O(1) metadata with zero runtime overhead.
+  human_review_triggers: *id001
+- id: WP-1067
+  name: Language scaffolds, riffdb dev status/permissions, Python Ruff config, and doc fixes
+  tier: surface
+  depends_on: [WP-1039]
+  objective: >-
+    Implement ADR-0447 decision 4. Emit rust-toolchain.toml (1.99.1), clean 0.3.0
+    Cargo.toml/Cargo.lock, and language-specific README.md from riffdb new; exclude generated
+    Python bindings in scaffold pyproject.toml [tool.ruff] and mark generated Python "# ruff: noqa";
+    deduplicate riffdb dev exact-lock status output and set workspace lock/generated files to
+    mode 0644 while keeping .riffdb private state at 0700/0600; and fix AGENT-APPLICATION-QUICKSTART.md
+    boundary-check path and docs/python-driver.md cp311-abi3 wording.
+  requirements: []
+  required_adrs: [ADR-0447]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0447-cli-diagnostic-spans-typescript-error-parity-go-codegen-polish-and-scaffold-ergonomics.md
+  - crates/riffdb-cli/**
+  - crates/riffdb-query-module/**
+  - templates/application/**
+  - scripts/riffdb-dev
+  - scripts/riffdb-dev-installed
+  - scripts/agent-application-alpha-package
+  - scripts/bump-version
+  - docs/getting-started/AGENT-APPLICATION-QUICKSTART.md
+  - docs/python-driver.md
+  - examples/**
+  - fixtures/**
+  deliverables:
+  - "Rust scaffold rust-toolchain.toml (1.99.1), clean 0.3.0 Cargo.toml/Cargo.lock synced with bump-version, and language-tailored README.md."
+  - "Python scaffold [tool.ruff] extend-exclude plus '# ruff: noqa' on generated Python bindings."
+  - "Single exact-lock status line and 0644 workspace lock/generated permissions in riffdb dev (with .riffdb kept 0700/0600)."
+  - "Updated AGENT-APPLICATION-QUICKSTART.md and docs/python-driver.md, plus public-boundary proof OBL-0447-4 in crates/riffdb-cli/tests/dx_polish.rs."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1067
+  - cargo test -p riffdb-cli --test dx_polish
+  - ./scripts/bump-version --check
+  - ./scripts/handbook check
+  - ./scripts/check-generated
+  exit_gate: OBL-0447-4 passes RED-then-GREEN, bump-version --check, handbook check, and check-generated pass.
+  standing_design_tests:
+    interface_safety: Only workspace-tracked lock and generated source files use mode 0644; .riffdb credentials and state remain strictly 0700/0600.
+    scale: Scaffold materialization and chmod are O(files) with fixed small file counts.
+  human_review_triggers: *id001
