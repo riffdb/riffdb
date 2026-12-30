@@ -143,8 +143,9 @@ cp "$repo_root/release/agent-application-alpha/riffdb-contract-ir-client.Cargo.t
     "$temporary/public/rust-sdk/crates/riffdb-contract-ir/Cargo.toml"
 cp "$repo_root/release/agent-application-alpha/riffdb-proto-client.Cargo.toml" \
     "$temporary/public/rust-sdk/crates/riffdb-proto/Cargo.toml"
+sdk_version="$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$temporary/public/rust-sdk/Cargo.toml" | head -n 1)"
 find "$temporary/public/rust-sdk" -name Cargo.toml \
-    -exec sed -i 's/version = "0\.2\.5"/version = "0.1.0"/g' {} +
+    -exec sed -i "s/version = \"${sdk_version}\"/version = \"0.1.0\"/g" {} +
 cp "$repo_root/release/agent-application-alpha/BUNDLE.md" "$temporary/README.md"
 cp "$repo_root/release/agent-application-alpha/cargo-config.toml" \
     "$temporary/.cargo/config.toml"
