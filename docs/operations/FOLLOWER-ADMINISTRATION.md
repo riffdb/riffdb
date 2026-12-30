@@ -287,7 +287,14 @@ the replicated policy refuses to start with `RDB-CONFIG-0001`; set them to
 the policy or remove them. `quorum_ack_timeout_ms` stays a node setting
 (default 5000) and bounds each quorum release.
 
-A control plane governs exactly the one database it names: a configuration with any other database, or more than one, refuses start with `RDB-CONFIG-0001` before any control store is created. A database with a control store beside it refuses to start without its control plane. This release ships no control-plane configuration and no cluster membership commands, so it can neither configure that node's control plane nor remove the node from its cluster: start it with the release that created its control store, and do not delete the control store by hand.
+Each control-plane database owns an isolated `<alias>.control.redb` store
+(up to `512` Raft databases may share one `riffdbd` cluster listener per
+`ADR-0444`; see [Control-Plane Configuration](CONTROL-PLANE-CONFIGURATION.md)
+and [Cluster Administration](CLUSTER-ADMINISTRATION.md)). A database with an
+active control store beside it refuses to start without its control plane and
+cannot be removed from a running multi-database inventory until cleanly retired
+from its cluster (`riffdb cluster member remove`, renaming its control store to
+`<alias>.control.redb.retired`). Never delete an active control store by hand.
 
 `retire_follower` commits on the primary and then waits for the configured
 quorum acknowledgement like any other administrative write. If the quorum is

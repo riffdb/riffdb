@@ -330,9 +330,14 @@ The current checked release surfaces are:
 - `release/container/compose.yaml`,
   with a direct-TLS database, TCP pass-through proxy, and disjoint one-shot
   application/operator proof containers; and
-- `release/helm/riffdb`, with a stateful database pod, retained backup volume,
-  authenticated typed-readiness gate, payload-free liveness, pass-through proxy,
-  and exactly two opt-in proof Jobs using separate external Secrets.
+- `release/helm/riffdb`, with a standalone stateful database pod, retained
+  backup volume, authenticated typed-readiness gate, payload-free liveness,
+  pass-through proxy, and opt-in proof Jobs using separate external Secrets; and
+- `release/helm/riffdb-operator`, the first-party Rust Kubernetes Operator for
+  multi-database standalone pools (`1..=512` databases), 3-/5-voter HA Raft
+  clusters, automated TLS/key rotation, strict Ingress+Egress `NetworkPolicy`,
+  and S3-compatible backups/restores (see
+  [Kubernetes Operator](KUBERNETES-OPERATOR.md)).
 
 `release/kubernetes/riffdb.yaml` and
 `scripts/remote-kubernetes-render-check` are retained historical fixtures. They

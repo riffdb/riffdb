@@ -28,9 +28,16 @@ credential_file = "/etc/riffdb/replication.credential"
 # max_clock_rate_error_ppm = 50000
 ```
 
-For a named database, use `[databases.<alias>.replication.control_plane]`.
-A control plane governs exactly one database: a configuration with a
-control plane and any other database refuses to start.
+For named databases, use `[databases.<alias>.replication.control_plane]`.
+A single `riffdbd` process may host `1..=512` independent Raft control planes
+sharing one cluster listener (`ADR-0444`). All hosted Raft databases on a node
+must declare the exact same `listen`, `endpoint`, `tls_identity`, `member_ca`,
+`member_crl`, `certificate_chain`, and `private_key`, while each database owns
+its own `<alias>.control.redb`, Raft cluster ID, `credential_file`, and
+`join_file`. Outbound peer heartbeats and appends are coalesced over the shared
+mTLS cluster transport via `AppendBatch`. See
+[Multiple Databases](MULTIPLE-DATABASES.md) and
+[Kubernetes Operator](KUBERNETES-OPERATOR.md).
 
 | Field | Meaning |
 | --- | --- |

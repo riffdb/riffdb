@@ -55,9 +55,9 @@ without configuring systemd or provisioning digest keys manually.
 
 The release container image (`ghcr.io/riffdb/riffdb:0.3.0`, defined in
 `release/container/Dockerfile`) runs as non-root user `65532:65532` and packages
-`/usr/local/bin/riffdb`, `/usr/local/bin/riffdbd`, and
-`/usr/local/bin/copy-protected` (and in candidate builds from `release/container/Dockerfile` /
-upcoming `0.2.6`, `/usr/local/bin/riffdb-driverd`; intentionally omitting `openssl` and `curl`).
+`/usr/local/bin/riffdb`, `/usr/local/bin/riffdbd`,
+`/usr/local/bin/riffdb-driverd`, and `/usr/local/bin/copy-protected`
+(intentionally omitting `openssl` and `curl`).
 By default it executes `riffdbd --config /etc/riffdb/riffdbd.toml`. Because
 `riffdbd` fails closed when configuration, mode-`0600` digest keys, or TLS
 certificates are absent, mounting an empty `/etc/riffdb` directory will exit
@@ -139,10 +139,13 @@ riffdb \
   projections (`projections/`) live in `$RIFFDB_PILOT_DIR/data`. To stop and
   remove the pilot completely, run `docker rm -f riffdb-pilot && rm -rf
   "$RIFFDB_PILOT_DIR"`.
-- **Transition to a shared team pilot**: See `release/container/compose.yaml`
-  for the multi-container Docker Compose deployment and
-  [Helm Operations](operations/HELM-OPERATIONS.md) for Kubernetes StatefulSets,
-  TLS secrets, and readiness probes.
+- **Transition to Kubernetes**: Use
+  [Helm Operations](operations/HELM-OPERATIONS.md) for a CRD-free standalone
+  StatefulSet (`release/helm/riffdb/`), or the
+  [Kubernetes Operator](operations/KUBERNETES-OPERATOR.md)
+  (`release/helm/riffdb-operator/`) for multi-database standalone pools,
+  3-/5-voter HA Raft clusters, automated TLS/key rotation, and S3-compatible
+  backups/restores. See `release/container/compose.yaml` for Docker Compose.
 
 ## Option 3: Install Language CLI & Driver Packages
 

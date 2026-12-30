@@ -6,9 +6,10 @@ roles. They mutate state only by invoking compiled commands; RiffDB owns the
 concurrency checks, idempotency record, durable outcome, provenance, events,
 and projection progress.
 
-RiffDB `0.3.x` supports single-node operation, single-primary asynchronous and
-quorum-acknowledged follower replication, and incarnation-fenced primary
-promotion with optional automatic failover. Read
+RiffDB `0.3.x` supports single-node and multi-database (`1..=512`) operation,
+single-primary asynchronous and quorum-acknowledged follower replication,
+multi-database Raft control planes with optional automatic failover and
+storage-only hibernation, and a first-party Kubernetes Operator. Read
 [Compatibility](compatibility.md) and [Security](security.md) before choosing an
 environment.
 
@@ -24,6 +25,7 @@ environment.
 | Give an agent typed database tools | [MCP Agent Cookbook](mcp/agent-cookbook.md) |
 | Compare the safety model with PostgreSQL | [PostgreSQL Safety Comparison](tutorials/POSTGRESQL-COMPARISON.md) |
 | Deploy a production systemd service | [Production Systemd Deployment](operations/PRODUCTION-DEPLOYMENT.md) |
+| Run HA Raft clusters or multi-DB pools on Kubernetes | [Kubernetes Operator](operations/KUBERNETES-OPERATOR.md) / [Cluster Administration](operations/CLUSTER-ADMINISTRATION.md) |
 | Look up a command | [CLI Reference](reference/CLI.md) |
 
 ## The application boundary

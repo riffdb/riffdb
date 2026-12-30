@@ -280,8 +280,11 @@ deployment, follow [Installation](docs/installation.md). The exact server,
 client, hosted MCP, and stdio bridge settings are in
 [Configuration](docs/configuration.md).
 
-One daemon may host up to 32 isolated named databases. Select one on every
-public client:
+One daemon may host up to 512 isolated named databases (standalone or in a
+multi-database Raft HA cluster with shared bounded worker pools and optional
+storage hibernation; see
+[Multiple Databases](docs/operations/MULTIPLE-DATABASES.md)). Select one on
+every public client:
 
 ```bash
 riffdb --database ea --config "$HOME/.config/riffdb/client.toml" server health
@@ -334,6 +337,8 @@ the [MCP agent cookbook](docs/mcp/agent-cookbook.md).
 
 - [Installation](docs/installation.md)
 - [Production systemd deployment](docs/operations/PRODUCTION-DEPLOYMENT.md)
+- [Kubernetes Operator](docs/operations/KUBERNETES-OPERATOR.md) and [Helm Operations](docs/operations/HELM-OPERATIONS.md)
+- [Cluster Administration](docs/operations/CLUSTER-ADMINISTRATION.md) and [Multiple Databases](docs/operations/MULTIPLE-DATABASES.md)
 - [Configuration reference](docs/configuration.md)
 - [Offline backup and restore](docs/backup-restore.md)
 - [Upgrade and removal](docs/upgrade-removal.md)

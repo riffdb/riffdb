@@ -764,7 +764,8 @@ access = "owner_only" # or "owner_and_group"
 
 The explicit listener table cannot be mixed with `grpc_listen`, `--listen`, or
 `RIFFDB_LISTEN`. TLS has no cleartext fallback, trust-all
-mode, mutual-TLS selector, cipher-suite selector, or provider selector. The
+mode, cipher-suite selector, or provider selector (optional mutual TLS is
+enabled strictly by configuring `client_ca_certificate`). The
 certificate must contain the DNS/IP identity in `public_endpoint`; validation
 happens before bind. Certificate/key replacements are adopted atomically for
 new handshakes only after the complete pair validates. Unauthenticated
@@ -802,22 +803,33 @@ All database, backup, projection, source/receiver artifact, and key paths across
 the process must be pairwise lexically disjoint. The process opens every database and builds every graph
 before publishing readiness. One structural startup failure stops the process.
 
-When `riffdbd` runs in primary mode with `[databases.<alias>]` loaded from a
-configuration file (`--config` or `RIFFDB_CONFIG`), updating that file on disk
-reconciles added and removed database aliases online without interrupting peer
+When `riffdbd` runs with `[databases.<alias>]` loaded from a configuration file
+(`--config` or `RIFFDB_CONFIG`), updating that file on disk (including via
+atomic Kubernetes `ConfigMap` `..data` symlink swaps) reconciles database
+aliases and soft per-database limits online without interrupting peer
 databases:
 
-- Newly added `[databases.<alias>]` sections are validated, opened, and
-  published onto the gRPC and Hosted MCP routing tables only after startup and
-  disjoint-path checks succeed.
+- Newly added `[databases.<alias>]` sections (standalone or Raft control-plane
+  databases sharing the process cluster listener) are validated, opened, and
+  published onto the gRPC, Hosted HTTP, and Hosted MCP routing tables only
+  after startup and disjoint-path checks succeed.
 - Removed `[databases.<alias>]` sections (when at least one database remains
   configured) are atomically unpublished from the routing tables, drained,
   closed with a clean-close checkpoint, and released from their `redb` file
-  locks.
+  locks. Raft databases require clean control-store retirement
+  (`<alias>.control.redb.retired`) before online removal.
+- Soft per-database limits (`max_storage_bytes`, `max_write_rps`,
+  `write_burst`, `max_read_rps`, `read_burst`) reload atomically in place on
+  retained databases (including Raft primaries and followers) without a restart.
+- `capability_keys` and `idempotency_keys` files are also watched online
+  (`0600` fail-closed, rejecting malformed, world-readable, key-dropping, or
+  cross-namespace-colliding updates) so HMAC signing key rotations apply across
+  every hosted database without a restart (`ADR-0445`).
 - Any reload that fails TOML validation, introduces overlapping paths, mutates
   process-global listener/audience/key settings, or changes a retained
-  database's immutable storage paths or environment fails closed, logs a
-  `riffdbd config reload rejected` diagnostic, and retains the active inventory
+  database's immutable storage paths, `extent_profile`, `cache_profile`,
+  `idle_hibernate_seconds`, or environment fails closed, logs a
+  `configuration reload rejected` diagnostic, and retains the active inventory
   unchanged.
 
 Backup roots must be siblings. This is valid:
@@ -905,25 +917,35 @@ max_blocking_operations = 4
 blocking_worker_threads = 2
 max_coordinator_capacity = 32
 extent_profile = "compact"
+cache_profile = "compact"
 idle_hibernate_seconds = 300
 ```
 
-- `max_storage_bytes` (`65_536..`): refuses new state-growing
+- `max_storage_bytes` (`65_536..`, online-reloadable): refuses new state-growing
   commands, contract deployments, migrations, and capability creations with typed
-  `Overloaded` when the authoritative database file plus journal footprint
-  reaches or exceeds the ceiling. Reads, `ResolveCommandOutcome`,
+  `Overloaded` when the database's total on-disk footprint across authoritative
+  `redb`, journal, derived sidecar, projections, outbox, and backups reaches or
+  exceeds the ceiling (`ADR-0445`). Reads, `ResolveCommandOutcome`,
   `RevokeCapability`, and application exports (`StartApplicationExport`,
   `GetApplicationExportPage`, `GetApplicationExport`, `CancelApplicationExport`)
   remain permitted at the storage ceiling so data and outcomes are never stranded.
-- `max_write_rps` (`1..=1_000_000`) and optional `write_burst` (`1..=1_000_000`,
-  default `max_write_rps`): monotonic token-bucket governor for mutating commands
-  and administration writes.
-- `max_read_rps` (`1..=1_000_000`) and optional `read_burst` (`1..=1_000_000`,
-  default `max_read_rps`): monotonic token-bucket governor for reads, queries, and
-  export scans (`GetHealth` and `GetStatistics` probes are exempt).
+- `max_write_rps` (`1..=1_000_000`, online-reloadable) and optional `write_burst`
+  (`1..=1_000_000`, default `max_write_rps`): monotonic token-bucket governor
+  for mutating commands and administration writes.
+- `max_read_rps` (`1..=1_000_000`, online-reloadable) and optional `read_burst`
+  (`1..=1_000_000`, default `max_read_rps`): monotonic token-bucket governor for
+  reads, queries, and export scans (`GetHealth` and `GetStatistics` probes are
+  exempt).
 - `max_blocking_operations` (`1..=256`), `blocking_worker_threads` (`1..=8`), and
-  `max_coordinator_capacity` (`1..=4_096`): override the per-database blocking pool
-  and commit coordinator queue bounds.
+  `max_coordinator_capacity` (`1..=4_096`): override the per-database blocking
+  concurrency permit bound and commit coordinator queue bounds over the shared
+  process-wide worker pools (`ADR-0446`).
+- `cache_profile` (`"standard"` or `"compact"`, default `"standard"`, requires
+  restart): selects per-database `redb` and locator cache ceilings (`ADR-0446`).
+  `"standard"` uses `12 MiB` primary `redb`, `4 MiB` derived sidecar, and up to
+  `16 MiB` locator cache; `"compact"` bounds them to `2 MiB` primary `redb`,
+  `512 KiB` derived sidecar, and `1 MiB` locator cache without weakening
+  durability or recovery guarantees.
 - `extent_profile` (`"standard"` or `"compact"`, default `"standard"`): selects
   the per-database journal extent profile. `"standard"` uses `128 MiB` extents;
   `"compact"` uses `8 MiB` extents. A follower keeps no journal; once promoted,
@@ -954,15 +976,20 @@ idle_hibernate_seconds = 300
   extents in place and seals extents that contain materialized history stubs
   before opening the next generation at the newly configured capacity.
 - `idle_hibernate_seconds` (`1..=86_400`, default absent): enables scale-to-zero
-  idle hibernation for a database in multi-database hosting. When no gRPC or
-  hosted MCP request has touched the database for `idle_hibernate_seconds`, and
-  the database has no active service jobs, no active commit notification
-  subscribers, and zero pending outbox deliveries, the supervisor cleanly drains
-  the database's runtime graph, commits a clean-close certificate, and releases
-  its exclusive `redb` file lock and worker threads while keeping the process and
-  alias routes alive. The next gRPC or hosted MCP request targeting the
-  hibernated database transparently wakes it via single-flight initialization
-  before dispatching the request.
+  idle hibernation for a database in multi-database hosting. When no gRPC,
+  hosted HTTP, or hosted MCP request has touched the database for
+  `idle_hibernate_seconds`, and the database has no active service jobs, no
+  active commit notification subscribers, and zero pending outbox deliveries,
+  the supervisor cleanly drains the database's runtime graph, commits a
+  clean-close certificate, and releases its exclusive `redb` file lock and data
+  caches while keeping the process and alias routes alive. On Raft-enabled
+  databases, `idle_hibernate_seconds` performs **storage-only hibernation**
+  (`ADR-0446`): once membership is settled with zero learners and all voters
+  caught up, data `redb` closes while OpenRaft, `<alias>.control.redb`, vote
+  fencing, and `AppendBatch` heartbeats remain resident so leases and failover
+  are uninterrupted. The next client request, replication stream, or
+  promotion/demotion event transparently wakes data storage via single-flight
+  role-verified initialization before dispatching.
 
 Optional hosted MCP settings:
 

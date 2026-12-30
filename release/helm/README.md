@@ -1,8 +1,19 @@
-# RiffDB Helm chart
+# RiffDB Helm charts
 
-Deploys `riffdbd`, its TLS pass-through proxy, and the storage an operator has
-to reason about. Rendered output is committed under `rendered/` and checked by
-`./scripts/check-helm-render`.
+This directory contains two independently supported Helm charts:
+
+- **`release/helm/riffdb/`** (documented below) — CRD-free standalone chart for
+  a single-replica `riffdbd` StatefulSet, its TLS pass-through proxy, and
+  retained storage. Rendered output is committed under `rendered/` and checked
+  by `./scripts/check-helm-render`.
+- **`release/helm/riffdb-operator/`** ([chart README](riffdb-operator/README.md),
+  [Kubernetes Operator handbook](../../docs/operations/KUBERNETES-OPERATOR.md)) —
+  first-party Rust Kubernetes Operator (`riffdb-operator`) + `riffdb.dev/v1alpha1`
+  CRDs for multi-database standalone pools (`1..=512` DBs), 3-/5-voter HA Raft
+  clusters (`1..=512` DBs), automated TLS/digest-key rotation, storage-only
+  Raft hibernation, rolling switchover upgrades, and S3-compatible
+  backups/restores. Rendered output is checked by
+  `./scripts/check-operator-helm-render` and `./scripts/check-operator-crds`.
 
 ## Why this exists alongside `release/kubernetes/riffdb.yaml`
 
@@ -16,13 +27,13 @@ This chart deploys the same workload with the parts an operator must set
 exposed as values, and makes the proof Jobs opt-in
 (`acceptanceJobs.enabled`, default `false`).
 
-## What is deliberately not configurable
+## What is deliberately not configurable (standalone chart)
 
-`docs/known-limitations.md` records that `riffdbd` exposes only the documented
-POC configuration fields, with no external network metrics listener (only an
-optional loopback-only metrics listener and persistent soak flight recorder),
-storage-engine selector, general tuning surface, or secret value in TOML. The
-chart adds no knob beyond that surface. In particular:
+The standalone `release/helm/riffdb` chart exposes only the documented
+`riffdbd` configuration surface, with no external network metrics listener
+(only an optional loopback-only metrics listener and persistent soak flight
+recorder), storage-engine selector, general tuning surface, or secret value in
+TOML. The chart adds no knob beyond that surface. In particular:
 
 - **No secret values are templated.** Certificate chain, private key,
   capability keys, idempotency keys, readiness credential, and probe trust

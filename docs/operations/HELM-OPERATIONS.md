@@ -1,9 +1,20 @@
 # Helm Operations
 
-The RiffDB Helm chart is the supported Kubernetes packaging surface for
-RiffDB. It assembles existing safe binaries and references Secrets
-that an operator provisions separately. It does not create credentials,
-capabilities, application installations, or any other authority.
+The standalone RiffDB Helm chart (`release/helm/riffdb/`) is the supported
+CRD-free Kubernetes packaging surface for deploying a single-replica `riffdbd`
+StatefulSet with operator-provisioned Secrets. It assembles existing safe
+binaries and references Secrets that an operator provisions separately. It does
+not create credentials, capabilities, application installations, or any other
+authority.
+
+> [!TIP]
+> **Multi-database pools or automated HA Raft clusters on Kubernetes?** Use the
+> first-party [Kubernetes Operator](KUBERNETES-OPERATOR.md)
+> (`release/helm/riffdb-operator/`), which orchestrates `1..=512` databases per
+> standalone or 3-/5-voter Raft cluster, automated TLS and digest-key rotation,
+> split primary balancing, storage-only Raft hibernation, rolling switchover
+> upgrades, and S3-compatible backups/restores. Both charts are independently
+> supported and coexist without conflict.
 
 The chart is intended for a controlled design-partner network.
 Network policy, ingress allowlists, certificate issuance, Secret

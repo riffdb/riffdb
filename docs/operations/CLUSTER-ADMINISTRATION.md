@@ -13,6 +13,31 @@ service audit like other administration. No MCP tool and no application SDK
 call reaches them, and no request names an epoch, term, vote or
 designation.
 
+## Multi-database Raft clusters and Kubernetes orchestration
+
+A single `riffdbd` process may host `1..=512` independent Raft databases
+sharing one mTLS cluster listener with transport-level `AppendBatch` heartbeat
+coalescing (`ADR-0444`). Pass `--database <alias>` (or configure `database =
+"<alias>"` in `client.toml`) on every `riffdb cluster ...` command to target a
+specific database's Raft group. Each database maintains its own
+`<alias>.control.redb`, cluster ID, membership, policy, primary designation,
+and switchover/failover lifecycle independently of sibling databases on the
+same host.
+
+- **Online Raft retirement:** After removing a member with `riffdb cluster
+  member remove` and retiring its local control store to
+  `<alias>.control.redb.retired`, removing `[databases.<alias>]` from
+  `riffdbd.toml` releases that database online without restarting sibling Raft
+  databases (`ADR-0445`).
+- **Storage-only Raft hibernation:** Configuring `idle_hibernate_seconds` on a
+  Raft database closes idle data `redb` storage and workers while keeping
+  OpenRaft, `<alias>.control.redb`, vote fencing, and `AppendBatch` heartbeats
+  resident (`ADR-0446`).
+- **Kubernetes automation:** For automated 3- or 5-voter multi-database Raft
+  provisioning, split primary balancing, TLS and digest-key rotation, rolling
+  switchover upgrades, and S3-compatible backups on Kubernetes, use the
+  first-party [Kubernetes Operator](KUBERNETES-OPERATOR.md).
+
 ## Creating the cluster
 
 ```bash
