@@ -4,7 +4,7 @@
 
 RiffDB unifies ACID transactions, online schema migrations, bounded analytics, full-text + vector hybrid search, live reactive queries, durable events, compensating sagas, and native MCP exposure inside one single-binary engine — with one total order, one freshness model, and one backup unit.
 
-[Handbook](docs/README.md) · [60-Second Quickstart](#60-second-quickstart) · [Why RiffDB](#why-riffdb) · [Benchmarks](#verified-performance-v030-vs-native-postgresql-187) · [Kubernetes & HA](#architecture--production-deployment) · [Security](docs/security.md)
+[Handbook](https://docs.riffdb.com/) · [60-Second Quickstart](#60-second-quickstart) · [Why RiffDB](#why-riffdb) · [Benchmarks](#verified-performance-v030-vs-native-postgresql-187) · [Kubernetes & HA](#architecture--production-deployment) · [Security](https://docs.riffdb.com/security.html)
 
 > **Current release:** `0.3.0` (`MIT OR Apache-2.0`) · Linux (`x86_64`, `aarch64`) and Apple Silicon macOS (`aarch64-apple-darwin`) · First-party SDKs for **Rust, TypeScript, Python, and Go** + native **MCP**.
 
@@ -16,10 +16,10 @@ Modern SaaS and agent-built backends routinely stitch together five separate sys
 
 RiffDB removes the seams by construction: **committed means indexed means deliverable**, inside one total order, behind one typed freshness vocabulary, in one backup unit.
 
-Two boundaries keep the design honest (see [Why RiffDB Exists](docs/VISION.md)):
+Two boundaries keep the design honest (see [Why RiffDB Exists](https://docs.riffdb.com/VISION.html)):
 
 - **Opinions live only in the data layer.** RiffDB's capability model governs data authority — what an application principal may read and write. It does not own end-user identity, sessions, sign-in flows, or OAuth. Bring your own framework, language, and auth provider.
-- **Everything is à la carte, and no one is trapped.** Use compiled transactions without search; use events without analytics. When a workload outgrows an opinionated pillar, the changelog and [symbolic export](docs/operations/APPLICATION-EXPORT.md) remain first-party supported surfaces.
+- **Everything is à la carte, and no one is trapped.** Use compiled transactions without search; use events without analytics. When a workload outgrows an opinionated pillar, the changelog and [symbolic export](https://docs.riffdb.com/operations/APPLICATION-EXPORT.html) remain first-party supported surfaces.
 
 ---
 
@@ -30,83 +30,89 @@ Two boundaries keep the design honest (see [Why RiffDB Exists](docs/VISION.md)):
 | **Compiled ACID Commands** | Mutations run only through compiled `.riff` contracts. The engine enforces partition-scoped conflict keys, invariants (`checked_by`), idempotent retries, durable outcomes, events, provenance, and outbox intent in one atomic commit. |
 | **Bounded RiffQL & Analytics** | Formal, read-only `.riffq` query modules compiled and locked ahead of time. Explicit page bounds (`take` / `Limit<MAX>`), cursor pagination, causal read-after-commit sessions, conditional aggregates, quantiles, and columnar projections. |
 | **Native Full-Text & Vector Hybrid Search** | Built-in stemmed fuzzy BM25 with snippets, trigram regex search, HNSW vector similarity, and Reciprocal Rank Fusion (RRF) hybrid ranking — updated in the same commit order as authoritative state. |
-| **Reactive Streams, Live Queries & Sagas** | Durable domain events, outbox delivery, [live named queries](docs/reactive/LIVE-QUERIES.md), [contextual agent subscriptions](docs/reactive/CONTEXTUAL-SUBSCRIPTIONS.md), [fenced workflow leases](docs/contracts/WORKFLOWS.md), and compensating sagas. |
-| **Safety by Construction** | Server-side expiring capability records, [compiled row policies](docs/security/ROW-POLICIES.md), [secret field classification](docs/security/SECRET-FIELDS.md) with redaction before logs/metrics/MCP/errors, loopback-or-TLS-only listeners, and `#![forbid(unsafe_code)]` across first-party crates. |
-| **4 First-Party SDKs + Native MCP** | Offline codegen from one locked contract into typed **Rust**, **TypeScript**, **Python**, and **Go** clients (backed by a shared Rust driver boundary — never reimplementing TLS, retries, or causal semantics) plus policy-filtered **MCP** tools and VS Code / LSP / Tree-sitter [editor tooling](docs/getting-started/EDITOR-TOOLING.md). |
-| **Zero-Downtime Online Migrations** | Versioned [contract migrations](docs/contracts/MIGRATIONS.md) with separation-of-duties `push --migrate`, dual-version forward shims, batched backfill gates, and explicit revision retirement fencing. |
-| **HA Clustering, Operator & Multi-DB** | Single-primary async or quorum follower replication, 3- or 5-voter Raft HA clusters with automatic failover, a first-party Rust [Kubernetes Operator](docs/operations/KUBERNETES-OPERATOR.md), standalone [Helm chart](docs/operations/HELM-OPERATIONS.md), S3-compatible backups/PITR, and up to **512 isolated databases** per daemon or HA cluster with idle storage hibernation. |
+| **Reactive Streams, Live Queries & Sagas** | Durable domain events, outbox delivery, [live named queries](https://docs.riffdb.com/reactive/LIVE-QUERIES.html), [contextual agent subscriptions](https://docs.riffdb.com/reactive/CONTEXTUAL-SUBSCRIPTIONS.html), [fenced workflow leases](https://docs.riffdb.com/contracts/WORKFLOWS.html), and compensating sagas. |
+| **Safety by Construction** | Server-side expiring capability records, [compiled row policies](https://docs.riffdb.com/security/ROW-POLICIES.html), [secret field classification](https://docs.riffdb.com/security/SECRET-FIELDS.html) with redaction before logs/metrics/MCP/errors, loopback-or-TLS-only listeners, and `#![forbid(unsafe_code)]` across first-party crates. |
+| **4 First-Party SDKs + Native MCP** | Offline codegen from one locked contract into typed **Rust**, **TypeScript**, **Python**, and **Go** clients (backed by a shared Rust driver boundary — never reimplementing TLS, retries, or causal semantics) plus policy-filtered **MCP** tools and VS Code / LSP / Tree-sitter [editor tooling](https://docs.riffdb.com/getting-started/EDITOR-TOOLING.html). |
+| **Zero-Downtime Online Migrations** | Versioned [contract migrations](https://docs.riffdb.com/contracts/MIGRATIONS.html) with separation-of-duties `push --migrate`, dual-version forward shims, batched backfill gates, and explicit revision retirement fencing. |
+| **HA Clustering, Operator & Multi-DB** | Single-primary async or quorum follower replication, 3- or 5-voter Raft HA clusters with automatic failover, a first-party Rust [Kubernetes Operator](https://docs.riffdb.com/operations/KUBERNETES-OPERATOR.html), standalone [Helm chart](https://docs.riffdb.com/operations/HELM-OPERATIONS.html), S3-compatible backups/PITR, and up to **512 isolated databases** per daemon or HA cluster with idle storage hibernation. |
 
 ---
 
-## Show, Don't Tell
+## Show, Don't Tell: Metering AI Usage Credits Without Races or Double-Charges
 
-In a typical backend, reserving from a shared budget requires coordinating transaction isolation, `SELECT ... FOR UPDATE` lock ordering, idempotency tables, outbox rows, and query pagination across handwritten code. In RiffDB, you declare the rules once in a contract and a named query module.
+Every AI SaaS app meters workspace credits across concurrent agent tool calls and API requests. In a typical stack, preventing negative balances and double-charges on retries means coordinating `SELECT ... FOR UPDATE`, an idempotency table, a transactional outbox for billing webhooks, and cache invalidation in application code. In RiffDB, you declare the contract and bounded query once:
 
 ### 1. Declare the write contract (`.riff`)
 
 ```riff
-command ReserveBudget {
+command SpendCredits {
   input request_id: string<128>
   input org_id: uuid
-  input envelope_id: uuid
+  input wallet_id: uuid
   input amount: u64
   idempotency_key request_id
 
-  mutate BudgetEnvelope(org_id, envelope_id) as env else EnvelopeMissing {}
-  require SufficientFunds: env.remaining >= amount else InsufficientFunds {
-    remaining: env.remaining
+  mutate WorkspaceWallet(org_id, wallet_id) as wallet else WalletMissing {}
+  require SufficientCredits: wallet.balance >= amount else InsufficientCredits {
+    balance: wallet.balance
   }
 
-  set env.remaining = env.remaining - amount checked_by SufficientFunds
-  return Reserved { remaining: env.remaining }
+  set wallet.balance = wallet.balance - amount checked_by SufficientCredits
+  emit CreditsSpent {
+    org_id: org_id,
+    wallet_id: wallet_id,
+    amount: amount,
+    remaining: wallet.balance
+  }
+  return Debited { remaining: wallet.balance }
 }
 ```
 
 ### 2. Declare the bounded read (`.riffq`)
 
 ```riffql
-query ActiveEnvelopes($org_id: uuid, $min_remaining: u64) {
-  many envelopes from BudgetEnvelope
-    where org_id == $org_id && remaining >= $min_remaining
-    order by envelope_id asc
+query WorkspaceWallets($org_id: uuid, $min_balance: u64) {
+  many wallets from WorkspaceWallet
+    where org_id == $org_id && balance >= $min_balance
+    order by wallet_id asc
     take 50
 }
 ```
 
 ### 3. Call the generated typed client (TypeScript, Python, Go, Rust, or MCP)
 
-When two callers race for the last `100` units on `(org_id, envelope_id)` and one caller retries after a dropped connection, the storage boundary enforces both conflict serialization and idempotent replay identically across every SDK and MCP tool:
+When two parallel agent runs race for a workspace's last `100` credits and one retries after a dropped connection, the storage boundary enforces conflict serialization, atomic event emission, and idempotent replay identically across every SDK and MCP tool:
 
 ```ts
 import { DriverGeneratedApplicationTransport } from "@riffdb/client";
-import { BudgetClient } from "./generated/typescript/client.js";
+import { UsageClient } from "./generated/typescript/client.js";
 
-const db = await BudgetClient.connectFromEnv(DriverGeneratedApplicationTransport);
+const db = await UsageClient.connectFromEnv(DriverGeneratedApplicationTransport);
 const session = db.causalSession();
 
-// Caller A and Caller B race concurrently for the last 100 units:
-const [a, b] = await Promise.all([
-  session.reserveBudget({ request_id: "req-a-001", org_id: orgId, envelope_id: envelopeId, amount: 100n }),
-  session.reserveBudget({ request_id: "req-b-001", org_id: orgId, envelope_id: envelopeId, amount: 100n }),
+// Two parallel agent tool calls race for the workspace's last 100 credits:
+const [runA, runB] = await Promise.all([
+  session.spendCredits({ request_id: "call-a-001", org_id: orgId, wallet_id: walletId, amount: 100n }),
+  session.spendCredits({ request_id: "call-b-001", org_id: orgId, wallet_id: walletId, amount: 100n }),
 ]);
-// Exactly one succeeds: { outcome: "Reserved", remaining: 0n } (commitSequence: 42n, replayed: false)
-// The other gets a typed refusal: { outcome: "InsufficientFunds", remaining: 0n }
+// Exactly one succeeds: { outcome: "Debited", remaining: 0n } (commitSequence: 42n, replayed: false)
+// The other gets a typed refusal: { outcome: "InsufficientCredits", balance: 0n }
 
-// Caller A retries after a network timeout with the same request_id:
-const retry = await session.reserveBudget({
-  request_id: "req-a-001",
+// Agent A retries after a network timeout with the same request_id:
+const retry = await session.spendCredits({
+  request_id: "call-a-001",
   org_id: orgId,
-  envelope_id: envelopeId,
+  wallet_id: walletId,
   amount: 100n,
 });
-// retry.replayed === true && retry.commitSequence === a.commitSequence (same commit 42n, zero double-spend)
+// retry.replayed === true && retry.commitSequence === runA.commitSequence (same commit 42n, zero double-charge)
 
 // Read back the updated projection with automatic read-after-commit freshness:
-const page = await session.activeEnvelopes({ org_id: orgId, min_remaining: 0n });
+const page = await session.workspaceWallets({ org_id: orgId, min_balance: 0n });
 await db.close();
 ```
 
-The [PostgreSQL budget comparison](examples/budget-comparison/README.md) keeps a correct PostgreSQL implementation alongside RiffDB and tests four deliberately unsafe PostgreSQL variants ([safety report](examples/budget-comparison/fixtures/safety/report-v1.json)). A pattern described as impossible in RiffDB is absent from RiffDB's **supported application mutation surface** — not a claim about malicious administrators, filesystem compromise, defects, or features outside the documented scope. Unsafe PostgreSQL variants are correctness evidence only and are excluded from all benchmarks.
+For a runnable head-to-head crash-recovery and safety suite comparing RiffDB against PostgreSQL — including four deliberately unsafe PostgreSQL variants — see the [PostgreSQL comparison workspace](examples/budget-comparison/README.md) and its checked [safety report](examples/budget-comparison/fixtures/safety/report-v1.json). A pattern described as impossible in RiffDB is absent from RiffDB's **supported application mutation surface** — not a claim about malicious administrators, filesystem compromise, defects, or features outside the documented scope. Unsafe PostgreSQL variants are correctness evidence only and are excluded from all benchmarks.
 
 ---
 
@@ -119,10 +125,10 @@ The [PostgreSQL budget comparison](examples/budget-comparison/README.md) keeps a
 | **TypeScript** (Node 20+) | `npm install --save-dev @riffdb/cli@0.3.0` | `npm install @riffdb/client@0.3.0` |
 | **Python** (CPython 3.11+ `abi3`) | `pip install riffdb-cli==0.3.0` | `pip install riffdb==0.3.0` |
 | **Rust** (Rust 1.99.1) | `cargo install riffdb-cli --version 0.3.0` | `cargo add riffdb-client-rust@0.3.0` |
-| **Go** (Go 1.24+) | Prebuilt archive ([Installation](docs/installation.md)) | `go get riffdb.dev/application@v0.3.0` |
+| **Go** (Go 1.24+) | Prebuilt archive ([Installation](https://docs.riffdb.com/installation.html)) | `go get riffdb.dev/application@v0.3.0` |
 | **Container / Kubernetes** | `ghcr.io/riffdb/riffdb:0.3.0` | Helm (`oci://ghcr.io/riffdb/riffdb/charts/riffdb`) & Operator (`oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator`) |
 
-See [Driver and CLI Packages](docs/getting-started/PACKAGE-INSTALLATION.md) and [Installation](docs/installation.md) for checksum verification, Docker pilots, and systemd services.
+See [Driver and CLI Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html) and [Installation](https://docs.riffdb.com/installation.html) for checksum verification, Docker pilots, and systemd services.
 
 ### Scaffold and run a live local app
 
@@ -144,7 +150,7 @@ riffdb dev
 
 `riffdb dev` compiles your `.riff` contract and `.riffq` queries, locks their cryptographic identities, generates typed client bindings offline, and boots an isolated ephemeral `riffdbd` server with seeded data and scoped credentials — without exposing raw schema IDs, field masks, encoded keys, or kernel RPCs to application code.
 
-Next steps: [Your First Application](docs/getting-started/FIRST-APPLICATION.md) · [Database-Shaped Project Workflow](docs/getting-started/DATABASE-WORKFLOW.md) · [Agent Application Quickstart](docs/getting-started/AGENT-APPLICATION-QUICKSTART.md) · [Contract Reference](docs/contracts/README.md) · [RiffQL Reference](docs/riffql/LANGUAGE.md)
+Next steps: [Your First Application](https://docs.riffdb.com/getting-started/FIRST-APPLICATION.html) · [Database-Shaped Project Workflow](https://docs.riffdb.com/getting-started/DATABASE-WORKFLOW.html) · [Agent Application Quickstart](https://docs.riffdb.com/getting-started/AGENT-APPLICATION-QUICKSTART.html) · [Contract Reference](https://docs.riffdb.com/contracts/index.html) · [RiffQL Reference](https://docs.riffdb.com/riffql/LANGUAGE.html)
 
 ---
 
@@ -162,7 +168,7 @@ Measured on an 8-vCPU `AMD EPYC 9B45` host (30 GiB RAM, balanced durable SSD, `s
 | **OLTP interactive baseline** (85R/15W, `c = 8`) | 12,872 ops/s (`246 µs` p50) | — | **51,302 ops/s** (`26 µs` p50) | Bare PG leads on raw single-row OLTP |
 | **OLTP write-only baseline** (100% writes, `c = 8`) | 2,430 ops/s (`2,097 µs` p50) | — | **8,205 ops/s** (`950 µs` p50) | PG leads on unguarded write-only throughput |
 
-> **Honest scope:** RiffDB is engineered for multi-tenant SaaS workloads where transactions, invariants, search, vectors, analytics, and events live in one boundary. On bare single-row interactive or write-only OLTP without RiffDB's compiled command, idempotency, provenance, and projection envelope, native PostgreSQL is faster. Multi-node partitioned write placement and distributed cross-partition consensus remain outside the `0.3.x` series (see [Compatibility](docs/compatibility.md) and [Multi-Node Release Qualification](docs/operations/MULTI-NODE-QUALIFICATION.md)).
+> **Honest scope:** RiffDB is engineered for multi-tenant SaaS workloads where transactions, invariants, search, vectors, analytics, and events live in one boundary. On bare single-row interactive or write-only OLTP without RiffDB's compiled command, idempotency, provenance, and projection envelope, native PostgreSQL is faster. Multi-node partitioned write placement and distributed cross-partition consensus remain outside the `0.3.x` series (see [Compatibility](https://docs.riffdb.com/compatibility.html) and [Multi-Node Release Qualification](https://docs.riffdb.com/operations/MULTI-NODE-QUALIFICATION.html)).
 
 ---
 
@@ -203,8 +209,8 @@ Measured on an 8-vCPU `AMD EPYC 9B45` host (30 GiB RAM, balanced durable SSD, `s
 
 Choose the packaging path that matches your operational footprint:
 
-- **Single-replica standalone (no CRDs):** `release/helm/riffdb/` ([Helm Operations](docs/operations/HELM-OPERATIONS.md))
-- **Multi-database pools & 3-/5-voter HA Raft clusters:** first-party Rust [Kubernetes Operator](docs/operations/KUBERNETES-OPERATOR.md) (`release/helm/riffdb-operator/`), managing `RiffDBCluster`, `RiffDBDatabase`, `RiffDBBackup`, `RiffDBScheduledBackup`, and `RiffDBRestore` with automated TLS & digest-key rotation, lossless rolling switchover upgrades, primary balancing, and S3-compatible off-cluster backups/PITR.
+- **Single-replica standalone (no CRDs):** `release/helm/riffdb/` ([Helm Operations](https://docs.riffdb.com/operations/HELM-OPERATIONS.html))
+- **Multi-database pools & 3-/5-voter HA Raft clusters:** first-party Rust [Kubernetes Operator](https://docs.riffdb.com/operations/KUBERNETES-OPERATOR.html) (`release/helm/riffdb-operator/`), managing `RiffDBCluster`, `RiffDBDatabase`, `RiffDBBackup`, `RiffDBScheduledBackup`, and `RiffDBRestore` with automated TLS & digest-key rotation, lossless rolling switchover upgrades, primary balancing, and S3-compatible off-cluster backups/PITR.
 
 ```bash
 helm install riffdb-operator oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator \
@@ -215,11 +221,11 @@ helm install riffdb-operator oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator 
 
 ### Documentation & Operations Directory
 
-- **Language SDKs & MCP:** [Rust](docs/sdks/RUST.md) · [TypeScript](docs/getting-started/TYPESCRIPT-APPLICATIONS.md) · [Python](docs/python-driver.md) · [Go](docs/sdks/GO.md) · [MCP Agent Cookbook](docs/mcp/agent-cookbook.md)
-- **Operations:** [Installation](docs/installation.md) · [Configuration](docs/configuration.md) · [Production Systemd](docs/operations/PRODUCTION-DEPLOYMENT.md) · [Kubernetes Operator](docs/operations/KUBERNETES-OPERATOR.md) · [Helm Operations](docs/operations/HELM-OPERATIONS.md) · [Cluster Administration](docs/operations/CLUSTER-ADMINISTRATION.md) · [Multiple Databases](docs/operations/MULTIPLE-DATABASES.md)
-- **Reliability & Security:** [Backup & Restore](docs/backup-restore.md) · [Upgrade & Removal](docs/upgrade-removal.md) · [Security Posture](docs/security.md) · [Compatibility](docs/compatibility.md) · [Release Verification](docs/release.md)
+- **Language SDKs & MCP:** [Rust](https://docs.riffdb.com/sdks/RUST.html) · [TypeScript](https://docs.riffdb.com/getting-started/TYPESCRIPT-APPLICATIONS.html) · [Python](https://docs.riffdb.com/python-driver.html) · [Go](https://docs.riffdb.com/sdks/GO.html) · [MCP Agent Cookbook](https://docs.riffdb.com/mcp/agent-cookbook.html)
+- **Operations:** [Installation](https://docs.riffdb.com/installation.html) · [Configuration](https://docs.riffdb.com/configuration.html) · [Production Systemd](https://docs.riffdb.com/operations/PRODUCTION-DEPLOYMENT.html) · [Kubernetes Operator](https://docs.riffdb.com/operations/KUBERNETES-OPERATOR.html) · [Helm Operations](https://docs.riffdb.com/operations/HELM-OPERATIONS.html) · [Cluster Administration](https://docs.riffdb.com/operations/CLUSTER-ADMINISTRATION.html) · [Multiple Databases](https://docs.riffdb.com/operations/MULTIPLE-DATABASES.html)
+- **Reliability & Security:** [Backup & Restore](https://docs.riffdb.com/backup-restore.html) · [Upgrade & Removal](https://docs.riffdb.com/upgrade-removal.html) · [Security Posture](https://docs.riffdb.com/security.html) · [Compatibility](https://docs.riffdb.com/compatibility.html) · [Release Verification](https://docs.riffdb.com/release.html)
 
-> **Operational note on destructive restore:** Offline destructive restore preserves `DatabaseId`, rotates the durable `history_incarnation` fence, and rewinds sequence allocators. Sequences from the destroyed suffix can later be reused; every locator, cursor, idempotency assumption, and authorization fact from that suffix must be discarded. Read [Backup and Restore](docs/backup-restore.md) before operating it.
+> **Operational note on destructive restore:** Offline destructive restore preserves `DatabaseId`, rotates the durable `history_incarnation` fence, and rewinds sequence allocators. Sequences from the destroyed suffix can later be reused; every locator, cursor, idempotency assumption, and authorization fact from that suffix must be discarded. Read [Backup and Restore](https://docs.riffdb.com/backup-restore.html) before operating it.
 
 ---
 
@@ -258,7 +264,7 @@ cargo run -p riffdb-cli -- dev --seed
 
 ### Verification & Release Gates
 
-Release verification requires all three commands to pass from a clean checkout (see [Release Verification](docs/release.md)):
+Release verification requires all three commands to pass from a clean checkout (see [Release Verification](https://docs.riffdb.com/release.html)):
 
 ```bash
 ./scripts/ci-all
