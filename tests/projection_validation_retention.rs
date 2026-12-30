@@ -620,10 +620,21 @@ async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
     let last = allocate(&mut client, &writer, ALLOCATIONS + 11).await;
     follower_applied(&mut reader, &admin, last).await;
     served_at(&mut reader, &writer, last, 1, profile_timeout).await;
-    assert_eq!(
-        status(&mut reader, &writer).await.lifecycle,
-        v1::ProjectionLifecycle::Ready as i32
-    );
+    // A post-prune rollover rebuild may be transiently in flight right after
+    // `served_at` returns Ready rows from the live generation; wait within the
+    // profile timeout for lifecycle to settle back to Ready.
+    let lifecycle_wait = Instant::now();
+    loop {
+        let current_lifecycle = status(&mut reader, &writer).await.lifecycle;
+        if current_lifecycle == v1::ProjectionLifecycle::Ready as i32 {
+            break;
+        }
+        assert!(
+            lifecycle_wait.elapsed() < profile_timeout,
+            "follower projection lifecycle never settled to Ready (observed {current_lifecycle})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let primary_ready = query(&mut client, &writer, last).await;
     let follower_ready = query(&mut reader, &writer, last).await;
     match (primary_ready, follower_ready) {

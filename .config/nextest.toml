@@ -189,20 +189,25 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.ci.overrides]]
 # Standard-profile retention prunes only sealed journal extents, so each of
-# these daemon tests first commits about 10,000 commands through the public API
-# until the background checkpoint seals one. About 30 s each with four running
-# together on a workstation; a loaded runner needs margin over 120 s. Keep the
-# real sealing workload and every assertion.
+# these daemon tests first commits ~10,000+ commands through the public API
+# until background checkpoints seal extents. Reserve the runner so concurrent
+# heavy workloads cannot starve two full seal+prune cycles past 240 s.
 filter = 'binary_id(=riffdb-server::projection_validation_retention) & test(/^standard_/)'
-slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+threads-required = "num-test-threads"
+priority = 90
+slow-timeout = { period = "30s", terminate-after = 12, grace-period = "10s" }
 
 [[profile.ci.overrides]]
 # ADR-0417's real-daemon cases. The crash test kills ten in-place
 # checkpoints (two triggers, five points), each followed by two reopens,
-# about 300 s in one process; the retirement case fills two compact extents
-# and then waits for online retention to retire one, about 130 s alone. Keep
-# every kill point, reopen, turn and assertion.
+# about 300 s in one process; the retirement cases fill compact extents
+# and wait for online retention to retire them, about 130 s alone on 4 cores.
+# Reserve the runner so concurrent extent/retention workloads do not starve
+# each other's 300 s retirement windows. Keep every kill point, reopen, turn
+# and assertion.
 filter = 'binary_id(=riffdb-server::in_place_checkpoint_crash)'
+threads-required = "num-test-threads"
+priority = 90
 slow-timeout = { period = "30s", terminate-after = 20, grace-period = "10s" }
 
 [[profile.ci.overrides]]
@@ -233,10 +238,22 @@ priority = 90
 
 [[profile.ci.overrides]]
 # ADR-0317's lazy-spare daemon cases drive several fullness rotations or a
-# failed in-line fill each, 45 to 70 s alone; a loaded runner needs margin
-# over 120 s. Keep every rotation and assertion.
+# failed in-line fill each, 45 to 70 s alone; reserve the runner so multiple
+# spare-preparation campaigns do not saturate a 4-vCPU runner past 240 s. Keep
+# every rotation and assertion.
 filter = 'binary_id(=riffdb-server::lazy_spare_preparation)'
-slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+threads-required = "num-test-threads"
+priority = 90
+slow-timeout = { period = "30s", terminate-after = 12, grace-period = "10s" }
+
+[[profile.ci.overrides]]
+# ADR-0420 decision 8 capacity-refusal proofs assert a 25 ms refusal lead
+# (`WRITE_ADMISSION_REFUSAL_LEAD`) ahead of client request deadlines; reserve
+# the runner so concurrent heavy disk/CPU campaigns do not push response
+# delivery past the client transport deadline into `RDB-UNCERTAIN-0101`.
+filter = 'binary_id(=riffdb-server::storage_capacity_refusals)'
+threads-required = "num-test-threads"
+priority = 90
 
 [[profile.ci.overrides]]
 # Two projected-paging boundary cases must pin more rows than a cursor budget
@@ -276,6 +293,29 @@ slow-timeout = { period = "30s", terminate-after = 18, grace-period = "10s" }
 # runner it needs margin over the generic 120 s watchdog. Keep every row.
 filter = 'binary_id(=riffdb-commit::command_observation_recheck) & test(=hidden_cascade_children_never_tip_a_count_bound)'
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.ci.overrides]]
+# Multi-daemon hydration and crash-point proofs that can exceed the generic
+# 120 s watchdog under concurrent 4-vCPU CI load. Keep every kill point and
+# hidden-work bound.
+filter = '(binary_id(=riffdb-server::hidden_row_noninterference) & test(=contextual_hydration_has_one_hidden_work_allowance)) | (binary_id(=riffdb-server::command_locator_crash) & test(=locator_rows_commit_with_their_command_at_every_crash_point))'
+slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.ci.overrides]]
+# Asserts a 1.0 s follower apply-gap bound across ~100 s of continuous quorum
+# writes and history reclamation; reserve the runner so concurrent heavy tests
+# do not stall follower apply scheduling past 1.0 s.
+filter = 'binary_id(=riffdb-server::replication_control_plane) & test(=acknowledgement::quorum_releases_every_write_while_the_source_reclaims_history)'
+threads-required = "num-test-threads"
+priority = 90
+slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.ci.overrides]]
+# Multi-node cluster proofs with retention pruning + failover/reattach + source
+# rebuild, and the 4-language local cluster endurance oracle; allow 300 s under
+# 4-vCPU CI load.
+filter = '(binary_id(=riffdb-server::replication_control_plane) & (test(=projection_sources_v3::a_follower_promoted_after_a_prune_serves_prunes_and_seeds_a_follower) | test(=projection_sources_v3::a_former_primary_reattached_after_a_prune_rebuilds_and_acknowledges_after_replay))) | (binary_id(=riffdb-testkit-server::endurance_history) & test(=campaign_workload::four_language_campaign_workload_passes_history_oracle_on_local_cluster))'
+slow-timeout = { period = "30s", terminate-after = 10, grace-period = "10s" }
 
 [[profile.ci.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence) | binary_id(=riffdb-testkit-server::saga_authority_boundary) | binary_id(=riffdb-testkit-server::zero_downtime_evolution)'

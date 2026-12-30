@@ -1394,9 +1394,10 @@ pub(crate) fn apply_online_source_closure_pins(
         && target > closure
         && closure <= current.saturating_add(RETENTION_ROLLOVER_LOOKAHEAD)
     {
-        shared
-            .retention_rollover_demand
-            .fetch_max(target, std::sync::atomic::Ordering::Release);
+        shared.retention_rollover_demand.fetch_max(
+            closure.saturating_add(1),
+            std::sync::atomic::Ordering::Release,
+        );
     }
     Ok(())
 }

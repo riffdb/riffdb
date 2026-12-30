@@ -614,17 +614,16 @@ GOCACHE="$GOCACHE" GOPATH="$GOPATH" GOPROXY=off \
     --outDir "$work_root/typescript"
 
 # Phase 2: Concurrent 4-SDK + Hosted MCP load & fault injection across all 3 databases.
+# Run in two concurrent multi-DB waves so all three databases are exercised in
+# parallel without two mutating runners advancing the same database's commit head
+# mid-pagination of another runner's snapshot-pinned WideNotesPage cursor
+# (which intentionally fails closed with RDB-CURSOR-0101).
 RIFFDB_CONFORMANCE_ENDPOINT="https://127.0.0.1:$port" \
     RIFFDB_CONFORMANCE_TRUST_ROOT="$work_root/ca.pem" \
     RIFFDB_CONFORMANCE_CREDENTIAL="$openfga_app_cred" \
     RIFFDB_CONFORMANCE_DATABASE="openfga" \
     "$rust_runner" >"$work_root/obs-rust.json" &
 pid_rust=$!
-
-RIFFDB_CONFORMANCE_SOCKET="$socket" \
-    RIFFDB_CONFORMANCE_IDENTITY="$work_root/identity-openfga.json" \
-    "$go_runner" >"$work_root/obs-go.json" &
-pid_go=$!
 
 RIFFDB_CONFORMANCE_SOCKET="$socket" \
     RIFFDB_CONFORMANCE_IDENTITY="$work_root/identity-better-auth.json" \
@@ -642,19 +641,26 @@ pid_py=$!
 
 "$python_bin" "$repo_root/scripts/driver_conformance_surfaces.py" run-mcp \
     --port "$mcp_port" \
-    --credential "$work_root/creds/mcp-better-auth.credential" \
-    --database better-auth \
-    --mode normal >"$work_root/obs-mcp.json" &
-pid_mcp=$!
-
-"$python_bin" "$repo_root/scripts/driver_conformance_surfaces.py" run-mcp \
-    --port "$mcp_port" \
     --credential "$work_root/creds/narrow-mcp-conformance.credential" \
     --database conformance \
     --mode auth-diag >"$work_root/obs-mcp-diag.json" &
 pid_mcp_diag=$!
 
-wait "$pid_rust" "$pid_go" "$pid_ts" "$pid_py" "$pid_mcp" "$pid_mcp_diag"
+wait "$pid_rust" "$pid_ts" "$pid_py" "$pid_mcp_diag"
+
+RIFFDB_CONFORMANCE_SOCKET="$socket" \
+    RIFFDB_CONFORMANCE_IDENTITY="$work_root/identity-openfga.json" \
+    "$go_runner" >"$work_root/obs-go.json" &
+pid_go=$!
+
+"$python_bin" "$repo_root/scripts/driver_conformance_surfaces.py" run-mcp \
+    --port "$mcp_port" \
+    --credential "$work_root/creds/mcp-better-auth.credential" \
+    --database better-auth \
+    --mode normal >"$work_root/obs-mcp.json" &
+pid_mcp=$!
+
+wait "$pid_go" "$pid_mcp"
 
 expected_obs="$(jq -cS '.required_observation' "$repo_root/fixtures/driver/corpus-v1.json")"
 for surface in rust go typescript python-socket mcp; do

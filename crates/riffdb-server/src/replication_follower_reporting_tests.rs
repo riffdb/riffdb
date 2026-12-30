@@ -679,10 +679,14 @@ async fn continuous_receiver_acknowledges_an_applied_batch_on_its_quiet_open_str
     assert_eq!(peer.acknowledgements.points(), [first]);
     // The stream stays open and silent; the acknowledgement for `applied` is
     // sent immediately on the open stream (`ADR-0422` Amendment 1 decision 1).
-    let sent = peer.acknowledgements.sent.notified();
-    tokio::select! {
-        result = receiver.advance(&quiet) => panic!("the quiet stream ended: {result:?}"),
-        () = sent => {}
+    // Wait until the second point is actually recorded, ignoring any stored
+    // notification permit left by the acknowledgement of `first`.
+    while peer.acknowledgements.points().len() < 2 {
+        let sent = peer.acknowledgements.sent.notified();
+        tokio::select! {
+            result = receiver.advance(&quiet) => panic!("the quiet stream ended: {result:?}"),
+            () = sent => {}
+        }
     }
     assert_eq!(peer.acknowledgements.points(), [first, applied]);
     let requests = peer.requests.lock().unwrap();

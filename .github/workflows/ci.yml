@@ -80,20 +80,26 @@ jobs:
         with:
           path: ~/.cargo/git
           key: cargo-git-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Cache cargo-nextest binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-nextest
+          key: cargo-nextest-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('scripts/tool-versions') }}
       - name: Install pinned cargo-nextest
         run: |
           source scripts/tool-versions
-          cargo install --locked --version "$RIFFDB_CARGO_NEXTEST_VERSION" cargo-nextest
+          if [[ "$(cargo nextest --version 2>/dev/null | awk 'NR==1 { print $2 }')" != "$RIFFDB_CARGO_NEXTEST_VERSION" ]]; then
+            cargo install --locked --version "$RIFFDB_CARGO_NEXTEST_VERSION" cargo-nextest
+          fi
       - name: Prove exactly-once target scheduling
         run: ./scripts/check-test-partition-coverage
 
   test:
-    name: Tests (${{ matrix.partition }}/4)
-    needs: [test-partition-coverage]
+    name: Tests (${{ matrix.partition }}/8)
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4]
+        partition: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -114,11 +120,19 @@ jobs:
         with:
           path: ~/.cargo/git
           key: cargo-git-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Cache cargo-nextest binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-nextest
+          key: cargo-nextest-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('scripts/tool-versions') }}
       - name: Cache test target
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
           key: target-${{ runner.os }}-${{ env.RUST_TARGET }}-${{ env.RUST_TOOLCHAIN }}-test-d0-${{ matrix.partition }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            target-${{ runner.os }}-${{ env.RUST_TARGET }}-${{ env.RUST_TOOLCHAIN }}-test-d0-${{ matrix.partition }}-
+            target-${{ runner.os }}-${{ env.RUST_TARGET }}-${{ env.RUST_TOOLCHAIN }}-test-d0-
       - name: Install Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -127,7 +141,9 @@ jobs:
         run: |
           source scripts/tool-versions
           npm ci --prefix clients/typescript/runtime --ignore-scripts
-          cargo install --locked --version "$RIFFDB_CARGO_NEXTEST_VERSION" cargo-nextest
+          if [[ "$(cargo nextest --version 2>/dev/null | awk 'NR==1 { print $2 }')" != "$RIFFDB_CARGO_NEXTEST_VERSION" ]]; then
+            cargo install --locked --version "$RIFFDB_CARGO_NEXTEST_VERSION" cargo-nextest
+          fi
       - name: Run whole-target partition
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"

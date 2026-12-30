@@ -9,7 +9,7 @@ require "open3"
 require "pathname"
 require "tmpdir"
 
-PARTITION_COUNT = 4
+PARTITION_COUNT = 8
 REPORT_LIMIT = 20
 
 def capture!(*command, chdir:)
@@ -248,8 +248,8 @@ def runner_self_test(root)
   native, native_error, native_status = Open3.capture3(
     runner.to_s, "--mode", "native", "--partition", "2", "--dry-run"
   )
-  unless native_status.success? && native_error.empty? && native.include?("--partition hash:2/4")
-    warn "partition runner self-test did not select native hash partition 2/4"
+  unless native_status.success? && native_error.empty? && native.include?("--partition hash:2/8")
+    warn "partition runner self-test did not select native hash partition 2/8"
     return false
   end
 
@@ -287,7 +287,7 @@ def runner_self_test(root)
     output, error, status = Open3.capture3(
       env, runner.to_s, "--mode", "native", "--partition", "1"
     )
-    expected = "Partition 1/4 (native):"
+    expected = "Partition 1/8 (native):"
     unless status.exitstatus == 7 && error.empty? && output.include?(expected) &&
            summary.read.include?("#{expected}") &&
            invocation.read.include?("nextest run")
@@ -330,9 +330,9 @@ def self_test(root)
   end
 
   pinned = {
-    "crate" => 3,
+    "crate" => 7,
     "crate::alpha" => 2,
-    "crate::test/root" => 2
+    "crate::test/root" => 6
   }
   unless pinned.all? { |id, partition| target_partition(id) == partition }
     warn "whole-target SHA-256 assignment changed"

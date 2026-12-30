@@ -1741,7 +1741,6 @@ impl RedbStructuralEvidenceSession {
     ) -> Result<(), StorageError> {
         self.check_cancellation()?;
         if !self.scan.shared.is_follower_mode()
-            || self.scan.checkpoint_verified
             || !self.scan.historical_finished
             || historical_end.cursor != self.scan.next_historical
             || self.scan.saw_v1_index

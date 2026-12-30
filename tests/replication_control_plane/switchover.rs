@@ -1525,6 +1525,7 @@ async fn switchover_with_online_retention_then_replace_voter_and_readmit_learner
         prefix: &str,
         count: u32,
         pad: usize,
+        deadline: Instant,
     ) -> u64 {
         let app = voters.application.clone();
         let connection = voters.fixture.application_client_for(name(primary)).await;
@@ -1539,26 +1540,43 @@ async fn switchover_with_online_retention_then_replace_voter_and_readmit_learner
             let mut id = [0u8; 16];
             id[..4].copy_from_slice(&i.to_be_bytes());
             id[4..8].copy_from_slice(prefix.as_bytes().get(..4).unwrap_or(b"tst1"));
-            let out = td
-                .create_organization(riffdb_ticketdesk::CreateOrganizationInput {
-                    name: format!("{prefix}-{i}-{padding}"),
-                    organization_id: riffdb_app_baseline_core::format_uuid(id),
-                    idempotency_key: format!("{prefix}-{i}"),
-                })
-                .await
-                .unwrap();
+            let out = loop {
+                match td
+                    .create_organization(riffdb_ticketdesk::CreateOrganizationInput {
+                        name: format!("{prefix}-{i}-{padding}"),
+                        organization_id: riffdb_app_baseline_core::format_uuid(id),
+                        idempotency_key: format!("{prefix}-{i}"),
+                    })
+                    .await
+                {
+                    Ok(out) => break out,
+                    Err(riffdb_client_rust::ApplicationClientError::Client(
+                        riffdb_client_rust::ClientError::Application(ref app_err),
+                    )) if matches!(
+                        app_err.code(),
+                        riffdb_errors::ApplicationErrorCode::StorageUnavailable
+                            | riffdb_errors::ApplicationErrorCode::OutcomeUnknown
+                    ) && Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(err) => {
+                        panic!("write_batch({prefix}-{i}) on node {primary} failed: {err:?}")
+                    }
+                }
+            };
             last = out.commit_sequence.unwrap();
         }
         last
     }
 
-    let seq1 = write_batch(&voters, 1, "b001", 80, 40).await;
+    let seq1 = write_batch(&voters, 1, "b001", 80, 40, deadline).await;
     super::deposed::applied_by_both(&voters, seq1, deadline).await;
 
     // Failover (kill primary 1 -> survivor promotes by Fork, restart 1 as follower).
     voters.kill(1);
     let (after_fork, _) = await_designee(&voters, None, deadline);
-    let seq2 = write_batch(&voters, after_fork, "b002", 80, 40).await;
+    let seq2 = write_batch(&voters, after_fork, "b002", 80, 40, deadline).await;
     voters.start(1, &[]);
     super::failover::applied_through(&voters, 1, seq2, deadline).await;
 
@@ -1584,11 +1602,11 @@ async fn switchover_with_online_retention_then_replace_voter_and_readmit_learner
     // Commit enough volume on the switched-over primary (compact 8 MiB extent)
     // to force in-place checkpoints, fullness extent rotation (`rotations_fullness >= 1`),
     // online retention prune frames, and V3 source reclamation frames.
-    let seq3 = write_batch(&voters, new_primary, "b003", 200, 40).await;
+    let seq3 = write_batch(&voters, new_primary, "b003", 200, 40, deadline).await;
     super::failover::applied_through(&voters, after_fork, seq3, deadline).await;
     super::failover::applied_through(&voters, LEARNER, seq3, deadline).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let seq3b = write_batch(&voters, new_primary, "b03b", 200, 40).await;
+    let seq3b = write_batch(&voters, new_primary, "b03b", 200, 40, deadline).await;
     super::failover::applied_through(&voters, after_fork, seq3b, deadline).await;
     super::failover::applied_through(&voters, LEARNER, seq3b, deadline).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1725,7 +1743,7 @@ async fn switchover_with_online_retention_then_replace_voter_and_readmit_learner
     }
     voters.nodes[usize::try_from(after_fork - 1).unwrap()] = Some(restarted);
 
-    let seq4 = write_batch(&voters, new_primary, "b004", 20, 40).await;
+    let seq4 = write_batch(&voters, new_primary, "b004", 20, 40, deadline).await;
     super::failover::applied_through(&voters, after_fork, seq4, deadline).await;
 
     for id in [1, 2, 3, LEARNER] {

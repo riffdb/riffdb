@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'usage: run-test-partition --mode native|whole-target --partition 1..4 [--dry-run]' >&2
+  printf '%s\n' 'usage: run-test-partition --mode native|whole-target --partition 1..8 [--dry-run]' >&2
 }
 
 mode=""
@@ -36,7 +36,7 @@ if [[ "$mode" != "native" && "$mode" != "whole-target" ]]; then
   usage
   exit 2
 fi
-if [[ ! "$partition" =~ ^[1-4]$ ]]; then
+if [[ ! "$partition" =~ ^[1-8]$ ]]; then
   usage
   exit 2
 fi
@@ -47,7 +47,7 @@ cd "$repo_root"
 
 command=(cargo nextest run --locked --workspace --all-features --profile ci)
 if [[ "$mode" == "native" ]]; then
-  command+=(--partition "hash:${partition}/4")
+  command+=(--partition "hash:${partition}/8")
 else
   filter="$(RIFFDB_PARTITION_ROOT="$repo_root" "$script_root/scripts/check-test-partition-coverage" --target-filter "$partition")"
   command+=(--filterset "$filter")
@@ -68,7 +68,7 @@ set -e
 finished_at="$(date +%s)"
 elapsed_seconds=$((finished_at - started_at))
 
-summary="Partition ${partition}/4 (${mode}): ${elapsed_seconds}s, exit ${status}"
+summary="Partition ${partition}/8 (${mode}): ${elapsed_seconds}s, exit ${status}"
 printf '%s\n' "$summary"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   printf -- '- %s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
