@@ -79,6 +79,9 @@ jobs:
           ./scripts/announcement-readiness --self-test
           ./scripts/check-published-helm-upgrade-evidence --self-test
           ./scripts/run-published-helm-upgrade-evidence --self-test
+          ./scripts/check-operator-crds
+          ./scripts/check-operator-helm-render
+          ./scripts/check-operator-e2e --self-test
           npm ci --prefix clients/typescript/runtime --ignore-scripts
           ./scripts/check-generated
           printf 'release_tag=%s\n' "$release_tag" >>"$GITHUB_OUTPUT"
@@ -403,9 +406,78 @@ jobs:
           fi
           printf 'image_digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
 
+  operator-image:
+    name: build and publish tracked operator container image
+    needs: [version-gate]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      image_digest: ${{ steps.image.outputs.image_digest }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+      - name: Cache Cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-${{ runner.os }}-1.99.1-${{ hashFiles('Cargo.lock') }}
+      - name: Cache Cargo Git sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/git
+          key: cargo-git-${{ runner.os }}-1.99.1-${{ hashFiles('Cargo.lock') }}
+      - name: Cache operator release target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: target-${{ runner.os }}-x86_64-unknown-linux-gnu-1.99.1-operator-release-${{ hashFiles('Cargo.lock') }}
+      - name: Build riffdb-operator binary and tracked operator Dockerfile
+        id: image
+        shell: bash
+        run: |
+          version="${{ needs.version-gate.outputs.version }}"
+          release_tag="${{ needs.version-gate.outputs.release_tag }}"
+          cargo +1.99.1 build --locked --release -p riffdb-operator --bin riffdb-operator
+          image_repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/riffdb-operator"
+          image_tag="${image_repo}:${release_tag}"
+          image_version_tag="${image_repo}:${version}"
+          docker build -f release/container/Dockerfile.operator --build-arg RIFFDB_PROFILE=release \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${{ needs.version-gate.outputs.revision }}" \
+            -t "$image_tag" -t "$image_version_tag" .
+          docker run --rm --read-only "$image_tag" --help >/dev/null
+          docker run --rm --read-only "$image_tag" crds >/dev/null
+          if [[ "${{ github.event_name }}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            printf '%s\n' "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            docker push "$image_tag"
+            docker push "$image_version_tag"
+            highest_tag="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -n1)"
+            if [[ -z "$highest_tag" || "$release_tag" == "$highest_tag" ]]; then
+              docker tag "$image_tag" "${image_repo}:latest"
+              docker push "${image_repo}:latest"
+            fi
+            digest="$(docker inspect --format='{{index .RepoDigests 0}}' "$image_tag")"
+          else
+            image_id="$(docker inspect --format='{{.Id}}' "$image_tag" | sed 's/^sha256://')"
+            digest="${image_repo}@sha256:${image_id}"
+          fi
+          printf 'image_digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+
   publish-release:
     name: sign, attest, and publish release and driver packages
-    needs: [version-gate, release-bundle, release-bundle-macos, driver-packages, container-image]
+    needs: [version-gate, release-bundle, release-bundle-macos, driver-packages, container-image, operator-image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -551,6 +623,7 @@ jobs:
             --driver-identity riffdb-release \
             --signing-key "$key_dir/release-ed25519" \
             --container-image-digest "${{ needs.container-image.outputs.image_digest }}" \
+            --operator-container-image-digest "${{ needs.operator-image.outputs.image_digest }}" \
             --output "$publication"
           ./scripts/publish-release-artifacts verify \
             --publication "$publication" \
@@ -577,6 +650,7 @@ jobs:
             target/wp728-publication/riffdb-${{ needs.version-gate.outputs.version }}-x86_64-unknown-linux-gnu.tar.gz
             target/wp728-publication/riffdb-${{ needs.version-gate.outputs.version }}-aarch64-apple-darwin.tar.gz
             target/wp728-publication/riffdb-${{ needs.version-gate.outputs.version }}.tgz
+            target/wp728-publication/riffdb-operator-${{ needs.version-gate.outputs.version }}.tgz
             target/wp728-publication/consumer-verification-v1.json
             target/wp728-publication/sbom.cdx.json
             target/wp728-publication/durable-format-manifest-v1.json

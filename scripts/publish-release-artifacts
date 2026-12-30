@@ -27,6 +27,7 @@ TOPOLOGY_PATH = ROOT / "release/version-topology-v1.json"
 DURABLE_MANIFEST_PATH = ROOT / "release/durable-format-manifest-v1.json"
 DISTRIBUTION_MANIFEST_PATH = ROOT / "release/distribution/manifest-v1.json"
 HELM_CHART_DIR = ROOT / "release/helm/riffdb"
+OPERATOR_HELM_CHART_DIR = ROOT / "release/helm/riffdb-operator"
 RELEASE_NAMESPACE = "riffdb-release-v1"
 DRIVER_NAMESPACE = "riffdb-driver-distribution-v1"
 RUST_RUNTIME_PACKAGES = (
@@ -208,20 +209,29 @@ def verify_driver_distribution_conformance(
     return conformance_digests
 
 
-def package_helm_chart(output_archive: Path, version: str) -> None:
-    if not HELM_CHART_DIR.is_dir() or HELM_CHART_DIR.is_symlink():
-        fail("Helm chart source directory is absent")
-    chart_yaml = (HELM_CHART_DIR / "Chart.yaml").read_text(encoding="utf-8")
+def package_helm_chart(
+    output_archive: Path,
+    version: str,
+    *,
+    chart_dir: Path = HELM_CHART_DIR,
+    chart_name: str = "riffdb",
+    exclude_prefixes: tuple[str, ...] = (),
+) -> None:
+    if not chart_dir.is_dir() or chart_dir.is_symlink():
+        fail(f"Helm chart source directory is absent: {chart_dir}")
+    chart_yaml = (chart_dir / "Chart.yaml").read_text(encoding="utf-8")
     if f"version: {version}\n" not in chart_yaml or f'appVersion: "{version}"\n' not in chart_yaml:
-        fail("Helm Chart.yaml version or appVersion disagrees with release version")
+        fail(f"Helm {chart_name} Chart.yaml version or appVersion disagrees with release version")
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
-        for file_path in sorted(HELM_CHART_DIR.rglob("*")):
+        for file_path in sorted(chart_dir.rglob("*")):
             if not file_path.is_file() or file_path.is_symlink():
                 continue
-            rel = file_path.relative_to(HELM_CHART_DIR).as_posix()
+            rel = file_path.relative_to(chart_dir).as_posix()
+            if any(rel == prefix.rstrip("/") or rel.startswith(prefix) for prefix in exclude_prefixes):
+                continue
             content = file_path.read_bytes()
-            info = tarfile.TarInfo(f"riffdb/{rel}")
+            info = tarfile.TarInfo(f"{chart_name}/{rel}")
             info.size = len(content)
             info.mode = 0o644
             info.uid = 0
@@ -247,6 +257,7 @@ def assemble_release_publication(
     driver_identity: str,
     signing_key: Path,
     container_image_digest: str,
+    operator_container_image_digest: str | None = None,
     output_dir: Path,
 ) -> None:
     version = verify_version_gate(release_tag)
@@ -258,6 +269,10 @@ def assemble_release_publication(
         r"ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}", container_image_digest
     ):
         fail("container image digest must be an immutable ghcr.io/@sha256:... reference")
+    if operator_container_image_digest is not None and not re.fullmatch(
+        r"ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}", operator_container_image_digest
+    ):
+        fail("operator container image digest must be an immutable ghcr.io/@sha256:... reference")
 
     expected_prefix = f"riffdb-{version}-"
     if not bundle_archive.name.startswith(expected_prefix) or not bundle_archive.name.endswith(".tar.gz"):
@@ -350,6 +365,15 @@ def assemble_release_publication(
         helm_archive_name = f"riffdb-{version}.tgz"
         package_helm_chart(staged / helm_archive_name, version)
         helm_sha256 = sha256_file(staged / helm_archive_name)
+        operator_helm_archive_name = f"riffdb-operator-{version}.tgz"
+        package_helm_chart(
+            staged / operator_helm_archive_name,
+            version,
+            chart_dir=OPERATOR_HELM_CHART_DIR,
+            chart_name="riffdb-operator",
+            exclude_prefixes=("rendered/",),
+        )
+        operator_helm_sha256 = sha256_file(staged / operator_helm_archive_name)
         consumer_verification = {
             "schema": "riffdb.release-consumer-verification/v1",
             "release_tag": release_tag,
@@ -360,12 +384,20 @@ def assemble_release_publication(
                 "name": helm_archive_name,
                 "sha256": helm_sha256,
             },
+            "operator_helm_chart": {
+                "name": operator_helm_archive_name,
+                "sha256": operator_helm_sha256,
+            },
             "bundle_archive": {
                 "name": bundle_archive.name,
                 "sha256": sha256_file(staged / bundle_archive.name),
             },
             "signing_namespace": RELEASE_NAMESPACE,
         }
+        if operator_container_image_digest is not None:
+            consumer_verification["operator_container_image_digest"] = (
+                operator_container_image_digest
+            )
         write_bytes(
             staged / "consumer-verification-v1.json", canonical_json(consumer_verification)
         )
@@ -383,6 +415,10 @@ def assemble_release_publication(
             "helm_chart": {
                 "name": helm_archive_name,
                 "sha256": helm_sha256,
+            },
+            "operator_helm_chart": {
+                "name": operator_helm_archive_name,
+                "sha256": operator_helm_sha256,
             },
             "consumer_verification": {
                 "path": "consumer-verification-v1.json",
@@ -412,6 +448,11 @@ def assemble_release_publication(
             "driver_conformance_manifests": conformance_digests,
             "signing_namespace": RELEASE_NAMESPACE,
         }
+        if operator_container_image_digest is not None:
+            provenance["operator_container_image"] = {
+                "dockerfile": "release/container/Dockerfile.operator",
+                "digest_reference": operator_container_image_digest,
+            }
         write_bytes(staged / "release-provenance-v1.json", canonical_json(provenance))
 
         checksum_lines: list[str] = []
@@ -493,11 +534,23 @@ def verify_release_publication(
         if sha256_file(manifest_path) != provenance.get("driver_conformance_manifests", {}).get(language):
             fail(f"published DRV-014 conformance manifest digest mismatch for {language}")
     helm_path = publication_dir / f"riffdb-{version}.tgz"
+    operator_helm_path = publication_dir / f"riffdb-operator-{version}.tgz"
     consumer_path = publication_dir / "consumer-verification-v1.json"
-    if not helm_path.is_file() or not consumer_path.is_file():
+    if not helm_path.is_file() or not operator_helm_path.is_file() or not consumer_path.is_file():
         fail("published Helm chart archive or consumer verification receipt is absent")
     if sha256_file(helm_path) != provenance.get("helm_chart", {}).get("sha256"):
         fail("published Helm chart archive digest disagrees with release provenance")
+    if sha256_file(operator_helm_path) != provenance.get("operator_helm_chart", {}).get("sha256"):
+        fail("published operator Helm chart archive digest disagrees with release provenance")
+    with tarfile.open(operator_helm_path, "r:gz") as op_chart:
+        op_members = {member.name for member in op_chart.getmembers() if member.isfile()}
+        if (
+            "riffdb-operator/Chart.yaml" not in op_members
+            or "riffdb-operator/crds/riffdbclusters.riffdb.dev.yaml" not in op_members
+        ):
+            fail("published operator Helm chart archive is missing Chart.yaml or CRDs")
+        if any(name.startswith("riffdb-operator/rendered/") for name in op_members):
+            fail("published operator Helm chart archive must not include rendered/ verification output")
     if sha256_file(consumer_path) != provenance.get("consumer_verification", {}).get("sha256"):
         fail("published consumer verification receipt digest disagrees with release provenance")
 
@@ -625,6 +678,7 @@ def publish_release_registries(
     ghcr_image = f"ghcr.io/{repo_lower}:{release_tag}"
     ghcr_helm_oci = f"oci://ghcr.io/{repo_lower}/charts"
     helm_archive = publication_dir / f"riffdb-{version}.tgz"
+    operator_helm_archive = publication_dir / f"riffdb-operator-{version}.tgz"
 
     primary_bundle_name = str(provenance["bundle_archive"]["name"])
     extra_bundle_assets = sorted(
@@ -636,6 +690,7 @@ def publish_release_registries(
         publication_dir / primary_bundle_name,
         *extra_bundle_assets,
         helm_archive,
+        operator_helm_archive,
         publication_dir / "consumer-verification-v1.json",
         publication_dir / "sbom.cdx.json",
         publication_dir / "durable-format-manifest-v1.json",
@@ -689,8 +744,9 @@ def publish_release_registries(
             ]
         )
 
-        # 2. GHCR OCI Helm Chart
+        # 2. GHCR OCI Helm Charts
         run(["helm", "push", str(helm_archive), ghcr_helm_oci])
+        run(["helm", "push", str(operator_helm_archive), ghcr_helm_oci])
 
         # 3. Go submodule tag
         run(["git", "tag", "-f", go_submodule_tag, revision])
@@ -809,6 +865,19 @@ def publish_release_registries(
                         sys.stderr.write(combined)
                         fail("command failed: " + " ".join(publish_cmd))
 
+    ghcr_receipt: dict[str, object] = {
+        "container_image": ghcr_image,
+        "container_digest": provenance["container_image"]["digest_reference"],
+        "helm_oci_repository": ghcr_helm_oci,
+        "helm_chart_archive": helm_archive.name,
+        "operator_helm_chart_archive": operator_helm_archive.name,
+    }
+    if isinstance(provenance.get("operator_container_image"), dict):
+        operator_digest = str(provenance["operator_container_image"]["digest_reference"])
+        operator_repo = operator_digest.split("@", 1)[0]
+        ghcr_receipt["operator_container_image"] = f"{operator_repo}:{release_tag}"
+        ghcr_receipt["operator_container_digest"] = operator_digest
+
     receipt = {
         "schema": "riffdb.release-registry-publication/v1",
         "release_tag": release_tag,
@@ -821,12 +890,7 @@ def publish_release_registries(
                 "asset_count": len(github_assets),
                 "assets": [asset.name for asset in github_assets],
             },
-            "ghcr": {
-                "container_image": ghcr_image,
-                "container_digest": provenance["container_image"]["digest_reference"],
-                "helm_oci_repository": ghcr_helm_oci,
-                "helm_chart_archive": helm_archive.name,
-            },
+            "ghcr": ghcr_receipt,
             "npm": {
                 "registry": "https://registry.npmjs.org",
                 "auth_mode": auth_modes["npm"],
@@ -1117,6 +1181,7 @@ def run_self_test() -> None:
             driver_identity="riffdb-release",
             signing_key=key_path,
             container_image_digest="ghcr.io/riffdb/riffdb@sha256:" + ("b" * 64),
+            operator_container_image_digest="ghcr.io/riffdb/riffdb-operator@sha256:" + ("c" * 64),
             output_dir=pub_out,
         )
         verify_release_publication(
@@ -1128,6 +1193,8 @@ def run_self_test() -> None:
         checksums_text = (pub_out / "SHA256SUMS").read_text(encoding="utf-8")
         if f"  riffdb-driver-distribution-{version}-{target}.tar.gz\n" not in checksums_text:
             fail("self-test SHA256SUMS omitted the driver distribution archive")
+        if f"  riffdb-operator-{version}.tgz\n" not in checksums_text:
+            fail("self-test SHA256SUMS omitted the operator Helm chart archive")
         registry_receipt = scratch / "registry-receipt.json"
         receipt_doc = publish_release_registries(
             publication_dir=pub_out,
@@ -1146,6 +1213,13 @@ def run_self_test() -> None:
             "go_module",
         }:
             fail("self-test registry receipt omitted a required registry")
+        ghcr_doc = receipt_doc["registries"]["ghcr"]
+        if (
+            ghcr_doc.get("operator_helm_chart_archive") != f"riffdb-operator-{version}.tgz"
+            or ghcr_doc.get("operator_container_image")
+            != f"ghcr.io/riffdb/riffdb-operator:{release_tag}"
+        ):
+            fail("self-test registry receipt omitted operator image or Helm chart metadata")
 
         # 3. Verify static token and OIDC Trusted Publishing credential resolution.
         token_modes = resolve_registry_auth_modes(
@@ -1223,6 +1297,7 @@ def main() -> int:
     assemble_parser.add_argument("--driver-identity", required=True)
     assemble_parser.add_argument("--signing-key", required=True, type=Path)
     assemble_parser.add_argument("--container-image-digest", required=True)
+    assemble_parser.add_argument("--operator-container-image-digest")
     assemble_parser.add_argument("--output", required=True, type=Path)
 
     verify_parser = subparsers.add_parser("verify")
@@ -1256,6 +1331,7 @@ def main() -> int:
             driver_identity=arguments.driver_identity,
             signing_key=arguments.signing_key,
             container_image_digest=arguments.container_image_digest,
+            operator_container_image_digest=arguments.operator_container_image_digest,
             output_dir=arguments.output,
         )
         return 0

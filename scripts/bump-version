@@ -229,13 +229,22 @@ def check_root(root: Path) -> list[str]:
                 )
                 break
 
-    chart_path = root / "release/helm/riffdb/Chart.yaml"
-    if chart_path.is_file():
-        chart_text = chart_path.read_text(encoding="utf-8")
-        if f"version: {version}\n" not in chart_text:
-            errors.append(f"release/helm/riffdb/Chart.yaml lacks version: {version}")
-        if f'appVersion: "{version}"\n' not in chart_text:
-            errors.append(f'release/helm/riffdb/Chart.yaml lacks appVersion: "{version}"')
+    for chart_rel in ("release/helm/riffdb/Chart.yaml", "release/helm/riffdb-operator/Chart.yaml"):
+        chart_path = root / chart_rel
+        if chart_path.is_file():
+            chart_text = chart_path.read_text(encoding="utf-8")
+            if f"version: {version}\n" not in chart_text:
+                errors.append(f"{chart_rel} lacks version: {version}")
+            if f'appVersion: "{version}"\n' not in chart_text:
+                errors.append(f'{chart_rel} lacks appVersion: "{version}"')
+
+    operator_values_path = root / "release/helm/riffdb-operator/values.yaml"
+    if operator_values_path.is_file():
+        values_text = operator_values_path.read_text(encoding="utf-8")
+        if f'    tag: "{version}"\n' not in values_text:
+            errors.append(
+                f'release/helm/riffdb-operator/values.yaml lacks starterCluster.riffdbImage.tag: "{version}"'
+            )
 
     release_workflow = root / ".github/workflows/release.yml"
     if release_workflow.is_file():
@@ -376,14 +385,23 @@ def bump_root(root: Path, new_version: str) -> None:
         if updated != text:
             target.write_text(updated, encoding="utf-8", newline="\n")
 
-    chart_path = root / "release/helm/riffdb/Chart.yaml"
-    if chart_path.is_file():
-        chart_text = chart_path.read_text(encoding="utf-8")
-        chart_text = chart_text.replace(f"version: {old_version}\n", f"version: {new_version}\n")
-        chart_text = chart_text.replace(
-            f'appVersion: "{old_version}"\n', f'appVersion: "{new_version}"\n'
+    for chart_rel in ("release/helm/riffdb/Chart.yaml", "release/helm/riffdb-operator/Chart.yaml"):
+        chart_path = root / chart_rel
+        if chart_path.is_file():
+            chart_text = chart_path.read_text(encoding="utf-8")
+            chart_text = chart_text.replace(f"version: {old_version}\n", f"version: {new_version}\n")
+            chart_text = chart_text.replace(
+                f'appVersion: "{old_version}"\n', f'appVersion: "{new_version}"\n'
+            )
+            chart_path.write_text(chart_text, encoding="utf-8", newline="\n")
+
+    operator_values_path = root / "release/helm/riffdb-operator/values.yaml"
+    if operator_values_path.is_file():
+        values_text = operator_values_path.read_text(encoding="utf-8")
+        values_text = values_text.replace(
+            f'    tag: "{old_version}"\n', f'    tag: "{new_version}"\n'
         )
-        chart_path.write_text(chart_text, encoding="utf-8", newline="\n")
+        operator_values_path.write_text(values_text, encoding="utf-8", newline="\n")
 
     release_workflow = root / ".github/workflows/release.yml"
     if release_workflow.is_file():
@@ -431,6 +449,8 @@ def sync_generated_and_locks(root: Path) -> None:
         ["./scripts/generate-query-clients"],
         ["./scripts/generate-cli-package-assets", "--write"],
         ["./scripts/check-helm-render", "--write"],
+        ["./scripts/check-operator-crds", "--write"],
+        ["./scripts/check-operator-helm-render", "--write"],
         ["./crates/riffdb-contract-syntax/generate-language-reference"],
         ["./scripts/generate-driver-package-readmes"],
         ["./scripts/generate-driver-package-matrix"],
@@ -455,6 +475,8 @@ def run_self_test() -> int:
             "release/version-topology-v1.json",
             "release/durable-format-manifest-v1.json",
             "release/helm/riffdb/Chart.yaml",
+            "release/helm/riffdb-operator/Chart.yaml",
+            "release/helm/riffdb-operator/values.yaml",
             "fixtures/compatibility/release-pairs-v1.json",
             ".github/workflows/release.yml",
             "fuzz/Cargo.toml",
@@ -485,6 +507,16 @@ def run_self_test() -> int:
         )
         if not any("Chart.yaml" in err for err in check_root(stage)):
             print("self-test failed to detect Chart.yaml version drift", file=sys.stderr)
+            return 1
+        bump_root(stage, "0.1.1")
+        # Negative check 1b: corrupt operator Chart.yaml and confirm check_root rejects it.
+        op_chart = stage / "release/helm/riffdb-operator/Chart.yaml"
+        op_chart.write_text(
+            op_chart.read_text(encoding="utf-8").replace("version: 0.1.1\n", "version: 9.9.9\n"),
+            encoding="utf-8",
+        )
+        if not any("riffdb-operator/Chart.yaml" in err for err in check_root(stage)):
+            print("self-test failed to detect riffdb-operator/Chart.yaml version drift", file=sys.stderr)
             return 1
         bump_root(stage, "0.1.1")
         # Negative check 2: corrupt fuzz/Cargo.toml dependency version and confirm check_root rejects it.

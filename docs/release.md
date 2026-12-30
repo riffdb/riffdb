@@ -156,6 +156,9 @@ Tagging a release revision (`v<major>.<minor>.<patch>`) triggers
 ./scripts/check-durable-format-manifest
 ./scripts/check-driver-distribution
 ./scripts/check-driver-conformance-manifests
+./scripts/check-operator-crds
+./scripts/check-operator-helm-render
+./scripts/check-operator-e2e --self-test
 ./scripts/check-generated
 ```
 
@@ -171,28 +174,34 @@ After the version gate passes, the release workflow:
    distributions (`Rust`, `Go`, `TypeScript`, and `Python`), embedding each
    language's exact `DRV-014` `conformance-manifest-v1.json` in the published
    package archive as well as under `conformance/<language>-v1.json`;
-3. builds the container image from the tracked `release/container/Dockerfile`
-   using the verified release binaries, runs `./scripts/check-container-startup`,
-   and pushes the digest-pinned image (`:v<version>`, `:<version>`, and `:latest`
-   when the tag is the highest SemVer release tag) to `ghcr.io`;
+3. builds the server container image from `release/container/Dockerfile` using
+   the verified release binaries (checked by `./scripts/check-container-startup`)
+   and the Kubernetes operator container image from
+   `release/container/Dockerfile.operator` (`riffdb-operator`), pushing
+   digest-pinned images (`:v<version>`, `:<version>`, and `:latest` when the tag
+   is the highest SemVer release tag) to `ghcr.io/riffdb/riffdb` and
+   `ghcr.io/riffdb/riffdb-operator`;
 4. runs `./scripts/publish-release-artifacts assemble` and
    `./scripts/publish-release-artifacts verify` to bind the release bundle,
-   packaged Helm chart (`riffdb-<version>.tgz`), consumer verification receipt
+   packaged Helm charts (`riffdb-<version>.tgz` and
+   `riffdb-operator-<version>.tgz`), consumer verification receipt
    (`consumer-verification-v1.json`), CycloneDX SBOM (`sbom.cdx.json`),
    durable-format manifest (`durable-format-manifest-v1.json`), version topology
-   (`version-topology-v1.json`), container image digest, and four `DRV-014`
-   conformance manifests into `release-provenance-v1.json` and `SHA256SUMS`,
-   signed with `ssh-keygen -Y sign` under namespace `riffdb-release-v1` and
-   attested with SLSA build provenance; and
+   (`version-topology-v1.json`), server and operator container image digests,
+   and four `DRV-014` conformance manifests into `release-provenance-v1.json`
+   and `SHA256SUMS`, signed with `ssh-keygen -Y sign` under namespace
+   `riffdb-release-v1` and attested with SLSA build provenance; and
 5. runs `./scripts/publish-release-artifacts publish-registries` to verify
    cross-architecture package determinism and publish the release to all six
    target registries:
    - **GitHub Releases**: immutable binary bundle, driver distribution bundles,
-     Helm chart archive, consumer verification receipt, SBOM, provenance,
-     `SHA256SUMS` + `.sig`, allowed signers, Go proxy assets, and `DRV-014`
-     conformance manifests;
-   - **GHCR**: container image tags and OCI Helm chart
-     (`oci://ghcr.io/riffdb/riffdb/charts`);
+     server and operator Helm chart archives, consumer verification receipt,
+     SBOM, provenance, `SHA256SUMS` + `.sig`, allowed signers, Go proxy assets,
+     and `DRV-014` conformance manifests;
+   - **GHCR**: server and operator container image tags
+     (`ghcr.io/riffdb/riffdb` and `ghcr.io/riffdb/riffdb-operator`) and OCI Helm
+     charts (`oci://ghcr.io/riffdb/riffdb/charts/riffdb` and
+     `oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator`);
    - **npm**: `@riffdb/cli-linux-x64`, `@riffdb/cli-linux-arm64`, `@riffdb/cli`,
      and `@riffdb/client` (authenticated via `NPM_TOKEN` or GitHub Actions OIDC
      Trusted Publishing with `--provenance`);

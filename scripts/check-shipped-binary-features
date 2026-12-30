@@ -95,7 +95,9 @@ NOT_SHIPPED = {
     "scripts/wp722-authoring-acceptance": "acceptance harness build",
     "scripts/wp722-authoring-kit": "authoring kit harness build",
 }
-SHIPPED_BINARIES = frozenset({"riffdbd", "riffdb", "riffdb-driverd", "riffdb-mcp", "riffdb-builder-mcp"})
+SHIPPED_BINARIES = frozenset(
+    {"riffdbd", "riffdb", "riffdb-driverd", "riffdb-mcp", "riffdb-builder-mcp", "riffdb-operator"}
+)
 CARGO_BUILD = re.compile(r"\bcargo\s+(?:\+\S+\s+)?(build|install|rustc)\b")
 # The same invocation as an argument list: ["cargo", "+1.99.1", "build", ...].
 CARGO_BUILD_LIST = re.compile(r"""["']cargo["']\s*,\s*(?:["']\+[^"']*["']\s*,\s*)?["'](build|install|rustc)["']""")
