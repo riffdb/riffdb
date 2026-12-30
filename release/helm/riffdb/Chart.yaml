@@ -18,5 +18,6 @@ maintainers:
   - name: RiffDB
 annotations:
   riffdb.dev/posture: >-
-    Pre-alpha. This chart deploys the documented POC configuration surface only.
-    It exposes no tuning knobs riffdbd does not support, and no secret values.
+    Standalone single-replica StatefulSet chart exposing only the documented
+    riffdbd configuration surface and zero secret values. Use
+    release/helm/riffdb-operator for multi-database pools and HA Raft clusters.

@@ -500,7 +500,7 @@ If a journal flush left an incomplete tail, recovery clears the discarded
 suffix before reusing that extent position. A frame with a current footer
 and a failed checksum still prevents startup.
 
-## Complete-walk and bootstrap scale ceilings (v0.2.x)
+## Complete-walk and bootstrap scale ceilings (v0.3.x)
 
 Complete structural validation (background and offline scrubs) reconciles both
 unique and non-unique secondary index rows bidirectionally against authoritative
@@ -515,4 +515,4 @@ pages (up to 1,048,576 pages / 2^28 transferred rows within the 15-minute stream
 budget) and verify the full transferred database before attachment; databases
 exceeding those ceilings should seed new followers from a verified offline or
 online full backup before attaching live changelog replication. See
-[Follower Administration](FOLLOWER-ADMINISTRATION.md#operational-scale-ceilings-v02x).
+[Follower Administration](FOLLOWER-ADMINISTRATION.md#operational-scale-ceilings-v03x).

@@ -88,6 +88,48 @@ replace the earlier snapshot-blob projection cache (`ADR-0392`, `WP-991`–`WP-9
   restart, and allow re-attaching former primaries to rebuild derived state and
   resume replication without re-bootstrapping.
 
+## Multi-database Raft clusters and high-density engine (`ADR-0444`, `ADR-0445`, `ADR-0446`)
+
+- **Up to 512 independent Raft databases per process:** A single `riffdbd`
+  process may host `1..=512` Raft-enabled `[databases.<alias>]` groups sharing
+  one mTLS cluster listener with transport-level `AppendBatch` heartbeat
+  coalescing, isolated per-database `<alias>.control.redb` stores, and
+  independent elections, switchovers, and failovers (`ADR-0444`).
+- **Per-database quotas, shared metrics, and zero-restart hot reload:**
+  `max_storage_bytes` accounts total on-disk bytes across authoritative `redb`,
+  journal, derived sidecar, projections, outbox, and backups; a shared loopback
+  Prometheus `/metrics` registry exports per-database gauges and active signing
+  key IDs; `capability_keys` and `idempotency_keys` (`0600` fail-closed) and
+  soft per-database limits (`max_storage_bytes`, write/read RPS and burst)
+  hot-reload online without restarts, including across Kubernetes `ConfigMap`
+  `..data` symlink swaps; and cleanly retired Raft databases
+  (`<alias>.control.redb.retired`) can be added or removed online without
+  restarting peer groups (`ADR-0445`).
+- **High-density memory, threads, and storage-only Raft hibernation:**
+  Configurable `cache_profile = "compact"` (`2 MiB` primary `redb`, `512 KiB`
+  derived sidecar, `1 MiB` locator ceiling), process-wide shared bounded worker
+  pools (including shared `riffdb-conflict` deadline and telemetry workers,
+  capping background threads at `O(1)` across all 512 active writers), and
+  storage-only Raft hibernation (`idle_hibernate_seconds`) that closes idle
+  data `redb` storage while keeping OpenRaft, `<alias>.control.redb`, vote
+  fencing, and `AppendBatch` heartbeats resident (`ADR-0446`).
+
+## First-party Kubernetes Operator (`ADR-0443`, `release/helm/riffdb-operator/`)
+
+- Ships `riffdb-operator` and five `riffdb.dev/v1alpha1` CRDs
+  (`RiffDBCluster`, `RiffDBDatabase`, `RiffDBBackup`, `RiffDBScheduledBackup`,
+  `RiffDBRestore`) alongside the standalone `release/helm/riffdb/` chart.
+- Orchestrates standalone multi-DB pools (`1..=512` DBs) and 3-/5-voter Raft HA
+  clusters (`1..=512` DBs) using monotonic bare `Pod` + `PVC` instances (never
+  a `StatefulSet` for Raft), split/automatic primary balancing
+  (`primaryBalancing: auto`), zero-`pods/exec` `bootstrap.mode: initAgent`,
+  automated TLS and digest-key rotation (`spec.security.keyRotation`),
+  Direct-TLS HTTP/MCP and optional mTLS (`clientCaSecretRef`), strict
+  Ingress+Egress `NetworkPolicy` (blocking `169.254.0.0/16`), monotonic RWO PVC
+  expansion, `suspended` routing withdrawal, opt-in `DeprovisionPolicy: Delete`
+  / `ArchiveThenDelete`, rolling switchover upgrades, and pure-Rust S3/RustFS
+  SigV4 backup and point-in-time restore.
+
 # RiffDB v0.2.5
 
 ## Deferred-Pipeline Idempotency Disjointness, Commit-Check Diagnostics, and 7-Surface Remote Conformance (`0.2.5`)

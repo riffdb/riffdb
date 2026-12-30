@@ -5,8 +5,13 @@ use verified direct TLS (with optional mutual TLS and automatic X.509 v3
 certificate provisioning) or a protected Unix socket; hosted MCP and direct
 HTTP/JSON application ingress support literal-loopback cleartext or verified
 direct TLS (and mTLS).
-The system is not hardened for an untrusted internet-facing or shared
-multi-tenant service.
+For shared multi-database hosting, `riffdbd` and `riffdb-operator` enforce
+per-database storage/rate quotas, capability and database-alias isolation,
+disjoint application/member CAs, optional client mTLS, and strict
+Ingress+Egress `NetworkPolicy` (blocking cloud link-local metadata
+`169.254.0.0/16`); internet-facing perimeter hardening (DDoS protection, edge
+rate limiting, external identity/control-plane isolation) remains the
+operator's responsibility outside `riffdbd`.
 
 The source-build TLS dependency baseline is pinned to rustls 0.23.46 and
 rustls-webpki 0.103.16 with the existing ring provider. This addresses

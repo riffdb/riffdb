@@ -757,7 +757,7 @@ stays usable across that derived-only write. A Pending directory remains Pending
 and cannot establish command absence; replay does not manufacture completion or
 replace the required startup validation.
 
-## Operational scale ceilings (v0.2.x)
+## Operational scale ceilings (v0.3.x)
 
 Single-stream follower bootstrap currently operates within a 15-minute stream
 budget and a hard ceiling of 268,435,456 (`2^28`) transferred rows per bootstrap
