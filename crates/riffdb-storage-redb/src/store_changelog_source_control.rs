@@ -750,6 +750,14 @@ impl ReplicationSourceControl {
         if !pending_wait.is_zero() {
             return Ok(crate::SourceD10StepOutcome::PacedWait(pending_wait));
         }
+        // ADR-0420 decision 8: background D10 maintenance yields cleanly while
+        // an asynchronous checkpoint or sealer publication is in flight instead
+        // of parking `source_worker` across a checkpoint wait.
+        if self.shared.source_checkpoint_publication_pending()? {
+            return Ok(crate::SourceD10StepOutcome::PacedWait(
+                std::time::Duration::from_millis(20),
+            ));
+        }
         let locator = target.descriptor().reference().locator();
         let started = std::time::Instant::now();
         let barrier = Barrier::acquire(Arc::clone(&self.shared))?;

@@ -102,55 +102,72 @@ impl Barrier {
         shared: Arc<SharedRedb>,
         admits_proposed: bool,
     ) -> Result<Self, StorageError> {
-        let lease = shared.mutation_gate.acquire()?;
-        let sealed = if admits_proposed {
-            shared.cutover_activating()
-        } else {
-            shared.cutover_sealed()
-        };
-        if sealed {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        if shared.write_fenced.load(Ordering::Acquire) {
-            return Err(shared.fenced_write_refusal());
-        }
-        // No drain or write may follow final CLEAN, even through a retained handle.
-        {
-            let root = shared.capture_checkpoint_root()?;
-            crate::changelog_v3_roots::validate_retained_history(&root)?
-                .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
-            let meta = root.open_table(META).map_err(table_error)?;
-            if let Some(row) = meta
-                .get(META_CLEAN_CLOSE_LIFECYCLE)
-                .map_err(precommit_storage_error)?
+        loop {
+            let lease = shared.mutation_gate.acquire()?;
+            let sealed = if admits_proposed {
+                shared.cutover_activating()
+            } else {
+                shared.cutover_sealed()
+            };
+            if sealed {
+                return Err(storage_error(StorageErrorKind::Unavailable));
+            }
+            if shared.write_fenced.load(Ordering::Acquire) {
+                return Err(shared.fenced_write_refusal());
+            }
+            // No drain or write may follow final CLEAN, even through a retained handle.
             {
-                let lifecycle = crate::clean_close::CleanCloseLifecycle::decode(row.value())
-                    .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
-                if matches!(
-                    lifecycle.state(),
-                    crate::clean_close::CleanCloseState::Clean(_)
-                ) {
-                    return Err(storage_error(StorageErrorKind::Unavailable));
+                let root = shared.capture_checkpoint_root()?;
+                crate::changelog_v3_roots::validate_retained_history(&root)?
+                    .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
+                let meta = root.open_table(META).map_err(table_error)?;
+                if let Some(row) = meta
+                    .get(META_CLEAN_CLOSE_LIFECYCLE)
+                    .map_err(precommit_storage_error)?
+                {
+                    let lifecycle = crate::clean_close::CleanCloseLifecycle::decode(row.value())
+                        .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+                    if matches!(
+                        lifecycle.state(),
+                        crate::clean_close::CleanCloseState::Clean(_)
+                    ) {
+                        return Err(storage_error(StorageErrorKind::Unavailable));
+                    }
                 }
             }
+            shared.publish_pending_journal_prefix()?;
+            // ADR-0420 decision 8: never hold `mutation_gate` while blocking on
+            // an in-flight asynchronous checkpoint. Install if finished; if still
+            // in flight, release the lease and wait off-lease before retrying so
+            // foreground write-admission headroom and deadlines never stall.
+            if shared.async_checkpoint_in_flight()? {
+                shared.poll_async_checkpoint_locked(false)?;
+                if shared.async_checkpoint_in_flight()? {
+                    let completion = shared.in_flight_checkpoint_completion()?;
+                    drop(lease);
+                    if let Some(completion) = completion {
+                        let _ = completion.poll(true);
+                    }
+                    continue;
+                }
+            }
+            shared.checkpoint_published_journal_suffix_for_barrier()?;
+            let root = shared.capture_checkpoint_root()?;
+            let history = crate::changelog_v3_roots::validate_retained_history(&root)?
+                .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
+            let observation = Observation {
+                publication: root.identity(),
+                durable_epoch: shared.durable_commit_epoch(),
+                history,
+            };
+            return Ok(Self {
+                shared,
+                _lease: lease,
+                root,
+                observation,
+                paged_validation: false,
+            });
         }
-        shared.publish_pending_journal_prefix()?;
-        shared.checkpoint_published_journal_suffix_for_barrier()?;
-        let root = shared.capture_checkpoint_root()?;
-        let history = crate::changelog_v3_roots::validate_retained_history(&root)?
-            .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
-        let observation = Observation {
-            publication: root.identity(),
-            durable_epoch: shared.durable_commit_epoch(),
-            history,
-        };
-        Ok(Self {
-            shared,
-            _lease: lease,
-            root,
-            observation,
-            paged_validation: false,
-        })
     }
 
     /// Admit only the exact root exhaustively validated outside the gate.

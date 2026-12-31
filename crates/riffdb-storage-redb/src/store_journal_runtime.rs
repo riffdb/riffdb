@@ -595,7 +595,7 @@ impl SharedRedb {
     }
 
     /// The completion of the checkpoint still materializing, if one is.
-    fn in_flight_checkpoint_completion(
+    pub(in crate::store) fn in_flight_checkpoint_completion(
         &self,
     ) -> Result<Option<Arc<CheckpointCompletion>>, StorageError> {
         Ok(self

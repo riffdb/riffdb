@@ -679,14 +679,14 @@ impl Binding {
         let precondition = Precondition::LastMembershipLogId {
             last_membership_log_id: *metrics.membership_config.log_id(),
         };
-        self.raft
+        let response = self
+            .raft
             .append_membership(
                 membership,
                 openraft::entry::RaftPayload::blank(),
                 [precondition],
             )
             .await
-            .map(|_| ())
             .map_err(|error| {
                 use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
                 match error {
@@ -701,7 +701,24 @@ impl Binding {
                     )) => ControlPlaneError::MembershipInProgress,
                     RaftError::APIError(_) => ControlPlaneError::InvalidMembership,
                 }
-            })
+            })?;
+        // Wait until the metrics watch publishes the committed membership so
+        // immediate follow-up checks (`members_caught_up`, `propose_membership`
+        // for the next phase) never observe the pre-change membership.
+        let mut watch = self.raft.metrics();
+        let target = Some(response.log_id);
+        let _ = seam_ports::timeout(self.lease_duration, async {
+            loop {
+                if *watch.borrow_watched().membership_config.log_id() >= target {
+                    break;
+                }
+                if watch.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        Ok(())
     }
 
     /// Asks voter `to` to campaign once it holds this leader's log. The

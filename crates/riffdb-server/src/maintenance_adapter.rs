@@ -636,14 +636,17 @@ impl MaintenanceController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         published.map_or_else(Default::default, |published| {
-            let head = published
+            let progress = published
                 .ports
                 .observe_replication_source_progress_for_voters_v3(None)
-                .ok()
-                .map(|progress| progress.history().tail());
+                .ok();
+            let head = progress.as_ref().map(|progress| progress.history().tail());
+            let epoch = progress
+                .as_ref()
+                .map(|progress| progress.history().lineage().leadership_epoch().get());
             published
                 .quorum
-                .counts(operation, head, std::time::Instant::now())
+                .counts(operation, head, epoch, std::time::Instant::now())
         })
     }
 

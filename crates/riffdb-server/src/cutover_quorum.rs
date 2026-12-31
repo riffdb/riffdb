@@ -808,13 +808,15 @@ impl CutoverQuorum {
         &self,
         operation: ContractMigrationOperationId,
         head: Option<ChangelogHistoryPointV3>,
+        current_epoch: Option<u64>,
         now: Instant,
     ) -> CutoverQuorumCounts {
         let proposal = *self.proposal.lock().unwrap_or_else(PoisonError::into_inner);
         let reports = self.live_reports(now);
         let epoch_hint = proposal
             .map(|binding| binding.epoch)
-            .or_else(|| reports.iter().map(|(_, report)| report.epoch).max());
+            .or_else(|| reports.iter().map(|(_, report)| report.epoch).max())
+            .or(current_epoch);
         let (k, sets) = if let Some(epoch) = epoch_hint {
             match self.epoch_mode(epoch) {
                 EpochCutoverMode::Quorum { k, sets } => (k, sets),
@@ -822,6 +824,8 @@ impl CutoverQuorum {
                     return CutoverQuorumCounts::default();
                 }
             }
+        } else if self.designation_policy.get().is_some() {
+            return CutoverQuorumCounts::default();
         } else {
             let Some(sets) = self.counting.counting_sets() else {
                 return CutoverQuorumCounts::default();

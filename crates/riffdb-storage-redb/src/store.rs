@@ -3643,13 +3643,14 @@ impl RedbOperationalPorts {
         wait: Option<&riffdb_storage_api::WriteAdmissionWait>,
     ) -> Result<RedbWriteAccess, StorageError> {
         loop {
-            if let Some(access) = self.begin_attributed_write_inner(
-                source,
-                false,
-                wait.is_some(),
-                None,
-                admits_proposed,
-            )? {
+            // Always yield the mutation lease while an asynchronous checkpoint
+            // is in flight (ADR-0420 decision 8): even an unrequested
+            // background direct write (for example `ColumnarProjectionControl`)
+            // waits for the checkpoint off the lease so foreground writes keep
+            // their own admission headroom waits and request deadlines.
+            if let Some(access) =
+                self.begin_attributed_write_inner(source, false, true, None, admits_proposed)?
+            {
                 return Ok(access);
             }
             let completion = self.direct_write_checkpoint_completion()?;
@@ -6112,6 +6113,27 @@ impl SharedRedb {
         self: &Arc<Self>,
         wait: bool,
     ) -> Result<(), StorageError> {
+        // Never hold `journal_checkpoint` across a blocking completion wait,
+        // so non-blocking observers (`async_checkpoint_in_flight`) and direct
+        // headroom checks never block behind a waiting caller.
+        if wait {
+            let receiver = {
+                let checkpoint = match self.journal_checkpoint.lock() {
+                    Ok(checkpoint) => checkpoint,
+                    Err(poisoned) => {
+                        drop(poisoned.into_inner());
+                        self.fence_writes(None);
+                        return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
+                    }
+                };
+                checkpoint
+                    .as_ref()
+                    .and_then(|state| state.completion.clone())
+            };
+            if let Some(receiver) = receiver {
+                let _ = receiver.poll(true);
+            }
+        }
         {
             let mut checkpoint = match self.journal_checkpoint.lock() {
                 Ok(checkpoint) => checkpoint,
@@ -6129,7 +6151,7 @@ impl SharedRedb {
                     .completion
                     .as_ref()
                     .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-                let result = receiver.poll(wait);
+                let result = receiver.poll(false);
                 if let Some(result) = result {
                     checkpoint.completion = None;
                     checkpoint.result = Some(result);

@@ -197,17 +197,43 @@ fn held_needs_prepared_members_at_p_for_this_attempt_and_readiness_never_counts(
     assert_eq!(quorum.held_state(&binding, now), HeldState::Waiting);
     quorum.record([2; 16], 4, binding.predecessor, prepared(&binding), now);
     assert_eq!(quorum.held_state(&binding, now), HeldState::Held);
-    let counts = quorum.counts(operation(), Some(binding.predecessor), now);
+    let counts = quorum.counts(operation(), Some(binding.predecessor), None, now);
     assert_eq!(counts.required, 2);
     assert_eq!(counts.stage_ready, 2);
     assert_eq!(counts.prepared, 0, "no proposal published yet");
     quorum.set_proposal(Some(binding));
     assert_eq!(
         quorum
-            .counts(operation(), Some(binding.predecessor), now)
+            .counts(operation(), Some(binding.predecessor), None, now)
             .prepared,
         2
     );
+}
+
+// req: CQA-015
+#[test]
+fn local_mode_control_plane_epoch_reports_zero_followers_required_without_reports() {
+    use riffdb_storage_api::control_store::{
+        ControlAcknowledgementModeV1, ControlReplicationPolicyV1,
+    };
+
+    let quorum = table(
+        2,
+        Some(vec![CountingSet {
+            size: 3,
+            members: None,
+        }]),
+    );
+    quorum.bind_designation_policy(Arc::new(|_| {
+        Some(ControlReplicationPolicyV1 {
+            mode: ControlAcknowledgementModeV1::Local,
+            acknowledgement_count: 1,
+            auto_failover: true,
+        })
+    }));
+    let now = Instant::now();
+    assert_eq!(quorum.counts(operation(), None, Some(1), now).required, 0);
+    assert_eq!(quorum.counts(operation(), None, None, now).required, 0);
 }
 
 // req: MIG-023

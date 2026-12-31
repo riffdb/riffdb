@@ -1052,8 +1052,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // first open/capture; no primary source-table write recipe changed.
         // Renewed for ADR-0442 / WP-1059: added `is_private_promotion_mode` and
         // `RedbCacheProfile` cache sizing plumbing; no source-table write recipe changed.
+        // Renewed for ADR-0420 decision 8: `begin_attributed_write_admitting` yields
+        // `mutation_gate` off-lease for all in-flight checkpoints and
+        // `poll_async_checkpoint_locked` drops `journal_checkpoint` before blocking;
+        // no source-table write recipe changed.
         "store.rs",
-        "b07de860ad91af8c4ee359f2933896dd64c41ce6573e01b1a97e815e8e6fd841",
+        "cdf9af9a01f4df58b49d90a41a7749c0949665c36f151cfd35df26b589a2e152",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
