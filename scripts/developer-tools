@@ -121,19 +121,25 @@ check_all() {
     local failed=false
     check_cargo_path || failed=true
     check_wrappers || failed=true
-    check_version mdbook "$RIFFDB_MDBOOK_VERSION" || failed=true
     check_version lychee "$RIFFDB_LYCHEE_VERSION" || failed=true
+    if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+        printf 'node and npm are required for the Astro Starlight docs site\n' >&2
+        failed=true
+    elif [[ ! -x docs-site/node_modules/.bin/astro ]]; then
+        printf 'docs-site dependencies are missing; run `./scripts/developer-tools install`\n' >&2
+        failed=true
+    fi
     if [[ "$failed" == true ]]; then
         return 1
     fi
-    printf 'Developer tools are ready: Rust 1.99.1, mdbook %s, lychee %s.\n' \
-        "$RIFFDB_MDBOOK_VERSION" "$RIFFDB_LYCHEE_VERSION"
+    printf 'Developer tools are ready: Rust 1.99.1, lychee %s, Astro Starlight docs-site.\n' \
+        "$RIFFDB_LYCHEE_VERSION"
     check_typescript_checker
 }
 
 # The pinned TypeScript checker the ci-all binding, generation and operator
 # acceptance steps use (the CI workflows install it the same way). Advisory
-# here: the handbook needs only Rust, mdbook and lychee.
+# here: the handbook needs Rust, Node.js/Starlight, and lychee.
 typescript_runtime="clients/typescript/runtime"
 check_typescript_checker() {
     if [[ -x "$typescript_runtime/node_modules/.bin/tsc" ]]; then
@@ -152,13 +158,12 @@ install_all() {
     # A stale optional user wrapper must not prevent installation of the tools
     # that diagnose it. This override is limited to these two cargo invocations.
     RUSTC_WRAPPER= "$cargo_bin" +1.99.1 install --locked \
-        --version "$RIFFDB_MDBOOK_VERSION" mdbook
-    RUSTC_WRAPPER= "$cargo_bin" +1.99.1 install --locked \
         --version "$RIFFDB_LYCHEE_VERSION" lychee
     if command -v npm >/dev/null 2>&1; then
         npm ci --prefix "$typescript_runtime" --ignore-scripts
+        npm ci --prefix docs-site --ignore-scripts
     else
-        printf '%s\n' 'note: npm is unavailable; the pinned TypeScript checker was not installed.' >&2
+        printf '%s\n' 'note: npm is unavailable; TypeScript checker and docs-site were not installed.' >&2
     fi
     printf '%s\n' \
         'Pinned developer tools are installed.' \

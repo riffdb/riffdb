@@ -46,9 +46,10 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - name: Install TypeScript and Python typecheckers
+      - name: Install TypeScript, Python, and Starlight docs dependencies
         run: |
           npm ci --prefix clients/typescript/runtime --ignore-scripts
+          npm ci --prefix docs-site --ignore-scripts
           python3 -m pip install mypy
       - name: Cache Cargo sources
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -61,16 +62,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/bin/mdbook
             ~/.cargo/bin/lychee
           key: handbook-tools-${{ runner.os }}-${{ hashFiles('scripts/tool-versions') }}
       - name: Install pinned handbook tools
         shell: bash
         run: |
           source scripts/tool-versions
-          if ! mdbook --version 2>/dev/null | grep -Fq "v$RIFFDB_MDBOOK_VERSION"; then
-            cargo install --locked --version "$RIFFDB_MDBOOK_VERSION" mdbook
-          fi
           if ! lychee --version 2>/dev/null | grep -Fq "$RIFFDB_LYCHEE_VERSION"; then
             cargo install --locked --version "$RIFFDB_LYCHEE_VERSION" lychee
           fi
@@ -78,7 +75,7 @@ jobs:
         run: ./scripts/handbook check
       - name: Check external links on schedule
         if: github.event_name == 'schedule'
-        run: lychee --include-fragments --root-dir target/handbook --exclude-path '/api/rust/' --exclude-path '/fonts/' target/handbook
+        run: lychee --include-fragments --index-files index.html --extensions html,md --root-dir target/handbook --exclude-path '/api/rust/' --exclude-path '/fonts/' target/handbook
       - name: Determine Pages deployment eligibility
         id: release_gate
         shell: bash

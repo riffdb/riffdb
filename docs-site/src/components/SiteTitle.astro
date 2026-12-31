@@ -1,0 +1,17 @@
+---
+import { siteMeta } from '../generated/site-meta.mjs';
+---
+
+<div class="riff-site-title-wrap">
+  <a href="/" class="riff-site-title-link">
+    <img src="/favicon.svg" alt="RiffDB" width="26" height="26" />
+    <span>RiffDB</span>
+  </a>
+  <a
+    href="/reference/versions/"
+    class="riff-version-pill"
+    title={`Current RiffDB documentation series (${siteMeta.version})`}
+  >
+    {siteMeta.shortSeries}
+  </a>
+</div>

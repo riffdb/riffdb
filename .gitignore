@@ -80,3 +80,10 @@ cowboy-work/
 
 # Operator-local multi-node endurance cloud topology (ADR-0386 decision 6); never committed.
 multi-node-topology-cloud*.json
+
+# Astro Starlight documentation site dependencies and generated staging artifacts
+/docs-site/node_modules/
+/docs-site/.astro/
+/docs-site/src/content/docs/
+/docs-site/src/generated/
+/docs-site/public/

@@ -1,0 +1,17 @@
+---
+import DefaultHead from '@astrojs/starlight/components/Head.astro';
+
+const route = Astro.locals.starlightRoute;
+const rawId = route.id.replace(/\.(md|mdx)$/, '');
+const is404 = rawId === '404' || route.entry?.id === '404';
+const rawMdHref =
+  rawId === '' || rawId === 'index'
+    ? '/index.md'
+    : rawId.endsWith('/index')
+      ? `/${rawId}.md`
+      : `/${rawId}.md`;
+---
+
+<DefaultHead />
+{!is404 && <link rel="alternate" type="text/markdown" href={rawMdHref} title="Markdown source" />}
+<link rel="alternate" type="text/plain" href="/llms.txt" title="LLMs.txt index" />

@@ -1,0 +1,147 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "riff",
+  "displayName": "Riff Contract",
+  "scopeName": "source.riff",
+  "fileTypes": [
+    "riff",
+    "riffr"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#literals"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#tx-control"
+    },
+    {
+      "include": "#other-keywords"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#pascal-types"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.riff",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.riff",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.riff",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.riff",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(contract|entity|aggregate|command|event|projection|columnar_projection|enum|workflow|state_machine|saga|policy|role|module)\\b\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.declaration.riff"
+            },
+            "2": {
+              "name": "entity.name.type.riff"
+            }
+          }
+        },
+        {
+          "name": "storage.type.declaration.riff",
+          "match": "\\b(columnar_projection|pattern_index|state_machine|relationship|vector_field|projection|text_index|aggregate|contract|workflow|command|measure|service|entity|module|policy|unique|child|event|field|index|input|query|enum|role|root|saga|step|key)\\b"
+        }
+      ]
+    },
+    "literals": {
+      "patterns": [
+        {
+          "name": "constant.language.riff",
+          "match": "\\b(false|null|true)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.riff",
+          "match": "\\b(timestamp|optional|decimal|string|vector|bytes|money|bool|date|list|uuid|i64|u64)\\b"
+        }
+      ]
+    },
+    "tx-control": {
+      "patterns": [
+        {
+          "name": "keyword.control.transaction.riff",
+          "match": "\\b(observe_or_initialize|idempotency_key|init_or_mutate|delete_policy|fencing_token|conflict_key|partition_by|checked_by|compensate|initialize|transition|invariant|overwrite|release|require|create|decide|delete|expire|mutate|reject|return|allow|apply|claim|fence|renew|where|bulk|else|emit|when|for|set|on)\\b"
+        }
+      ]
+    },
+    "other-keywords": {
+      "patterns": [
+        {
+          "name": "keyword.other.riff",
+          "match": "\\b(transactionally_ordered|duration_seconds|transaction_time|aggregate_bytes|unicode_fold_v1|binary_utf8_v1|execution_role|policy_anchor|reconstitute|unavailable|capability|expires_at|no_inbound|exhausted|no_effect|principal|reference|approval|attempts|coalesce|frontier|presence|reimport|restrict|revision|text_key|cascade|default|expired|illegal|include|initial|invalid|maximum|reveals|uuid_v7|version|active|exists|import|source|update|count|cover|embed|lease|owner|stale|state|using|fact|from|read|not|row|sum|as|in|is|to)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.riff",
+          "match": "\\b[0-9]+(?:\\.[0-9]+|\\.\\.[0-9]+)?\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.riff",
+          "match": "(->|<=|>=|==|!=|&&|\\|\\||\\.\\.|[=+\\-*/<>!?:])"
+        }
+      ]
+    },
+    "pascal-types": {
+      "patterns": [
+        {
+          "name": "entity.name.type.riff",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    }
+  }
+}

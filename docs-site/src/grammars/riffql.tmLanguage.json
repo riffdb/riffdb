@@ -1,0 +1,165 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "riffql",
+  "displayName": "RiffQL",
+  "scopeName": "source.riffql",
+  "fileTypes": [
+    "riffq",
+    "riffql"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#parameters"
+    },
+    {
+      "include": "#query-decl"
+    },
+    {
+      "include": "#literals"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#clauses"
+    },
+    {
+      "include": "#functions"
+    },
+    {
+      "include": "#other-keywords"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#pascal-types"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.riffql",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.riffql",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.riffql",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.riffql",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "parameters": {
+      "patterns": [
+        {
+          "name": "variable.parameter.riffql",
+          "match": "\\$[A-Za-z_][A-Za-z0-9_]*"
+        }
+      ]
+    },
+    "query-decl": {
+      "patterns": [
+        {
+          "match": "\\b(query)\\b\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.declaration.riffql"
+            },
+            "2": {
+              "name": "entity.name.function.riffql"
+            }
+          }
+        }
+      ]
+    },
+    "literals": {
+      "patterns": [
+        {
+          "name": "constant.language.riffql",
+          "match": "\\b(false|null|true)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.riffql",
+          "match": "\\b(Cursor|string|Limit|Set)\\b"
+        }
+      ]
+    },
+    "clauses": {
+      "patterns": [
+        {
+          "name": "keyword.control.query.riffql",
+          "match": "\\b(freshness|projected|matching|outcomes|nearest|causal|having|offset|return|source|within|after|first|group|nulls|order|query|using|where|desc|else|from|last|many|take|when|with|asc|for|one|as|by)\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.riffql",
+          "match": "\\b(count_distinct_present|collect_distinct|count_distinct|count_present|matches_regex|exact_count|starts_with|ends_with|proximity|contains|variance|collect|exists|median|phrase|prefix|stddev|count|fuzzy|month|hour|mean|week|year|day|max|min|p50|p90|p95|p99|sum)\\b"
+        }
+      ]
+    },
+    "other-keywords": {
+      "patterns": [
+        {
+          "name": "keyword.other.riffql",
+          "match": "\\b(hybrid_rrf_snippets_v1|inherit_session_commit|riff_bm25_snippets_v1|hybrid_rrf_v1|riff_bm25_v1|conjunction|disjunction|max_wait_ms|candidates|difference|max_lag_ms|aggregate|available|intersect|not_ilike|distinct|not_like|bounded|reveals|create|delete|insert|not_in|select|update|ilike|maybe|union|each|like|all|any|not|per|run|in|is)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.riffql",
+          "match": "\\b[0-9]+(?:\\.[0-9]+|\\.\\.[0-9]+)?\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.riffql",
+          "match": "(->|<=|>=|==|!=|&&|\\|\\||\\.\\.|[=+\\-*/<>!?:|])"
+        }
+      ]
+    },
+    "pascal-types": {
+      "patterns": [
+        {
+          "name": "entity.name.type.riffql",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    }
+  }
+}

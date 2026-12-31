@@ -507,8 +507,9 @@ Then run:
 ```
 
 The check validates source inventory, generated freshness, snippets, internal
-links and fragments, external runtime assets, the mdBook build, and public
-Rustdoc. Use `./scripts/handbook serve` for a local preview.
+links and fragments, external runtime assets, the Astro Starlight build (including
+`llms.txt`, raw Markdown twins, installable agent skills, and legacy redirects),
+and public Rustdoc. Use `./scripts/handbook serve` for a local preview.
 
 ### Writing rules
 

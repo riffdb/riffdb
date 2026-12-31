@@ -26,9 +26,57 @@ require_version() {
     fi
 }
 
+require_docs_site_deps() {
+    command -v node >/dev/null || {
+        printf 'node is required to build the Astro Starlight documentation site\n' >&2
+        exit 1
+    }
+    command -v npm >/dev/null || {
+        printf 'npm is required to build the Astro Starlight documentation site\n' >&2
+        exit 1
+    }
+    if [[ ! -x docs-site/node_modules/.bin/astro ]]; then
+        printf 'docs-site dependencies are missing; run `npm ci --prefix docs-site --ignore-scripts`\n' >&2
+        exit 1
+    fi
+}
+
+check_public_rust_doctests() {
+    python3 - <<'PY'
+import pathlib, re, subprocess, sys, tempfile
+
+docs = pathlib.Path("docs")
+summary = (docs / "SUMMARY.md").read_text(encoding="utf-8")
+pages = sorted(set(re.findall(r"\[[^\]]+\]\(([^)#]+\.md)(?:#[^)]+)?\)", summary)))
+testable = []
+for rel in pages:
+    p = docs / rel
+    if not p.is_file():
+        continue
+    text = p.read_text(encoding="utf-8")
+    for m in re.finditer(r"```([^\n]*)\n(.*?)\n```", text, re.S):
+        info = m.group(1).strip().lower()
+        if not info:
+            continue
+        tokens = [t.strip() for t in re.split(r"[\s,]+", info) if t.strip()]
+        if tokens[0] == "rust" and "ignore" not in tokens and "no_run" not in tokens:
+            testable.append((rel, m.group(2)))
+
+if not testable:
+    sys.exit(0)
+
+with tempfile.TemporaryDirectory() as tmp:
+    md_path = pathlib.Path(tmp) / "doctests.md"
+    parts = [f"```rust\n{code}\n```\n" for _, code in testable]
+    md_path.write_text("\n".join(parts), encoding="utf-8")
+    subprocess.run(["rustdoc", "--test", "--edition=2024", str(md_path)], check=True)
+PY
+}
+
 build_handbook() {
-    require_version mdbook "$RIFFDB_MDBOOK_VERSION"
-    mdbook build
+    require_docs_site_deps
+    rm -rf target/handbook
+    npm run build --prefix docs-site
     RUSTDOCFLAGS="-D warnings" cargo doc --locked -p riffdb-client-rust --no-deps \
         --target-dir target/handbook-rustdoc
     rm -rf target/handbook/api/rust
@@ -42,6 +90,23 @@ build_handbook() {
         printf 'handbook CNAME (docs.riffdb.com) is missing from target/handbook/CNAME\n' >&2
         exit 1
     }
+    for required_output in \
+        target/handbook/index.html \
+        target/handbook/llms.txt \
+        target/handbook/llms-full.txt \
+        target/handbook/llms-small.txt \
+        target/handbook/skills/riffdb/SKILL.md \
+        target/handbook/skills/riffdb-contracts/SKILL.md \
+        target/handbook/skills/riffdb-operations/SKILL.md \
+        target/handbook/skills/index.json \
+        target/handbook/getting-started/first-application.md \
+        target/handbook/getting-started/FIRST-APPLICATION.html
+    do
+        test -f "$required_output" || {
+            printf 'required Starlight handbook output is missing: %s\n' "$required_output" >&2
+            exit 1
+        }
+    done
 }
 
 check_first_application_tutorial() {
@@ -237,22 +302,24 @@ case "$command" in
         check_first_application_tutorial
         ./scripts/check-handbook-recipes --self-test
         ./scripts/check-handbook-recipes
-        require_version mdbook "$RIFFDB_MDBOOK_VERSION"
-        mdbook test
+        check_public_rust_doctests
         build_handbook
-        lychee --offline --include-fragments --root-dir target/handbook \
+        lychee --offline --include-fragments --index-files index.html \
+            --extensions html,md --root-dir target/handbook \
             --exclude-path '/api/rust/' target/handbook
-        if grep -rnE --include='*.html' '<(script|link|img)[^>]+(src|href)="https?://' target/handbook; then
+        if grep -rnE --include='*.html' --exclude-dir='api' \
+            '<(script|img)[^>]+src="https?://|<link[^>]+rel="(stylesheet|preload|modulepreload|icon|shortcut icon|apple-touch-icon)"[^>]+href="https?://' \
+            target/handbook; then
             printf 'handbook contains an external runtime asset\n' >&2
             exit 1
         fi
         ;;
     serve)
-        require_version mdbook "$RIFFDB_MDBOOK_VERSION"
+        require_docs_site_deps
         ./scripts/check-handbook-source
         ./scripts/generate-handbook-diagrams --check
         ./scripts/generate-cli-reference --check
-        mdbook serve --hostname 127.0.0.1
+        npm run dev --prefix docs-site
         ;;
     *) usage ;;
 esac
