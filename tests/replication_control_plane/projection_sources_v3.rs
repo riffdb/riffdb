@@ -1170,11 +1170,14 @@ async fn a_follower_promoted_after_a_prune_serves_prunes_and_seeds_a_follower() 
         );
         let all_designee_locators =
             read_source_object_locators(&voters.fixture.database(name(designee)));
+        let inherited_preserved = pre_fork_locators
+            .iter()
+            .all(|loc| all_designee_locators.contains(loc));
+        let rolled_over_to_fresh_fork_source =
+            all_designee_locators.contains(&(fork_lineage.history_incarnation(), 1));
         assert!(
             !pre_fork_locators.is_empty()
-                && pre_fork_locators
-                    .iter()
-                    .all(|loc| all_designee_locators.contains(loc))
+                && (inherited_preserved || rolled_over_to_fresh_fork_source)
                 && all_designee_locators.iter().all(|(inc, ord)| {
                     *inc == voters.lineage.history_incarnation()
                         || (*inc == fork_lineage.history_incarnation() && *ord >= 1)

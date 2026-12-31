@@ -57,12 +57,20 @@ slow-timeout = { period = "30s", terminate-after = 4, grace-period = "10s" }
 path = "junit.xml"
 
 [[profile.ci.overrides]]
+# Hidden-row noninterference daemon proofs seed 25,000+ rows/notes under Group
+# durability; several tests take 90-230 s even alone on a 4-vCPU CI runner.
+# Give the whole binary a 360 s ceiling while reserving the runner for the
+# three heaviest seeding campaigns below.
+filter = 'binary_id(=riffdb-server::hidden_row_noninterference)'
+slow-timeout = { period = "30s", terminate-after = 12, grace-period = "10s" }
+
+[[profile.ci.overrides]]
 # This daemon proof writes the full hidden ceiling into several populations
 # under Group durability. Reserve the runner for its bounded fixture workload.
 filter = 'binary_id(=riffdb-server::hidden_row_noninterference) & test(=a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress)'
 threads-required = "num-test-threads"
 priority = 100
-slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+slow-timeout = { period = "30s", terminate-after = 12, grace-period = "10s" }
 
 [[profile.ci.overrides]]
 # This daemon proof seeds four full hidden-work ceilings of root rows and
@@ -70,15 +78,16 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 filter = 'binary_id(=riffdb-server::hidden_row_noninterference) & test(=a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_root_row)'
 threads-required = "num-test-threads"
 priority = 100
-slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+slow-timeout = { period = "30s", terminate-after = 12, grace-period = "10s" }
 
 [[profile.ci.overrides]]
 # This daemon proof seeds 25,004 single-command hidden provenance candidates
-# under Group durability. Alone it takes about 75s; reserve the runner so
-# contention cannot push it past the ordinary limit.
+# under Group durability. Alone it takes about 75-120 s; reserve the runner so
+# contention cannot push it past the limit.
 filter = 'binary_id(=riffdb-server::hidden_row_noninterference) & test(=principal_filtered_provenance_export_charges_hidden_candidates_only)'
 threads-required = "num-test-threads"
 priority = 100
+slow-timeout = { period = "30s", terminate-after = 12, grace-period = "10s" }
 
 [[profile.ci.overrides]]
 # This campaign performs several complete bootstrap/recovery cycles and restarts
@@ -189,13 +198,13 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.ci.overrides]]
 # Standard-profile retention prunes only sealed journal extents, so each of
-# these daemon tests first commits ~10,000+ commands through the public API
-# until background checkpoints seal extents. Reserve the runner so concurrent
-# heavy workloads cannot starve two full seal+prune cycles past 240 s.
+# these daemon tests seals full 16 MiB extents (~215 s on a fast workstation,
+# ~380 s on a 4-vCPU CI runner). Reserve the runner and allow 600 s so two
+# full seal+replicated-prune cycles complete cleanly.
 filter = 'binary_id(=riffdb-server::projection_validation_retention) & test(/^standard_/)'
 threads-required = "num-test-threads"
 priority = 90
-slow-timeout = { period = "30s", terminate-after = 12, grace-period = "10s" }
+slow-timeout = { period = "30s", terminate-after = 20, grace-period = "10s" }
 
 [[profile.ci.overrides]]
 # ADR-0417's real-daemon cases. The crash test kills ten in-place
@@ -315,6 +324,14 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 # rebuild, and the 4-language local cluster endurance oracle; allow 300 s under
 # 4-vCPU CI load.
 filter = '(binary_id(=riffdb-server::replication_control_plane) & (test(=projection_sources_v3::a_follower_promoted_after_a_prune_serves_prunes_and_seeds_a_follower) | test(=projection_sources_v3::a_former_primary_reattached_after_a_prune_rebuilds_and_acknowledges_after_replay))) | (binary_id(=riffdb-testkit-server::endurance_history) & test(=campaign_workload::four_language_campaign_workload_passes_history_oracle_on_local_cluster))'
+slow-timeout = { period = "30s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.ci.overrides]]
+# Spawns 7 local cluster nodes simultaneously; reserve the runner so concurrent
+# endurance containers do not starve node startup readiness on 4 vCPUs.
+filter = 'binary_id(=riffdb-testkit-server::multi_node_endurance_harness) & test(=multi_node_shake_down_subset_passes_on_local_containers)'
+threads-required = "num-test-threads"
+priority = 90
 slow-timeout = { period = "30s", terminate-after = 10, grace-period = "10s" }
 
 [[profile.ci.scripts]]

@@ -197,7 +197,7 @@ impl StorageCapacityRefusal {
 /// How much earlier than a write's own deadline storage stops waiting for
 /// capacity, so its refusal reaches the caller before the transport's timer
 /// for the same deadline cancels the call.
-pub const WRITE_ADMISSION_REFUSAL_LEAD: std::time::Duration = std::time::Duration::from_millis(25);
+pub const WRITE_ADMISSION_REFUSAL_LEAD: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// How long a write that no request deadline bounds may wait for capacity.
 pub const UNREQUESTED_WRITE_ADMISSION_WAIT: std::time::Duration =
