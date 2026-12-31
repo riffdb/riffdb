@@ -207,3 +207,81 @@ fn english_stem_versions_round_trip_distinct_bundle_tags() {
         assert_eq!(decoded.schema().text_index_specs()[0].analyzer() as u8, tag);
     }
 }
+
+#[test]
+fn text_index_survives_version_bump_and_optional_field_addition_and_detects_removal() {
+    use riffdb_contract_compiler::compile_contract_successor;
+    use riffdb_contract_ir::{
+        CompatibilityClass, CompatibilityCode, ContractCandidateV1, compare_successor,
+    };
+
+    let v1_source = contract(DECLARATION);
+    let v1 = compile_contract_source(&v1_source).expect("v1 with text_index compiles");
+
+    // 1. Plain version bump with unchanged text_index must remain Compatible (no RDB-K100).
+    let v2_bump_source = v1_source.replace("version 1", "version 2");
+    let v2_bump = compile_contract_successor(&v2_bump_source, &v1)
+        .expect("v2 plain version bump with text_index compiles");
+    assert_eq!(
+        v2_bump.compatibility().overall(),
+        CompatibilityClass::Compatible,
+        "plain version bump with text_index must be Compatible, got: {:?}",
+        v2_bump.compatibility()
+    );
+    let recomputed_bump = compare_successor(
+        &v1,
+        ContractCandidateV1::new(
+            v2_bump.schema(),
+            v2_bump.commands(),
+            v2_bump.projections(),
+            v2_bump.mcp_command_names(),
+        )
+        .expect("candidate")
+        .with_workflows(v2_bump.workflows().workflows())
+        .with_row_policies(v2_bump.row_policies().policies())
+        .with_ledger(v2_bump.ledger()),
+    )
+    .expect("compare bump");
+    assert_eq!(recomputed_bump, *v2_bump.compatibility());
+
+    // 2. Adding an optional field alongside an existing text_index must remain Compatible.
+    let v2_opt_source = v2_bump_source.replace(
+        "field revision: u64",
+        "field revision: u64\n    field subtitle: optional<string<128>>",
+    );
+    let v2_opt = compile_contract_successor(&v2_opt_source, &v1)
+        .expect("v2 optional field with text_index compiles");
+    assert_eq!(
+        v2_opt.compatibility().overall(),
+        CompatibilityClass::Compatible,
+        "additive optional field with text_index must be Compatible, got: {:?}",
+        v2_opt.compatibility()
+    );
+    assert!(
+        !v2_opt
+            .compatibility()
+            .entries()
+            .iter()
+            .any(|e| e.code() == CompatibilityCode::RemovedIdentity),
+        "existing text_index must not be reported as RemovedIdentity: {:?}",
+        v2_opt.compatibility()
+    );
+
+    // 3. Removing the text_index must still be caught as RemovedIdentity (RDB-K100).
+    let v2_removed_source = v2_bump_source.replace(DECLARATION, "");
+    let v2_removed = compile_contract_successor(&v2_removed_source, &v1)
+        .expect("v2 with removed text_index compiles for compatibility check");
+    assert_eq!(
+        v2_removed.compatibility().overall(),
+        CompatibilityClass::Incompatible
+    );
+    assert!(
+        v2_removed
+            .compatibility()
+            .entries()
+            .iter()
+            .any(|e| e.code() == CompatibilityCode::RemovedIdentity),
+        "removing a text_index must still report RemovedIdentity: {:?}",
+        v2_removed.compatibility()
+    );
+}

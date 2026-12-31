@@ -390,6 +390,7 @@ fn recompute_successor_compatibility(
         candidate
             .with_workflows(bundle.workflows().workflows())
             .with_row_policies(bundle.row_policies().policies())
+            .with_ledger(bundle.ledger())
     })
     .map_err(|error| CatalogError::from_ir(&error))?;
     compare_successor(parent.bundle(), checked_candidate)

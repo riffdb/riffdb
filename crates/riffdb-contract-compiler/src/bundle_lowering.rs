@@ -21,10 +21,34 @@ pub(crate) struct BundleParts {
     pub(crate) mcp_names: McpCommandNameRegistryV2,
 }
 
-pub(crate) fn assemble_bundle(
+pub(crate) fn build_lineage_ledger(
+    symbols: &GenesisSymbols,
+    parent: Option<&ContractBundle>,
+    parts: &BundleParts,
+) -> Result<LineageLedgerV1, riffdb_contract_ir::IrValidationError> {
+    let identities =
+        stable_identities(symbols, &parts.schema, &parts.commands, &parts.projections)?;
+    let required =
+        required_lineage_allocation_namespaces(&parts.schema, &parts.commands, &parts.projections)?;
+    match parent {
+        Some(parent) if !symbols.renames.is_empty() => {
+            LineageLedgerV1::successor_complete_with_renames(
+                parent.ledger(),
+                identities,
+                required,
+                symbols.renames.clone(),
+            )
+        }
+        Some(parent) => LineageLedgerV1::successor_complete(parent.ledger(), identities, required),
+        None => LineageLedgerV1::genesis_complete(identities, required),
+    }
+}
+
+pub(crate) fn assemble_bundle_with_ledger(
     symbols: &GenesisSymbols,
     source_hash: SourceHash,
     parent: Option<&ContractBundle>,
+    ledger: LineageLedgerV1,
     parts: BundleParts,
     compatibility: CompatibilityReport,
 ) -> Result<ContractBundle, riffdb_contract_ir::IrValidationError> {
@@ -35,22 +59,6 @@ pub(crate) fn assemble_bundle(
             }
         })?;
     let artifacts = generated_schema_artifacts(&parts.schema, &parts.commands, &parts.projections)?;
-    let identities =
-        stable_identities(symbols, &parts.schema, &parts.commands, &parts.projections)?;
-    let required =
-        required_lineage_allocation_namespaces(&parts.schema, &parts.commands, &parts.projections)?;
-    let ledger = match parent {
-        Some(parent) if !symbols.renames.is_empty() => {
-            LineageLedgerV1::successor_complete_with_renames(
-                parent.ledger(),
-                identities,
-                required,
-                symbols.renames.clone(),
-            )?
-        }
-        Some(parent) => LineageLedgerV1::successor_complete(parent.ledger(), identities, required)?,
-        None => LineageLedgerV1::genesis_complete(identities, required)?,
-    };
     let parent_ref =
         parent.map(|parent| ParentBundleRef::new(parent.contract_version(), parent.bundle_hash()));
     ContractBundle::new_with_workflows_and_row_policies(

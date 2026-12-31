@@ -1329,12 +1329,18 @@ async fn prepare_live_query(
     else {
         return Err(invalid_live_query_request());
     };
-    if declared_parameters.len() != selection.parameters().iter().len()
-        || declared_parameters
-            .iter()
-            .zip(selection.parameters().iter())
-            .any(|(declared, (submitted, _))| declared.name() != submitted)
-    {
+    let mut declared_names: Vec<&str> = declared_parameters
+        .iter()
+        .map(|declared| declared.name())
+        .collect();
+    declared_names.sort_unstable();
+    let mut submitted_names: Vec<&str> = selection
+        .parameters()
+        .iter()
+        .map(|(submitted, _)| submitted)
+        .collect();
+    submitted_names.sort_unstable();
+    if declared_names != submitted_names {
         return Err(invalid_live_query_request());
     }
     let query_name = QueryOperationName::new(query.query_name().to_owned())

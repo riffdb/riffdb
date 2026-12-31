@@ -503,6 +503,7 @@ impl ValidatedMigrationPlan {
             direct
                 .with_workflows(candidate.bundle().workflows().workflows())
                 .with_row_policies(candidate.bundle().row_policies().policies())
+                .with_ledger(candidate.bundle().ledger())
         })
         .and_then(|candidate| compare_successor(parent.bundle(), candidate))
         .map_err(|_| MigrationFinding::new(migration_finding_code::ARTIFACT_MISMATCH))?;

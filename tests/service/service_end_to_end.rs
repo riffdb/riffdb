@@ -2224,6 +2224,103 @@ query BudgetSummary(
 }
 
 #[test]
+fn live_named_query_accepts_non_alphabetical_watch_parameter_declaration_order() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use riffdb_catalog::{ValidatedQueryModule, ValidatedReactiveModule};
+    use riffdb_query_module::{
+        NamedQuerySource, QueryModuleCandidate, QueryModuleName, QueryModuleVersion,
+    };
+    use riffdb_service::{
+        AuthoritativeCommitNotification, LiveNamedQueryApplication, LiveNamedQuerySelection,
+        LiveQueryUpdate, QueryModuleReadPort, QueryParameters, ReactiveModuleReadPort,
+        WatchLiveNamedQueryRequest,
+    };
+    use riffdb_types::{
+        CanonicalValue, CapabilityPermissionV1, CommitSequence, ReactiveOperationName,
+    };
+    use support::{
+        EmptyQueryExecutor, FixedLiveQueryClock, FixedQueryModulePort, FixedReactiveModulePort,
+        ServiceHarness,
+    };
+
+    // Declare $organization_id before $fiscal_year (reverse alphabetical order) to prove
+    // runtime watch establishment does not compare declared parameters positionally against
+    // canonically ordered QueryParameters.
+    const REACTIVE: &str = r#"
+reactive BudgetLive version 1 {
+  watch BudgetWatch($organization_id: Budget.organization_id, $fiscal_year: Budget.fiscal_year) query GetBudget updates reset;
+}
+"#;
+
+    run_async(async move {
+        let seed = ServiceHarness::operations();
+        let contract = seed.active_validated_bundle();
+        let query_module = ValidatedQueryModule::compile(
+            QueryModuleCandidate::new(
+                QueryModuleName::new("budget_live").expect("module name"),
+                QueryModuleVersion::new(1).expect("module version"),
+                vec![NamedQuerySource::new("GetBudget", GET_BUDGET_QUERY).expect("query source")],
+            )
+            .expect("module candidate"),
+            &contract,
+        )
+        .expect("validated query module");
+        let reactive_module = ValidatedReactiveModule::compile(
+            REACTIVE,
+            &contract,
+            std::slice::from_ref(&query_module),
+        )
+        .expect("validated reactive module");
+        let reactive_hash = reactive_module.identity();
+        let operation_name = ReactiveOperationName::new("BudgetWatch").expect("operation name");
+        let permission = CapabilityPermissionV1::WatchNamedQuery(
+            contract.lineage().clone(),
+            reactive_hash,
+            operation_name.clone(),
+        );
+        drop(seed);
+
+        let harness = ServiceHarness::live_named_queries(
+            Arc::new(EmptyQueryExecutor),
+            Arc::new(FixedQueryModulePort::new(query_module)) as Arc<dyn QueryModuleReadPort>,
+            Arc::new(FixedReactiveModulePort::new(reactive_module))
+                as Arc<dyn ReactiveModuleReadPort>,
+            Arc::new(FixedLiveQueryClock),
+            vec![permission],
+        );
+        let first = CommitSequence::first();
+        harness.set_read_commit_snapshot(harness.commit_snapshot(first));
+        harness.configure_commit_subscription(
+            vec![AuthoritativeCommitNotification::Advanced(first)],
+            false,
+        );
+        let parameters = QueryParameters::checked(BTreeMap::from([
+            ("fiscal_year".to_owned(), CanonicalValue::I64(2026)),
+            (
+                "organization_id".to_owned(),
+                CanonicalValue::Uuid([0x31; 16]),
+            ),
+        ]))
+        .expect("canonical parameters");
+        let selection = LiveNamedQuerySelection::new(reactive_hash, operation_name, parameters);
+
+        let (context, _cancellation) = harness.context(0xb9);
+        let mut subscription = harness
+            .service
+            .watch_live_named_query(context, WatchLiveNamedQueryRequest::new(selection))
+            .await
+            .expect("non-alphabetical watch parameters must establish cleanly")
+            .into_subscription();
+        assert!(matches!(
+            subscription.next().await.expect("initial snapshot"),
+            LiveQueryUpdate::Snapshot(_)
+        ));
+    });
+}
+
+#[test]
 fn live_named_query_closes_snapshot_catchup_reconnect_and_revocation() {
     use std::collections::BTreeMap;
     use std::sync::Arc;

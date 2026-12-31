@@ -1781,3 +1781,160 @@ fn top_level_check_and_dev_status_inspect_work_end_to_end() {
     );
     drop(listener);
 }
+
+#[test]
+fn text_index_contract_upgrades_cleanly_on_live_server_without_removed_identity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = spawn_loopback_server(dir.path());
+    let app_dir = dir.path().join("fts-upgrade");
+    fs::create_dir_all(app_dir.join("riffdb")).expect("create riffdb dir");
+
+    let run_server = |args: &[&str]| {
+        Command::new(riffdb_bin())
+            .current_dir(&app_dir)
+            .args([
+                "--endpoint",
+                &server.endpoint,
+                "--tls-trust-root",
+                server.ca_pem.to_str().expect("utf8"),
+                "--tls-server-name",
+                "localhost",
+                "--database",
+                "default",
+                "--credential-file",
+                server.operator_cred.to_str().expect("utf8"),
+            ])
+            .args(args)
+            .output()
+            .expect("run riffdb against loopback server")
+    };
+
+    let render_contract = |version: u64, extra_field: &str| {
+        format!(
+            r#"contract SearchDocs version {version} {{
+  entity Doc {{
+    key (org_id: uuid, doc_id: uuid)
+    field title: string<128>
+{extra_field}    text_index search(
+      (title weight 1),
+      analyzer standard_v1,
+      staleness_slo 60,
+      replay_age_seconds 86400,
+      replay_bytes 1073741824,
+      replay_backlog 100000,
+      result boolean_v1,
+      max_terms 16,
+      max_candidates 10000,
+      max_results 1000
+    )
+  }}
+  aggregate Docs {{
+    root Doc
+    partition_by org_id
+    conflict_key (org_id, doc_id)
+  }}
+  command AddDoc {{
+    input request_id: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input title: string<128>
+    idempotency_key request_id
+    create Doc(org_id, doc_id) as doc else Exists {{}}
+    set doc.title = title
+    return Created {{}}
+  }}
+}}
+"#
+        )
+    };
+
+    // Deploy v1 with text_index.
+    fs::write(app_dir.join("riffdb/contract.riff"), render_contract(1, ""))
+        .expect("write v1 contract");
+    let d1 = run_server(&["contract", "deploy", "riffdb/contract.riff"]);
+    assert!(
+        d1.status.success(),
+        "v1 deploy with text_index failed: {}",
+        String::from_utf8_lossy(&d1.stderr)
+    );
+
+    // Upgrade to v2 (plain version bump, unchanged text_index).
+    fs::write(app_dir.join("riffdb/contract.riff"), render_contract(2, ""))
+        .expect("write v2 contract");
+    let d2 = run_server(&[
+        "contract",
+        "deploy",
+        "riffdb/contract.riff",
+        "--expected-version",
+        "1",
+    ]);
+    assert!(
+        d2.status.success(),
+        "v2 version bump with text_index must succeed (no RDB-K100): {}",
+        String::from_utf8_lossy(&d2.stderr)
+    );
+
+    // Upgrade to v3 (additive optional field, unchanged text_index).
+    fs::write(
+        app_dir.join("riffdb/contract.riff"),
+        render_contract(3, "    field summary: optional<string<256>>\n"),
+    )
+    .expect("write v3 contract");
+    let d3 = run_server(&[
+        "contract",
+        "deploy",
+        "riffdb/contract.riff",
+        "--expected-version",
+        "2",
+    ]);
+    assert!(
+        d3.status.success(),
+        "v3 optional field addition with text_index must succeed (no RDB-K100): {}",
+        String::from_utf8_lossy(&d3.stderr)
+    );
+
+    // Removing the text_index in v4 must still fail closed with RDB-K100.
+    fs::write(
+        app_dir.join("riffdb/contract.riff"),
+        r#"contract SearchDocs version 4 {
+  entity Doc {
+    key (org_id: uuid, doc_id: uuid)
+    field title: string<128>
+    field summary: optional<string<256>>
+  }
+  aggregate Docs {
+    root Doc
+    partition_by org_id
+    conflict_key (org_id, doc_id)
+  }
+  command AddDoc {
+    input request_id: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input title: string<128>
+    idempotency_key request_id
+    create Doc(org_id, doc_id) as doc else Exists {}
+    set doc.title = title
+    return Created {}
+  }
+}
+"#,
+    )
+    .expect("write v4 contract without text_index");
+    let d4 = run_server(&[
+        "contract",
+        "deploy",
+        "riffdb/contract.riff",
+        "--expected-version",
+        "3",
+    ]);
+    assert!(
+        !d4.status.success(),
+        "removing text_index in v4 must be rejected"
+    );
+    let d4_stderr = String::from_utf8_lossy(&d4.stderr);
+    assert!(
+        d4_stderr.contains("RDB-K100") || d4_stderr.contains("incompatible_candidate"),
+        "expected RDB-K100 / incompatible_candidate on text_index removal, got: {d4_stderr}"
+    );
+}

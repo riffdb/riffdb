@@ -505,6 +505,7 @@ pub struct ContractCandidateV1<'a> {
     mcp_names: &'a McpCommandNameRegistryV2,
     workflows: &'a [crate::WorkflowSchema],
     row_policies: Option<&'a [crate::RowPolicyPlanV1]>,
+    ledger: Option<&'a crate::LineageLedgerV1>,
 }
 
 impl<'a> ContractCandidateV1<'a> {
@@ -564,8 +565,9 @@ impl<'a> ContractCandidateV1<'a> {
             mcp_names,
             workflows: &[],
             row_policies: None,
+            ledger: None,
         };
-        let identities = candidate_identities(candidate)?;
+        let identities = candidate_identities(None, candidate)?;
         let mut unique_identities = BTreeSet::new();
         let mut unique_slots = BTreeSet::new();
         for (identity, id) in identities {
@@ -615,6 +617,14 @@ impl<'a> ContractCandidateV1<'a> {
     #[must_use]
     pub const fn with_row_policies(mut self, row_policies: &'a [crate::RowPolicyPlanV1]) -> Self {
         self.row_policies = Some(row_policies);
+        self
+    }
+
+    /// Attaches the candidate's checked lineage ledger so tokenized text indexes
+    /// resolve their active stable names during successor comparison.
+    #[must_use]
+    pub const fn with_ledger(mut self, ledger: &'a crate::LineageLedgerV1) -> Self {
+        self.ledger = Some(ledger);
         self
     }
 
@@ -2645,7 +2655,18 @@ fn compare_identities(
     next: ContractCandidateV1<'_>,
     findings: &mut BTreeSet<(CompatibilityCode, String)>,
 ) -> Result<(), IrValidationError> {
-    let desired = candidate_identities(next)?;
+    let desired = candidate_identities(Some(parent), next)?;
+    let mut unique_identities = BTreeSet::new();
+    let mut unique_slots = BTreeSet::new();
+    for (identity, id) in &desired {
+        if !unique_identities.insert(identity.clone())
+            || !unique_slots.insert((identity.namespace().allocation_namespace(), *id))
+        {
+            return Err(IrValidationError::InvalidLineageLedger {
+                reason: "compatibility candidate reuses an identity or stable-ID slot",
+            });
+        }
+    }
     let desired_by_identity = desired
         .iter()
         .cloned()
@@ -2698,7 +2719,26 @@ fn compare_identities(
     Ok(())
 }
 
+fn active_text_index_name<'a>(
+    ledger: &'a crate::LineageLedgerV1,
+    spec: &crate::TextIndexSpecV1,
+) -> Option<&'a str> {
+    ledger
+        .allocations()
+        .iter()
+        .flat_map(|allocation| allocation.entries())
+        .find(|entry| {
+            entry.state() == LineageEntryState::Active
+                && entry.id() == spec.index().get()
+                && entry.identity().namespace().tag() == StableIdNamespaceTag::Index
+                && entry.identity().namespace().owner_kind() == index_owner_tag::ENTITY
+                && entry.identity().namespace().owner_ids() == [spec.entity().get()]
+        })
+        .map(|entry| entry.identity().name())
+}
+
 fn candidate_identities(
+    parent: Option<&ContractBundle>,
     next: ContractCandidateV1<'_>,
 ) -> Result<Vec<(StableIdentity, u32)>, IrValidationError> {
     let mut identities = Vec::new();
@@ -2739,6 +2779,26 @@ fn candidate_identities(
                 provider.name(),
                 provider.index().get(),
             )?;
+        }
+        for spec in next
+            .schema
+            .text_index_specs()
+            .iter()
+            .filter(|spec| spec.entity() == entity.id())
+        {
+            if let Some(name) = next
+                .ledger
+                .and_then(|ledger| active_text_index_name(ledger, spec))
+                .or_else(|| parent.and_then(|parent| active_text_index_name(parent.ledger(), spec)))
+            {
+                push(
+                    StableIdNamespaceTag::Index,
+                    index_owner_tag::ENTITY,
+                    vec![entity.id().get()],
+                    name,
+                    spec.index().get(),
+                )?;
+            }
         }
         for invariant in entity.invariants() {
             push(

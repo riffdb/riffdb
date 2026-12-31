@@ -806,6 +806,7 @@ fn direct_successor_compatibility(
         direct
             .with_workflows(candidate.workflows().workflows())
             .with_row_policies(candidate.row_policies().policies())
+            .with_ledger(candidate.ledger())
     })
     .and_then(|direct| compare_successor(parent, direct))
     .map_err(|_| ())

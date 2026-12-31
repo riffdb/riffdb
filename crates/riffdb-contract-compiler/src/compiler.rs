@@ -9,7 +9,7 @@ use riffdb_contract_ir::{
 use riffdb_contract_syntax::{SyntaxDiagnostics, parse_contract};
 use riffdb_types::hash_source;
 
-use crate::bundle_lowering::{BundleParts, assemble_bundle};
+use crate::bundle_lowering::{BundleParts, assemble_bundle_with_ledger, build_lineage_ledger};
 use crate::command_analysis::validate_commands;
 use crate::command_lowering::lower_commands;
 use crate::diagnostic::CompilerDiagnostics;
@@ -326,6 +326,8 @@ fn compile(
         projections,
         mcp_names,
     };
+    let ledger = build_lineage_ledger(&symbols, parent, &parts)
+        .map_err(|error| ir_compilation_error(error, document.contract.span))?;
     let compatibility = match parent {
         Some(parent) => ContractCandidateV1::new(
             &parts.schema,
@@ -337,15 +339,17 @@ fn compile(
             candidate
                 .with_workflows(&parts.workflows)
                 .with_row_policies(parts.row_policies.policies())
+                .with_ledger(&ledger)
         })
         .and_then(|candidate| compare_successor(parent, candidate)),
         None => Ok(CompatibilityReport::genesis()),
     }
     .map_err(|error| ir_compilation_error(error, document.contract.span))?;
-    assemble_bundle(
+    assemble_bundle_with_ledger(
         &symbols,
         hash_source(source.as_bytes()),
         parent,
+        ledger,
         parts,
         compatibility,
     )
