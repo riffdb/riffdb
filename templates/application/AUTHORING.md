@@ -70,25 +70,23 @@ commands remain atomic across both roots while non-overlapping entities commit
 concurrently. Only when records live in different partitions should you use
 separate idempotent commands or a saga workflow rather than one atomic command.
 
-## Iterate without manufactured lock failures
+## Everyday authoring loop (`check`, `dev`, `push`)
 
-While editing author-owned contract, query, role, or seed files, run:
-
-```text
-riffdb application check --source-only
-```
-
-This compiles the complete symbolic application and its least-authority roles,
-but deliberately does not compare the old compiler-owned lock or generated
-files. At a review point, accept the new identities once and verify them:
+During ordinary local development, run:
 
 ```text
-riffdb application lock --write
-riffdb application check
+riffdb check
 ```
 
-Exact `application check` must fail when source and lock differ. Do not edit
-`riffdb.application.lock.json` or `generated/` by hand.
+This compiles the complete symbolic application, updates
+`riffdb.application.lock.json`, and regenerates typed bindings in one step (use
+`riffdb check --sync-manifest` after adding new commands or `.riffq` files, and
+`riffdb check --locked` in CI to assert zero drift). While iterating on source
+files without rewriting locks, run `riffdb check --source-only`. The explicit
+pipeline (`riffdb application check --source-only`,
+`riffdb application lock --write`, `riffdb application check`) remains available
+for explicit review gates. Do not edit `riffdb.application.lock.json` or
+`generated/` by hand.
 
 ## Choose unambiguous symbolic names
 

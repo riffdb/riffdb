@@ -1938,3 +1938,358 @@ fn text_index_contract_upgrades_cleanly_on_live_server_without_removed_identity(
         "expected RDB-K100 / incompatible_candidate on text_index removal, got: {d4_stderr}"
     );
 }
+
+#[test]
+fn riffdb_check_supports_v2_evolution_and_structured_json_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_dir = dir.path().join("check-v2-json");
+    fs::create_dir_all(&app_dir).expect("create app dir");
+
+    let init = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args([
+            "init",
+            "check-app",
+            "--generator",
+            "typescript",
+            "--starter",
+        ])
+        .output()
+        .expect("riffdb init");
+    assert!(
+        init.status.success(),
+        "riffdb init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // 1. `riffdb check --output json` emits structured JSON across all modes.
+    for (mode_args, expected_mode) in [
+        (&["--output", "json", "check"][..], "check"),
+        (&["--output", "json", "check", "--locked"][..], "locked"),
+        (
+            &["--output", "json", "check", "--source-only"][..],
+            "source_only",
+        ),
+    ] {
+        let out = Command::new(riffdb_bin())
+            .current_dir(&app_dir)
+            .args(mode_args)
+            .output()
+            .expect("run riffdb check --output json");
+        assert!(
+            out.status.success(),
+            "riffdb {:?} failed: {}",
+            mode_args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+            panic!(
+                "expected valid JSON from {:?}, got error {err}: {}",
+                mode_args,
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(parsed["ok"], Value::Bool(true));
+        assert_eq!(parsed["mode"], Value::String(expected_mode.to_owned()));
+        assert!(parsed["queries"].is_array());
+    }
+
+    // 2. Evolve contract v1 -> v2 (additive optional field) and verify `riffdb check` succeeds.
+    let contract_path = app_dir.join("riffdb/contract.riff");
+    let v1 = fs::read_to_string(&contract_path).expect("read v1 contract");
+    let v2 = v1.replace("version 1", "version 2").replace(
+        "field created_at: timestamp\n",
+        "field created_at: timestamp\n    field notes: optional<string<128>>\n",
+    );
+    fs::write(&contract_path, v2).expect("write v2 contract");
+
+    let manifest_path = app_dir.join("riffdb.application.json");
+    let mut manifest: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).expect("read manifest"))
+            .expect("parse manifest");
+    manifest["contract"]["version"] = Value::Number(2u64.into());
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).expect("manifest json"),
+    )
+    .expect("write v2 manifest");
+
+    let check_v2 = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["--output", "json", "check"])
+        .output()
+        .expect("riffdb check on v2");
+    assert!(
+        check_v2.status.success(),
+        "v1->v2 `riffdb check` must succeed: {}",
+        String::from_utf8_lossy(&check_v2.stderr)
+    );
+    let v2_json: Value = serde_json::from_slice(&check_v2.stdout).expect("v2 check json");
+    assert_eq!(v2_json["ok"], Value::Bool(true));
+
+    // Re-running `riffdb check` on an already-locked v2 project must also succeed.
+    let check_v2_again = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check"])
+        .output()
+        .expect("repeat riffdb check on v2");
+    assert!(
+        check_v2_again.status.success(),
+        "repeat v2 `riffdb check` must succeed: {}",
+        String::from_utf8_lossy(&check_v2_again.stderr)
+    );
+}
+
+#[test]
+fn dev_inspect_distinguishes_deployed_surface_from_pending_local_changes_and_polishes_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_dir = dir.path().join("inspect-polish");
+    fs::create_dir_all(app_dir.join("riffdb/queries")).expect("create queries dir");
+
+    fs::write(
+        app_dir.join("riffdb/contract.riff"),
+        r#"contract NotesApp version 1 {
+  entity Note {
+    key (org_id: uuid, note_id: uuid)
+    field title: string<128>
+    index by_org (org_id, note_id)
+    text_index search(
+      (title weight 1),
+      analyzer standard_v1,
+      staleness_slo 60,
+      replay_age_seconds 86400,
+      replay_bytes 1073741824,
+      replay_backlog 100000,
+      result boolean_v1,
+      max_terms 16,
+      max_candidates 10000,
+      max_results 1000
+    )
+  }
+  aggregate Notes {
+    root Note
+    partition_by org_id
+    conflict_key (org_id, note_id)
+  }
+  command CreateNote {
+    input request_id: string<128>
+    input org_id: uuid
+    input note_id: uuid
+    input title: string<128>
+    idempotency_key request_id
+    create Note(org_id, note_id) as note else Exists {}
+    set note.title = title
+    return Created {}
+  }
+}
+"#,
+    )
+    .expect("write contract");
+    fs::write(
+        app_dir.join("riffdb/queries/list_notes.riffq"),
+        r#"query ListNotes($org_id: Note.org_id, $limit: Limit<50> = 20) {
+  many notes from Note
+    where org_id == $org_id
+    order by note_id asc
+    take $limit
+  return Found { notes: notes { note_id title } }
+  outcomes Found
+}
+"#,
+    )
+    .expect("write query");
+    let manifest = serde_json::json!({
+        "schema": "riffdb.application-source/v7",
+        "application": "notes-app",
+        "contract": { "lineage": "NotesApp", "version": 1, "source": "riffdb/contract.riff" },
+        "generation": { "typescript": "generated/typescript/client.ts" },
+        "migrations": [],
+        "query_modules": [{
+            "name": "notes_app",
+            "version": 1,
+            "queries": [{ "name": "ListNotes", "source": "riffdb/queries/list_notes.riffq" }]
+        }],
+        "reactive_modules": [],
+        "roles": [{
+            "name": "NotesApplication",
+            "environment": "development",
+            "tenant_scope": "global",
+            "commands": ["CreateNote"],
+            "queries": ["ListNotes"],
+            "watch_queries": [],
+            "event_streams": [],
+            "agent_subscriptions": [],
+            "row_policies": []
+        }],
+        "seed_inputs": []
+    });
+    fs::write(
+        app_dir.join("riffdb.application.json"),
+        serde_json::to_string_pretty(&manifest).expect("manifest"),
+    )
+    .expect("write manifest");
+
+    let check = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check"])
+        .output()
+        .expect("riffdb check");
+    assert!(
+        check.status.success(),
+        "initial check failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    // Simulate a live `riffdb dev` session by binding a loopback listener and
+    // writing session.json + deployed.json (matching what `riffdb dev` publishes).
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let port = listener.local_addr().expect("addr").port();
+    let dev_dir = app_dir.join(".riffdb/dev");
+    fs::create_dir_all(&dev_dir).expect("create dev dir");
+    write_mode_0600(&dev_dir.join("profile.credential"), b"dummy-token\n");
+    write_mode_0600(
+        &dev_dir.join("session.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "riffdb.dev-session/v1",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "database": "default",
+            "credential_file": ".riffdb/dev/profile.credential",
+            "contract_lineage": "NotesApp",
+            "contract_version": 1,
+            "role": "NotesApplication"
+        }))
+        .expect("session json")
+        .as_bytes(),
+    );
+
+    // 1. Inspect before any local drift: text_index shows `Note.search` (not `text_index#...`),
+    //    and quick_commands include actual parameter names (`--param org_id=` and `"request_id"`).
+    let inspect_initial = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["--output", "json", "dev", "inspect"])
+        .output()
+        .expect("dev inspect initial");
+    assert!(
+        inspect_initial.status.success(),
+        "initial dev inspect failed: {}",
+        String::from_utf8_lossy(&inspect_initial.stderr)
+    );
+    let initial_json: Value =
+        serde_json::from_slice(&inspect_initial.stdout).expect("parse initial inspect json");
+    assert_eq!(initial_json["ok"], Value::Bool(true));
+    assert_eq!(initial_json["active"], Value::Bool(true));
+    assert_eq!(initial_json["stale"], Value::Bool(false));
+    assert_eq!(
+        initial_json["schema"]["text_indexes"],
+        serde_json::json!(["Note.search"])
+    );
+    let quick_cmds = initial_json["quick_commands"]
+        .as_array()
+        .expect("quick_commands array");
+    assert!(
+        quick_cmds
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("--param org_id="))),
+        "expected actual query param name in quick_commands, got: {quick_cmds:?}"
+    );
+    assert!(
+        quick_cmds
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("\"request_id\""))),
+        "expected actual command input names in quick_commands, got: {quick_cmds:?}"
+    );
+
+    // Snapshot deployed.json exactly as `riffdb dev` writes it at deployment time.
+    let deployed_snapshot = serde_json::json!({
+        "contract_bundle_hash": initial_json["contract"]["bundle_hash"],
+        "query_modules": initial_json["query_modules"],
+        "reactive_modules": initial_json["reactive_modules"],
+        "commands": initial_json["role"]["commands"],
+        "queries": initial_json["role"]["queries"],
+        "watch_queries": initial_json["role"]["watch_queries"],
+        "event_streams": initial_json["role"]["event_streams"],
+        "agent_subscriptions": initial_json["role"]["agent_subscriptions"],
+        "entities": initial_json["schema"]["entities"],
+        "vector_fields": initial_json["schema"]["vector_fields"],
+        "text_indexes": initial_json["schema"]["text_indexes"],
+        "quick_commands": initial_json["quick_commands"],
+    });
+    write_mode_0600(
+        &dev_dir.join("deployed.json"),
+        serde_json::to_string_pretty(&deployed_snapshot)
+            .expect("deployed json")
+            .as_bytes(),
+    );
+
+    // 2. Add a new local query `FindNote` and run `riffdb check --sync-manifest` while
+    //    the simulated dev session is still serving the original module.
+    fs::write(
+        app_dir.join("riffdb/queries/find_note.riffq"),
+        r#"query FindNote($org_id: Note.org_id, $note_id: Note.note_id) {
+  one note from Note
+    where org_id == $org_id && note_id == $note_id
+    else NotFound
+  return Found { note: note { note_id title } }
+  outcomes Found | NotFound
+}
+"#,
+    )
+    .expect("write FindNote");
+    let sync = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check", "--sync-manifest"])
+        .output()
+        .expect("riffdb check --sync-manifest");
+    assert!(
+        sync.status.success(),
+        "check --sync-manifest failed: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+
+    // `dev inspect` must STILL show ONLY deployed `ListNotes` under `role.queries`
+    // and report `FindNote` under `pending_local_changes.added_queries`!
+    let inspect_drifted = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["--output", "json", "dev", "inspect"])
+        .output()
+        .expect("dev inspect after local edit");
+    assert!(inspect_drifted.status.success());
+    let drifted_json: Value =
+        serde_json::from_slice(&inspect_drifted.stdout).expect("parse drifted json");
+    assert_eq!(
+        drifted_json["role"]["queries"],
+        serde_json::json!(["ListNotes"]),
+        "deployed role.queries must not claim undeployed FindNote is live"
+    );
+    assert_eq!(
+        drifted_json["query_modules"][0]["module_hash"],
+        initial_json["query_modules"][0]["module_hash"],
+        "deployed module_hash must stay pinned to the running server"
+    );
+    assert_eq!(
+        drifted_json["pending_local_changes"]["in_sync"],
+        Value::Bool(false)
+    );
+    assert_eq!(
+        drifted_json["pending_local_changes"]["added_queries"],
+        serde_json::json!(["FindNote"])
+    );
+
+    // 3. Drop the listener to simulate a stale session: JSON must report
+    //    `ok: false, active: false, stale: true, reachable: false` and exit non-zero.
+    drop(listener);
+    let stale_status = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["--output", "json", "dev", "status"])
+        .output()
+        .expect("dev status stale");
+    assert!(
+        !stale_status.status.success(),
+        "stale dev status must exit non-zero"
+    );
+    let stale_json: Value = serde_json::from_slice(&stale_status.stdout).expect("parse stale json");
+    assert_eq!(stale_json["ok"], Value::Bool(false));
+    assert_eq!(stale_json["active"], Value::Bool(false));
+    assert_eq!(stale_json["stale"], Value::Bool(true));
+    assert_eq!(stale_json["reachable"], Value::Bool(false));
+}

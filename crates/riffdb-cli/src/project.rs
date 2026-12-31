@@ -2360,7 +2360,7 @@ fn lock_and_generate_for_dev(
             crate::scaffold::sync_application_manifest(source_path, options.sync_role)
                 .map_err(|_| "application manifest sync failed")?;
         }
-        crate::scaffold::write_application_lock(source_path, None)
+        crate::scaffold::write_application_lock_for_check(source_path, None)
             .map_err(|_| "application lock compilation failed")?;
         crate::scaffold::generate_application(source_path, true, None)
             .map_err(|_| "application binding generation failed")
@@ -2686,6 +2686,7 @@ fn publish_dev_session_files(
         role_symbol,
         effective_tenant,
     )?;
+    let deployed_bytes = render_dev_deployed_snapshot_bytes(application_root, role_symbol);
     write_private_file(
         &sessions_dir.join(format!("{session_entry_name}.credential")),
         &cred_bytes,
@@ -2694,7 +2695,16 @@ fn publish_dev_session_files(
         &sessions_dir.join(format!("{session_entry_name}.json")),
         &session_bytes,
     )?;
+    if let Some(ref deployed_bytes) = deployed_bytes {
+        let _ = write_private_file(
+            &sessions_dir.join(format!("{session_entry_name}.deployed.json")),
+            deployed_bytes,
+        );
+    }
     write_private_file(&dev_dir.join("profile.credential"), &cred_bytes)?;
+    if let Some(ref deployed_bytes) = deployed_bytes {
+        let _ = write_private_file(&dev_dir.join("deployed.json"), deployed_bytes);
+    }
     write_private_file(&dev_dir.join("session.json"), &session_bytes)
 }
 
@@ -2719,6 +2729,7 @@ fn refresh_dev_session_files(
         role_symbol,
         effective_tenant,
     )?;
+    let deployed_bytes = render_dev_deployed_snapshot_bytes(application_root, role_symbol);
     if sessions_dir.is_dir() {
         let _ = write_private_file(
             &sessions_dir.join(format!("{session_entry_name}.credential")),
@@ -2728,6 +2739,12 @@ fn refresh_dev_session_files(
             &sessions_dir.join(format!("{session_entry_name}.json")),
             &session_bytes,
         );
+        if let Some(ref deployed_bytes) = deployed_bytes {
+            let _ = write_private_file(
+                &sessions_dir.join(format!("{session_entry_name}.deployed.json")),
+                deployed_bytes,
+            );
+        }
     }
     let session_path = dev_dir.join("session.json");
     let owns_session = fs::read(&session_path)
@@ -2736,6 +2753,9 @@ fn refresh_dev_session_files(
         .is_some_and(|json| json["endpoint"].as_str() == Some(endpoint));
     if owns_session {
         write_private_file(&dev_dir.join("profile.credential"), &cred_bytes)?;
+        if let Some(ref deployed_bytes) = deployed_bytes {
+            let _ = write_private_file(&dev_dir.join("deployed.json"), deployed_bytes);
+        }
         write_private_file(&session_path, &session_bytes)?;
     }
     Ok(())
@@ -2764,6 +2784,7 @@ fn cleanup_dev_session_files(
     if sessions_safe {
         let _ = fs::remove_file(sessions_dir.join(format!("{session_entry_name}.json")));
         let _ = fs::remove_file(sessions_dir.join(format!("{session_entry_name}.credential")));
+        let _ = fs::remove_file(sessions_dir.join(format!("{session_entry_name}.deployed.json")));
     }
     let Some(expected_endpoint) = published_endpoint else {
         return;
@@ -2779,17 +2800,21 @@ fn cleanup_dev_session_files(
 
     // Look for a surviving live sibling session to promote so closing the newer
     // session never strands an older running `riffdb dev` session.
-    let mut replacement: Option<(std::time::SystemTime, PathBuf, PathBuf)> = None;
+    let mut replacement: Option<(std::time::SystemTime, PathBuf, PathBuf, PathBuf)> = None;
     if sessions_safe && let Ok(entries) = fs::read_dir(&sessions_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(name) = path.file_name().and_then(OsStr::to_str) else {
                 continue;
             };
+            if name.ends_with(".deployed.json") {
+                continue;
+            }
             let Some(stem) = name.strip_suffix(".json") else {
                 continue;
             };
             let cred_path = sessions_dir.join(format!("{stem}.credential"));
+            let deployed_path = sessions_dir.join(format!("{stem}.deployed.json"));
             let sibling_pid = stem
                 .split_once('-')
                 .and_then(|(pid_str, _)| pid_str.parse::<u32>().ok());
@@ -2797,6 +2822,7 @@ fn cleanup_dev_session_files(
             if !alive || !cred_path.is_file() {
                 let _ = fs::remove_file(&path);
                 let _ = fs::remove_file(&cred_path);
+                let _ = fs::remove_file(&deployed_path);
                 continue;
             }
             let modified = fs::metadata(&path)
@@ -2804,22 +2830,28 @@ fn cleanup_dev_session_files(
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
             if replacement
                 .as_ref()
-                .is_none_or(|(best_time, _, _)| modified >= *best_time)
+                .is_none_or(|(best_time, _, _, _)| modified >= *best_time)
             {
-                replacement = Some((modified, path, cred_path));
+                replacement = Some((modified, path, cred_path, deployed_path));
             }
         }
     }
 
-    if let Some((_, rep_session, rep_cred)) = replacement
+    if let Some((_, rep_session, rep_cred, rep_deployed)) = replacement
         && let (Ok(session_bytes), Ok(cred_bytes)) = (fs::read(&rep_session), fs::read(&rep_cred))
         && write_private_file(&dev_dir.join("profile.credential"), &cred_bytes).is_ok()
         && write_private_file(&session_path, &session_bytes).is_ok()
     {
+        if let Ok(deployed_bytes) = fs::read(&rep_deployed) {
+            let _ = write_private_file(&dev_dir.join("deployed.json"), &deployed_bytes);
+        } else {
+            let _ = fs::remove_file(dev_dir.join("deployed.json"));
+        }
         return;
     }
     let _ = fs::remove_file(&session_path);
     let _ = fs::remove_file(dev_dir.join("profile.credential"));
+    let _ = fs::remove_file(dev_dir.join("deployed.json"));
     if sessions_safe {
         let _ = fs::remove_dir(&sessions_dir);
     }
@@ -2863,27 +2895,379 @@ fn count_active_dev_sessions(application_root: &Path) -> usize {
         .filter(|entry| {
             entry
                 .path()
-                .extension()
+                .file_name()
                 .and_then(OsStr::to_str)
-                .is_some_and(|ext| ext == "json")
+                .is_some_and(|name| name.ends_with(".json") && !name.ends_with(".deployed.json"))
         })
         .count()
 }
 
+fn value_type_placeholder(ty: &riffdb_contract_ir::ValueType) -> &'static str {
+    use riffdb_contract_ir::ValueTypeTag;
+    match ty.tag() {
+        ValueTypeTag::Bool => "true",
+        ValueTypeTag::I64 | ValueTypeTag::U64 => "0",
+        ValueTypeTag::Decimal => "\"0.00\"",
+        ValueTypeTag::Money => "{\"$money\":{\"currency\":\"USD\",\"amount\":\"0.00\"}}",
+        ValueTypeTag::String => "\"<string>\"",
+        ValueTypeTag::Bytes => "\"<base64>\"",
+        ValueTypeTag::Timestamp => "\"2026-01-01T00:00:00Z\"",
+        ValueTypeTag::Date => "\"2026-01-01\"",
+        ValueTypeTag::Uuid => "\"<uuid>\"",
+        ValueTypeTag::Enum => "\"<variant>\"",
+        ValueTypeTag::Optional => "null",
+        ValueTypeTag::List => "[]",
+        ValueTypeTag::Record => "{}",
+        ValueTypeTag::Vector => "[0.0]",
+    }
+}
+
+fn query_param_type_placeholder(ty: &riffdb_riffql_syntax::TypeReference) -> String {
+    match ty {
+        riffdb_riffql_syntax::TypeReference::Optional(inner) => {
+            query_param_type_placeholder(&inner.value)
+        }
+        riffdb_riffql_syntax::TypeReference::Named(path) => {
+            let last = path
+                .0
+                .last()
+                .map(|seg| seg.value.as_str())
+                .unwrap_or("value");
+            format!("<{last}>")
+        }
+        _ => "<value>".to_owned(),
+    }
+}
+
+fn build_quick_command_examples(
+    application_root: &Path,
+    bundle: Option<&riffdb_contract_ir::ContractBundle>,
+    first_query: Option<&str>,
+    first_cmd: Option<&str>,
+) -> Vec<String> {
+    let mut examples = Vec::new();
+    if let Some(query_name) = first_query {
+        let mut param_flags = Vec::new();
+        if let Ok(app_bytes) = fs::read(application_root.join("riffdb.application.json"))
+            && let Ok(app_json) = serde_json::from_slice::<serde_json::Value>(&app_bytes)
+            && let Some(modules) = app_json["query_modules"].as_array()
+            && let Some(source_rel) = modules
+                .iter()
+                .filter_map(|m| m["queries"].as_array())
+                .flatten()
+                .find(|q| q["name"].as_str() == Some(query_name))
+                .and_then(|q| q["source"].as_str())
+            && let Ok(query_src) = fs::read_to_string(application_root.join(source_rel))
+            && let Ok(parsed) = riffdb_riffql_syntax::parse_query(&query_src)
+        {
+            for param in &parsed.parameters {
+                let is_optional = matches!(
+                    param.ty.value,
+                    riffdb_riffql_syntax::TypeReference::Optional(_)
+                );
+                if !is_optional && param.default.is_none() {
+                    param_flags.push(format!(
+                        "--param {}={}",
+                        param.name.value.as_str(),
+                        query_param_type_placeholder(&param.ty.value)
+                    ));
+                }
+            }
+        }
+        if param_flags.is_empty() {
+            examples.push(format!("riffdb query run-named {query_name}"));
+        } else {
+            examples.push(format!(
+                "riffdb query run-named {query_name} {}",
+                param_flags.join(" ")
+            ));
+        }
+    }
+    if let Some(cmd_name) = first_cmd {
+        let input_template = bundle
+            .and_then(|b| b.commands().iter().find(|c| c.name() == cmd_name))
+            .map(|cmd| {
+                let fields = cmd
+                    .input()
+                    .record()
+                    .fields()
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            "\"{}\":{}",
+                            f.name(),
+                            value_type_placeholder(f.value_type())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{{{fields}}}")
+            })
+            .unwrap_or_else(|| "{...}".to_owned());
+        examples.push(format!(
+            "riffdb command run {cmd_name} --input '{input_template}'"
+        ));
+    }
+    examples.push("riffdb check --locked".to_owned());
+    examples
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct DevModuleSummary {
+    name: String,
+    version: u64,
+    module_hash: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct DevSurfaceSnapshot {
+    contract_bundle_hash: String,
+    query_modules: Vec<DevModuleSummary>,
+    reactive_modules: Vec<DevModuleSummary>,
+    commands: Vec<String>,
+    queries: Vec<String>,
+    watch_queries: Vec<String>,
+    event_streams: Vec<String>,
+    agent_subscriptions: Vec<String>,
+    entities: Vec<String>,
+    vector_fields: Vec<String>,
+    text_indexes: Vec<String>,
+    #[serde(default)]
+    quick_commands: Vec<String>,
+}
+
+fn resolve_text_index_name(
+    bundle: &riffdb_contract_ir::ContractBundle,
+    spec: &riffdb_contract_ir::TextIndexSpecV1,
+) -> String {
+    bundle
+        .ledger()
+        .allocations()
+        .iter()
+        .flat_map(|allocation| allocation.entries())
+        .find(|entry| {
+            entry.state() == riffdb_contract_ir::LineageEntryState::Active
+                && entry.id() == spec.index().get()
+                && entry.identity().namespace().tag()
+                    == riffdb_contract_ir::StableIdNamespaceTag::Index
+                && entry.identity().namespace().owner_ids() == [spec.entity().get()]
+        })
+        .map(|entry| entry.identity().name().to_owned())
+        .unwrap_or_else(|| format!("text_index#{}", spec.index().get()))
+}
+
+fn capture_workspace_surface(application_root: &Path, role: &str) -> DevSurfaceSnapshot {
+    let exact_manifest = fs::read(application_root.join("generated/riffdb.application.exact.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let contract_bundle_hash = exact_manifest
+        .as_ref()
+        .and_then(|m| m["contract"]["bundle_hash"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let parse_modules = |key: &str| -> Vec<DevModuleSummary> {
+        exact_manifest
+            .as_ref()
+            .and_then(|m| m[key].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|m| DevModuleSummary {
+                        name: m["name"].as_str().unwrap_or("?").to_owned(),
+                        version: m["version"].as_u64().unwrap_or(0),
+                        module_hash: m["module_hash"].as_str().unwrap_or("").to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let query_modules = parse_modules("query_modules");
+    let reactive_modules = parse_modules("reactive_modules");
+
+    let mut commands = Vec::<String>::new();
+    let mut queries = Vec::<String>::new();
+    let mut watch_queries = Vec::<String>::new();
+    let mut event_streams = Vec::<String>::new();
+    let mut agent_subscriptions = Vec::<String>::new();
+    if let Some(active_role) = exact_manifest
+        .as_ref()
+        .and_then(|m| m["roles"].as_array())
+        .and_then(|roles| {
+            roles
+                .iter()
+                .find(|entry| entry["name"].as_str() == Some(role))
+        })
+    {
+        for (field, target) in [
+            ("commands", &mut commands),
+            ("queries", &mut queries),
+            ("watch_queries", &mut watch_queries),
+            ("event_streams", &mut event_streams),
+            ("agent_subscriptions", &mut agent_subscriptions),
+        ] {
+            if let Some(items) = active_role[field].as_array() {
+                target.extend(items.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+            }
+        }
+    }
+
+    let mut entities = Vec::<String>::new();
+    let mut vector_fields = Vec::<String>::new();
+    let mut text_indexes = Vec::<String>::new();
+    let decoded_bundle = fs::read(application_root.join("generated/riffdb.contract.bundle"))
+        .ok()
+        .and_then(|bytes| riffdb_contract_ir::ContractBundle::decode(&bytes).ok());
+    if let Some(bundle) = decoded_bundle.as_ref() {
+        for entity in bundle.schema().entities() {
+            entities.push(entity.name().to_owned());
+        }
+        for spec in bundle.schema().vector_production_specs() {
+            if let Some(entity) = bundle.schema().entity(spec.entity())
+                && let Some(field) = entity.record().field(spec.field())
+            {
+                vector_fields.push(format!(
+                    "{}.{} (model={} version={})",
+                    entity.name(),
+                    field.name(),
+                    spec.metadata().model_identity(),
+                    spec.metadata().model_version()
+                ));
+            }
+        }
+        for spec in bundle.schema().text_index_specs() {
+            if let Some(entity) = bundle.schema().entity(spec.entity()) {
+                let label = resolve_text_index_name(bundle, spec);
+                text_indexes.push(format!("{}.{}", entity.name(), label));
+            }
+        }
+    }
+
+    let quick_commands = build_quick_command_examples(
+        application_root,
+        decoded_bundle.as_ref(),
+        queries.first().map(String::as_str),
+        commands.first().map(String::as_str),
+    );
+
+    DevSurfaceSnapshot {
+        contract_bundle_hash,
+        query_modules,
+        reactive_modules,
+        commands,
+        queries,
+        watch_queries,
+        event_streams,
+        agent_subscriptions,
+        entities,
+        vector_fields,
+        text_indexes,
+        quick_commands,
+    }
+}
+
+fn render_dev_deployed_snapshot_bytes(application_root: &Path, role: &str) -> Option<Vec<u8>> {
+    let snapshot = capture_workspace_surface(application_root, role);
+    serde_json::to_vec_pretty(&snapshot).ok()
+}
+
+#[derive(Debug, serde::Serialize)]
+struct PendingLocalChanges {
+    in_sync: bool,
+    contract_changed: bool,
+    changed_query_modules: Vec<String>,
+    added_queries: Vec<String>,
+    removed_queries: Vec<String>,
+    added_commands: Vec<String>,
+    removed_commands: Vec<String>,
+}
+
+fn diff_deployed_vs_local(
+    deployed: &DevSurfaceSnapshot,
+    local: &DevSurfaceSnapshot,
+) -> PendingLocalChanges {
+    let contract_changed = !local.contract_bundle_hash.is_empty()
+        && local.contract_bundle_hash != deployed.contract_bundle_hash;
+    let deployed_q: std::collections::BTreeSet<&str> =
+        deployed.queries.iter().map(String::as_str).collect();
+    let local_q: std::collections::BTreeSet<&str> =
+        local.queries.iter().map(String::as_str).collect();
+    let added_queries = local_q
+        .difference(&deployed_q)
+        .map(|s| (*s).to_owned())
+        .collect::<Vec<_>>();
+    let removed_queries = deployed_q
+        .difference(&local_q)
+        .map(|s| (*s).to_owned())
+        .collect::<Vec<_>>();
+
+    let deployed_c: std::collections::BTreeSet<&str> =
+        deployed.commands.iter().map(String::as_str).collect();
+    let local_c: std::collections::BTreeSet<&str> =
+        local.commands.iter().map(String::as_str).collect();
+    let added_commands = local_c
+        .difference(&deployed_c)
+        .map(|s| (*s).to_owned())
+        .collect::<Vec<_>>();
+    let removed_commands = deployed_c
+        .difference(&local_c)
+        .map(|s| (*s).to_owned())
+        .collect::<Vec<_>>();
+
+    let deployed_mods: std::collections::BTreeMap<&str, (u64, &str)> = deployed
+        .query_modules
+        .iter()
+        .map(|m| (m.name.as_str(), (m.version, m.module_hash.as_str())))
+        .collect();
+    let local_mods: std::collections::BTreeMap<&str, (u64, &str)> = local
+        .query_modules
+        .iter()
+        .map(|m| (m.name.as_str(), (m.version, m.module_hash.as_str())))
+        .collect();
+    let mut changed_query_modules = Vec::new();
+    for (name, local_sig) in &local_mods {
+        if deployed_mods.get(name) != Some(local_sig) {
+            changed_query_modules.push((*name).to_owned());
+        }
+    }
+    for name in deployed_mods.keys() {
+        if !local_mods.contains_key(name) {
+            changed_query_modules.push((*name).to_owned());
+        }
+    }
+
+    let in_sync = !contract_changed
+        && changed_query_modules.is_empty()
+        && added_queries.is_empty()
+        && removed_queries.is_empty()
+        && added_commands.is_empty()
+        && removed_commands.is_empty();
+    PendingLocalChanges {
+        in_sync,
+        contract_changed,
+        changed_query_modules,
+        added_queries,
+        removed_queries,
+        added_commands,
+        removed_commands,
+    }
+}
+
 /// Inspects the running local `riffdb dev` session (`.riffdb/dev/session.json`)
-/// plus compiled manifest metadata without requiring operator privileges.
+/// plus its deployed surface snapshot without misrepresenting undeployed local
+/// workspace edits as live.
 pub(crate) fn run_dev_inspection(
     application_root: &Path,
     detailed: bool,
     json_output: bool,
 ) -> ExitCode {
     let session_path = application_root.join(".riffdb/dev/session.json");
+    let deployed_path = application_root.join(".riffdb/dev/deployed.json");
     let cred_path = application_root.join(".riffdb/dev/profile.credential");
     let Ok(session_bytes) = fs::read(&session_path) else {
         if json_output {
             let payload = serde_json::json!({
                 "ok": false,
                 "active": false,
+                "stale": false,
                 "error": "no active local dev session in .riffdb/dev/session.json; start one with `riffdb dev` or `riffdb dev --seed --watch`"
             });
             let _ = writeln!(io::stdout(), "{payload}");
@@ -2905,92 +3289,40 @@ pub(crate) fn run_dev_inspection(
     let role = session["role"].as_str().unwrap_or("unknown");
     let tenant = session["tenant"].as_str().unwrap_or("");
     let (reachable, latency_ms) = probe_endpoint_reachability(endpoint);
-    let active_sessions = count_active_dev_sessions(application_root).max(1);
+    let active_sessions = if reachable {
+        count_active_dev_sessions(application_root).max(1)
+    } else {
+        0
+    };
 
-    let exact_manifest = fs::read(application_root.join("generated/riffdb.application.exact.json"))
+    let local_surface = capture_workspace_surface(application_root, role);
+    let deployed_snapshot = fs::read(&deployed_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    let contract_bundle_hash = exact_manifest
+        .and_then(|bytes| serde_json::from_slice::<DevSurfaceSnapshot>(&bytes).ok());
+    let pending_local_changes = deployed_snapshot
         .as_ref()
-        .and_then(|m| m["contract"]["bundle_hash"].as_str())
-        .unwrap_or("");
-    let query_modules: Vec<serde_json::Value> = exact_manifest
-        .as_ref()
-        .and_then(|m| m["query_modules"].as_array())
-        .cloned()
-        .unwrap_or_default();
-    let reactive_modules: Vec<serde_json::Value> = exact_manifest
-        .as_ref()
-        .and_then(|m| m["reactive_modules"].as_array())
-        .cloned()
-        .unwrap_or_default();
-    let roles_manifest: Vec<serde_json::Value> = exact_manifest
-        .as_ref()
-        .and_then(|m| m["roles"].as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let mut commands = Vec::<String>::new();
-    let mut queries = Vec::<String>::new();
-    let mut watches = Vec::<String>::new();
-    let mut streams = Vec::<String>::new();
-    let mut subscriptions = Vec::<String>::new();
-    if let Some(active_role) = roles_manifest
-        .iter()
-        .find(|entry| entry["name"].as_str() == Some(role))
-    {
-        for (field, target) in [
-            ("commands", &mut commands),
-            ("queries", &mut queries),
-            ("watch_queries", &mut watches),
-            ("event_streams", &mut streams),
-            ("agent_subscriptions", &mut subscriptions),
-        ] {
-            if let Some(items) = active_role[field].as_array() {
-                target.extend(items.iter().filter_map(|v| v.as_str().map(str::to_owned)));
-            }
-        }
-    }
-
-    let mut entities = Vec::<String>::new();
-    let mut vector_fields = Vec::<String>::new();
-    let mut text_indexes = Vec::<String>::new();
-    if let Ok(bundle_bytes) = fs::read(application_root.join("generated/riffdb.contract.bundle"))
-        && let Ok(bundle) = riffdb_contract_ir::ContractBundle::decode(&bundle_bytes)
-    {
-        for entity in bundle.schema().entities() {
-            entities.push(entity.name().to_owned());
-        }
-        for spec in bundle.schema().vector_production_specs() {
-            if let Some(entity) = bundle.schema().entity(spec.entity())
-                && let Some(field) = entity.record().field(spec.field())
-            {
-                vector_fields.push(format!(
-                    "{}.{} (model={} version={})",
-                    entity.name(),
-                    field.name(),
-                    spec.metadata().model_identity(),
-                    spec.metadata().model_version()
-                ));
-            }
-        }
-        for spec in bundle.schema().text_index_specs() {
-            if let Some(entity) = bundle.schema().entity(spec.entity()) {
-                let label = entity
-                    .indexes()
-                    .iter()
-                    .find(|index| index.id() == spec.index())
-                    .map(|index| index.name().to_owned())
-                    .unwrap_or_else(|| format!("text_index#{}", spec.index().get()));
-                text_indexes.push(format!("{}.{}", entity.name(), label));
-            }
-        }
-    }
+        .map(|deployed| diff_deployed_vs_local(deployed, &local_surface))
+        .unwrap_or(PendingLocalChanges {
+            in_sync: true,
+            contract_changed: false,
+            changed_query_modules: Vec::new(),
+            added_queries: Vec::new(),
+            removed_queries: Vec::new(),
+            added_commands: Vec::new(),
+            removed_commands: Vec::new(),
+        });
+    let active_surface = deployed_snapshot.as_ref().unwrap_or(&local_surface);
+    let quick_commands = if active_surface.quick_commands.is_empty() {
+        local_surface.quick_commands.clone()
+    } else {
+        active_surface.quick_commands.clone()
+    };
 
     if json_output {
         let payload = serde_json::json!({
-            "ok": true,
-            "active": true,
+            "ok": reachable,
+            "active": reachable,
+            "stale": !reachable,
             "mode": if detailed { "inspect" } else { "status" },
             "endpoint": endpoint,
             "reachable": reachable,
@@ -3002,32 +3334,26 @@ pub(crate) fn run_dev_inspection(
             "contract": {
                 "lineage": lineage,
                 "version": version,
-                "bundle_hash": contract_bundle_hash,
+                "bundle_hash": active_surface.contract_bundle_hash,
             },
             "role": {
                 "name": role,
                 "tenant": if tenant.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(tenant.to_owned()) },
-                "commands": commands,
-                "queries": queries,
-                "watch_queries": watches,
-                "event_streams": streams,
-                "agent_subscriptions": subscriptions,
+                "commands": active_surface.commands,
+                "queries": active_surface.queries,
+                "watch_queries": active_surface.watch_queries,
+                "event_streams": active_surface.event_streams,
+                "agent_subscriptions": active_surface.agent_subscriptions,
             },
-            "query_modules": query_modules.iter().map(|m| serde_json::json!({
-                "name": m["name"],
-                "version": m["version"],
-                "module_hash": m["module_hash"],
-            })).collect::<Vec<_>>(),
-            "reactive_modules": reactive_modules.iter().map(|m| serde_json::json!({
-                "name": m["name"],
-                "version": m["version"],
-                "module_hash": m["module_hash"],
-            })).collect::<Vec<_>>(),
+            "query_modules": active_surface.query_modules,
+            "reactive_modules": active_surface.reactive_modules,
             "schema": {
-                "entities": entities,
-                "vector_fields": vector_fields,
-                "text_indexes": text_indexes,
-            }
+                "entities": active_surface.entities,
+                "vector_fields": active_surface.vector_fields,
+                "text_indexes": active_surface.text_indexes,
+            },
+            "pending_local_changes": pending_local_changes,
+            "quick_commands": quick_commands,
         });
         let _ = writeln!(
             io::stdout(),
@@ -3056,12 +3382,13 @@ pub(crate) fn run_dev_inspection(
     let _ = writeln!(
         out,
         "  contract:    {lineage} v{version}{}",
-        if contract_bundle_hash.is_empty() {
+        if active_surface.contract_bundle_hash.is_empty() {
             String::new()
         } else {
             format!(
                 " ({}…)",
-                &contract_bundle_hash[..contract_bundle_hash.len().min(12)]
+                &active_surface.contract_bundle_hash
+                    [..active_surface.contract_bundle_hash.len().min(12)]
             )
         }
     );
@@ -3084,73 +3411,148 @@ pub(crate) fn run_dev_inspection(
             "missing"
         }
     );
-    for m in &query_modules {
-        let name = m["name"].as_str().unwrap_or("?");
-        let ver = m["version"].as_u64().unwrap_or(0);
-        let hash = m["module_hash"].as_str().unwrap_or("");
+    for m in &active_surface.query_modules {
         let _ = writeln!(
             out,
-            "  module:      {name} v{ver} ({}…)",
-            &hash[..hash.len().min(12)]
+            "  module:      {} v{} ({}…)",
+            m.name,
+            m.version,
+            &m.module_hash[..m.module_hash.len().min(12)]
         );
     }
     let _ = writeln!(
         out,
         "  surface:     {} entities, {} commands, {} queries, {} vectors, {} text indexes, {} reactive",
-        entities.len(),
-        commands.len(),
-        queries.len(),
-        vector_fields.len(),
-        text_indexes.len(),
-        watches.len() + streams.len() + subscriptions.len(),
+        active_surface.entities.len(),
+        active_surface.commands.len(),
+        active_surface.queries.len(),
+        active_surface.vector_fields.len(),
+        active_surface.text_indexes.len(),
+        active_surface.watch_queries.len()
+            + active_surface.event_streams.len()
+            + active_surface.agent_subscriptions.len(),
     );
+    if !pending_local_changes.in_sync {
+        let _ = writeln!(
+            out,
+            "  sync:        local workspace has undeployed changes (restart `riffdb dev` or use `riffdb dev --watch`)"
+        );
+    }
 
     if detailed {
-        if !entities.is_empty() {
-            let _ = writeln!(out, "\nEntities ({}):", entities.len());
-            let _ = writeln!(out, "  {}", entities.join(", "));
+        if !active_surface.entities.is_empty() {
+            let _ = writeln!(out, "\nEntities ({}):", active_surface.entities.len());
+            let _ = writeln!(out, "  {}", active_surface.entities.join(", "));
         }
-        if !commands.is_empty() {
-            let _ = writeln!(out, "\nAuthorized commands ({}):", commands.len());
-            let _ = writeln!(out, "  {}", commands.join(", "));
+        if !active_surface.commands.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nAuthorized commands ({}):",
+                active_surface.commands.len()
+            );
+            let _ = writeln!(out, "  {}", active_surface.commands.join(", "));
         }
-        if !queries.is_empty() {
-            let _ = writeln!(out, "\nAuthorized queries ({}):", queries.len());
-            let _ = writeln!(out, "  {}", queries.join(", "));
+        if !active_surface.queries.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nAuthorized queries ({}):",
+                active_surface.queries.len()
+            );
+            let _ = writeln!(out, "  {}", active_surface.queries.join(", "));
         }
-        if !vector_fields.is_empty() {
-            let _ = writeln!(out, "\nVector projections ({}):", vector_fields.len());
-            for vf in &vector_fields {
+        if !active_surface.vector_fields.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nVector projections ({}):",
+                active_surface.vector_fields.len()
+            );
+            for vf in &active_surface.vector_fields {
                 let _ = writeln!(out, "  - {vf}");
             }
         }
-        if !text_indexes.is_empty() {
-            let _ = writeln!(out, "\nTokenized text indexes ({}):", text_indexes.len());
-            let _ = writeln!(out, "  {}", text_indexes.join(", "));
+        if !active_surface.text_indexes.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nTokenized text indexes ({}):",
+                active_surface.text_indexes.len()
+            );
+            let _ = writeln!(out, "  {}", active_surface.text_indexes.join(", "));
         }
-        if !watches.is_empty() || !streams.is_empty() || !subscriptions.is_empty() {
+        if !active_surface.watch_queries.is_empty()
+            || !active_surface.event_streams.is_empty()
+            || !active_surface.agent_subscriptions.is_empty()
+        {
             let _ = writeln!(out, "\nReactive operations:");
-            if !watches.is_empty() {
-                let _ = writeln!(out, "  watches:       {}", watches.join(", "));
+            if !active_surface.watch_queries.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  watches:       {}",
+                    active_surface.watch_queries.join(", ")
+                );
             }
-            if !streams.is_empty() {
-                let _ = writeln!(out, "  streams:       {}", streams.join(", "));
+            if !active_surface.event_streams.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  streams:       {}",
+                    active_surface.event_streams.join(", ")
+                );
             }
-            if !subscriptions.is_empty() {
-                let _ = writeln!(out, "  subscriptions: {}", subscriptions.join(", "));
+            if !active_surface.agent_subscriptions.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  subscriptions: {}",
+                    active_surface.agent_subscriptions.join(", ")
+                );
+            }
+        }
+        if !pending_local_changes.in_sync {
+            let _ = writeln!(
+                out,
+                "\nPending local changes (not yet deployed to this dev session):"
+            );
+            if pending_local_changes.contract_changed {
+                let _ = writeln!(out, "  contract:      modified locally");
+            }
+            if !pending_local_changes.changed_query_modules.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  modules:       {}",
+                    pending_local_changes.changed_query_modules.join(", ")
+                );
+            }
+            if !pending_local_changes.added_queries.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  added queries: {}",
+                    pending_local_changes.added_queries.join(", ")
+                );
+            }
+            if !pending_local_changes.removed_queries.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  removed queries: {}",
+                    pending_local_changes.removed_queries.join(", ")
+                );
+            }
+            if !pending_local_changes.added_commands.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  added commands: {}",
+                    pending_local_changes.added_commands.join(", ")
+                );
+            }
+            if !pending_local_changes.removed_commands.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  removed commands: {}",
+                    pending_local_changes.removed_commands.join(", ")
+                );
             }
         }
         let _ = writeln!(out, "\nQuick commands:");
-        if let Some(first_query) = queries.first() {
-            let _ = writeln!(
-                out,
-                "  riffdb query run-named {first_query} --param <key>=<value>"
-            );
+        for cmd in &quick_commands {
+            let _ = writeln!(out, "  {cmd}");
         }
-        if let Some(first_cmd) = commands.first() {
-            let _ = writeln!(out, "  riffdb command run {first_cmd} --input '{{...}}'");
-        }
-        let _ = writeln!(out, "  riffdb check --locked");
     }
 
     if reachable {

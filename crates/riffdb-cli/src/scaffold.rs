@@ -1464,6 +1464,111 @@ pub(crate) fn write_application_lock(
     publish_compiled_application_lock(source_path, lock_path, &compiled)
 }
 
+/// Compiles and writes `riffdb.application.lock.json` and generated bindings
+/// for the everyday `riffdb check` workflow, supporting both genesis (`v1`) and
+/// offline successor evolution (`v2+`) whenever a local parent bundle or
+/// declared migration parent exists in the workspace.
+pub(crate) fn write_application_lock_for_check(
+    source_path: &Path,
+    lock_path: Option<&Path>,
+) -> Result<(), ScaffoldError> {
+    let target_version = application_contract_version(source_path)?;
+    if target_version == 1 {
+        return write_application_lock(source_path, lock_path);
+    }
+    if matches!(
+        refresh_application_lock_from_pinned_bundle(source_path, lock_path)?,
+        PinnedLockRefresh::Refreshed
+    ) {
+        return Ok(());
+    }
+    let root = source_parent(source_path);
+    let source_bytes = read_bounded(source_path, 1_048_576)?;
+    let source_text =
+        std::str::from_utf8(&source_bytes).map_err(|_| ScaffoldError::ApplicationSource)?;
+    let source = ApplicationSourceManifest::parse(source_text)
+        .map_err(|error| application_source_diagnostic(source_path, error))?;
+    let contract_source = read_workspace_text(root, source.contract().source(), 1_048_576)?;
+    let lineage = source.contract().lineage();
+
+    if let Some(OfflineMigrationParent {
+        declaration,
+        bundle: parent,
+        migration_source,
+    }) = offline_migration_parent(root, &source)?
+    {
+        let (candidate, _) =
+            riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+                &contract_source,
+                &migration_source,
+                &parent,
+            )
+            .map_err(|error| match error.source() {
+                riffdb_contract_compiler::MigrationSuccessorErrorSource::Contract => {
+                    contract_diagnostic(source.contract().source(), &contract_source, error.error())
+                }
+                riffdb_contract_compiler::MigrationSuccessorErrorSource::Migration => {
+                    contract_diagnostic(declaration.source(), &migration_source, error.error())
+                }
+            })?;
+        return write_application_lock_with_bundle(source_path, lock_path, candidate);
+    }
+
+    let mut by_version = std::collections::BTreeMap::<u64, ContractBundle>::new();
+    let insert_bundle = |map: &mut std::collections::BTreeMap<u64, ContractBundle>,
+                         bundle: ContractBundle| {
+        let ver = bundle.contract_version().get();
+        if bundle.lineage().as_str() == lineage && ver >= 1 && ver < target_version {
+            map.entry(ver).or_insert(bundle);
+        }
+    };
+    if let Ok(bytes) = read_workspace_file(
+        root,
+        CONTRACT_BUNDLE_ARTIFACT_PATH,
+        riffdb_contract_ir::MAX_BUNDLE_BYTES,
+    ) && let Ok(bundle) = ContractBundle::decode(&bytes)
+    {
+        insert_bundle(&mut by_version, bundle);
+    }
+    for dir in [
+        lineage_cache_dir(root, lineage),
+        root.join("riffdb").join("lineage"),
+    ] {
+        for version in 1..target_version {
+            if by_version.contains_key(&version) {
+                continue;
+            }
+            let path = dir.join(format!("v{version}.riffdb.contract.bundle"));
+            if let Ok(bytes) = read_bounded(&path, riffdb_contract_ir::MAX_BUNDLE_BYTES)
+                && let Ok(bundle) = ContractBundle::decode(&bytes)
+            {
+                insert_bundle(&mut by_version, bundle);
+            }
+        }
+    }
+    let parent_version = target_version - 1;
+    let Some(parent) = by_version.get(&parent_version) else {
+        return Err(lock_diagnostic_detail(
+            &workspace_lock_path(root, lock_path)?,
+            riffdb_query_module::ApplicationLockErrorKind::IdentityMismatch,
+            &format!(
+                "cannot compile successor contract `{lineage}` v{target_version} offline without its v{parent_version} parent bundle"
+            ),
+            format!(
+                "keep the v{parent_version} bundle at `{CONTRACT_BUNDLE_ARTIFACT_PATH}` or `.riffdb/lineage/{lineage}/v{parent_version}.riffdb.contract.bundle`, declare a migration in `riffdb.application.json`, or run `riffdb application lock --write` against the database with active v{parent_version}"
+            ),
+        ));
+    };
+    let history_refs = by_version.values().collect::<Vec<_>>();
+    let candidate = riffdb_contract_compiler::compile_contract_successor_over_history(
+        &contract_source,
+        parent,
+        &history_refs,
+    )
+    .map_err(|error| contract_diagnostic(source.contract().source(), &contract_source, &error))?;
+    write_application_lock_with_bundle(source_path, lock_path, candidate)
+}
+
 pub(crate) fn write_application_lock_with_bundle(
     source_path: &Path,
     lock_path: Option<&Path>,

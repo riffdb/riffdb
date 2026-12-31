@@ -7,25 +7,31 @@ roles and seed paths in `riffdb.application.json`, and the JSONL seed inputs.
 Only query sources named by `query_modules[].queries` belong to the deployed
 module; `riffdb dev` ignores leftover or scratch `.riffq` files rather than
 silently widening the exact application surface.
-Then use the complete authoring loop:
+Then use the everyday authoring loop:
 
 ```text
-riffdb application check --source-only
-riffdb application lock --write
-riffdb application check
+riffdb check
 # With one or more ordered `seed_inputs`:
 riffdb dev --seed --run
 # With no configured seed inputs:
 riffdb dev --run
+# Inspect the running local session from another terminal:
+riffdb dev inspect
+# Deploy to a persistent server:
+riffdb push
 ```
 
-The first command is the read-only iterative compiler: it validates the
-complete author-owned application and roles without manufacturing an expected
-lock-drift failure after every edit. `lock --write` is the explicit review point for
-new compiler-derived plans, identities, authority, and generated artifacts.
-Genesis locking is local; successor locking performs an authorized read-only
-preview against the selected database's active parent and pins the exact
-canonical bundle at `generated/riffdb.contract.bundle`. It never deploys.
+`riffdb check` compiles the complete application, updates
+`riffdb.application.lock.json` (including offline successor evolution when a
+local parent bundle is present), and regenerates typed bindings in one step.
+Use `riffdb check --source-only` to validate sources without updating locks,
+`riffdb check --locked` in CI to fail on lock/binding drift, and
+`riffdb check --sync-manifest` after adding new commands or `.riffq` files.
+(The explicit subcommands `riffdb application check --source-only`,
+`riffdb application lock --write`, and `riffdb application generate --locked`
+remain available for explicit review and deployment pipelines; server-backed
+successor locking via `riffdb application lock --write` fetches the active
+parent from the target database without deploying.)
 `riffdb dev --seed --run` deploys that exact generation, binds
 `{{ROLE_NAME}}`, executes every configured seed input in manifest order, and
 runs this repository's Rust, TypeScript, or Python application with the scoped
@@ -55,9 +61,9 @@ Handwritten code belongs in `src/`. Files below `generated/`, plus a Python
 module at the exact locked `generation.python` path, are compiler-owned.
 `riffdb.application.json` contains symbolic author intent.
 `riffdb.application.lock.json` and everything below `generated/` are
-compiler-owned; update them only with `riffdb application lock --write`, verify
-with `riffdb application lock --check`, and reproduce bindings with
-`riffdb application generate --locked`.
+compiler-owned; update them with `riffdb check` (or
+`riffdb application lock --write`), verify in CI with `riffdb check --locked`,
+and reproduce bindings with `riffdb application generate --locked`.
 
 Application code must use generated named queries and symbolic commands; kernel
 gRPC requests, numeric schema IDs, field masks, encoded keys, and handwritten

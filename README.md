@@ -4,7 +4,7 @@
 
 RiffDB unifies ACID transactions, online schema migrations, bounded analytics, full-text + vector hybrid search, live reactive queries, durable events, compensating sagas, and native MCP exposure inside one single-binary engine — with one total order, one freshness model, and one backup unit.
 
-[Handbook](https://docs.riffdb.com/) · [60-Second Quickstart](#60-second-quickstart) · [Why RiffDB](#why-riffdb) · [Benchmarks](#verified-performance-v030-vs-native-postgresql-187) · [Kubernetes & HA](#architecture--production-deployment) · [Security](https://docs.riffdb.com/security.html)
+[Handbook](https://docs.riffdb.com/) · [Learn in Six Stages](https://docs.riffdb.com/getting-started/CONCEPTS-BY-STAGE.html) · [60-Second Quickstart](#60-second-quickstart) · [Why RiffDB](#why-riffdb) · [Benchmarks](#verified-performance-v030-vs-native-postgresql-187) · [Kubernetes & HA](#architecture--production-deployment) · [Security](https://docs.riffdb.com/security.html)
 
 > **Current release:** `0.3.0` (`MIT OR Apache-2.0`) · Linux (`x86_64`, `aarch64`) and Apple Silicon macOS (`aarch64-apple-darwin`) · First-party SDKs for **Rust, TypeScript, Python, and Go** + native **MCP**.
 
@@ -147,13 +147,15 @@ Or initialize inside an existing repository:
 ```bash
 mkdir task-tracker && cd task-tracker
 riffdb init task-tracker --generator typescript --starter
-riffdb generate
+riffdb check
 riffdb dev
 ```
 
+Day-to-day development centers on three commands — `riffdb check` (compile, lock, and generate bindings offline), `riffdb dev` (run a live local database and app; inspect with `riffdb dev status` / `riffdb dev inspect`), and `riffdb push` (deploy to a persistent server).
+
 `riffdb dev --seed --run` compiles your `.riff` contract and `.riffq` queries, locks their cryptographic identities, generates typed client bindings offline, boots an isolated ephemeral `riffdbd` server (and `riffdb-driverd` for TypeScript/Go) with seeded data and scoped credentials, and runs your starter — without exposing raw schema IDs, field masks, encoded keys, or kernel RPCs to application code. (If you installed `@riffdb/cli` locally with `--save-dev`, prefix commands with `npx riffdb`. For `riffdb new --language python`, both `pip install riffdb-cli==0.3.0` and the signed driver installer `riffdb-install` bundle the Python wheel automatically; from the standalone server archive, set `RIFFDB_APPLICATION_WHEEL`.)
 
-Next steps: [Your First Application](https://docs.riffdb.com/getting-started/FIRST-APPLICATION.html) · [Database-Shaped Project Workflow](https://docs.riffdb.com/getting-started/DATABASE-WORKFLOW.html) · [Agent Application Quickstart](https://docs.riffdb.com/getting-started/AGENT-APPLICATION-QUICKSTART.html) · [Contract Reference](https://docs.riffdb.com/contracts/index.html) · [RiffQL Reference](https://docs.riffdb.com/riffql/LANGUAGE.html)
+New to RiffDB? Start with [Learn RiffDB in Six Stages](https://docs.riffdb.com/getting-started/CONCEPTS-BY-STAGE.html) (introducing concepts only as you need them), then explore [Your First Application](https://docs.riffdb.com/getting-started/FIRST-APPLICATION.html), [How to Design Your First Data Model](https://docs.riffdb.com/getting-started/DATA-MODEL-DESIGN.html), [Build a Dynamic Table](https://docs.riffdb.com/riffql/DYNAMIC-TABLES.html), [Evolving a Populated Application](https://docs.riffdb.com/contracts/EVOLUTION-WALKTHROUGH.html), and [Agent Application Quickstart](https://docs.riffdb.com/getting-started/AGENT-APPLICATION-QUICKSTART.html).
 
 ---
 

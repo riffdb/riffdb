@@ -21,7 +21,7 @@ starter repository with a runnable entrypoint and seed data):
 ```bash
 mkdir task-tracker && cd task-tracker
 riffdb init task-tracker --generator typescript --starter
-riffdb generate
+riffdb check
 ```
 
 Pass one or more `--generator` targets (`typescript`, `python`, `go`, `rust`,
@@ -248,29 +248,29 @@ so your `TaskTrackerApplication` role grants `CreateTask`, `CompleteTask`, and
 ```
 
 *(Tip: When you add new commands to `riffdb/contract.riff` or new `.riffq` files
-to `riffdb/queries/`, running `riffdb generate --sync-manifest` automatically
-discovers and registers them in `riffdb.application.json`.)*
+to `riffdb/queries/`, running `riffdb check --sync-manifest` automatically
+discovers and registers them in `riffdb.application.json`, refreshes the lock,
+and regenerates your typed bindings in one step.)*
 
-## 4. Generate Typed SDK Bindings Offline
+## 4. Check, Lock, and Generate Typed SDK Bindings Offline
 
 Compile the contract and query module, write the deterministic lockfile
 (`riffdb.application.lock.json`), and generate your typed client completely
 offline:
 
 ```bash
-riffdb generate
+riffdb check
 ```
 
-*(If you started from **Option B** (`riffdb new`), which already generated an
-earlier `riffdb.application.lock.json` for the starter contract, run
-`riffdb application lock --write` before `riffdb generate` so the lockfile is
-updated for your new `TaskTracker` manifest instead of failing with
-`RDB-AL008`.)*
-
-`riffdb generate` verifies that every declared command and query compiles within
-its static scan and byte bounds, writes `riffdb.application.lock.json`, and
-emits `TaskTrackerClient` to `generated/typescript/client.ts` (and any other
-configured target languages).
+`riffdb check` verifies that every declared command and query compiles within
+its static scan and byte bounds, updates `riffdb.application.lock.json`
+(including offline successor evolution when a local parent bundle is present),
+and emits `TaskTrackerClient` to `generated/typescript/client.ts` (and any
+other configured target languages). In CI, run `riffdb check --locked` to
+verify zero drift without rewriting files. (The explicit lower-level commands
+`riffdb application check --source-only`, `riffdb application lock --write`,
+and `riffdb application generate --locked` remain available for explicit
+review and deployment pipelines.)
 
 ## 5. Run Locally and Call Your Generated Client
 
@@ -542,25 +542,27 @@ for row in page.items {
 
 ## 6. Evolve Your Schema and Deploy
 
-As your application grows:
+As your application grows, stick to the three-command everyday loop:
 
 1. Edit `riffdb/contract.riff` or add queries under `riffdb/queries/`.
-2. Run `riffdb generate --sync-manifest` to recompile, update role grants, and
-   refresh your generated SDK bindings offline.
-3. During local iteration with `riffdb dev`, pass `riffdb dev --reset` whenever
-   you want to wipe `.riffdb/dev` and start with a clean ephemeral database.
+2. Run `riffdb check` (or `riffdb check --sync-manifest` when adding new
+   commands/queries) to compile, update role grants, refresh the lock, and
+   regenerate your typed SDK bindings offline.
+3. During local iteration with `riffdb dev`, inspect the running session with
+   `riffdb dev status` or `riffdb dev inspect`, and pass `riffdb dev --reset`
+   whenever you want to wipe `.riffdb/dev` and start with a clean ephemeral
+   database.
 4. When deploying to a persistent RiffDB server, run `riffdb push` (see
-   [Database-Shaped Project Workflow](DATABASE-WORKFLOW.md) and
-   [Contract Migrations](../contracts/MIGRATIONS.md)).
+   [Evolving a Populated Application](../contracts/EVOLUTION-WALKTHROUGH.md)
+   and [Database-Shaped Project Workflow](DATABASE-WORKFLOW.md)).
 
 ## Next Steps
 
-- [Database-Shaped Project Workflow](DATABASE-WORKFLOW.md) — `riffdb init`,
-  `riffdb generate`, `riffdb push`, `riffdb status`, and `riffdb migrate`.
-- [Contract Authoring Reference](../contracts/AUTHORING.md) — entities,
-  aggregates, invariants, domain events, projections, and workflows.
-- [RiffQL Language](../riffql/LANGUAGE.md) — point lookups, index range scans,
-  cursor pagination, text/vector search, and projections.
-- [Language Guides](../sdks/RUST.md) — [Rust](../sdks/RUST.md),
-  [TypeScript](TYPESCRIPT-APPLICATIONS.md), [Python](../python-driver.md),
-  [Go](../sdks/GO.md), and [MCP for Agents](../mcp/agent-cookbook.md).
+- [Learn RiffDB in Six Stages](CONCEPTS-BY-STAGE.md) — progressive concept
+  roadmap showing what to learn at each stage and what to ignore for now.
+- [How to Design Your First Data Model](DATA-MODEL-DESIGN.md) — aggregate,
+  `partition_by`, and `conflict_key` tradeoffs with concrete examples.
+- [Build a Sortable, Filterable, Paginated Table](../riffql/DYNAMIC-TABLES.md) —
+  optional filters, dynamic sorting, pagination, and exact counts.
+- [Evolving a Populated Application](../contracts/EVOLUTION-WALKTHROUGH.md) —
+  additive upgrades, migrations, embeddings, idempotency, and rollback.

@@ -394,6 +394,56 @@ fn print_query_survey(queries: &[QueryCostReport]) -> Result<(), ExitCode> {
     Ok(())
 }
 
+fn emit_check_success(
+    mode: &str,
+    message: &str,
+    status: &ApplicationCheckStatus,
+    output: Option<OutputMode>,
+) -> ExitCode {
+    if matches!(output, Some(OutputMode::Json | OutputMode::JsonV2)) {
+        let payload = serde_json::json!({
+            "ok": true,
+            "mode": mode,
+            "message": message,
+            "queries": status.queries().iter().map(|q| serde_json::json!({
+                "name": q.name,
+                "result_bytes": q.result_bytes,
+                "result_bytes_maximum": q.result_bytes_maximum,
+                "result_bytes_percent": q.result_bytes_percent(),
+                "access_steps": q.access_steps,
+                "access_steps_maximum": q.access_steps_maximum,
+                "single_row_page": q.single_row_page,
+            })).collect::<Vec<_>>(),
+            "policy_warnings": status
+                .policy_warnings()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            "role_coverage_warnings": status
+                .role_coverage()
+                .diagnostics()
+                .and_then(|d| d.render_human().ok()),
+        });
+        let rendered =
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        return match writeln_stdout_checked(&rendered) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => code,
+        };
+    }
+    let mut stderr = io::stderr().lock();
+    for warning in status.policy_warnings() {
+        let _ = writeln!(stderr, "{warning}");
+    }
+    if let Err(code) = writeln_stdout_checked(message)
+        .and_then(|()| print_query_survey(status.queries()))
+        .and_then(|()| print_role_coverage_survey(status.role_coverage()))
+    {
+        return code;
+    }
+    ExitCode::SUCCESS
+}
+
 fn print_role_coverage_survey(report: &RoleCoverageReport) -> Result<(), ExitCode> {
     if let Some(diagnostics) = report.diagnostics()
         && let Ok(rendered) = diagnostics.render_human()
@@ -454,7 +504,8 @@ use crate::scaffold::{
     preview_genesis_application_lock, read_dev_session_metadata,
     refresh_application_lock_from_pinned_bundle, reset_dev_workspace_state,
     resolve_workspace_contract_defaults, resolve_workspace_named_query_source,
-    sync_application_manifest, write_application_lock, write_application_lock_with_bundle,
+    sync_application_manifest, write_application_lock, write_application_lock_for_check,
+    write_application_lock_with_bundle,
     write_project_application_lock_with_bundle, write_runtime_operation_catalog,
 };
 use crate::value::{InputValue, RecordInput, ValueError, parse_uuid};
@@ -647,21 +698,12 @@ pub async fn run() -> ExitCode {
         let source_path = Path::new(source);
         if *source_only {
             return match check_application_sources(source_path) {
-                Ok(status) => {
-                    let mut stderr = io::stderr().lock();
-                    for warning in status.policy_warnings() {
-                        let _ = writeln!(stderr, "{warning}");
-                    }
-                    if let Err(code) = writeln_stdout_checked(
-                        "application sources compile; no lock or generated artifacts were checked",
-                    )
-                    .and_then(|()| print_query_survey(status.queries()))
-                    .and_then(|()| print_role_coverage_survey(status.role_coverage()))
-                    {
-                        return code;
-                    }
-                    ExitCode::SUCCESS
-                }
+                Ok(status) => emit_check_success(
+                    "source_only",
+                    "application sources compile; no lock or generated artifacts were checked",
+                    &status,
+                    cli.output,
+                ),
                 Err(error) => {
                     emit_scaffold_failure("riffdb check failed", &error, cli.output);
                     ExitCode::FAILURE
@@ -670,21 +712,12 @@ pub async fn run() -> ExitCode {
         }
         if *locked {
             return match check_application(source_path) {
-                Ok(status) => {
-                    let mut stderr = io::stderr().lock();
-                    for warning in status.policy_warnings() {
-                        let _ = writeln!(stderr, "{warning}");
-                    }
-                    if let Err(code) = writeln_stdout_checked(
-                        "application sources, exact lock, and generated bindings are exact",
-                    )
-                    .and_then(|()| print_query_survey(status.queries()))
-                    .and_then(|()| print_role_coverage_survey(status.role_coverage()))
-                    {
-                        return code;
-                    }
-                    ExitCode::SUCCESS
-                }
+                Ok(status) => emit_check_success(
+                    "locked",
+                    "application sources, exact lock, and generated bindings are exact",
+                    &status,
+                    cli.output,
+                ),
                 Err(error) => {
                     emit_scaffold_failure("riffdb check failed", &error, cli.output);
                     ExitCode::FAILURE
@@ -695,24 +728,15 @@ pub async fn run() -> ExitCode {
             if *sync_manifest || sync_role.is_some() {
                 sync_application_manifest(source_path, sync_role.as_deref())?;
             }
-            write_application_lock(source_path, None)?;
+            write_application_lock_for_check(source_path, None)?;
             check_application(source_path)
         })() {
-            Ok(status) => {
-                let mut stderr = io::stderr().lock();
-                for warning in status.policy_warnings() {
-                    let _ = writeln!(stderr, "{warning}");
-                }
-                if let Err(code) = writeln_stdout_checked(
-                    "application sources, lock, and generated bindings are exact",
-                )
-                .and_then(|()| print_query_survey(status.queries()))
-                .and_then(|()| print_role_coverage_survey(status.role_coverage()))
-                {
-                    return code;
-                }
-                ExitCode::SUCCESS
-            }
+            Ok(status) => emit_check_success(
+                "check",
+                "application sources, lock, and generated bindings are exact",
+                &status,
+                cli.output,
+            ),
             Err(error) => {
                 emit_scaffold_failure("riffdb check failed", &error, cli.output);
                 ExitCode::FAILURE

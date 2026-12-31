@@ -72,7 +72,7 @@ Suppose you now add a **required** field `field archived: bool` (defaulting to
 
    ```riff
    migration Taskboard from 2 to 3 {
-     entity Task {
+     transform Task {
        set archived = false
      }
    }
@@ -85,15 +85,17 @@ Suppose you now add a **required** field `field archived: bool` (defaulting to
    riffdb migrate plan
    ```
 
-4. Preview and stage the migration against the running database without
-   cutting over yet:
+4. Run a read-only server preflight against the running database (supplying a
+   fresh **UUIDv7** `--operation-id`):
 
    ```bash
-   riffdb migrate check --operation-id mig-v2-to-v3
+   riffdb migrate check --operation-id 01944c50-0000-7000-8000-000000000003
    ```
 
-   `riffdb migrate check` validates the migration against the live catalog and
-   reports the exact steps and readiness state before any cutover happens.
+   `riffdb migrate check` is strictly read-only: it validates the parent,
+   candidate, migration artifact, and plan against the live catalog without
+   staging or mutating any server state. Staging, backfill, catch-up, and
+   cutover begin in the next step.
 
 5. Run online catch-up migration through cutover (keeping the database serving
    reads and writes during backfill):

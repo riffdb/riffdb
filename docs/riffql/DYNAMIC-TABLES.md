@@ -19,6 +19,7 @@ in `riffdb/contract.riff`:
 ```riff
 contract Taskboard version 1 {
   enum TaskStatus { Open, InProgress, Done }
+  enum TaskSort { PriorityDesc, NewestFirst, TitleAsc }
 
   entity Task {
     key (workspace_id: uuid, task_id: uuid)
@@ -32,7 +33,10 @@ contract Taskboard version 1 {
     index by_priority (workspace_id, priority, task_id)
     index by_created (workspace_id, created_at, task_id)
     index by_due (workspace_id, due_at, task_id) presence(due_at)
-    index by_title (workspace_id, title, task_id) text_key(title binary_utf8_v1)
+    index by_title (workspace_id, title, task_id) text_key(title, binary_utf8_v1)
+    index by_status_priority (workspace_id, status, priority, task_id)
+    index by_status_created (workspace_id, status, created_at, task_id)
+    index by_status_title (workspace_id, status, title, task_id) text_key(title, binary_utf8_v1)
   }
 
   aggregate Tasks {
@@ -48,8 +52,13 @@ Notes:
 - Optional fields used in sorting or filtering (`due_at`) declare
   `presence(due_at)` on their index so missing/null values are ordered
   deterministically without scanning.
-- Exact text substring/prefix filtering (`title contains $search`) uses
-  `text_key(title binary_utf8_v1)`.
+- Exact text substring/prefix filtering (`title contains $search`) and text
+  ordering use `text_key(title, binary_utf8_v1)`.
+- When combining an optional equality filter (`when $status { status == $status }`)
+  with dynamic sorting (`order by $sort { ... }`), declare both the unfiltered
+  sort indexes (`by_priority`, `by_created`, `by_title`) and the matching
+  `status`-leading composite indexes (`by_status_priority`, `by_status_created`,
+  `by_status_title`).
 
 ## 2. Combine optional filters, search, pagination, and exact total in one query
 
@@ -123,23 +132,26 @@ query TaskTableByDueDate(
 ## 3. Dynamic sort selection without duplicating queries (`order by $sort`)
 
 When you want **one** named query that accepts a closed enum of sort columns
-from a UI table header click, use a compiled `order by $sort { ... }` family:
+from a UI table header click, declare a contract enum (`enum TaskSort { ... }`)
+and use a compiled `order by $sort { ... }` family. Notice that every branch
+uses consistent index-scan directions (`desc, desc` for reverse scans and
+`asc, asc` for forward scans):
 
 ```riffql
 query TaskBoardPage(
   $workspace_id: Task.workspace_id,
   $status: Task.status?,
-  $sort: enum(priority_desc, newest_first, title_asc) = priority_desc,
+  $sort: TaskSort,
   $limit: Limit<100> = 25,
-  $cursor: Cursor
+  $cursor: Cursor?
 ) {
   many tasks from Task
     where workspace_id == $workspace_id
       && when $status { status == $status }
     order by $sort {
-      priority_desc => priority desc, task_id asc
-      newest_first  => created_at desc, task_id asc
-      title_asc     => title asc, task_id asc
+      PriorityDesc: priority desc, task_id desc;
+      NewestFirst: created_at desc, task_id desc;
+      TitleAsc: title asc, task_id asc;
     }
     take $limit after $cursor
 
@@ -175,9 +187,9 @@ const page = await client.taskTableByPriority({
   offset: 0n,
 });
 
-if (page.result.outcome === "Found") {
-  console.log("matching rows:", page.result.total.value);
-  for (const task of page.result.tasks) {
+if (page.value.outcome === "Found") {
+  console.log("matching rows:", page.value.total.value);
+  for (const task of page.value.tasks) {
     console.log(task.title, task.priority);
   }
 }
