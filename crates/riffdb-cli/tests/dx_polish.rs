@@ -2293,3 +2293,269 @@ fn dev_inspect_distinguishes_deployed_surface_from_pending_local_changes_and_pol
     assert_eq!(stale_json["stale"], Value::Bool(true));
     assert_eq!(stale_json["reachable"], Value::Bool(false));
 }
+
+#[test]
+fn fresh_dev_session_replays_v2_lineage_and_clean_checkout_reproduces_sorted_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let author_dir = dir.path().join("author");
+    fs::create_dir_all(&author_dir).expect("create author dir");
+
+    let bin_dir = Path::new(riffdb_bin())
+        .parent()
+        .expect("riffdb bin parent")
+        .to_path_buf();
+    let path_env = match std::env::var_os("PATH") {
+        Some(existing) => {
+            let mut joined = std::ffi::OsString::from(&bin_dir);
+            joined.push(":");
+            joined.push(existing);
+            joined
+        }
+        None => bin_dir.as_os_str().to_os_string(),
+    };
+
+    let init = Command::new(riffdb_bin())
+        .current_dir(&author_dir)
+        .args([
+            "init",
+            "lineage-board",
+            "--generator",
+            "python",
+            "--starter",
+        ])
+        .output()
+        .expect("riffdb init");
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let render_contract = |version: u64, extra_field: &str| {
+        format!(
+            r#"contract LineageBoard version {version} {{
+  entity Todo {{
+    key (workspace_id: uuid, todo_id: uuid)
+    field title: string<120>
+    field priority: u64
+{extra_field}    index by_priority (workspace_id, priority, todo_id)
+    index by_title (workspace_id, title, todo_id) text_key(title, binary_utf8_v1)
+  }}
+  aggregate Todos {{
+    root Todo
+    partition_by workspace_id
+    conflict_key (workspace_id, todo_id)
+  }}
+  command CreateTodo {{
+    input request_id: string<128>
+    input workspace_id: uuid
+    input todo_id: uuid
+    input title: string<120>
+    input priority: u64
+    idempotency_key request_id
+    create Todo(workspace_id, todo_id) as todo else AlreadyExists {{}}
+    set todo.title = title
+    set todo.priority = priority
+    return Created {{}}
+  }}
+}}
+"#
+        )
+    };
+
+    let _ = fs::remove_file(author_dir.join("riffdb/queries/item_page.riffq"));
+    fs::write(
+        author_dir.join("riffdb/contract.riff"),
+        render_contract(1, ""),
+    )
+    .expect("write v1 contract");
+    fs::write(
+        author_dir.join("riffdb/queries/list_todos.riffq"),
+        r#"query ListTodos(
+  $workspace_id: Todo.workspace_id,
+  $search: Todo.title?,
+  $limit: Limit<50> = 20,
+  $offset: u64 = 0
+) {
+  many todos from Todo
+    where workspace_id == $workspace_id
+      && when $search { title contains $search }
+    order by priority desc, todo_id asc
+    take $limit offset $offset
+  aggregate total from todos { exact_count() as value }
+  return Found {
+    todos: todos { todo_id title priority }
+    total: total { value }
+  }
+  outcomes Found
+}
+"#,
+    )
+    .expect("write sorted query");
+
+    let write_manifest = |dir: &Path, version: u64| {
+        let manifest = serde_json::json!({
+            "schema": "riffdb.application-source/v7",
+            "application": "lineage-board",
+            "contract": {
+                "lineage": "LineageBoard",
+                "version": version,
+                "source": "riffdb/contract.riff"
+            },
+            "generation": { "python": "generated/python/client.py" },
+            "migrations": [],
+            "query_modules": [{
+                "name": "lineage_board",
+                "version": 1,
+                "queries": [{
+                    "name": "ListTodos",
+                    "source": "riffdb/queries/list_todos.riffq"
+                }]
+            }],
+            "reactive_modules": [],
+            "roles": [{
+                "name": "LineageBoardApplication",
+                "environment": "development",
+                "tenant_scope": "global",
+                "commands": ["CreateTodo"],
+                "queries": ["ListTodos"],
+                "watch_queries": [],
+                "event_streams": [],
+                "agent_subscriptions": [],
+                "row_policies": []
+            }],
+            "seed_inputs": []
+        });
+        fs::write(
+            dir.join("riffdb.application.json"),
+            serde_json::to_string_pretty(&manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+    };
+    write_manifest(&author_dir, 1);
+
+    // 1. Check v1 and upgrade to v2 with an additive optional field.
+    let check_v1 = Command::new(riffdb_bin())
+        .current_dir(&author_dir)
+        .args(["check"])
+        .output()
+        .expect("check v1");
+    assert!(
+        check_v1.status.success(),
+        "v1 check failed: {}",
+        String::from_utf8_lossy(&check_v1.stderr)
+    );
+
+    fs::write(
+        author_dir.join("riffdb/contract.riff"),
+        render_contract(2, "    field due: optional<timestamp>\n"),
+    )
+    .expect("write v2 contract");
+    write_manifest(&author_dir, 2);
+
+    let check_v2 = Command::new(riffdb_bin())
+        .current_dir(&author_dir)
+        .args(["check"])
+        .output()
+        .expect("check v2");
+    assert!(
+        check_v2.status.success(),
+        "v2 check failed: {}",
+        String::from_utf8_lossy(&check_v2.stderr)
+    );
+    assert!(
+        author_dir
+            .join("generated/lineage/v1.riffdb.contract.bundle")
+            .is_file(),
+        "v1 bundle must be archived under version-controlled generated/lineage/"
+    );
+    assert!(
+        author_dir.join("generated/lineage/v1.riff").is_file(),
+        "v1 source must be archived under version-controlled generated/lineage/"
+    );
+    assert!(
+        author_dir.join("generated/lineage/v2.riff").is_file(),
+        "v2 source must be archived under version-controlled generated/lineage/"
+    );
+
+    let exercise_dev = |workspace: &Path, label: &str| {
+        let script = r#"
+set -eu
+riffdb dev inspect --output json > session.json
+riffdb command run CreateTodo --input '{"request_id":"req-1","workspace_id":"018f0f8b-7c6d-7e31-8a4f-000000000001","todo_id":"018f0f8b-7c6d-7e31-8a4f-000000000002","title":"Ship v2","priority":5}' --output json > created.json
+riffdb query run-named ListTodos --param workspace_id=018f0f8b-7c6d-7e31-8a4f-000000000001 --output json > read.json
+"#;
+        let out = Command::new(riffdb_bin())
+            .current_dir(workspace)
+            .env("PATH", &path_env)
+            .env("RIFFDB_FORCE_STANDALONE_DEV", "1")
+            .args(["dev", "--exec", script])
+            .output()
+            .expect("run riffdb dev --exec");
+        assert!(
+            out.status.success(),
+            "{label} `riffdb dev --exec` failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let session: Value =
+            serde_json::from_slice(&fs::read(workspace.join("session.json")).expect("session"))
+                .expect("session json");
+        let read: Value =
+            serde_json::from_slice(&fs::read(workspace.join("read.json")).expect("read"))
+                .expect("read json");
+        assert_eq!(
+            read["result"]["identity"]["contract_bundle_hash"], session["contract"]["bundle_hash"],
+            "{label}: deployed contract_bundle_hash must match locked session hash"
+        );
+        assert_eq!(
+            read["result"]["identity"]["module_hash"], session["query_modules"][0]["module_hash"],
+            "{label}: deployed query module_hash must match locked session hash"
+        );
+    };
+
+    // 2. Fresh `riffdb dev` on evolved v2 must succeed with exact matching hashes.
+    exercise_dev(&author_dir, "author-v2");
+
+    // 3. Simulate a clean teammate / CI checkout copying everything EXCEPT `.riffdb/`.
+    let teammate_dir = dir.path().join("teammate");
+    fs::create_dir_all(&teammate_dir).expect("create teammate dir");
+    fn copy_tree(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).expect("mkdir dst");
+        for entry in fs::read_dir(src).expect("read_dir") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name();
+            if name == ".riffdb"
+                || name == "session.json"
+                || name == "created.json"
+                || name == "read.json"
+            {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = dst.join(&name);
+            if src_path.is_dir() {
+                copy_tree(&src_path, &dst_path);
+            } else {
+                fs::copy(&src_path, &dst_path).expect("copy file");
+            }
+        }
+    }
+    copy_tree(&author_dir, &teammate_dir);
+    assert!(!teammate_dir.join(".riffdb").exists());
+
+    // `riffdb check --locked` must pass immediately on the fresh checkout (no RDB-QP009).
+    let locked_teammate = Command::new(riffdb_bin())
+        .current_dir(&teammate_dir)
+        .args(["check", "--locked"])
+        .output()
+        .expect("teammate check --locked");
+    assert!(
+        locked_teammate.status.success(),
+        "teammate `riffdb check --locked` failed without .riffdb/: {}",
+        String::from_utf8_lossy(&locked_teammate.stderr)
+    );
+
+    // Fresh `riffdb dev` on the teammate checkout must also succeed with exact matching hashes.
+    exercise_dev(&teammate_dir, "teammate-v2");
+}

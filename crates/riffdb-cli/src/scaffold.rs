@@ -1530,10 +1530,7 @@ pub(crate) fn write_application_lock_for_check(
     {
         insert_bundle(&mut by_version, bundle);
     }
-    for dir in [
-        lineage_cache_dir(root, lineage),
-        root.join("riffdb").join("lineage"),
-    ] {
+    for dir in workspace_lineage_search_dirs(root, lineage) {
         for version in 1..target_version {
             if by_version.contains_key(&version) {
                 continue;
@@ -1555,7 +1552,7 @@ pub(crate) fn write_application_lock_for_check(
                 "cannot compile successor contract `{lineage}` v{target_version} offline without its v{parent_version} parent bundle"
             ),
             format!(
-                "keep the v{parent_version} bundle at `{CONTRACT_BUNDLE_ARTIFACT_PATH}` or `.riffdb/lineage/{lineage}/v{parent_version}.riffdb.contract.bundle`, declare a migration in `riffdb.application.json`, or run `riffdb application lock --write` against the database with active v{parent_version}"
+                "keep the v{parent_version} bundle at `{CONTRACT_BUNDLE_ARTIFACT_PATH}`, `generated/lineage/v{parent_version}.riffdb.contract.bundle`, or `riffdb/lineage/v{parent_version}.riffdb.contract.bundle`, declare a migration in `riffdb.application.json`, or run `riffdb application lock --write` against the database with active v{parent_version}"
             ),
         ));
     };
@@ -1645,14 +1642,13 @@ fn publish_compiled_application_lock(
     compiled: &CompiledSymbolicApplication,
 ) -> Result<(), ScaffoldError> {
     let root = source_parent(source_path);
-    archive_existing_contract_bundle(
-        root,
-        compiled.lock.contract_lineage(),
-        compiled.lock.contract_version().get(),
-    );
+    let lineage = compiled.lock.contract_lineage();
+    let version = compiled.lock.contract_version().get();
+    archive_existing_contract_bundle(root, lineage, version);
     for (path, bytes) in &compiled.outputs {
         atomic_write_workspace(root, path, bytes)?;
     }
+    cache_current_contract_source(source_path, root, lineage, version);
     let lock_path = workspace_lock_path(root, lock_path)?;
     atomic_write_absolute(&lock_path, compiled.lock.canonical_bytes())?;
     Ok(())
@@ -1665,11 +1661,9 @@ fn publish_compiled_project_lock(
 ) -> Result<(), ScaffoldError> {
     let root = source_parent(source_path);
     require_selected_declared(compiled, selected)?;
-    archive_existing_contract_bundle(
-        root,
-        compiled.lock.contract_lineage(),
-        compiled.lock.contract_version().get(),
-    );
+    let lineage = compiled.lock.contract_lineage();
+    let version = compiled.lock.contract_version().get();
+    archive_existing_contract_bundle(root, lineage, version);
     for (path, bytes) in &compiled.outputs {
         let kind = compiled_output_kind(compiled, path);
         let present = match fs::symlink_metadata(root.join(path)) {
@@ -1683,6 +1677,7 @@ fn publish_compiled_project_lock(
             atomic_write_workspace(root, path, bytes)?;
         }
     }
+    cache_current_contract_source(source_path, root, lineage, version);
     let lock_path = workspace_lock_path(root, None)?;
     atomic_write_absolute(&lock_path, compiled.lock.canonical_bytes())
 }
@@ -3222,14 +3217,96 @@ fn query_diagnostic(path: &str, error: &riffdb_query_module::QueryModuleError) -
         .map_or(ScaffoldError::CompileQuery, ScaffoldError::Authoring)
 }
 
+fn generated_lineage_dir(root: &Path) -> PathBuf {
+    root.join("generated").join("lineage")
+}
+
 fn lineage_cache_dir(root: &Path, lineage: &str) -> PathBuf {
     root.join(".riffdb").join("lineage").join(lineage)
+}
+
+pub(crate) fn workspace_lineage_search_dirs(root: &Path, lineage: &str) -> [PathBuf; 4] {
+    [
+        generated_lineage_dir(root),
+        generated_lineage_dir(root).join(lineage),
+        root.join("riffdb").join("lineage"),
+        lineage_cache_dir(root, lineage),
+    ]
+}
+
+fn find_lineage_source_matching(
+    root: &Path,
+    lineage: &str,
+    version: u64,
+    expected_source_hash: riffdb_types::SourceHash,
+) -> Option<Vec<u8>> {
+    for dir in workspace_lineage_search_dirs(root, lineage) {
+        let path = dir.join(format!("v{version}.riff"));
+        if let Ok(bytes) = read_bounded(&path, 1_048_576)
+            && hash_source(&bytes) == expected_source_hash
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn cache_current_contract_source(source_path: &Path, root: &Path, lineage: &str, version: u64) {
+    let Ok(contract_source) = application_contract_source(source_path) else {
+        return;
+    };
+    let cache_dir = lineage_cache_dir(root, lineage);
+    if fs::create_dir_all(&cache_dir).is_ok() {
+        let _ = atomic_write_absolute(
+            &cache_dir.join(format!("v{version}.riff")),
+            contract_source.as_bytes(),
+        );
+    }
+    // Once an application has evolved past v1, also persist the current version's
+    // source in version-controlled `generated/lineage/` so a fresh checkout
+    // without `.riffdb/` can continue evolving to v{N+1} and replay `riffdb dev`.
+    if version > 1 {
+        let gen_dir = generated_lineage_dir(root);
+        if fs::create_dir_all(&gen_dir).is_ok() {
+            let _ = atomic_write_absolute(
+                &gen_dir.join(format!("v{version}.riff")),
+                contract_source.as_bytes(),
+            );
+        }
+    }
 }
 
 fn archive_existing_contract_bundle(root: &Path, lineage: &str, next_version: u64) {
     if next_version <= 1 {
         return;
     }
+    let gen_dir = generated_lineage_dir(root);
+    let cache_dir = lineage_cache_dir(root, lineage);
+
+    // Promote any earlier local-cache lineage artifacts into version-controlled
+    // `generated/lineage/` so fresh checkouts and CI never lose prior lineage.
+    for version in 1..next_version {
+        let bundle_name = format!("v{version}.riffdb.contract.bundle");
+        let gen_bundle = gen_dir.join(&bundle_name);
+        if !gen_bundle.is_file()
+            && let Ok(bytes) = read_bounded(
+                &cache_dir.join(&bundle_name),
+                riffdb_contract_ir::MAX_BUNDLE_BYTES,
+            )
+            && fs::create_dir_all(&gen_dir).is_ok()
+        {
+            let _ = atomic_write_absolute(&gen_bundle, &bytes);
+        }
+        let source_name = format!("v{version}.riff");
+        let gen_source = gen_dir.join(&source_name);
+        if !gen_source.is_file()
+            && let Ok(bytes) = read_bounded(&cache_dir.join(&source_name), 1_048_576)
+            && fs::create_dir_all(&gen_dir).is_ok()
+        {
+            let _ = atomic_write_absolute(&gen_source, &bytes);
+        }
+    }
+
     let Ok(bytes) = read_workspace_file(
         root,
         CONTRACT_BUNDLE_ARTIFACT_PATH,
@@ -3244,12 +3321,17 @@ fn archive_existing_contract_bundle(root: &Path, lineage: &str, next_version: u6
     if existing.lineage().as_str() != lineage || existing_version >= next_version {
         return;
     }
-    let dir = lineage_cache_dir(root, lineage);
-    if fs::create_dir_all(&dir).is_err() {
+    if fs::create_dir_all(&gen_dir).is_err() {
         return;
     }
-    let dest = dir.join(format!("v{existing_version}.riffdb.contract.bundle"));
-    let _ = atomic_write_absolute(&dest, &bytes);
+    let bundle_dest = gen_dir.join(format!("v{existing_version}.riffdb.contract.bundle"));
+    let _ = atomic_write_absolute(&bundle_dest, &bytes);
+    if let Some(source_bytes) =
+        find_lineage_source_matching(root, lineage, existing_version, existing.source_hash())
+    {
+        let source_dest = gen_dir.join(format!("v{existing_version}.riff"));
+        let _ = atomic_write_absolute(&source_dest, &source_bytes);
+    }
 }
 
 pub(crate) fn compile_query_module_with_workspace_lineage(
@@ -3281,10 +3363,7 @@ pub(crate) fn compile_query_module_with_workspace_lineage(
     {
         insert_bundle(&mut by_version, bundle);
     }
-    for dir in [
-        lineage_cache_dir(root, contract.lineage().as_str()),
-        root.join("riffdb").join("lineage"),
-    ] {
+    for dir in workspace_lineage_search_dirs(root, contract.lineage().as_str()) {
         for version in 1..target_version {
             if by_version.contains_key(&version) {
                 continue;

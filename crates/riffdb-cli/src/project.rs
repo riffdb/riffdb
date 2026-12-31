@@ -776,6 +776,7 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
         contract_rel,
         contract_lineage,
         contract_version,
+        0,
         None,
     )
     .is_none()
@@ -1330,6 +1331,114 @@ fn bind_dev_role_credential(
     run_cli_json_step_output(riffdb_bin, application_root, &bind_args, tls_ca_path).is_some()
 }
 
+fn generate_dev_uuid_v7() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let mut bytes = [0u8; 16];
+    bytes[0] = ((millis >> 40) & 0xff) as u8;
+    bytes[1] = ((millis >> 32) & 0xff) as u8;
+    bytes[2] = ((millis >> 24) & 0xff) as u8;
+    bytes[3] = ((millis >> 16) & 0xff) as u8;
+    bytes[4] = ((millis >> 8) & 0xff) as u8;
+    bytes[5] = (millis & 0xff) as u8;
+    let entropy_a = std::process::id();
+    let entropy_b = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u32, |d| d.subsec_nanos());
+    bytes[6] = 0x70 | ((entropy_a & 0x0f) as u8);
+    bytes[7] = ((entropy_a >> 4) & 0xff) as u8;
+    bytes[8] = 0x80 | (((entropy_a >> 12) & 0x3f) as u8);
+    bytes[9] = ((entropy_a >> 18) & 0xff) as u8;
+    bytes[10] = ((entropy_b >> 24) & 0xff) as u8;
+    bytes[11] = ((entropy_b >> 16) & 0xff) as u8;
+    bytes[12] = ((entropy_b >> 8) & 0xff) as u8;
+    bytes[13] = (entropy_b & 0xff) as u8;
+    bytes[14] = 0xde;
+    bytes[15] = 0x01;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+fn find_workspace_lineage_contract_source(
+    application_root: &Path,
+    contract_lineage: &str,
+    version: u64,
+) -> Option<PathBuf> {
+    let filename = format!("v{version}.riff");
+    for dir in crate::scaffold::workspace_lineage_search_dirs(application_root, contract_lineage) {
+        let candidate = dir.join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn locked_migration_hash_for_parent(
+    application_root: &Path,
+    parent_version: u64,
+) -> Option<String> {
+    let bytes = fs::read(application_root.join("riffdb.application.lock.json")).ok()?;
+    let lock = riffdb_query_module::ApplicationLock::decode_canonical(&bytes).ok()?;
+    lock.migrations()
+        .iter()
+        .find(|entry| entry.parent_version().get() == parent_version)
+        .map(|entry| {
+            entry
+                .migration_bundle_hash()
+                .as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        })
+}
+
+fn deploy_contract_step(
+    riffdb_bin: &Path,
+    application_root: &Path,
+    endpoint: &str,
+    operator_cred_path: &Path,
+    tls_ca_path: Option<&Path>,
+    contract_path: &Path,
+    expected_version: Option<u64>,
+) -> bool {
+    let expected_str = expected_version.map(|v| v.to_string());
+    let mut args = vec![
+        OsStr::new("--endpoint"),
+        OsStr::new(endpoint),
+        OsStr::new("--output"),
+        OsStr::new("json"),
+        OsStr::new("--credential-file"),
+        operator_cred_path.as_os_str(),
+        OsStr::new("contract"),
+        OsStr::new("deploy"),
+        contract_path.as_os_str(),
+    ];
+    if let Some(ref expected) = expected_str {
+        args.push(OsStr::new("--expected-version"));
+        args.push(OsStr::new(expected));
+    }
+    run_cli_json_step(riffdb_bin, application_root, &args, tls_ca_path)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deploy_dev_application_artifacts(
     riffdb_bin: &Path,
@@ -1343,43 +1452,116 @@ fn deploy_dev_application_artifacts(
     contract_rel: &str,
     contract_lineage: &str,
     contract_version: u64,
+    server_active_contract_version: u64,
     query_module_version_override: Option<u64>,
 ) -> Option<Option<String>> {
     let contract_path = application_root.join(contract_rel);
-    if !run_cli_json_step(
-        riffdb_bin,
-        application_root,
-        &[
-            OsStr::new("--endpoint"),
-            OsStr::new(endpoint),
-            OsStr::new("--output"),
-            OsStr::new("json"),
-            OsStr::new("--credential-file"),
-            operator_cred_path.as_os_str(),
-            OsStr::new("contract"),
-            OsStr::new("deploy"),
-            contract_path.as_os_str(),
-        ],
-        tls_ca_path,
-    ) {
-        eprintln!("riffdb dev contract deploy failed");
-        return None;
+    if contract_version > server_active_contract_version {
+        let locked_has_parent = fs::read(application_root.join("generated/riffdb.contract.bundle"))
+            .ok()
+            .and_then(|bytes| riffdb_contract_ir::ContractBundle::decode(&bytes).ok())
+            .is_some_and(|bundle| bundle.parent().is_some());
+
+        if contract_version > 1 && locked_has_parent {
+            for ver in (server_active_contract_version + 1)..contract_version {
+                let Some(ancestor_source) =
+                    find_workspace_lineage_contract_source(application_root, contract_lineage, ver)
+                else {
+                    eprintln!(
+                        "riffdb dev cannot replay contract lineage `{contract_lineage}` v1..v{contract_version} into a fresh dev database: missing ancestor source `generated/lineage/v{ver}.riff` (or `riffdb/lineage/v{ver}.riff`)"
+                    );
+                    return None;
+                };
+                let expected = (ver > 1).then_some(ver - 1);
+                if !deploy_contract_step(
+                    riffdb_bin,
+                    application_root,
+                    endpoint,
+                    operator_cred_path,
+                    tls_ca_path,
+                    &ancestor_source,
+                    expected,
+                ) {
+                    eprintln!(
+                        "riffdb dev ancestor contract deploy failed for `{contract_lineage}` v{ver}"
+                    );
+                    return None;
+                }
+            }
+            if let Some(migration_hash) =
+                locked_migration_hash_for_parent(application_root, contract_version - 1)
+            {
+                let op_id = generate_dev_uuid_v7();
+                if !run_cli_json_step(
+                    riffdb_bin,
+                    application_root,
+                    &[
+                        OsStr::new("--endpoint"),
+                        OsStr::new(endpoint),
+                        OsStr::new("--output"),
+                        OsStr::new("json"),
+                        OsStr::new("--credential-file"),
+                        operator_cred_path.as_os_str(),
+                        OsStr::new("migration"),
+                        OsStr::new("apply"),
+                        OsStr::new("--offline"),
+                        OsStr::new("--operation-id"),
+                        OsStr::new(&op_id),
+                        OsStr::new("--confirm-apply"),
+                        OsStr::new(&migration_hash),
+                    ],
+                    tls_ca_path,
+                ) {
+                    eprintln!(
+                        "riffdb dev migration apply failed for `{contract_lineage}` v{contract_version}"
+                    );
+                    return None;
+                }
+            } else if !deploy_contract_step(
+                riffdb_bin,
+                application_root,
+                endpoint,
+                operator_cred_path,
+                tls_ca_path,
+                &contract_path,
+                Some(contract_version - 1),
+            ) {
+                eprintln!("riffdb dev contract deploy failed");
+                return None;
+            }
+        } else if !deploy_contract_step(
+            riffdb_bin,
+            application_root,
+            endpoint,
+            operator_cred_path,
+            tls_ca_path,
+            &contract_path,
+            None,
+        ) {
+            eprintln!("riffdb dev contract deploy failed");
+            return None;
+        }
     }
 
     let mut deployed_query_module_hash = None;
-    if let Some(first_module) = manifest["query_modules"]
-        .as_array()
-        .and_then(|modules| modules.first())
-    {
-        let module_name = first_module["name"].as_str().unwrap_or(application_name);
-        let module_version = query_module_version_override
-            .unwrap_or_else(|| first_module["version"].as_u64().unwrap_or(1))
-            .to_string();
+    if let Some(modules) = manifest["query_modules"].as_array() {
         let contract_version_str = contract_version.to_string();
-        if let Some(queries) = first_module["queries"].as_array()
-            && !queries.is_empty()
-        {
-            let staged_dir = work_root.join("query-module");
+        for (module_idx, module_entry) in modules.iter().enumerate() {
+            let module_name = module_entry["name"].as_str().unwrap_or(application_name);
+            let module_version = if module_idx == 0 {
+                query_module_version_override
+                    .unwrap_or_else(|| module_entry["version"].as_u64().unwrap_or(1))
+            } else {
+                module_entry["version"].as_u64().unwrap_or(1)
+            }
+            .to_string();
+            let Some(queries) = module_entry["queries"].as_array() else {
+                continue;
+            };
+            if queries.is_empty() {
+                continue;
+            }
+            let staged_dir = work_root.join(format!("query-module-{module_idx}"));
             let _ = fs::remove_dir_all(&staged_dir);
             if fs::create_dir_all(&staged_dir).is_err() {
                 eprintln!("riffdb dev could not stage query module");
@@ -1429,9 +1611,11 @@ fn deploy_dev_application_artifacts(
                 eprintln!("riffdb dev query deploy failed");
                 return None;
             };
-            deployed_query_module_hash = deploy_response["result"]["module_hash"]
-                .as_str()
-                .map(str::to_owned);
+            if module_idx == 0 {
+                deployed_query_module_hash = deploy_response["result"]["module_hash"]
+                    .as_str()
+                    .map(str::to_owned);
+            }
         }
     }
 
@@ -2068,6 +2252,7 @@ fn reload_watch_live_server(
             c_rel,
             c_lineage,
             c_ver,
+            state.active_contract_version,
             None,
         )
         .is_none()
@@ -2214,6 +2399,7 @@ fn reload_watch_live_server(
         c_rel,
         c_lineage,
         c_ver,
+        0,
         None,
     )
     .is_none()

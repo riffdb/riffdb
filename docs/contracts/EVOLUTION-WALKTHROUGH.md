@@ -21,9 +21,13 @@ RiffDB classifies every schema change into one of three categories:
 
 Unchanged sorted queries (for example `order by priority desc, task_id asc`)
 continue compiling cleanly across additive versions as long as the complete
-contract lineage is preserved (`riffdb check` / `riffdb application lock --write`
-automatically archives prior contract bundles under `.riffdb/lineage/`, and
-`riffdbd` retains the full installed lineage).
+contract lineage is preserved: `riffdb check` (and `riffdb application lock --write`)
+automatically archives prior contract bundles and sources under
+`generated/lineage/` (committed alongside `generated/riffdb.contract.bundle`,
+never ignored under `.riffdb/`), so fresh checkouts, CI runs (`riffdb check --locked`),
+and fresh `riffdb dev` sessions reproduce the exact contract and query-module
+identities automatically. `riffdbd` retains the full installed lineage on the
+server as well.
 
 ## 2. Step-by-step: Additive upgrade (v1 → v2, zero downtime)
 
