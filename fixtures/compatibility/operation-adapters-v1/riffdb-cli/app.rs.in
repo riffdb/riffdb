@@ -636,6 +636,89 @@ pub async fn run() -> ExitCode {
     if uses_project && cli.config.is_none() && std::env::var_os("RIFFDB_CONFIG").is_none() {
         cli.config = Some(DEFAULT_PROJECT_FILE.into());
     }
+    if let TopLevel::Check {
+        source,
+        locked,
+        source_only,
+        sync_manifest,
+        sync_role,
+    } = &cli.command
+    {
+        let source_path = Path::new(source);
+        if *source_only {
+            return match check_application_sources(source_path) {
+                Ok(status) => {
+                    let mut stderr = io::stderr().lock();
+                    for warning in status.policy_warnings() {
+                        let _ = writeln!(stderr, "{warning}");
+                    }
+                    if let Err(code) = writeln_stdout_checked(
+                        "application sources compile; no lock or generated artifacts were checked",
+                    )
+                    .and_then(|()| print_query_survey(status.queries()))
+                    .and_then(|()| print_role_coverage_survey(status.role_coverage()))
+                    {
+                        return code;
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    emit_scaffold_failure("riffdb check failed", &error, cli.output);
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        if *locked {
+            return match check_application(source_path) {
+                Ok(status) => {
+                    let mut stderr = io::stderr().lock();
+                    for warning in status.policy_warnings() {
+                        let _ = writeln!(stderr, "{warning}");
+                    }
+                    if let Err(code) = writeln_stdout_checked(
+                        "application sources, exact lock, and generated bindings are exact",
+                    )
+                    .and_then(|()| print_query_survey(status.queries()))
+                    .and_then(|()| print_role_coverage_survey(status.role_coverage()))
+                    {
+                        return code;
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    emit_scaffold_failure("riffdb check failed", &error, cli.output);
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        return match (|| -> Result<ApplicationCheckStatus, crate::scaffold::ScaffoldError> {
+            if *sync_manifest || sync_role.is_some() {
+                sync_application_manifest(source_path, sync_role.as_deref())?;
+            }
+            write_application_lock(source_path, None)?;
+            check_application(source_path)
+        })() {
+            Ok(status) => {
+                let mut stderr = io::stderr().lock();
+                for warning in status.policy_warnings() {
+                    let _ = writeln!(stderr, "{warning}");
+                }
+                if let Err(code) = writeln_stdout_checked(
+                    "application sources, lock, and generated bindings are exact",
+                )
+                .and_then(|()| print_query_survey(status.queries()))
+                .and_then(|()| print_role_coverage_survey(status.role_coverage()))
+                {
+                    return code;
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                emit_scaffold_failure("riffdb check failed", &error, cli.output);
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let TopLevel::Generate {
         sync_manifest,
         sync_role,
@@ -1177,6 +1260,7 @@ pub async fn run() -> ExitCode {
         };
     }
     if let TopLevel::Dev {
+        command,
         role,
         tenant,
         sync_manifest,
@@ -1192,6 +1276,12 @@ pub async fn run() -> ExitCode {
         acceptance,
     } = &cli.command
     {
+        if let Some(subcommand) = command {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let detailed = matches!(subcommand, crate::cli::DevSubcommand::Inspect);
+            let json_output = matches!(cli.output, Some(OutputMode::Json | OutputMode::JsonV2));
+            return crate::project::run_dev_inspection(&cwd, detailed, json_output);
+        }
         return run_dev(DevInvocation {
             role,
             tenant: tenant.as_deref(),
@@ -2283,7 +2373,10 @@ async fn dispatch(
             "project_migration_dispatch_invalid",
             "project migration was not lowered to the staged migration path",
         ),
-        TopLevel::Init { .. } | TopLevel::Generate { .. } | TopLevel::Agent { .. } => local_error(
+        TopLevel::Init { .. }
+        | TopLevel::Check { .. }
+        | TopLevel::Generate { .. }
+        | TopLevel::Agent { .. } => local_error(
             CommandIdentity::ProjectInit,
             "project_local_dispatch_invalid",
             "a local project operation reached network dispatch",
@@ -5707,7 +5800,7 @@ async fn write_successor_application_lock(
                 local_error(
                     identity,
                     "application_lock_inexact",
-                    "the candidate does not exactly match the symbolic application sources",
+                    "the candidate does not exactly match the symbolic application sources; run `riffdb check` (or `riffdb application lock --write`) to refresh riffdb.application.lock.json and generated bindings, or restore the edited source",
                 )
             },
             |diagnostics| authoring_error(identity, diagnostics),
@@ -16903,6 +16996,7 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
         TopLevel::Tls { .. } => CommandIdentity::TlsIssue,
         TopLevel::Lsp => CommandIdentity::ServerHealth,
         TopLevel::Init { .. } => CommandIdentity::ProjectInit,
+        TopLevel::Check { .. } => CommandIdentity::ProjectGenerate,
         TopLevel::Push { .. } => CommandIdentity::ProjectPush,
         TopLevel::Generate { .. } => CommandIdentity::ProjectGenerate,
         TopLevel::Agent { .. } => CommandIdentity::AgentInit,

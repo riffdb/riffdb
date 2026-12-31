@@ -5,9 +5,11 @@
 # Start Here
 
 - [What RiffDB Is](getting-started/WHAT-IS-RIFFDB.md)
+- [Learn RiffDB in Six Stages](getting-started/CONCEPTS-BY-STAGE.md)
 - [Why RiffDB Exists](VISION.md)
 - [Installation](installation.md)
 - [Your First Application](getting-started/FIRST-APPLICATION.md)
+- [How to Design Your First RiffDB Data Model](getting-started/DATA-MODEL-DESIGN.md)
 - [Database-Shaped Project Workflow](getting-started/DATABASE-WORKFLOW.md)
 - [Driver and CLI Packages](getting-started/PACKAGE-INSTALLATION.md)
 - [Agent Database Quickstart](getting-started/AGENT-DATABASE-QUICKSTART.md)
@@ -34,6 +36,7 @@
 # Build Applications
 
 - [Application Source and Exact Lock](getting-started/APPLICATION-MANIFEST.md)
+- [Evolving a Populated Application End to End](contracts/EVOLUTION-WALKTHROUGH.md)
 - [Contract Migrations](contracts/MIGRATIONS.md)
 - [Workflow Transitions and Fenced Leases](contracts/WORKFLOWS.md)
 - [Bounded Workflow Schedulers](contracts/SCHEDULERS.md)
@@ -73,6 +76,7 @@
 - [Long-Value Pattern Search](riffql/LONG-PATTERN.md)
 - [Tokenized Text Search](riffql/TOKENIZED-TEXT.md)
 - [Exact Predicate and Order Families](riffql/EXACT-PREDICATES.md)
+- [Build a Sortable, Filterable, Paginated Table](riffql/DYNAMIC-TABLES.md)
 - [Planning and Bounds](riffql/PLANNING.md)
 - [Checking Query Results](query-and-projection-population.md)
 - [Immutable Query Modules](riffql/MODULES.md)

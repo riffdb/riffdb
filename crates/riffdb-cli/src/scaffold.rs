@@ -126,7 +126,7 @@ pub(crate) enum ScaffoldError {
     IdentityMismatch,
     SourceLimit,
     GenerateMcp,
-    GeneratePython,
+    GeneratePython(String),
     RustDependencyLock,
     PythonWheelUnavailable,
     UnsafePath,
@@ -155,7 +155,7 @@ impl fmt::Display for ScaffoldError {
             }
             Self::SourceLimit => "an application source exceeds the bounded compiler input limit",
             Self::GenerateMcp => "the generated MCP application surface is invalid",
-            Self::GeneratePython => "the generated Python application surface is invalid",
+            Self::GeneratePython(detail) => return formatter.write_str(detail),
             Self::RustDependencyLock => "the built-in Rust dependency lock is invalid",
             Self::PythonWheelUnavailable => {
                 "a matching riffdb-application wheel is not installed; set RIFFDB_APPLICATION_WHEEL"
@@ -3298,6 +3298,23 @@ fn manifest_query_module_name_span(manifest: &str, module_name: &str) -> Option<
     Some((u32::try_from(start).ok()?, u32::try_from(end).ok()?))
 }
 
+fn python_generation_fallback(error: &PythonGenerationError) -> ScaffoldError {
+    let symbol = if error.symbol_path().is_empty() {
+        "unknown symbol".to_owned()
+    } else {
+        error.symbol_path().join(".")
+    };
+    let detail = match error.query_name() {
+        Some(query) => format!(
+            "Python client generation failed for query `{query}` at `{symbol}`: generated Python identifiers collide; rename the conflicting query, outcome, or field symbol"
+        ),
+        None => format!(
+            "Python client generation failed at contract symbol `{symbol}`: generated Python identifiers collide; rename the conflicting entity, command, or field symbol"
+        ),
+    };
+    ScaffoldError::GeneratePython(detail)
+}
+
 fn python_generation_diagnostic(
     contract_path: &str,
     contract_source: &str,
@@ -3309,7 +3326,7 @@ fn python_generation_diagnostic(
         .map(|(name, _, source)| (name.as_str(), source.as_str()))
         .collect::<Vec<_>>();
     let Some(location) = error.locate(contract_source, &source_pairs) else {
-        return ScaffoldError::GeneratePython;
+        return python_generation_fallback(error);
     };
     let source_path = location.query_name().map_or(contract_path, |query_name| {
         query_sources
@@ -3327,7 +3344,10 @@ fn python_generation_diagnostic(
             )
             .ok()
         })
-        .map_or(ScaffoldError::GeneratePython, ScaffoldError::Authoring)
+        .map_or_else(
+            || python_generation_fallback(error),
+            ScaffoldError::Authoring,
+        )
 }
 
 fn role_diagnostic(
@@ -3536,7 +3556,7 @@ pub(crate) fn create_application(
                 .ok_or(ScaffoldError::ApplicationSource)?
                 .to_owned();
             let contents = generate_python_client(&module, &contract)
-                .map_err(|_| ScaffoldError::GeneratePython)?;
+                .map_err(|error| python_generation_fallback(&error))?;
             artifacts.push(
                 GeneratedApplicationArtifact::new(
                     GeneratedApplicationArtifactKind::Python,

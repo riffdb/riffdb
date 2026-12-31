@@ -2825,6 +2825,341 @@ fn cleanup_dev_session_files(
     }
 }
 
+fn probe_endpoint_reachability(endpoint: &str) -> (bool, Option<u128>) {
+    let stripped = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .unwrap_or(endpoint);
+    let authority = stripped.split('/').next().unwrap_or(stripped);
+    let started = Instant::now();
+    match std::net::TcpStream::connect_timeout(
+        &match authority.parse() {
+            Ok(addr) => addr,
+            Err(_) => {
+                use std::net::ToSocketAddrs as _;
+                let Ok(mut addrs) = authority.to_socket_addrs() else {
+                    return (false, None);
+                };
+                let Some(addr) = addrs.next() else {
+                    return (false, None);
+                };
+                addr
+            }
+        },
+        Duration::from_millis(750),
+    ) {
+        Ok(_) => (true, Some(started.elapsed().as_millis())),
+        Err(_) => (false, None),
+    }
+}
+
+fn count_active_dev_sessions(application_root: &Path) -> usize {
+    let sessions_dir = application_root.join(".riffdb/dev/sessions");
+    let Ok(entries) = fs::read_dir(&sessions_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|ext| ext == "json")
+        })
+        .count()
+}
+
+/// Inspects the running local `riffdb dev` session (`.riffdb/dev/session.json`)
+/// plus compiled manifest metadata without requiring operator privileges.
+pub(crate) fn run_dev_inspection(
+    application_root: &Path,
+    detailed: bool,
+    json_output: bool,
+) -> ExitCode {
+    let session_path = application_root.join(".riffdb/dev/session.json");
+    let cred_path = application_root.join(".riffdb/dev/profile.credential");
+    let Ok(session_bytes) = fs::read(&session_path) else {
+        if json_output {
+            let payload = serde_json::json!({
+                "ok": false,
+                "active": false,
+                "error": "no active local dev session in .riffdb/dev/session.json; start one with `riffdb dev` or `riffdb dev --seed --watch`"
+            });
+            let _ = writeln!(io::stdout(), "{payload}");
+        } else {
+            eprintln!(
+                "no active local dev session found (.riffdb/dev/session.json is absent)\nstart one with `riffdb dev` or `riffdb dev --seed --watch`"
+            );
+        }
+        return ExitCode::FAILURE;
+    };
+    let Ok(session) = serde_json::from_slice::<serde_json::Value>(&session_bytes) else {
+        eprintln!("local dev session file .riffdb/dev/session.json is invalid JSON");
+        return ExitCode::FAILURE;
+    };
+    let endpoint = session["endpoint"].as_str().unwrap_or("unknown");
+    let database = session["database"].as_str().unwrap_or("default");
+    let lineage = session["contract_lineage"].as_str().unwrap_or("unknown");
+    let version = session["contract_version"].as_u64().unwrap_or(0);
+    let role = session["role"].as_str().unwrap_or("unknown");
+    let tenant = session["tenant"].as_str().unwrap_or("");
+    let (reachable, latency_ms) = probe_endpoint_reachability(endpoint);
+    let active_sessions = count_active_dev_sessions(application_root).max(1);
+
+    let exact_manifest = fs::read(application_root.join("generated/riffdb.application.exact.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let contract_bundle_hash = exact_manifest
+        .as_ref()
+        .and_then(|m| m["contract"]["bundle_hash"].as_str())
+        .unwrap_or("");
+    let query_modules: Vec<serde_json::Value> = exact_manifest
+        .as_ref()
+        .and_then(|m| m["query_modules"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let reactive_modules: Vec<serde_json::Value> = exact_manifest
+        .as_ref()
+        .and_then(|m| m["reactive_modules"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let roles_manifest: Vec<serde_json::Value> = exact_manifest
+        .as_ref()
+        .and_then(|m| m["roles"].as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut commands = Vec::<String>::new();
+    let mut queries = Vec::<String>::new();
+    let mut watches = Vec::<String>::new();
+    let mut streams = Vec::<String>::new();
+    let mut subscriptions = Vec::<String>::new();
+    if let Some(active_role) = roles_manifest
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some(role))
+    {
+        for (field, target) in [
+            ("commands", &mut commands),
+            ("queries", &mut queries),
+            ("watch_queries", &mut watches),
+            ("event_streams", &mut streams),
+            ("agent_subscriptions", &mut subscriptions),
+        ] {
+            if let Some(items) = active_role[field].as_array() {
+                target.extend(items.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+            }
+        }
+    }
+
+    let mut entities = Vec::<String>::new();
+    let mut vector_fields = Vec::<String>::new();
+    let mut text_indexes = Vec::<String>::new();
+    if let Ok(bundle_bytes) = fs::read(application_root.join("generated/riffdb.contract.bundle"))
+        && let Ok(bundle) = riffdb_contract_ir::ContractBundle::decode(&bundle_bytes)
+    {
+        for entity in bundle.schema().entities() {
+            entities.push(entity.name().to_owned());
+        }
+        for spec in bundle.schema().vector_production_specs() {
+            if let Some(entity) = bundle.schema().entity(spec.entity())
+                && let Some(field) = entity.record().field(spec.field())
+            {
+                vector_fields.push(format!(
+                    "{}.{} (model={} version={})",
+                    entity.name(),
+                    field.name(),
+                    spec.metadata().model_identity(),
+                    spec.metadata().model_version()
+                ));
+            }
+        }
+        for spec in bundle.schema().text_index_specs() {
+            if let Some(entity) = bundle.schema().entity(spec.entity()) {
+                let label = entity
+                    .indexes()
+                    .iter()
+                    .find(|index| index.id() == spec.index())
+                    .map(|index| index.name().to_owned())
+                    .unwrap_or_else(|| format!("text_index#{}", spec.index().get()));
+                text_indexes.push(format!("{}.{}", entity.name(), label));
+            }
+        }
+    }
+
+    if json_output {
+        let payload = serde_json::json!({
+            "ok": true,
+            "active": true,
+            "mode": if detailed { "inspect" } else { "status" },
+            "endpoint": endpoint,
+            "reachable": reachable,
+            "latency_ms": latency_ms,
+            "database": database,
+            "active_sessions": active_sessions,
+            "credential_path": cred_path.display().to_string(),
+            "credential_present": cred_path.is_file(),
+            "contract": {
+                "lineage": lineage,
+                "version": version,
+                "bundle_hash": contract_bundle_hash,
+            },
+            "role": {
+                "name": role,
+                "tenant": if tenant.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(tenant.to_owned()) },
+                "commands": commands,
+                "queries": queries,
+                "watch_queries": watches,
+                "event_streams": streams,
+                "agent_subscriptions": subscriptions,
+            },
+            "query_modules": query_modules.iter().map(|m| serde_json::json!({
+                "name": m["name"],
+                "version": m["version"],
+                "module_hash": m["module_hash"],
+            })).collect::<Vec<_>>(),
+            "reactive_modules": reactive_modules.iter().map(|m| serde_json::json!({
+                "name": m["name"],
+                "version": m["version"],
+                "module_hash": m["module_hash"],
+            })).collect::<Vec<_>>(),
+            "schema": {
+                "entities": entities,
+                "vector_fields": vector_fields,
+                "text_indexes": text_indexes,
+            }
+        });
+        let _ = writeln!(
+            io::stdout(),
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+        );
+        return if reachable {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    let mut out = io::stdout().lock();
+    let status_label = match (reachable, latency_ms) {
+        (true, Some(ms)) => format!("reachable ({ms} ms)"),
+        (true, None) => "reachable".to_owned(),
+        (false, _) => "unreachable (stale session file)".to_owned(),
+    };
+    let _ = writeln!(out, "RiffDB local dev session");
+    let _ = writeln!(out, "  endpoint:    {endpoint} [{status_label}]");
+    let _ = writeln!(
+        out,
+        "  database:    {database} ({active_sessions} active session(s))"
+    );
+    let _ = writeln!(
+        out,
+        "  contract:    {lineage} v{version}{}",
+        if contract_bundle_hash.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ({}…)",
+                &contract_bundle_hash[..contract_bundle_hash.len().min(12)]
+            )
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  role:        {role}{}",
+        if tenant.is_empty() {
+            String::new()
+        } else {
+            format!(" (tenant={tenant})")
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  credential:  {} ({})",
+        cred_path.display(),
+        if cred_path.is_file() {
+            "present"
+        } else {
+            "missing"
+        }
+    );
+    for m in &query_modules {
+        let name = m["name"].as_str().unwrap_or("?");
+        let ver = m["version"].as_u64().unwrap_or(0);
+        let hash = m["module_hash"].as_str().unwrap_or("");
+        let _ = writeln!(
+            out,
+            "  module:      {name} v{ver} ({}…)",
+            &hash[..hash.len().min(12)]
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  surface:     {} entities, {} commands, {} queries, {} vectors, {} text indexes, {} reactive",
+        entities.len(),
+        commands.len(),
+        queries.len(),
+        vector_fields.len(),
+        text_indexes.len(),
+        watches.len() + streams.len() + subscriptions.len(),
+    );
+
+    if detailed {
+        if !entities.is_empty() {
+            let _ = writeln!(out, "\nEntities ({}):", entities.len());
+            let _ = writeln!(out, "  {}", entities.join(", "));
+        }
+        if !commands.is_empty() {
+            let _ = writeln!(out, "\nAuthorized commands ({}):", commands.len());
+            let _ = writeln!(out, "  {}", commands.join(", "));
+        }
+        if !queries.is_empty() {
+            let _ = writeln!(out, "\nAuthorized queries ({}):", queries.len());
+            let _ = writeln!(out, "  {}", queries.join(", "));
+        }
+        if !vector_fields.is_empty() {
+            let _ = writeln!(out, "\nVector projections ({}):", vector_fields.len());
+            for vf in &vector_fields {
+                let _ = writeln!(out, "  - {vf}");
+            }
+        }
+        if !text_indexes.is_empty() {
+            let _ = writeln!(out, "\nTokenized text indexes ({}):", text_indexes.len());
+            let _ = writeln!(out, "  {}", text_indexes.join(", "));
+        }
+        if !watches.is_empty() || !streams.is_empty() || !subscriptions.is_empty() {
+            let _ = writeln!(out, "\nReactive operations:");
+            if !watches.is_empty() {
+                let _ = writeln!(out, "  watches:       {}", watches.join(", "));
+            }
+            if !streams.is_empty() {
+                let _ = writeln!(out, "  streams:       {}", streams.join(", "));
+            }
+            if !subscriptions.is_empty() {
+                let _ = writeln!(out, "  subscriptions: {}", subscriptions.join(", "));
+            }
+        }
+        let _ = writeln!(out, "\nQuick commands:");
+        if let Some(first_query) = queries.first() {
+            let _ = writeln!(
+                out,
+                "  riffdb query run-named {first_query} --param <key>=<value>"
+            );
+        }
+        if let Some(first_cmd) = commands.first() {
+            let _ = writeln!(out, "  riffdb command run {first_cmd} --input '{{...}}'");
+        }
+        let _ = writeln!(out, "  riffdb check --locked");
+    }
+
+    if reachable {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

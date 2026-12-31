@@ -111,6 +111,27 @@ pub(crate) enum TopLevel {
         #[arg(long = "environment", value_name = "ENVIRONMENT")]
         role_environment: Option<String>,
     },
+    /// Checks application sources, refreshes lock and generated bindings, or enforces exact lock parity (`--locked`).
+    Check {
+        /// Path to the symbolic application manifest (`riffdb.application.json`).
+        #[arg(
+            default_value = "riffdb.application.json",
+            value_name = "APPLICATION_SOURCE"
+        )]
+        source: OsString,
+        /// Verifies that the existing lock and generated bindings match sources without writing files.
+        #[arg(long, conflicts_with = "source_only")]
+        locked: bool,
+        /// Compiles sources and roles without checking or updating the lock and generated bindings.
+        #[arg(long, conflicts_with = "locked")]
+        source_only: bool,
+        /// Discovers `riffdb/queries/*.riffq` and grants new operations to the target role before locking.
+        #[arg(long, conflicts_with = "locked")]
+        sync_manifest: bool,
+        /// Explicit role name in `riffdb.application.json` to receive newly discovered operations.
+        #[arg(long, value_name = "ROLE", conflicts_with = "locked")]
+        sync_role: Option<String>,
+    },
     /// Regenerates configured SDK targets from the exact project lock.
     Generate {
         /// Discovers `riffdb/queries/*.riffq` and grants new operations to the target role before locking.
@@ -158,8 +179,10 @@ pub(crate) enum TopLevel {
         #[command(subcommand)]
         command: MigrationCommand,
     },
-    /// Starts the bounded local symbolic development workflow.
+    /// Starts or inspects the bounded local symbolic development workflow.
     Dev {
+        #[command(subcommand)]
+        command: Option<DevSubcommand>,
         #[arg(long, default_value = "application", value_name = "ROLE_PRESET")]
         role: String,
         /// Explicit tenant identifier when binding a tenant-scoped role in local development.
@@ -283,6 +306,14 @@ pub(crate) enum TopLevel {
         #[command(subcommand)]
         command: DemoCommand,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Subcommand)]
+pub(crate) enum DevSubcommand {
+    /// Prints a concise status summary of the running local `riffdb dev` session.
+    Status,
+    /// Prints a detailed developer view of the running local `riffdb dev` session, schema, operations, and projections.
+    Inspect,
 }
 
 #[derive(Debug, Subcommand)]

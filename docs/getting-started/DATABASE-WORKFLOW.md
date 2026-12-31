@@ -14,13 +14,12 @@ application—without dual writes or rewriting your identity layer—see
 
 ## Which deployment command should I use?
 
-RiffDB provides three workflows depending on whether you are iterating locally,
-pushing schema updates from a project checkout, or automating container/production
-deployments with role provisioning:
+For everyday local development, converge around three top-level commands:
 
 | Workflow | Command | When to use |
 |---|---|---|
-| **Local development** | `riffdb dev` (or `riffdb dev --seed --run`) | Zero-setup local development. Boots an ephemeral `riffdbd` and `riffdb-driverd` on loopback, deploys your contract and queries, provisions your application role, and exports connection variables. |
+| **Check & regenerate** | `riffdb check` (or `riffdb check --locked` in CI) | Compiles contract, queries, reactive modules, and roles; refreshes `riffdb.application.lock.json` and generated SDK bindings in one step (pass `--source-only` to check without writing files, or `--locked` to enforce exact lock parity in CI). |
+| **Local development** | `riffdb dev` (or `riffdb dev --seed --run`) | Zero-setup local development. Boots an ephemeral `riffdbd` and `riffdb-driverd` on loopback, deploys your contract and queries, provisions your application role, and exports connection variables. Inspect a running session with `riffdb dev status` or `riffdb dev inspect`. |
 | **Project schema push** | `riffdb push` (or `riffdb push --generate`) | Interactive or CI schema updates from a project directory containing `riffdb.toml` against a running database using an operator credential. Compiles, checks lock compatibility, and deploys contracts and query modules without minting a new role credential. |
 | **Turnkey deployment & role provisioning** | `riffdb application deploy <manifest> --provision-role <ROLE>` | Production, Docker Compose, or multi-service environments where you want to deploy a locked application, bind its least-privilege role, mint or rotate its role credential (`--replace-role-credential`), and emit ready-to-run `driverd.toml` and `driver.env` files into an external runtime directory (`--deployment-dir`). |
 

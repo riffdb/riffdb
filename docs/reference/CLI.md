@@ -19,6 +19,7 @@ Commands:
   tls          Issues X.509 v3 CA, SAN-bound server leaf, and optional mTLS client leaf certificates
   init         Initializes RiffDB schema files in a new or existing project
   push         Checks, locks, and installs the configured schema
+  check        Checks application sources, refreshes lock and generated bindings, or enforces exact lock parity (`--locked`)
   generate     Regenerates configured SDK targets from the exact project lock
   agent        Installs repository-local generated agent guidance and MCP configuration
   status       Reports the configured local and installed schema identities
@@ -27,7 +28,7 @@ Commands:
   new          Creates a deterministic application-first RiffDB repository
   application  Validates and regenerates an exact application package
   migration    Inspects exact local contract migration artifacts
-  dev          Starts the bounded local symbolic development workflow
+  dev          Starts or inspects the bounded local symbolic development workflow
   contract
   command
   entity
@@ -280,6 +281,49 @@ Options:
           Print help
 ```
 
+### `riffdb check`
+
+```text
+Checks application sources, refreshes lock and generated bindings, or enforces exact lock parity (`--locked`)
+
+Usage: riffdb check [OPTIONS] [APPLICATION_SOURCE]
+
+Arguments:
+  [APPLICATION_SOURCE]  Path to the symbolic application manifest (`riffdb.application.json`) [default: riffdb.application.json]
+
+Options:
+      --config <PATH>
+
+      --locked
+          Verifies that the existing lock and generated bindings match sources without writing files
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
+      --source-only
+          Compiles sources and roles without checking or updating the lock and generated bindings
+      --database <DATABASE>
+
+      --sync-manifest
+          Discovers `riffdb/queries/*.riffq` and grants new operations to the target role before locking
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
+      --sync-role <ROLE>
+          Explicit role name in `riffdb.application.json` to receive newly discovered operations
+      --max-attempts <1..10>
+
+      --credential-file <PATH>
+
+      --tls-trust-root <PATH>
+
+      --tls-server-name <SERVER_NAME>
+
+      --tls-client-cert <PATH>
+
+      --tls-client-key <PATH>
+
+  -h, --help
+          Print help
+```
+
 ### `riffdb generate`
 
 ```text
@@ -521,51 +565,55 @@ Options:
 ### `riffdb dev`
 
 ```text
-Starts the bounded local symbolic development workflow
+Starts or inspects the bounded local symbolic development workflow
 
-Usage: riffdb dev [OPTIONS]
+Usage: riffdb dev [OPTIONS] [COMMAND]
+
+Commands:
+  status   Prints a concise status summary of the running local `riffdb dev` session
+  inspect  Prints a detailed developer view of the running local `riffdb dev` session, schema, operations, and projections
 
 Options:
       --config <PATH>
 
-      --role <ROLE_PRESET>
-          [default: application]
       --endpoint <HTTP_OR_HTTPS_ENDPOINT>
 
+      --database <DATABASE>
+
+      --role <ROLE_PRESET>
+          [default: application]
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
       --tenant <TENANT_ID>
           Explicit tenant identifier when binding a tenant-scoped role in local development
-      --database <DATABASE>
+      --max-attempts <1..10>
 
       --watch
 
-      --output <human|json|json-v2>
-          [possible values: human, json, json-v2]
+      --credential-file <PATH>
+
       --run
           Runs the repository's generated application against the local server
       --exec <COMMAND>
           Runs an arbitrary command against the ephemeral local server and tears down on exit
-      --max-attempts <1..10>
-
-      --credential-file <PATH>
+      --tls-trust-root <PATH>
 
       --go-runner-package <PATH>
           Repository-relative Go main-package directory used by `--run`
+      --tls-server-name <SERVER_NAME>
+
       --seed
 
-      --tls-trust-root <PATH>
+      --tls-client-cert <PATH>
 
       --seed-dir <DIRECTORY>
 
-      --tls-server-name <SERVER_NAME>
+      --tls-client-key <PATH>
 
       --seed-concurrency <1..8>
           [default: 8]
-      --tls-client-cert <PATH>
-
       --reset
           Resets disposable local development state under `.riffdb/dev` before starting
-      --tls-client-key <PATH>
-
       --sync-manifest
           Discovers `riffdb/queries/*.riffq` and grants new operations to the target role before starting
       --sync-role <ROLE>
@@ -2148,6 +2196,48 @@ Usage: riffdb migration operation [OPTIONS] <UUIDV7>
 
 Arguments:
   <UUIDV7>
+
+Options:
+      --config <PATH>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb dev status`
+
+```text
+Prints a concise status summary of the running local `riffdb dev` session
+
+Usage: riffdb dev status [OPTIONS]
+
+Options:
+      --config <PATH>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb dev inspect`
+
+```text
+Prints a detailed developer view of the running local `riffdb dev` session, schema, operations, and projections
+
+Usage: riffdb dev inspect [OPTIONS]
 
 Options:
       --config <PATH>

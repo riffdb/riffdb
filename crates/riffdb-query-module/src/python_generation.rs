@@ -71,6 +71,18 @@ impl PythonGenerationError {
         }
     }
 
+    /// Query source name, or `None` when the colliding symbol originates in the contract.
+    #[must_use]
+    pub fn query_name(&self) -> Option<&str> {
+        self.query_name.as_deref()
+    }
+
+    /// Stable symbolic path describing the colliding symbol.
+    #[must_use]
+    pub fn symbol_path(&self) -> &[String] {
+        &self.symbol_path
+    }
+
     /// Locates the rejected source symbol using the parser-owned AST spans.
     #[must_use]
     pub fn locate(

@@ -1639,3 +1639,145 @@ fn sorted_query_schema_evolution_and_reactive_diagnostics_work_end_to_end() {
         "expected file:line:col and RDB-RC001 for bad reactive module, got: {reactive_stderr}"
     );
 }
+
+#[test]
+fn top_level_check_and_dev_status_inspect_work_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_dir = dir.path().join("everyday-app");
+    fs::create_dir_all(&app_dir).expect("create app dir");
+
+    let init = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args([
+            "init",
+            "everyday-app",
+            "--generator",
+            "typescript",
+            "--starter",
+        ])
+        .output()
+        .expect("riffdb init");
+    assert!(
+        init.status.success(),
+        "riffdb init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // 1. `riffdb check --source-only` compiles without writing lock files.
+    let check_src = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check", "--source-only"])
+        .output()
+        .expect("riffdb check --source-only");
+    assert!(
+        check_src.status.success(),
+        "riffdb check --source-only failed: {}",
+        String::from_utf8_lossy(&check_src.stderr)
+    );
+    assert!(!app_dir.join("riffdb.application.lock.json").exists());
+
+    // 2. `riffdb check` compiles, writes lock, and generates typed bindings in one verb.
+    let check_default = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check"])
+        .output()
+        .expect("riffdb check");
+    assert!(
+        check_default.status.success(),
+        "riffdb check failed: {}",
+        String::from_utf8_lossy(&check_default.stderr)
+    );
+    assert!(app_dir.join("riffdb.application.lock.json").is_file());
+    assert!(app_dir.join("generated/typescript/client.ts").is_file());
+
+    // 3. `riffdb check --locked` verifies exact parity without writing.
+    let check_locked = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check", "--locked"])
+        .output()
+        .expect("riffdb check --locked");
+    assert!(
+        check_locked.status.success(),
+        "riffdb check --locked failed: {}",
+        String::from_utf8_lossy(&check_locked.stderr)
+    );
+
+    // 4. `riffdb dev status` without an active session exits non-zero with clear guidance.
+    let no_session = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["dev", "status"])
+        .output()
+        .expect("riffdb dev status without session");
+    assert!(!no_session.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_session.stderr).contains("no active local dev session"),
+        "expected friendly guidance, got: {}",
+        String::from_utf8_lossy(&no_session.stderr)
+    );
+
+    // 5. Against a live TCP listener + `.riffdb/dev/session.json`, both `dev status` and `dev inspect`
+    //    succeed in human and JSON modes and report contract/module/surface inventory.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback probe listener");
+    let port = listener.local_addr().expect("probe addr").port();
+    let dev_dir = app_dir.join(".riffdb/dev");
+    fs::create_dir_all(&dev_dir).expect("create .riffdb/dev");
+    write_mode_0600(&dev_dir.join("profile.credential"), b"dummy-dev-token\n");
+    write_mode_0600(
+        &dev_dir.join("session.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "riffdb.dev.session/v1",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "database": "default",
+            "contract_lineage": "EverydayApp",
+            "contract_version": 1,
+            "role": "EverydayAppApplication",
+            "tenant": ""
+        }))
+        .expect("session json")
+        .as_bytes(),
+    );
+
+    let dev_status = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["dev", "status"])
+        .output()
+        .expect("riffdb dev status");
+    assert!(
+        dev_status.status.success(),
+        "riffdb dev status failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&dev_status.stdout),
+        String::from_utf8_lossy(&dev_status.stderr)
+    );
+    let status_out = String::from_utf8_lossy(&dev_status.stdout);
+    assert!(
+        status_out.contains("reachable")
+            && status_out.contains("EverydayApp v1")
+            && status_out.contains("EverydayAppApplication"),
+        "unexpected dev status output: {status_out}"
+    );
+
+    let dev_inspect = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["--output", "json", "dev", "inspect"])
+        .output()
+        .expect("riffdb dev inspect --output json");
+    assert!(
+        dev_inspect.status.success(),
+        "riffdb dev inspect failed: {}",
+        String::from_utf8_lossy(&dev_inspect.stderr)
+    );
+    let inspect_json: Value =
+        serde_json::from_slice(&dev_inspect.stdout).expect("parse dev inspect json");
+    assert_eq!(inspect_json["ok"], Value::Bool(true));
+    assert_eq!(inspect_json["mode"], Value::String("inspect".to_owned()));
+    assert_eq!(inspect_json["reachable"], Value::Bool(true));
+    assert_eq!(
+        inspect_json["role"]["commands"],
+        serde_json::json!(["CreateItem"])
+    );
+    assert_eq!(
+        inspect_json["role"]["queries"],
+        serde_json::json!(["ItemPage"])
+    );
+    drop(listener);
+}
