@@ -392,13 +392,22 @@ impl<'scope> OwnedCapacityInspectionV1<'scope> {
         result
     }
 
-    /// Inspect a prospective B-tree using the same conservative node layout as
-    /// the retained-tree inventory, before its entries are allocated.
+    /// Inspect a prospective B-tree forest (or single tree) using the worst-case
+    /// one-node-per-entry layout before its entries are allocated.
     pub fn prospective_btree<K, V>(
         &mut self,
         length: usize,
     ) -> Result<(), OwnedCapacityInspectionErrorV1> {
         crate::owned_capacity_collections::tree_storage::<K, V>(length, self)
+    }
+
+    /// Inspect one single prospective `BTreeMap` / `BTreeSet` using the exact
+    /// same `B = 6` node-count bound (`length / 5 + 1`) as retained-tree inspection.
+    pub fn prospective_single_btree<K, V>(
+        &mut self,
+        length: usize,
+    ) -> Result<(), OwnedCapacityInspectionErrorV1> {
+        crate::owned_capacity_collections::single_tree_storage::<K, V>(length, self)
     }
 
     /// Charges a requested allocation with conservative alignment/allocator slack.

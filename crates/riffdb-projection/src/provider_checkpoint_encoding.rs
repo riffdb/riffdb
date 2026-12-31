@@ -67,11 +67,39 @@ admitted_encoder!(
     to_checkpoint_bytes,
     ExactPredicateAdmissionErrorV1
 );
-admitted_encoder!(
-    TokenizedTextPartitionIndexV1,
-    to_checkpoint_bytes,
-    TokenizedTextAdmissionErrorV1
-);
+impl TokenizedTextPartitionIndexV1 {
+    /// First-party encoding admission sized from the tracked exact canonical
+    /// V1 checkpoint byte length (plus per-document output scratch and
+    /// allocator/inspection margin) rather than 4x the in-memory B-tree slack.
+    #[doc(hidden)]
+    pub fn to_checkpoint_bytes_admitted_v1(
+        &self,
+        budget: &ProviderBudget,
+    ) -> Result<ProviderAllocationOwner<Vec<u8>>, TokenizedTextAdmissionErrorV1> {
+        let exact_len = self
+            .exact_checkpoint_byte_len()
+            .filter(|&len| len <= crate::MAX_TOKENIZED_CHECKPOINT_BYTES_V1)
+            .ok_or(TokenizedTextAdmissionErrorV1::Provider(
+                crate::TokenizedTextErrorV1::CheckpointLimit,
+            ))?;
+        let exact_u64 = u64::try_from(exact_len).map_err(|_| BudgetUnavailable)?;
+        // `to_checkpoint_bytes()` preallocates `Vec::with_capacity(exact_len)`,
+        // encodes one document output at a time (<= 64 KiB), and settles with
+        // `allocation_upper_bound(capacity, 1) = 2 * capacity + 258`. Charging
+        // `4 * exact_len + 256 KiB + inspection scratch` covers peak encoding
+        // scratch and settlement soundly without charging 4x B-tree overhead.
+        let maximum = exact_u64
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_add(256 * 1024))
+            .and_then(|bytes| bytes.checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1))
+            .ok_or(BudgetUnavailable)?;
+        let work = budget.reserve(maximum)?;
+        let encoded = self
+            .to_checkpoint_bytes()
+            .map_err(TokenizedTextAdmissionErrorV1::Provider)?;
+        work.settle_owned_value(encoded).map_err(Into::into)
+    }
+}
 admitted_encoder!(
     LongPatternPartitionV1,
     checkpoint_bytes,

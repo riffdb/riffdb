@@ -176,23 +176,51 @@ impl<A: InspectOwnedCapacityV1, B: InspectOwnedCapacityV1> InspectOwnedCapacityV
     }
 }
 
-pub(crate) fn tree_storage<K, V>(
-    length: usize,
-    inspection: &mut OwnedCapacityInspectionV1,
-) -> Result<(), OwnedCapacityInspectionErrorV1> {
-    // Admitted std B-tree layout has eleven key/value slots and twelve edges.
-    // Charge a full internal node per entry, plus one possibly empty root.
-    // This deliberately avoids using occupancy to tighten ownership admission.
-    let node = size_of::<K>()
+fn btree_node_bytes<K, V>() -> Result<usize, OwnedCapacityInspectionErrorV1> {
+    size_of::<K>()
         .checked_add(size_of::<V>())
         .and_then(|bytes| bytes.checked_mul(11))
         .and_then(|bytes| bytes.checked_add(256))
         .and_then(|bytes| bytes.checked_add(align_of::<K>()))
         .and_then(|bytes| bytes.checked_add(align_of::<V>()))
-        .ok_or(OwnedCapacityInspectionErrorV1)?;
+        .ok_or(OwnedCapacityInspectionErrorV1)
+}
+
+/// Sound upper bound for a forest of up to `length` independent B-trees whose
+/// combined entry count is at most `length` (at most one full internal node
+/// per entry plus one possibly empty root).
+pub(crate) fn tree_storage<K, V>(
+    length: usize,
+    inspection: &mut OwnedCapacityInspectionV1,
+) -> Result<(), OwnedCapacityInspectionErrorV1> {
+    let node = btree_node_bytes::<K, V>()?;
     let bytes = length
         .checked_add(1)
         .and_then(|count| count.checked_mul(node))
+        .ok_or(OwnedCapacityInspectionErrorV1)?;
+    inspection.allocation(
+        bytes,
+        align_of::<K>()
+            .max(align_of::<V>())
+            .max(align_of::<usize>()),
+    )
+}
+
+/// Sound upper bound for one `std::collections::BTreeMap` / `BTreeSet` of
+/// `length` entries. Rust's `B = 6` B-tree guarantees every non-root node
+/// (leaf or internal) holds at least `B - 1 = 5` entries, so total nodes
+/// across the entire tree are strictly bounded by `length / 5 + 1` for all
+/// `length >= 0` (retaining one node for a cleared root).
+pub(crate) fn single_tree_storage<K, V>(
+    length: usize,
+    inspection: &mut OwnedCapacityInspectionV1,
+) -> Result<(), OwnedCapacityInspectionErrorV1> {
+    let node = btree_node_bytes::<K, V>()?;
+    let nodes = (length / 5)
+        .checked_add(1)
+        .ok_or(OwnedCapacityInspectionErrorV1)?;
+    let bytes = nodes
+        .checked_mul(node)
         .ok_or(OwnedCapacityInspectionErrorV1)?;
     inspection.allocation(
         bytes,
@@ -208,7 +236,7 @@ impl<K: InspectOwnedCapacityV1 + Ord, V: InspectOwnedCapacityV1> InspectOwnedCap
         &self,
         inspection: &mut OwnedCapacityInspectionV1,
     ) -> Result<(), OwnedCapacityInspectionErrorV1> {
-        tree_storage::<K, V>(self.len(), inspection)?;
+        single_tree_storage::<K, V>(self.len(), inspection)?;
         if K::HAS_NESTED_ALLOCATIONS || V::HAS_NESTED_ALLOCATIONS {
             for (key, value) in self {
                 if K::HAS_NESTED_ALLOCATIONS {
@@ -227,7 +255,7 @@ impl<T: InspectOwnedCapacityV1 + Ord> InspectOwnedCapacityV1 for BTreeSet<T> {
         &self,
         inspection: &mut OwnedCapacityInspectionV1,
     ) -> Result<(), OwnedCapacityInspectionErrorV1> {
-        tree_storage::<T, ()>(self.len(), inspection)?;
+        single_tree_storage::<T, ()>(self.len(), inspection)?;
         if T::HAS_NESTED_ALLOCATIONS {
             for value in self {
                 inspection.visit(value)?;

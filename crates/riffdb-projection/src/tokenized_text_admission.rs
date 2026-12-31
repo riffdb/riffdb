@@ -1,8 +1,10 @@
 //! Admission before tokenized analyzer and posting construction.
 // req: OQ-040
 use super::{
-    AnalyzedFieldV1, DocumentV1, TokenizedPostingV1, TokenizedTextConfigV1, TokenizedTextErrorV1,
-    TokenizedTextMutationV1, TokenizedTextPartitionIndexV1,
+    AnalyzedFieldV1, DocumentV1, MAX_TOKENIZED_DOCUMENTS_V1, TokenizedPostingV1,
+    TokenizedTextConfigV1, TokenizedTextErrorV1, TokenizedTextMutationV1,
+    TokenizedTextPartitionIndexV1, add_document_to_field_totals, add_document_to_postings,
+    analyze_fields, hash_entity_key,
 };
 use riffdb_types::exact_provider_budget_v1::{
     BudgetUnavailable, ProviderAllocation, ProviderAllocationOwner, ProviderBudget,
@@ -12,7 +14,7 @@ use riffdb_types::{
     OwnedCapacityInspectionErrorV1, OwnedCapacityInspectionV1, PartitionKeyHash,
     ProjectionGeneration, TextAnalyzerV1, UNICODE_FOLD_V1_MAXIMUM_EXPANSION,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::{align_of, size_of};
 
 #[doc(hidden)]
@@ -41,8 +43,9 @@ impl std::fmt::Display for TokenizedTextAdmissionErrorV1 {
 impl std::error::Error for TokenizedTextAdmissionErrorV1 {}
 
 impl TokenizedTextPartitionIndexV1 {
-    /// Admit analyzer workspace, document copies, postings and canonical
-    /// checkpoint validation before cloning configuration or analyzing fields.
+    /// Admit analyzer workspace, document copies, and exact posting structures
+    /// in two sound phases before cloning configuration, analyzing fields, or
+    /// allocating posting trees.
     #[doc(hidden)]
     pub fn rebuild_admitted_v1(
         config: &TokenizedTextConfigV1,
@@ -53,11 +56,128 @@ impl TokenizedTextPartitionIndexV1 {
         budget: &ProviderBudget,
     ) -> Result<ProviderAllocationOwner<Self>, TokenizedTextAdmissionErrorV1> {
         let mut scratch = budget.reserve(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)?;
-        let maximum = rebuild_maximum(scratch.inspection_scope()?, config, documents)
+        let phase1_maximum = rebuild_phase1_maximum(scratch.inspection_scope()?, config, documents)
             .map_err(|_| BudgetUnavailable)?;
         drop(scratch);
-        let work = budget.reserve(maximum)?;
-        let provider = Self::rebuild(config.clone(), partition, generation, frontier, documents)
+        let mut work = budget.reserve(phase1_maximum)?;
+
+        // Phase 1: validate mutations and analyze fields into `prepared` under
+        // the already-reserved Phase 1 allowance.
+        let mut seen = BTreeSet::new();
+        if documents
+            .iter()
+            .any(|mutation| !seen.insert(hash_entity_key(mutation.key().as_bytes())))
+        {
+            return Err(TokenizedTextAdmissionErrorV1::Provider(
+                TokenizedTextErrorV1::DuplicateDocumentMutation,
+            ));
+        }
+        drop(seen);
+
+        let mut prepared: Vec<(EntityKeyHash, DocumentV1)> = Vec::with_capacity(documents.len());
+        for mutation in documents {
+            let hash = hash_entity_key(mutation.key().as_bytes());
+            match mutation {
+                TokenizedTextMutationV1::Delete { .. } => {}
+                TokenizedTextMutationV1::Upsert {
+                    key,
+                    fields,
+                    output,
+                } => {
+                    if fields.iter().any(|(field, _)| !config.admits(*field)) {
+                        return Err(TokenizedTextAdmissionErrorV1::Provider(
+                            TokenizedTextErrorV1::UnknownField,
+                        ));
+                    }
+                    let analyzed = analyze_fields(config.analyzer, fields)
+                        .map_err(TokenizedTextAdmissionErrorV1::Provider)?;
+                    let doc = DocumentV1::new(key.clone(), output.clone(), analyzed)
+                        .map_err(TokenizedTextAdmissionErrorV1::Provider)?;
+                    prepared.push((hash, doc));
+                }
+            }
+        }
+        if prepared.len() > MAX_TOKENIZED_DOCUMENTS_V1 {
+            return Err(TokenizedTextAdmissionErrorV1::Provider(
+                TokenizedTextErrorV1::PartitionLimit,
+            ));
+        }
+
+        // Phase 2: measure exact per-term document counts and position capacities
+        // from the analyzed documents (borrowing `&str` with zero String clones),
+        // then admit the exact posting structures before inserting any postings.
+        let phase2_maximum = {
+            let mut posting_doc_counts: BTreeMap<(FieldId, &str), usize> = BTreeMap::new();
+            let mut doc_term_freqs: BTreeMap<(FieldId, &str), usize> = BTreeMap::new();
+            let mut positions_bytes = 0u64;
+            for (_, doc) in &prepared {
+                doc_term_freqs.clear();
+                for (&field, analyzed) in &doc.fields {
+                    for term in &analyzed.terms {
+                        *doc_term_freqs.entry((field, term.as_str())).or_insert(0) += 1;
+                    }
+                }
+                for ((field, term), freq) in &doc_term_freqs {
+                    *posting_doc_counts.entry((*field, *term)).or_insert(0) += 1;
+                    let cap_bytes =
+                        mul(2 * size_of::<u32>(), *freq).map_err(|_| BudgetUnavailable)?;
+                    let bound = riffdb_types::owned_allocation_capacity_bound_v1(
+                        cap_bytes,
+                        align_of::<u32>(),
+                    )
+                    .map_err(|_| BudgetUnavailable)?;
+                    positions_bytes = positions_bytes
+                        .checked_add(bound)
+                        .ok_or(BudgetUnavailable)?;
+                }
+            }
+            let report = OwnedCapacityInspectionV1::preview_with(
+                work.inspection_scope()?,
+                |inspection| {
+                    inspection.prospective_single_btree::<(FieldId, String), BTreeMap<EntityKeyHash, TokenizedPostingV1>>(
+                        posting_doc_counts.len(),
+                    )?;
+                    for ((_, term), &doc_count) in &posting_doc_counts {
+                        inspection.allocation(term.len(), align_of::<u8>())?;
+                        inspection
+                            .prospective_single_btree::<EntityKeyHash, TokenizedPostingV1>(
+                                doc_count,
+                            )?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|_| BudgetUnavailable)?;
+            report
+                .unshared_bytes()
+                .checked_add(positions_bytes)
+                .ok_or(BudgetUnavailable)?
+        };
+        let phase2 = budget.reserve(phase2_maximum)?;
+        work.absorb(phase2)?;
+
+        let mut provider = Self::new(config.clone(), partition, generation);
+        for (hash, doc) in prepared {
+            provider.document_checkpoint_bytes = provider
+                .document_checkpoint_bytes
+                .checked_add(doc.checkpoint_bytes)
+                .ok_or(TokenizedTextAdmissionErrorV1::Provider(
+                    TokenizedTextErrorV1::CheckpointLimit,
+                ))?;
+            add_document_to_postings(
+                &mut provider.postings,
+                &mut provider.posting_checkpoint_bytes,
+                hash,
+                &doc,
+            )
+            .map_err(TokenizedTextAdmissionErrorV1::Provider)?;
+            add_document_to_field_totals(&mut provider.field_totals, &doc)
+                .map_err(TokenizedTextAdmissionErrorV1::Provider)?;
+            provider.documents.insert(hash, doc);
+        }
+        provider.frontier = Some(frontier);
+        provider
+            .validate_checkpoint_bounds()
             .map_err(TokenizedTextAdmissionErrorV1::Provider)?;
         work.settle_owned_value(provider).map_err(Into::into)
     }
@@ -244,7 +364,7 @@ fn ascii_word_count_upper_bound(value: &str) -> usize {
     runs
 }
 
-fn rebuild_maximum(
+fn rebuild_phase1_maximum(
     mut scope: riffdb_types::OwnedCapacityInspectionScopeV1<'_>,
     config: &TokenizedTextConfigV1,
     documents: &[TokenizedTextMutationV1],
@@ -252,10 +372,16 @@ fn rebuild_maximum(
     let report = OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
         inspection.visit(config)?;
         inspection.visit(config)?;
-        inspection.prospective_btree::<FieldId, u64>(config.fields.len())?;
-        inspection.prospective_btree::<EntityKeyHash, DocumentV1>(documents.len())?;
-        inspection.prospective_btree::<EntityKeyHash, ()>(documents.len())?;
-        let mut encoded = add(128, mul(8, config.fields.len())?)?;
+        inspection.prospective_single_btree::<FieldId, u64>(config.fields.len())?;
+        inspection.prospective_single_btree::<EntityKeyHash, DocumentV1>(documents.len())?;
+        inspection.prospective_single_btree::<EntityKeyHash, ()>(documents.len())?;
+        // Transient `prepared` vector during Phase 1 analysis.
+        inspection.allocation(
+            mul(size_of::<(EntityKeyHash, DocumentV1)>(), documents.len())?,
+            align_of::<(EntityKeyHash, DocumentV1)>(),
+        )?;
+        let mut total_terms = 0usize;
+        let mut max_doc_terms = 0usize;
         let mut max_field_term_bytes = 0usize;
         for document in documents {
             let TokenizedTextMutationV1::Upsert {
@@ -268,12 +394,11 @@ fn rebuild_maximum(
             };
             inspection.visit(key)?;
             inspection.visit(output)?;
-            inspection.visit(output)?;
-            inspection.prospective_btree::<FieldId, AnalyzedFieldV1>(fields.len())?;
+            inspection.prospective_single_btree::<FieldId, AnalyzedFieldV1>(fields.len())?;
             let output_len = riffdb_types::canonical_record_encoded_len(output)
                 .map_err(|_| OwnedCapacityInspectionErrorV1)?;
             inspection.allocation(output_len, align_of::<u8>())?;
-            encoded = add(encoded, add(64, add(key.as_bytes().len(), output_len)?)?)?;
+            let mut doc_terms = 0usize;
             for (_, value) in fields {
                 let (terms, term_bytes) = match config.analyzer {
                     TextAnalyzerV1::KeywordV1 => (1, value.len()),
@@ -294,33 +419,29 @@ fn rebuild_maximum(
                         }
                     }
                 };
+                doc_terms = add(doc_terms, terms)?;
+                total_terms = add(total_terms, terms)?;
                 if term_bytes > max_field_term_bytes {
                     max_field_term_bytes = term_bytes;
                 }
                 inspection
                     .allocation(mul(2 * size_of::<String>(), terms)?, align_of::<String>())?;
-                // Analyzer-owned terms, copied document terms and posting keys,
-                // including per-buffer allocator slack and temporary fold output.
+                // Analyzer-owned `analyzed.terms` Strings (one String allocation
+                // per term: `2 * 2 * len + 258` bounded by `4 * term_bytes + 132 * terms`
+                // inside `allocation_upper_bound`'s 2x factor).
                 inspection.allocation(
-                    add(mul(6, term_bytes)?, mul(512, terms)?)?,
+                    add(mul(4, term_bytes)?, mul(132, terms)?)?,
                     align_of::<u8>(),
                 )?;
-                inspection.prospective_btree::<(FieldId, String), BTreeMap<EntityKeyHash, TokenizedPostingV1>>(terms)?;
-                // Each term may own a separate posting-document tree: admit
-                // its root as well as its member node and allocator metadata.
-                inspection
-                    .prospective_btree::<EntityKeyHash, TokenizedPostingV1>(mul(2, terms)?)?;
-                inspection.allocation(mul(512, terms)?, align_of::<usize>())?;
-                inspection.allocation(
-                    add(mul(6 * size_of::<u32>(), terms)?, mul(512, terms)?)?,
-                    align_of::<u32>(),
-                )?;
-                encoded = add(
-                    encoded,
-                    add(16, add(mul(64, terms)?, mul(2, term_bytes)?)?)?,
-                )?;
+            }
+            if doc_terms > max_doc_terms {
+                max_doc_terms = doc_terms;
             }
         }
+        // Transient Phase 2 census maps (`posting_doc_counts` + `doc_term_freqs`)
+        // borrowing `&str` from `prepared`.
+        inspection.prospective_single_btree::<(FieldId, &str), usize>(total_terms)?;
+        inspection.prospective_single_btree::<(FieldId, &str), usize>(max_doc_terms)?;
         if matches!(
             config.analyzer,
             TextAnalyzerV1::StandardV1
@@ -335,9 +456,6 @@ fn rebuild_maximum(
             // multiplying transient scratch by total document count.
             inspection.allocation(mul(256, max_field_term_bytes)?, align_of::<usize>())?;
         }
-        // Canonical encoder starts empty and grows geometrically. Its output
-        // includes both per-document terms and redundant posting dictionaries.
-        inspection.allocation(mul(4, encoded)?, align_of::<u8>())?;
         inspection.allocation(
             size_of::<ProviderAllocation<TokenizedTextPartitionIndexV1>>() + 4096,
             align_of::<ProviderAllocation<TokenizedTextPartitionIndexV1>>(),
@@ -603,6 +721,82 @@ mod tests {
         .expect("1,000 multi-sentence ASCII English docs must fit within ProviderBudget");
         assert_eq!(admitted.document_count(), 1_000);
         drop(admitted);
+        assert_eq!(budget.observation().unwrap().owned_bytes, 0);
+        assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn ten_concurrent_2000_doc_fts_and_hybrid_slots_fit_within_provider_budget() {
+        let budget = ProviderBudget::new();
+        let config = TokenizedTextConfigV1::new(
+            [11; 32],
+            TextAnalyzerV1::EnglishStemV2,
+            vec![TokenizedTextFieldV1::new(FieldId::new(1).unwrap(), 10).unwrap()],
+        )
+        .unwrap();
+        let body = "Incident 00001 on search-indexer in us-central1: Disaster recovery drill validated archive checksum manifests before executing point-in-time restore from object bucket storage. History incarnation fencing invalidated stale client cursors after offline recovery.";
+        let vec_384 = riffdb_types::CanonicalVector::new(vec![0.05_f32; 384]).unwrap();
+
+        let make_docs = |with_vec: bool| {
+            let mut docs = Vec::with_capacity(2_000);
+            for id in 1..=2_000_u32 {
+                let mut builder = riffdb_types::EntityKeyBuilder::new(
+                    riffdb_types::EntityTypeId::new(1).unwrap(),
+                );
+                builder.push_u32(id).unwrap();
+                let mut out_fields = vec![
+                    (FieldId::new(1).unwrap(), CanonicalValue::U64(u64::from(id))),
+                    (
+                        FieldId::new(2).unwrap(),
+                        CanonicalValue::string(format!("{body} #{id:04}")).unwrap(),
+                    ),
+                ];
+                if with_vec {
+                    out_fields.push((
+                        FieldId::new(3).unwrap(),
+                        CanonicalValue::Vector(vec_384.clone()),
+                    ));
+                }
+                docs.push(
+                    TokenizedTextMutationV1::upsert(
+                        builder.finish().unwrap(),
+                        vec![(FieldId::new(1).unwrap(), format!("{body} #{id:04}"))],
+                        CanonicalRecord::new(out_fields).unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            docs
+        };
+
+        let fts_docs = make_docs(false);
+        let hybrid_docs = make_docs(true);
+        let mut retained = Vec::new();
+        for org_idx in 0..5_u8 {
+            for (slot_kind, docs) in [(0_u8, &fts_docs), (1_u8, &hybrid_docs)] {
+                let admitted = TokenizedTextPartitionIndexV1::rebuild_admitted_v1(
+                    &config,
+                    PartitionKeyHash::from_bytes([org_idx * 2 + slot_kind + 1; 32]),
+                    ProjectionGeneration::new(1).unwrap(),
+                    CommitSequence::new(1).unwrap(),
+                    docs,
+                    &budget,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("org {org_idx} slot {slot_kind} (2,000 docs) must fit within ProviderBudget: {e:?}")
+                });
+                let ckpt = admitted
+                    .to_checkpoint_bytes_admitted_v1(&budget)
+                    .unwrap_or_else(|e| {
+                        panic!("org {org_idx} slot {slot_kind} checkpoint must fit: {e:?}")
+                    });
+                assert!(!ckpt.is_empty());
+                drop(ckpt);
+                retained.push(admitted);
+            }
+        }
+        assert_eq!(retained.len(), 10);
+        drop(retained);
         assert_eq!(budget.observation().unwrap().owned_bytes, 0);
         assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
     }

@@ -560,10 +560,23 @@ impl TokenizedTextPartitionIndexV1 {
             .map(|document| (&document.key, &document.output))
     }
 
+    /// Exact canonical V1 checkpoint byte length tracked incrementally from
+    /// validated documents and postings.
+    pub(crate) fn exact_checkpoint_byte_len(&self) -> Option<usize> {
+        let header = 98usize.checked_add(self.config.fields.len().checked_mul(6)?)?;
+        header
+            .checked_add(self.document_checkpoint_bytes)?
+            .checked_add(self.posting_checkpoint_bytes)
+    }
+
     /// Emits canonical V1 bytes including both document norms and explicit postings.
     pub fn to_checkpoint_bytes(&self) -> Result<Vec<u8>, TokenizedTextErrorV1> {
         let frontier = self.frontier.ok_or(TokenizedTextErrorV1::MissingFrontier)?;
-        let mut bytes = Vec::new();
+        let expected_len = self
+            .exact_checkpoint_byte_len()
+            .filter(|&len| len <= MAX_TOKENIZED_CHECKPOINT_BYTES_V1)
+            .ok_or(TokenizedTextErrorV1::CheckpointLimit)?;
+        let mut bytes = Vec::with_capacity(expected_len);
         bytes.extend_from_slice(b"RTTS");
         bytes.extend_from_slice(&TOKENIZED_TEXT_STATE_VERSION_V1.to_be_bytes());
         bytes.push(self.config.analyzer as u8);
