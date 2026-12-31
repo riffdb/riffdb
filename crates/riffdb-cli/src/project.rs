@@ -753,6 +753,7 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
         return ExitCode::FAILURE;
     }
 
+    let initial_semantic_identity = manifest_semantic_identity(&manifest);
     let initial_contract_bundle_hash = manifest["contract"]["bundle_hash"]
         .as_str()
         .unwrap_or("")
@@ -783,7 +784,7 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
     }
 
     let profile_cred_path = work_root.join("profile.credential");
-    let Some(initial_capability_id) = bind_dev_role_credential(
+    if !bind_dev_role_credential(
         &riffdb_bin,
         application_root,
         &exact_manifest_path,
@@ -794,11 +795,10 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
         application_name,
         role_symbol,
         &effective_tenant,
-        None,
-    ) else {
+    ) {
         eprintln!("riffdb dev role bind failed");
         return ExitCode::FAILURE;
-    };
+    }
 
     let driver_launch = if driver_runner {
         let Some(driverd_path) = resolved_driverd.as_deref() else {
@@ -1055,10 +1055,10 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
         session_entry_name: &session_entry_name,
         options,
         last_snapshot: initial_watch_snapshot,
+        active_semantic_identity: initial_semantic_identity,
         active_contract_version: contract_version,
         active_contract_bundle_hash: initial_contract_bundle_hash,
         active_query_module_version: initial_query_module_version,
-        active_capability_id: initial_capability_id,
     };
     wait_for_dev_shutdown(&mut guard, &mut watch_state, &signal_code)
 }
@@ -1296,8 +1296,7 @@ fn bind_dev_role_credential(
     application_name: &str,
     role_symbol: &str,
     effective_tenant: &str,
-    rotates_capability_id: Option<&str>,
-) -> Option<Option<String>> {
+) -> bool {
     let principal = format!("app:{application_name}");
     let mut bind_args: Vec<&OsStr> = vec![
         OsStr::new("--endpoint"),
@@ -1316,10 +1315,6 @@ fn bind_dev_role_credential(
         bind_args.push(OsStr::new("--tenant"));
         bind_args.push(OsStr::new(effective_tenant));
     }
-    if let Some(prior_id) = rotates_capability_id {
-        bind_args.push(OsStr::new("--rotates"));
-        bind_args.push(OsStr::new(prior_id));
-    }
     bind_args.extend_from_slice(&[
         OsStr::new("--principal"),
         OsStr::new(&principal),
@@ -1332,12 +1327,7 @@ fn bind_dev_role_credential(
         OsStr::new("--credential-output"),
         profile_cred_path.as_os_str(),
     ]);
-    let response = run_cli_json_step_output(riffdb_bin, application_root, &bind_args, tls_ca_path)?;
-    let cap_id = response["result"]["capability_id"]
-        .as_str()
-        .or_else(|| response["result"]["credential"]["capability_id"].as_str())
-        .map(str::to_owned);
-    Some(cap_id)
+    run_cli_json_step_output(riffdb_bin, application_root, &bind_args, tls_ca_path).is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1938,6 +1928,57 @@ fn snapshot_watch_sources(application_root: &Path) -> BTreeMap<PathBuf, [u8; 32]
     snapshot
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ManifestSemanticIdentity {
+    contract_bundle_hash: String,
+    query_modules: Vec<(String, u64, String)>,
+    reactive_modules: Vec<(String, u64, String)>,
+    roles: serde_json::Value,
+}
+
+fn manifest_semantic_identity(manifest: &serde_json::Value) -> ManifestSemanticIdentity {
+    let contract_bundle_hash = manifest["contract"]["bundle_hash"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let query_modules = manifest["query_modules"]
+        .as_array()
+        .map(|modules| {
+            modules
+                .iter()
+                .map(|m| {
+                    (
+                        m["name"].as_str().unwrap_or("").to_owned(),
+                        m["version"].as_u64().unwrap_or(0),
+                        m["module_hash"].as_str().unwrap_or("").to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let reactive_modules = manifest["reactive_modules"]
+        .as_array()
+        .map(|modules| {
+            modules
+                .iter()
+                .map(|m| {
+                    (
+                        m["name"].as_str().unwrap_or("").to_owned(),
+                        m["version"].as_u64().unwrap_or(0),
+                        m["module_hash"].as_str().unwrap_or("").to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ManifestSemanticIdentity {
+        contract_bundle_hash,
+        query_modules,
+        reactive_modules,
+        roles: manifest["roles"].clone(),
+    }
+}
+
 struct StandaloneWatchState<'a> {
     riffdbd_bin: &'a Path,
     riffdb_bin: &'a Path,
@@ -1963,29 +2004,40 @@ struct StandaloneWatchState<'a> {
     session_entry_name: &'a str,
     options: &'a StandaloneDevOptions<'a>,
     last_snapshot: BTreeMap<PathBuf, [u8; 32]>,
+    active_semantic_identity: ManifestSemanticIdentity,
     active_contract_version: u64,
     active_contract_bundle_hash: String,
     active_query_module_version: u64,
-    active_capability_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WatchReloadOutcome {
+    Unchanged,
+    Reloaded,
+    Failed,
 }
 
 fn reload_watch_live_server(
     guard: &mut StandaloneDevGuard,
     state: &mut StandaloneWatchState<'_>,
-) -> bool {
+) -> WatchReloadOutcome {
     let Ok(bytes) = fs::read(state.exact_manifest_path) else {
-        return false;
+        return WatchReloadOutcome::Failed;
     };
     let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
+        return WatchReloadOutcome::Failed;
     };
+    let new_identity = manifest_semantic_identity(&manifest);
+    if new_identity == state.active_semantic_identity {
+        return WatchReloadOutcome::Unchanged;
+    }
     let (Some(app_name), Some(c_rel), Some(c_lineage), Some(c_ver)) = (
         manifest["application"].as_str(),
         manifest["contract"]["source"].as_str(),
         manifest["contract"]["lineage"].as_str(),
         manifest["contract"]["version"].as_u64(),
     ) else {
-        return false;
+        return WatchReloadOutcome::Failed;
     };
     let c_bundle_hash = manifest["contract"]["bundle_hash"]
         .as_str()
@@ -2020,10 +2072,13 @@ fn reload_watch_live_server(
         )
         .is_none()
         {
-            return false;
+            return WatchReloadOutcome::Failed;
         }
+        // Per ADR-0429, rotating a capability requires an identical grant; a
+        // new query module version changes the compiled role grant, so bind a
+        // fresh credential for the new grant without `--rotates`.
         let next_cred = state.work_root.join("profile.credential.next");
-        let Some(new_cap_id) = bind_dev_role_credential(
+        if !bind_dev_role_credential(
             state.riffdb_bin,
             state.application_root,
             state.exact_manifest_path,
@@ -2034,14 +2089,13 @@ fn reload_watch_live_server(
             app_name,
             state.role_symbol,
             state.effective_tenant,
-            state.active_capability_id.as_deref(),
-        ) else {
+        ) {
             let _ = fs::remove_file(&next_cred);
-            return false;
-        };
+            return WatchReloadOutcome::Failed;
+        }
         if fs::rename(&next_cred, state.profile_cred_path).is_err() {
             let _ = fs::remove_file(&next_cred);
-            return false;
+            return WatchReloadOutcome::Failed;
         }
         let _ = refresh_dev_session_files(
             state.application_root,
@@ -2053,18 +2107,25 @@ fn reload_watch_live_server(
             state.effective_tenant,
             state.session_entry_name,
         );
+        eprintln!(
+            "riffdb dev --watch: deployed query module v{manifest_mod_ver} in place (live data preserved); \
+             issued a new role credential for the updated grant (per ADR-0429, prior idempotency keys belong to the prior capability lineage)"
+        );
+        state.active_semantic_identity = new_identity;
         state.active_contract_version = c_ver;
         state.active_contract_bundle_hash = c_bundle_hash;
         state.active_query_module_version = manifest_mod_ver;
-        if new_cap_id.is_some() {
-            state.active_capability_id = new_cap_id;
-        }
-        return true;
+        return WatchReloadOutcome::Reloaded;
     }
 
     // Same-version edit: restart the ephemeral dev server on the exact same
     // loopback port with a fresh store so the live server's deployed module
     // hash matches the regenerated SDK bindings identically.
+    eprintln!(
+        "riffdb dev --watch: schema or query changed at the same version; \
+         resetting ephemeral database and replaying configured seeds \
+         (non-seeded dev writes are cleared; bump query_modules[].version in riffdb.application.json to keep dev data in place)"
+    );
     if let Some(mut old_server) = guard.server_child.take() {
         let pid = old_server.id();
         send_signal_to_pids("-TERM", &[pid]);
@@ -2089,7 +2150,7 @@ fn reload_watch_live_server(
         || fs::create_dir_all(state.projections_dir).is_err()
         || fs::create_dir_all(state.backups_dir).is_err()
     {
-        return false;
+        return WatchReloadOutcome::Failed;
     }
     if let Ok(entries) = fs::read_dir(state.work_root) {
         for entry in entries.flatten() {
@@ -2116,7 +2177,7 @@ fn reload_watch_live_server(
         state.driver_runner,
         Some(state.bound_address),
     ) else {
-        return false;
+        return WatchReloadOutcome::Failed;
     };
     guard.server_child = Some(new_server);
 
@@ -2139,7 +2200,7 @@ fn reload_watch_live_server(
         ],
         state.tls_ca_path,
     ) {
-        return false;
+        return WatchReloadOutcome::Failed;
     }
     if deploy_dev_application_artifacts(
         state.riffdb_bin,
@@ -2157,10 +2218,10 @@ fn reload_watch_live_server(
     )
     .is_none()
     {
-        return false;
+        return WatchReloadOutcome::Failed;
     }
     let next_cred = state.work_root.join("profile.credential.next");
-    let Some(new_cap_id) = bind_dev_role_credential(
+    if !bind_dev_role_credential(
         state.riffdb_bin,
         state.application_root,
         state.exact_manifest_path,
@@ -2171,14 +2232,13 @@ fn reload_watch_live_server(
         app_name,
         state.role_symbol,
         state.effective_tenant,
-        None,
-    ) else {
+    ) {
         let _ = fs::remove_file(&next_cred);
-        return false;
-    };
+        return WatchReloadOutcome::Failed;
+    }
     if fs::rename(&next_cred, state.profile_cred_path).is_err() {
         let _ = fs::remove_file(&next_cred);
-        return false;
+        return WatchReloadOutcome::Failed;
     }
     if !apply_dev_seeds(
         state.riffdb_bin,
@@ -2192,7 +2252,7 @@ fn reload_watch_live_server(
         state.options,
         false,
     ) {
-        return false;
+        return WatchReloadOutcome::Failed;
     }
     let _ = refresh_dev_session_files(
         state.application_root,
@@ -2204,11 +2264,11 @@ fn reload_watch_live_server(
         state.effective_tenant,
         state.session_entry_name,
     );
+    state.active_semantic_identity = new_identity;
     state.active_contract_version = c_ver;
     state.active_contract_bundle_hash = c_bundle_hash;
     state.active_query_module_version = manifest_mod_ver;
-    state.active_capability_id = new_cap_id;
-    true
+    WatchReloadOutcome::Reloaded
 }
 
 fn wait_for_dev_shutdown(
@@ -2249,13 +2309,21 @@ fn wait_for_dev_shutdown(
                     state.options,
                 ) {
                     Ok(()) => {
-                        if reload_watch_live_server(guard, state) {
-                            let _ = writeln!(io::stdout(), "riffdb-dev-watch-v1\tregenerated");
-                            let _ = io::stdout().flush();
-                        } else {
-                            eprintln!(
-                                "riffdb dev --watch: live deployment failed; waiting for next save"
-                            );
+                        // Refresh snapshot after lock/sync so `--sync-manifest`
+                        // edits to riffdb.application.json do not trigger a
+                        // second redundant reload on the next poll tick.
+                        state.last_snapshot = snapshot_watch_sources(state.application_root);
+                        match reload_watch_live_server(guard, state) {
+                            WatchReloadOutcome::Reloaded => {
+                                let _ = writeln!(io::stdout(), "riffdb-dev-watch-v1\tregenerated");
+                                let _ = io::stdout().flush();
+                            }
+                            WatchReloadOutcome::Unchanged => {}
+                            WatchReloadOutcome::Failed => {
+                                eprintln!(
+                                    "riffdb dev --watch: live deployment failed; waiting for next save"
+                                );
+                            }
                         }
                     }
                     Err(message) => {

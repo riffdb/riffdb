@@ -1272,7 +1272,12 @@ fn validate_names(
             )
         };
         insert_name(&mut top_level, format!("{name}Params"), query_origin())?;
-        insert_name(&mut top_level, format!("{name}Result"), query_origin())?;
+        let schemas = query.plan().schemas();
+        let has_result_alias = !(schemas.results().len() == 1
+            && format!("{name}{}", pascal(schemas.results()[0].name())) == format!("{name}Result"));
+        if has_result_alias {
+            insert_name(&mut top_level, format!("{name}Result"), query_origin())?;
+        }
         insert_name(
             &mut top_level,
             format!("{}_QUERY_PLAN_HASH", screaming_snake(query.name())),
@@ -1286,7 +1291,6 @@ fn validate_names(
             query_origin(),
         )?;
 
-        let schemas = query.plan().schemas();
         if schemas
             .parameters()
             .iter()

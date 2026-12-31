@@ -84,7 +84,7 @@ class {{ result.name }}:
 {% if result.is_found %}        return self
 {% else %}        raise ValueError("expected {{ query.name }} outcome found")
 {% endif %}{% endif %}
-{% endfor %}{{ query.name }}Result: TypeAlias = {% for result in query.results %}{% if not loop.first %} | {% endif %}{{ result.name }}{% endfor %}
+{% endfor %}{% if query.results[1] is defined or query.results[0].name != query.name ~ "Result" %}{{ query.name }}Result: TypeAlias = {% for result in query.results %}{% if not loop.first %} | {% endif %}{{ result.name }}{% endfor %}{% endif %}
 
 {% if query.compact %}def _decode_{{ query.compact.method }}_compact(value: object) -> {{ query.name }}Result:
     if not isinstance(value, dict) or frozenset(value) != frozenset(("$riffdb_compact",)):

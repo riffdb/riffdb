@@ -1041,7 +1041,10 @@ printf '{{"ok":true}}\n'
         work_root_path.display()
     );
 
-    // 5. Standalone `riffdb dev --watch` regenerates on query edit and cleans up on SIGTERM.
+    // 5. Standalone `riffdb dev --watch` regenerates on query edit, skips non-semantic edits,
+    //    warns on same-version resets, and performs one reload on `--sync-manifest`.
+    let watch_stderr_file = dir.path().join("watch.stderr");
+    let watch_stderr = fs::File::create(&watch_stderr_file).expect("create watch stderr file");
     let mut watch_child = Command::new(riffdb_bin())
         .current_dir(&init_dir)
         .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
@@ -1049,7 +1052,7 @@ printf '{{"ok":true}}\n'
         .env("RIFFDB_CLI_BIN", &mock_riffdb)
         .args(["dev", "--watch"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::from(watch_stderr))
         .spawn()
         .expect("spawn standalone riffdb dev --watch");
     let mut watch_reader = BufReader::new(watch_child.stdout.take().expect("watch stdout"));
@@ -1082,6 +1085,11 @@ printf '{{"ok":true}}\n'
         saw_regen,
         "standalone riffdb dev --watch must regenerate on query edit"
     );
+    let watch_stderr_text = fs::read_to_string(&watch_stderr_file).expect("read watch stderr");
+    assert!(
+        watch_stderr_text.contains("resetting ephemeral database and replaying configured seeds"),
+        "same-version watch edit must emit an explicit database reset warning on stderr, got: {watch_stderr_text}"
+    );
     let regenerated_ts = fs::read_to_string(init_dir.join("generated/typescript/client.ts"))
         .expect("read client.ts");
     assert_ne!(
@@ -1098,20 +1106,90 @@ printf '{{"ok":true}}\n'
         deploy_count_after_edit >= 2 && cli_log.contains("--module-version 1"),
         "watch reload at same module version must redeploy exact version 1 matching generated bindings: {cli_log}"
     );
-    // Saving the query file with unchanged bytes must NOT trigger a spurious reload or re-bind.
+    // Saving the query file with unchanged bytes, adding a blank line, creating an unreferenced
+    // scratch `.riffq`, or breaking and restoring the query must NOT trigger a reload or DB reset.
     fs::write(&query_file, &edited_query).expect("touch query with identical bytes");
     std::thread::sleep(Duration::from_millis(450));
+    fs::write(&query_file, format!("{edited_query}\n\n")).expect("add blank lines to query");
+    std::thread::sleep(Duration::from_millis(450));
+    let scratch_query = init_dir.join("riffdb/queries/scratch_unreferenced.riffq");
+    fs::write(&scratch_query, "// scratch file\n").expect("write unreferenced scratch query");
+    std::thread::sleep(Duration::from_millis(450));
+    let _ = fs::remove_file(&scratch_query);
+    fs::write(&query_file, "query broken {").expect("break query");
+    std::thread::sleep(Duration::from_millis(450));
+    fs::write(&query_file, &edited_query).expect("restore query");
+    std::thread::sleep(Duration::from_millis(550));
     let cli_log_after_noop = fs::read_to_string(&mock_log).expect("read mock cli log after noop");
     assert_eq!(
         cli_log_after_noop.matches("query deploy").count(),
         deploy_count_after_edit,
-        "saving an unchanged file must not trigger a spurious watch reload or capability rebind"
+        "non-semantic edits (blank lines, scratch files, break-and-restore) must not trigger a watch reload or DB reset"
     );
     let _ = Command::new("kill")
         .args(["-TERM", &watch_child.id().to_string()])
         .status();
     let _ = watch_child.wait();
     assert!(!init_dir.join(".riffdb/dev/profile.credential").exists());
+
+    // 5a-sync. `--watch --sync-manifest` discovering a new query triggers exactly ONE reload.
+    let mut sync_child = Command::new(riffdb_bin())
+        .current_dir(&init_dir)
+        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+        .env("RIFFDB_CLI_BIN", &mock_riffdb)
+        .args(["dev", "--watch", "--sync-manifest"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn standalone riffdb dev --watch --sync-manifest");
+    let mut sync_reader = BufReader::new(sync_child.stdout.take().expect("sync stdout"));
+    loop {
+        let mut line = String::new();
+        assert!(sync_reader.read_line(&mut line).expect("read sync ready") > 0);
+        if line.starts_with("riffdb-dev-ready-v1\t") {
+            break;
+        }
+    }
+    let deploys_before_sync = fs::read_to_string(&mock_log)
+        .expect("read mock cli log before sync")
+        .matches("query deploy")
+        .count();
+    let second_query = init_dir.join("riffdb/queries/item_page_copy.riffq");
+    fs::write(
+        &second_query,
+        edited_query.replace("query ItemPage(", "query ItemPageCopy("),
+    )
+    .expect("write second query for --sync-manifest");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_sync_regen = false;
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        if sync_reader.read_line(&mut line).unwrap_or(0) > 0
+            && line.trim() == "riffdb-dev-watch-v1\tregenerated"
+        {
+            saw_sync_regen = true;
+            break;
+        }
+    }
+    assert!(
+        saw_sync_regen,
+        "--watch --sync-manifest must regenerate once"
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    let deploys_after_sync = fs::read_to_string(&mock_log)
+        .expect("read mock cli log after sync")
+        .matches("query deploy")
+        .count();
+    assert_eq!(
+        deploys_after_sync,
+        deploys_before_sync + 1,
+        "--watch --sync-manifest must trigger exactly ONE reload when discovering a new query, not two"
+    );
+    let _ = Command::new("kill")
+        .args(["-TERM", &sync_child.id().to_string()])
+        .status();
+    let _ = sync_child.wait();
 
     // 5b. Unexpected riffdbd exit causes standalone `riffdb dev` to exit non-zero.
     let early_exit = Command::new(riffdb_bin())

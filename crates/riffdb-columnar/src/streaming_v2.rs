@@ -37,9 +37,11 @@ const EVENT_MAGIC: &[u8; 8] = b"RDBV2EV\0";
 const MAX_RUN_ROWS: usize = 256;
 const MAX_RUN_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const MERGE_FAN_IN: usize = 8;
-const MAX_PROVIDER_STATE_BYTES_PER_ROW: usize = 16_384;
+// Must accommodate a MAX_VECTOR_DIMENSION (4,096) f32 vector (16,389 encoded
+// bytes) plus organization key and projected filter/order scalar columns.
+const MAX_PROVIDER_STATE_BYTES_PER_ROW: usize = 65_536;
 const MAX_PROJECTED_ROW_PAYLOAD: usize =
-    MAX_KEY_BYTES + MAX_PROVIDER_STATE_BYTES_PER_ROW + 1 + 8 + 8 + 4 + 4;
+    MAX_KEY_BYTES + MAX_PROVIDER_STATE_BYTES_PER_ROW + 16_384 + 1 + 8 + 8 + 4 + 4;
 const MAX_OBSERVATION_PAYLOAD: usize = MAX_KEY_BYTES + 8 + 1 + 4 + MAX_PROJECTED_ROW_PAYLOAD;
 const MAX_SCRATCH_FRAME_PAYLOAD: usize = MAX_OBSERVATION_PAYLOAD;
 const FRAME_OVERHEAD: u64 = 4 + 32;
@@ -2036,13 +2038,37 @@ mod tests {
             assert!(decode_projected_row(&encoded[..len]).is_err());
         }
 
+        // A MAX_VECTOR_DIMENSION (4,096) f32 vector plus org key and scalar
+        // cells must round-trip cleanly within MAX_PROVIDER_STATE_BYTES_PER_ROW.
+        let max_vector_row = ProjectedRow {
+            key: row.key.clone(),
+            version: row.version,
+            organization: OrgKey::from_value(&CanonicalValue::Uuid([0x31; 16])).unwrap(),
+            cells: vec![
+                CanonicalValue::Vector(
+                    riffdb_types::CanonicalVector::new(vec![
+                        0.25;
+                        riffdb_types::MAX_VECTOR_DIMENSION
+                            as usize
+                    ])
+                    .unwrap(),
+                ),
+                CanonicalValue::string("max-dim-title").unwrap(),
+            ],
+        };
+        let encoded_vector = encode_projected_row(&max_vector_row).unwrap();
+        assert_eq!(
+            decode_projected_row(&encoded_vector).unwrap(),
+            max_vector_row
+        );
+
         // Each cell fits its own bound but their combined canonical state does not.
         let mut oversized = Vec::new();
         push_bytes(&mut oversized, row.key.as_bytes()).unwrap();
         oversized.extend_from_slice(&row.version.to_be_bytes());
         push_bytes(&mut oversized, row.organization.as_bytes()).unwrap();
-        oversized.extend_from_slice(&2_u32.to_be_bytes());
-        for _ in 0..2 {
+        oversized.extend_from_slice(&9_u32.to_be_bytes());
+        for _ in 0..9 {
             push_bytes(
                 &mut oversized,
                 &encode_canonical_value(&CanonicalValue::string("x".repeat(8_192)).unwrap())

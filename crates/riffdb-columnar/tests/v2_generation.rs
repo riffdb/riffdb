@@ -1675,3 +1675,116 @@ fn streaming_v2_rebuild_drops_tail_deleted_and_forward_race_deleted_entities() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][1], CanonicalValue::string("keep").unwrap());
 }
+
+#[test]
+fn streaming_v2_rebuild_handles_max_dimension_4096_vectors_across_snapshot_and_tail() {
+    use riffdb_contract_compiler::compile_contract_source;
+    use riffdb_types::{CanonicalRecord, CanonicalVector, MAX_VECTOR_DIMENSION};
+
+    let source_contract = format!(
+        r#"contract Vector4096 version 1 {{
+          entity Document {{
+            key (org_id: uuid, doc_id: uuid)
+            field title: string<64>
+            vector_field embedding({MAX_VECTOR_DIMENSION}, cosine, (title), staleness_slo 60)
+          }}
+          aggregate Documents {{
+            root Document
+            partition_by org_id
+            conflict_key (org_id, doc_id)
+          }}
+        }}"#
+    );
+    let bundle =
+        compile_contract_source(&source_contract).expect("compile 4096-dim vector contract");
+    let entity = &bundle.schema().entities()[0];
+    let doc_field = |name: &str| {
+        entity
+            .record()
+            .fields()
+            .iter()
+            .find(|f| f.name() == name)
+            .expect("field")
+            .id()
+    };
+    let definition = riffdb_columnar::RegisteredDefinition::register(
+        riffdb_columnar::ColumnarProjectionDefinition {
+            name: "doc_vectors".into(),
+            entity_name: "Document".into(),
+            projected_fields: vec![doc_field("embedding"), doc_field("title")],
+            org_scope_field: doc_field("org_id"),
+        },
+        &bundle,
+    )
+    .expect("register vector definition");
+
+    let org = common::uuid(0x77);
+    let make_doc = |ordinal: u8, title: &str, fill: f32| {
+        let doc_id = common::uuid(ordinal);
+        let mut key = EntityKeyBuilder::new(entity.id());
+        key.push_uuid(&org).expect("org uuid");
+        key.push_uuid(&doc_id).expect("doc uuid");
+        let target = EntityTarget::new(entity.id(), key.finish().expect("key")).expect("target");
+        let record = CanonicalRecord::new(vec![
+            (doc_field("org_id"), CanonicalValue::Uuid(org)),
+            (doc_field("doc_id"), CanonicalValue::Uuid(doc_id)),
+            (
+                doc_field("title"),
+                CanonicalValue::string(title).expect("title"),
+            ),
+            (
+                doc_field("embedding"),
+                CanonicalValue::Vector(
+                    CanonicalVector::new(vec![fill; MAX_VECTOR_DIMENSION as usize])
+                        .expect("vector"),
+                ),
+            ),
+        ])
+        .expect("record");
+        let stored = HistorySource::make_entity(target.clone(), EntityVersion::first(), record);
+        (target, stored)
+    };
+
+    let mut source = HistorySource::default();
+    let (_target1, doc1) = make_doc(1, "doc-1", 0.25);
+    source.put_entity(doc1.clone());
+    let snapshot = CapturedEntitySnapshot::new(1, vec![doc1]);
+
+    for (ordinal, title, fill) in [(2u8, "doc-2", 0.5), (3u8, "doc-3", 0.75)] {
+        let (target, doc) = make_doc(ordinal, title, fill);
+        source.put_entity(doc.clone());
+        source.append_commit(
+            riffdb_types::CommitSequence::new(u64::from(ordinal)).expect("seq"),
+            vec![CommittedEntityReferenceV2::from_post_image(&doc).expect("ref")],
+            vec![(target, ExpectedEntityState::Absent)],
+        );
+    }
+
+    let directory = temp_dir("v2-streaming-4096-vectors");
+    let generation = ValidatedColumnarV2Generation::prepare_streaming(
+        &directory,
+        definition.clone(),
+        1,
+        ProjectionGeneration::first(),
+        FrontierPosition::AppliedThrough(riffdb_types::CommitSequence::first()),
+        &snapshot,
+        &source,
+        ColumnarSpecReplayLimitsV1::new(60, 1024 * 1024, 16).unwrap(),
+        replay_sample,
+        || false,
+    )
+    .expect("streaming V2 rebuild must accept MAX_VECTOR_DIMENSION (4,096) vectors across snapshot and tail");
+    assert_eq!(
+        generation.snapshot().visible_frontier,
+        FrontierPosition::AppliedThrough(riffdb_types::CommitSequence::new(3).expect("seq 3"))
+    );
+    let rows = common::rows_of(
+        query_snapshot(
+            &definition,
+            generation.snapshot(),
+            &common::board_query(CanonicalValue::Uuid(org)),
+        )
+        .expect("query 4096-dim V2 generation"),
+    );
+    assert_eq!(rows.len(), 3);
+}

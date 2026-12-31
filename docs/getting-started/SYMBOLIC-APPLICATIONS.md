@@ -25,9 +25,17 @@ Nothing in this path bypasses authorization, command semantics, audit, the
 commit coordinator, or durable redb storage. The disposable directory and
 credentials are removed when the process exits.
 
-Use `--watch` to redeploy changed contract and `.riffq` sources. Query-only
-changes increment the query-module version without requiring client
-regeneration:
+Use `--watch` to regenerate clients and redeploy when compiled contract, query,
+or role definitions change. Whitespace-only edits, unreferenced scratch
+`.riffq` files, and broken-then-restored edits that leave the compiled manifest
+hashes unchanged do not restart the server or disturb dev data. When a contract
+or query changes semantically at the same version, `riffdb dev --watch` warns
+and resets the ephemeral database (replaying configured seeds; non-seeded dev
+writes are cleared) so regenerated SDK hashes match the live server. Bump
+`query_modules[].version` in `riffdb.application.json` to deploy a new query
+module in place without clearing live dev data (a fresh role credential is
+bound for the updated grant; prior idempotency keys belong to the prior
+capability lineage):
 
 ```bash
 cargo run -p riffdb-cli -- dev --watch

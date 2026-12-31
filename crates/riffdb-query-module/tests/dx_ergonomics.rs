@@ -321,3 +321,93 @@ fn typescript_driver_errors_match_generated_riffdb_application_error_instanceof(
         "@riffdb/application must re-export DriverApplicationError as RiffDbApplicationError"
     );
 }
+
+#[test]
+fn generated_python_client_accepts_anonymous_return_tokenized_text_query() {
+    use riffdb_query_module::generate_python_application_client;
+
+    const DOC_CONTRACT: &str = r#"
+contract DocSearch version 1 {
+  entity Document {
+    key (organization_id: uuid, doc_id: uuid)
+    field title: string<128>
+    field body: string<2048>
+    text_index search(
+      (title weight 4, body weight 1),
+      analyzer standard_v1,
+      staleness_slo 60,
+      replay_age_seconds 86400,
+      replay_bytes 1073741824,
+      replay_backlog 100000,
+      result boolean_v1,
+      max_terms 16,
+      max_candidates 10000,
+      max_results 1000
+    )
+  }
+
+  aggregate Documents {
+    root Document
+    partition_by organization_id
+    conflict_key (organization_id, doc_id)
+  }
+}
+"#;
+
+    const SEARCH_DOCS_QUERY: &str = r#"
+query search_docs(
+    $org: Document.organization_id,
+    $query: Document.title,
+    $limit: Limit<20>,
+    $cursor: Cursor,
+) {
+    many docs from Document where docs.organization_id == $org
+        matching(search, conjunction, $query, riff_bm25_v1)
+        order by docs.doc_id asc
+        take $limit after $cursor
+    return { doc_id: docs.doc_id title: docs.title }
+}
+"#;
+
+    let contract = compile_contract_source(DOC_CONTRACT).expect("doc contract compiles");
+    let candidate = QueryModuleCandidate::new(
+        QueryModuleName::new("doc_search").expect("module name"),
+        QueryModuleVersion::new(1).expect("version"),
+        vec![NamedQuerySource::new("search_docs", SEARCH_DOCS_QUERY).expect("query")],
+    )
+    .expect("candidate");
+    let module = QueryModule::compile(candidate, &contract).expect("module compiles");
+
+    let py = generate_python_application_client(&module, &contract, &[])
+        .expect("anonymous-return tokenized text query must generate valid Python");
+    assert!(
+        py.contains("class SearchDocsResult:"),
+        "expected SearchDocsResult dataclass:\n{py}"
+    );
+    assert!(
+        !py.contains("SearchDocsResult: TypeAlias"),
+        "single anonymous Result branch must not emit a duplicate SearchDocsResult TypeAlias:\n{py}"
+    );
+
+    let output = std::process::Command::new("python3")
+        .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(py.as_bytes())?;
+            child.wait_with_output()
+        })
+        .expect("invoke python3 ast.parse");
+    assert!(
+        output.status.success(),
+        "generated Python failed ast.parse: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
