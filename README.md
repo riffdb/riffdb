@@ -118,17 +118,17 @@ For a runnable head-to-head crash-recovery and safety suite comparing RiffDB aga
 
 ## 60-Second Quickstart
 
-### Install the CLI & SDK runtime
+### Install the CLI, local server, & SDK runtime
 
-| Ecosystem | CLI | Application Runtime |
+| Ecosystem | CLI + Local Server (`riffdb`, `riffdbd`, `riffdb-driverd`) | Application Runtime |
 |---|---|---|
 | **TypeScript** (Node 20+) | `npm install --save-dev @riffdb/cli@0.3.0` | `npm install @riffdb/client@0.3.0` |
 | **Python** (CPython 3.11+ `abi3`) | `pip install riffdb-cli==0.3.0` | `pip install riffdb==0.3.0` |
-| **Rust** (Rust 1.99.1) | Prebuilt archive ([Installation](https://docs.riffdb.com/installation.html)) | `cargo add riffdb-client-rust@0.3.0` |
+| **Rust** (Rust 1.99.1) | Prebuilt archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.0 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.0` |
 | **Go** (Go 1.24+) | Prebuilt archive / driver installer ([Installation](https://docs.riffdb.com/installation.html)) | Vendored by `riffdb new --language go` or distribution `go-proxy/` ([Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html)) |
 | **Server & Kubernetes** | Prebuilt archive (`riffdb`, `riffdbd`, `riffdb-driverd`, `riffdb-mcp`) or `ghcr.io/riffdb/riffdb:0.3.0` | Helm (`oci://ghcr.io/riffdb/riffdb/charts/riffdb`) & Operator (`oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator`) |
 
-> **Local `riffdb dev` prerequisite:** `@riffdb/cli` (npm) and `riffdb-cli` (PyPI) bundle `riffdb` and `riffdb-driverd`, **not** the `riffdbd` server binary. To run `riffdb dev` locally, also install `riffdbd` on your `PATH` from the prebuilt release archive (see [Installation](https://docs.riffdb.com/installation.html)).
+> `@riffdb/cli` (npm), `riffdb-cli` (PyPI), and the signed driver installer (`riffdb-install`) bundle `riffdb`, `riffdbd`, and `riffdb-driverd` together so `riffdb dev --seed --run` works without a separate server download. (`riffdb-cli` and `riffdb-server` are not published on crates.io yet while upstream `redb` integrates RiffDB's storage patch; install them via the prebuilt archive or `cargo install --git ... --locked`.)
 
 See [Driver and CLI Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html) and [Installation](https://docs.riffdb.com/installation.html) for checksum verification, Docker/Podman pilots, and systemd services.
 

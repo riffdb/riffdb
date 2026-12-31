@@ -16,12 +16,12 @@ at package resolution.
 
 ## Package identities
 
-| Ecosystem | CLI | Runtime |
+| Ecosystem | CLI + Local Server (`riffdb`, `riffdbd`, `riffdb-driverd`) | Runtime |
 |---|---|---|
 | npm | `@riffdb/cli` | `@riffdb/client` |
 | PyPI | `riffdb-cli` | `riffdb` (exact alias for `riffdb-application`) |
 | Go | verified native installer | `riffdb.dev/application` (via distribution `go-proxy/` or vendored starter) |
-| Rust | verified native installer / prebuilt archive | `riffdb-client-rust` |
+| Rust | verified native installer / prebuilt archive / `cargo install --git` | `riffdb-client-rust` |
 
 The existing `@riffdb/application`, `riffdb-application`, vendored Go module,
 and source-contained Rust SDK remain the explicit sealed/offline compatibility

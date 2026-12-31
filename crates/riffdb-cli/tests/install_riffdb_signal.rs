@@ -88,7 +88,12 @@ fn sha256_hex(path: &Path) -> TestResult<String> {
 /// verification is replaced by a stand-in `ssh-keygen`, since only the installer's
 /// signal handling is under test.
 fn write_distribution(distribution: &Path) -> TestResult<()> {
-    let mut inventory: Vec<String> = vec![format!("bin/{TARGET}/riffdb"), format!("pypi/{WHEEL}")];
+    let mut inventory: Vec<String> = vec![
+        format!("bin/{TARGET}/riffdb"),
+        format!("bin/{TARGET}/riffdb-driverd"),
+        format!("bin/{TARGET}/riffdbd"),
+        format!("pypi/{WHEEL}"),
+    ];
     inventory.extend(
         EDITOR_FILES
             .iter()
@@ -185,8 +190,10 @@ fn interrupted_install_publishes_nothing(signal: &str, expected_exit: i32) -> Te
         "an interrupted install must not go on to publish the Python runtime: {stderr}"
     );
     assert!(
-        !prefix.join("bin/riffdb").exists(),
-        "an interrupted install must not go on to publish the CLI: {stderr}"
+        !prefix.join("bin/riffdb").exists()
+            && !prefix.join("bin/riffdb-driverd").exists()
+            && !prefix.join("bin/riffdbd").exists(),
+        "an interrupted install must not go on to publish any binary: {stderr}"
     );
     assert_eq!(
         output.status.code(),
@@ -244,6 +251,8 @@ fn uninterrupted_install_publishes_every_component() -> TestResult<()> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(prefix.join("bin/riffdb").is_file(), "{stderr}");
+    assert!(prefix.join("bin/riffdb-driverd").is_file(), "{stderr}");
+    assert!(prefix.join("bin/riffdbd").is_file(), "{stderr}");
     assert!(
         prefix.join("public/python").join(WHEEL).is_file(),
         "{stderr}"

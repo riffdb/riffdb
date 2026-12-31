@@ -62,6 +62,8 @@ chmod 0600 "$verified_checksums"
 editor_pending=""
 python_runtime_pending=""
 pending=""
+driverd_pending=""
+server_pending=""
 cleanup_install_temps() {
     rm -f -- "$verified_checksums"
     if [[ -n "$editor_pending" ]]; then
@@ -72,6 +74,12 @@ cleanup_install_temps() {
     fi
     if [[ -n "$pending" ]]; then
         rm -f -- "$pending"
+    fi
+    if [[ -n "$driverd_pending" ]]; then
+        rm -f -- "$driverd_pending"
+    fi
+    if [[ -n "$server_pending" ]]; then
+        rm -f -- "$server_pending"
     fi
 }
 # A signal must end the install. Returning from the handler would let the
@@ -115,6 +123,40 @@ expected="$(awk -v path="$binary" '$2 == path { print $1 }' "$verified_checksums
 actual="$(sha256_hex "$source_path")"
 [[ "$actual" == "$expected" ]] || {
     echo 'RiffDB CLI artifact checksum does not match' >&2
+    exit 1
+}
+
+driverd_binary="bin/$target/riffdb-driverd"
+driverd_source_path="$distribution/$driverd_binary"
+[[ -f "$driverd_source_path" && ! -L "$driverd_source_path" && -x "$driverd_source_path" ]] || {
+    echo 'RiffDB driver host artifact is absent or unsafe' >&2
+    exit 1
+}
+expected_driverd="$(awk -v path="$driverd_binary" '$2 == path { print $1 }' "$verified_checksums")"
+[[ "$expected_driverd" =~ ^[0-9a-f]{64}$ ]] || {
+    echo 'RiffDB driver host artifact is absent from the signed checksum inventory' >&2
+    exit 1
+}
+actual_driverd="$(sha256_hex "$driverd_source_path")"
+[[ "$actual_driverd" == "$expected_driverd" ]] || {
+    echo 'RiffDB driver host artifact checksum does not match' >&2
+    exit 1
+}
+
+server_binary="bin/$target/riffdbd"
+server_source_path="$distribution/$server_binary"
+[[ -f "$server_source_path" && ! -L "$server_source_path" && -x "$server_source_path" ]] || {
+    echo 'RiffDB server artifact is absent or unsafe' >&2
+    exit 1
+}
+expected_server="$(awk -v path="$server_binary" '$2 == path { print $1 }' "$verified_checksums")"
+[[ "$expected_server" =~ ^[0-9a-f]{64}$ ]] || {
+    echo 'RiffDB server artifact is absent from the signed checksum inventory' >&2
+    exit 1
+}
+actual_server="$(sha256_hex "$server_source_path")"
+[[ "$actual_server" == "$expected_server" ]] || {
+    echo 'RiffDB server artifact checksum does not match' >&2
     exit 1
 }
 
@@ -254,17 +296,27 @@ else
     python_runtime_pending=""
 fi
 
-# Publish the executable last. A malformed or conflicting editor destination
-# or Python runtime must fail before an existing CLI binary is replaced.
+# Publish executables last. A malformed or conflicting editor destination
+# or Python runtime must fail before existing binaries are replaced.
 mkdir -p "$prefix/bin"
 [[ -d "$prefix/bin" && ! -L "$prefix/bin" ]] || {
     echo 'destination bin path is unsafe' >&2
     exit 1
 }
+driverd_pending="$prefix/bin/.riffdb-driverd.$$.pending"
+install -m 0755 "$driverd_source_path" "$driverd_pending"
+mv -f "$driverd_pending" "$prefix/bin/riffdb-driverd"
+driverd_pending=""
+
+server_pending="$prefix/bin/.riffdbd.$$.pending"
+install -m 0755 "$server_source_path" "$server_pending"
+mv -f "$server_pending" "$prefix/bin/riffdbd"
+server_pending=""
+
 pending="$prefix/bin/.riffdb.$$.pending"
 install -m 0755 "$source_path" "$pending"
 mv -f "$pending" "$prefix/bin/riffdb"
 pending=""
 
-printf 'installed riffdb %s at %s with editor assets at %s\n' \
-    "$target" "$prefix/bin/riffdb" "$editor_destination"
+printf 'installed riffdb, riffdbd, and riffdb-driverd %s at %s with editor assets at %s\n' \
+    "$target" "$prefix/bin" "$editor_destination"

@@ -180,17 +180,17 @@ riffdb \
 
 ## Option 3: Install Language CLI & Driver Packages
 
-Each target ecosystem provides a CLI wrapper and a runtime application driver
-(note that `@riffdb/cli` and `riffdb-cli` ship `riffdb` + `riffdb-driverd`,
-**not** `riffdbd`; install `riffdbd` from **Option 1** to use `riffdb dev`
-locally):
+Each target ecosystem provides a CLI package and a runtime application driver.
+`@riffdb/cli` (npm) and `riffdb-cli` (PyPI) bundle `riffdb`, `riffdbd`, and
+`riffdb-driverd` together so `riffdb dev --seed --run` works immediately without
+a separate server download:
 
-| Ecosystem | Runtime Requirement | CLI Package | Application Driver Package |
+| Ecosystem | Runtime Requirement | CLI + Local Server Package | Application Driver Package |
 |---|---|---|---|
 | TypeScript / Node.js | Node.js 20+ | `npm install --save-dev @riffdb/cli` | `npm install @riffdb/client` |
-| Python (`uv` / `pip`) | **CPython 3.11+** (`cp311-abi3`) | `pip install riffdb-cli` | `pip install riffdb-application` |
-| Go | Go 1.24+ | `riffdb` release binary | `GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.0` (or vendored by `riffdb new --language go`) |
-| Rust | Rust 1.99.1 | `riffdb` release binary (not on crates.io) | `cargo add riffdb-client-rust@0.3.0` |
+| Python (`uv` / `pip`) | **CPython 3.11+** (`cp311-abi3`) | `pip install riffdb-cli` | `pip install riffdb` |
+| Go | Go 1.24+ | `riffdb` release archive / signed installer | `GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.0` (or vendored by `riffdb new --language go`) |
+| Rust | Rust 1.99.1 | prebuilt archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.0 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.0` |
 
 > [!NOTE]
 > **Python ABI compatibility:** The native `riffdb-application`

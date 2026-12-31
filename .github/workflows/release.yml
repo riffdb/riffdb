@@ -300,9 +300,9 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - name: Build native CLI and driver host
+      - name: Build native CLI, server, and driver host
         run: |
-          cargo +1.99.1 build --release --locked -p riffdb-cli -p riffdb-driver-host --bin riffdb --bin riffdb-driverd
+          cargo +1.99.1 build --release --locked -p riffdb-cli -p riffdb-driver-host -p riffdb-server --bin riffdb --bin riffdb-driverd --bin riffdbd
           cargo +1.99.1 fetch --locked --manifest-path fuzz/Cargo.toml
       - name: Build pinned Python runtime
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
@@ -591,7 +591,7 @@ jobs:
 
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
             dist="$GITHUB_WORKSPACE/target/wp728-inputs/drivers/$target"
-            chmod 0755 "$dist/install/riffdb-install" "$dist/bin/$target/riffdb" "$dist/bin/$target/riffdb-driverd"
+            chmod 0755 "$dist/install/riffdb-install" "$dist/bin/$target/riffdb" "$dist/bin/$target/riffdb-driverd" "$dist/bin/$target/riffdbd"
             ./scripts/sign-driver-distributions --key "$key_dir/release-ed25519" "$dist"
             ./scripts/verify-driver-distributions \
               --allowed-signers "$key_dir/driver-allowed-signers" \

@@ -113,7 +113,7 @@ def npm_archive(path: Path, files: dict[str, tuple[bytes, int]], epoch: int) -> 
 
 
 def npm_packages(
-    output: Path, binary: Path, driverd: Path, platform: dict[str, str], epoch: int
+    output: Path, binary: Path, driverd: Path, server: Path, platform: dict[str, str], epoch: int
 ) -> None:
     platform_os = platform["os"]
     arch = platform["arch"]
@@ -123,6 +123,7 @@ def npm_packages(
     runtime_leaf = f"riffdb-client-{VERSION}.tgz"
     binary_bytes = binary.read_bytes()
     driverd_bytes = driverd.read_bytes()
+    server_bytes = server.read_bytes()
     platform_repository = {
         "type": "git",
         "url": "git+https://github.com/riffdb/riffdb.git",
@@ -130,12 +131,12 @@ def npm_packages(
     platform_package = {
         "name": platform_name,
         "version": VERSION,
-        "description": "Platform binaries for the first-party RiffDB CLI and driver host",
+        "description": "Platform binaries for the first-party RiffDB CLI, server, and driver host",
         "license": "MIT OR Apache-2.0",
         "repository": platform_repository,
         "os": [platform_os],
         "cpu": [arch],
-        "files": ["bin/riffdb", "bin/riffdb-driverd", "README.md"],
+        "files": ["bin/riffdb", "bin/riffdb-driverd", "bin/riffdbd", "README.md"],
     }
     npm_archive(
         output / "npm" / platform_leaf,
@@ -143,6 +144,7 @@ def npm_packages(
             "package.json": (canonical_json(platform_package), 0o644),
             "bin/riffdb": (binary_bytes, 0o755),
             "bin/riffdb-driverd": (driverd_bytes, 0o755),
+            "bin/riffdbd": (server_bytes, 0o755),
             "README.md": ((ROOT / "release/distribution/README.md").read_bytes(), 0o644),
             "LICENSE-MIT": ((ROOT / "LICENSE-MIT").read_bytes(), 0o644),
             "LICENSE-APACHE": ((ROOT / "LICENSE-APACHE").read_bytes(), 0o644),
@@ -193,15 +195,20 @@ child.on("exit", (code, signal) => {{
 
     launcher = build_node_launcher("riffdb", "CLI")
     driverd_launcher = build_node_launcher("riffdb-driverd", "driver host")
+    server_launcher = build_node_launcher("riffdbd", "server")
     root_package = {
         "name": "@riffdb/cli",
         "version": VERSION,
-        "description": "Contract-first RiffDB application CLI",
+        "description": "Contract-first RiffDB application CLI, local server, and driver host",
         "license": "MIT OR Apache-2.0",
         "repository": platform_repository,
         "type": "module",
-        "bin": {"riffdb": "bin/riffdb.js", "riffdb-driverd": "bin/riffdb-driverd.js"},
-        "files": ["bin/riffdb.js", "bin/riffdb-driverd.js", "editor", "README.md"],
+        "bin": {
+            "riffdb": "bin/riffdb.js",
+            "riffdb-driverd": "bin/riffdb-driverd.js",
+            "riffdbd": "bin/riffdbd.js",
+        },
+        "files": ["bin/riffdb.js", "bin/riffdb-driverd.js", "bin/riffdbd.js", "editor", "README.md"],
         "optionalDependencies": {
             "@riffdb/cli-darwin-arm64": VERSION,
             "@riffdb/cli-linux-arm64": VERSION,
@@ -215,6 +222,7 @@ child.on("exit", (code, signal) => {{
             "package.json": (canonical_json(root_package), 0o644),
             "bin/riffdb.js": (launcher, 0o755),
             "bin/riffdb-driverd.js": (driverd_launcher, 0o755),
+            "bin/riffdbd.js": (server_launcher, 0o755),
             "README.md": ((ROOT / "release/distribution/README.md").read_bytes(), 0o644),
             "LICENSE-MIT": ((ROOT / "LICENSE-MIT").read_bytes(), 0o644),
             "LICENSE-APACHE": ((ROOT / "LICENSE-APACHE").read_bytes(), 0o644),
@@ -272,7 +280,7 @@ def wheel(path: Path, files: dict[str, tuple[bytes, int]], dist_info: str) -> No
 
 
 def python_packages(
-    output: Path, binary: Path, driverd: Path, runtime_wheel: Path, platform: dict[str, str]
+    output: Path, binary: Path, driverd: Path, server: Path, runtime_wheel: Path, platform: dict[str, str]
 ) -> None:
     pypi = output / "pypi"
     implementation = runtime_wheel.name
@@ -306,11 +314,17 @@ def main_driverd() -> None:
     if not binary.is_file() or binary.is_symlink():
         raise SystemExit("installed RiffDB driver host binary is absent or unsafe")
     os.execv(binary, [str(binary), *sys.argv[1:]])
+
+def main_server() -> None:
+    binary = Path(__file__).resolve().parent / "bin" / "riffdbd"
+    if not binary.is_file() or binary.is_symlink():
+        raise SystemExit("installed RiffDB server binary is absent or unsafe")
+    os.execv(binary, [str(binary), *sys.argv[1:]])
 """
     cli_metadata = f"""Metadata-Version: 2.4
 Name: riffdb-cli
 Version: {VERSION}
-Summary: Contract-first RiffDB application CLI
+Summary: Contract-first RiffDB application CLI, local server, and driver host
 License-Expression: MIT OR Apache-2.0
 Requires-Python: >=3.11
 """.encode()
@@ -320,10 +334,11 @@ Requires-Python: >=3.11
             "riffdb_cli/__init__.py": (wrapper, 0o644),
             "riffdb_cli/bin/riffdb": (binary.read_bytes(), 0o755),
             "riffdb_cli/bin/riffdb-driverd": (driverd.read_bytes(), 0o755),
+            "riffdb_cli/bin/riffdbd": (server.read_bytes(), 0o755),
             f"{cli_dist}/METADATA": (cli_metadata, 0o644),
             f"{cli_dist}/WHEEL": ((f"Wheel-Version: 1.0\nGenerator: riffdb-wp601\nRoot-Is-Purelib: false\nTag: py3-none-{platform['python_tag']}\n").encode(), 0o644),
             f"{cli_dist}/entry_points.txt": (
-                b"[console_scripts]\nriffdb = riffdb_cli:main\nriffdb-driverd = riffdb_cli:main_driverd\n",
+                b"[console_scripts]\nriffdb = riffdb_cli:main\nriffdb-driverd = riffdb_cli:main_driverd\nriffdbd = riffdb_cli:main_server\n",
                 0o644,
             ),
             f"{cli_dist}/licenses/LICENSE-MIT": ((ROOT / "LICENSE-MIT").read_bytes(), 0o644),
@@ -649,7 +664,7 @@ def artifact_inventory(output: Path, revision: str, target: str, clean: bool) ->
 
 
 def refresh_binaries(
-    output: Path, binary: Path, driverd: Path, target: str, platform: dict[str, str], epoch: int
+    output: Path, binary: Path, driverd: Path, server: Path, target: str, platform: dict[str, str], epoch: int
 ) -> int:
     if not output.is_absolute() or not output.is_dir() or output.is_symlink():
         fail("refresh output must be an existing absolute real directory")
@@ -671,6 +686,7 @@ def refresh_binaries(
         for stale in (
             output / f"bin/{target}/riffdb",
             output / f"bin/{target}/riffdb-driverd",
+            output / f"bin/{target}/riffdbd",
             output / "metadata/artifacts-v1.json",
             output / "checksums.sha256",
             output / "checksums.sha256.sig",
@@ -680,8 +696,9 @@ def refresh_binaries(
         shutil.rmtree(output / "pypi")
         write(output / f"bin/{target}/riffdb", binary.read_bytes(), 0o755)
         write(output / f"bin/{target}/riffdb-driverd", driverd.read_bytes(), 0o755)
-        npm_packages(output, binary, driverd, platform, epoch)
-        python_packages(output, binary, driverd, saved_wheel, platform)
+        write(output / f"bin/{target}/riffdbd", server.read_bytes(), 0o755)
+        npm_packages(output, binary, driverd, server, platform, epoch)
+        python_packages(output, binary, driverd, server, saved_wheel, platform)
         artifact_inventory(output, revision, target, clean)
     finally:
         shutil.rmtree(temporary, ignore_errors=True)
@@ -711,9 +728,12 @@ def main() -> int:
     driverd = arguments.binary_dir / "riffdb-driverd"
     if not driverd.is_file() or driverd.is_symlink() or not os.access(driverd, os.X_OK):
         fail("riffdb-driverd release binary is absent or unsafe")
+    server = arguments.binary_dir / "riffdbd"
+    if not server.is_file() or server.is_symlink() or not os.access(server, os.X_OK):
+        fail("riffdbd release binary is absent or unsafe")
     epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "1735689600"))
     if arguments.refresh_binaries:
-        return refresh_binaries(arguments.output, binary, driverd, arguments.target, platform, epoch)
+        return refresh_binaries(arguments.output, binary, driverd, server, arguments.target, platform, epoch)
     if not arguments.output.is_absolute() or arguments.output.exists() or not arguments.output.parent.is_dir():
         fail("output must be a new absolute path under an existing parent")
     if (
@@ -749,10 +769,11 @@ def main() -> int:
         write(staged / "install/riffdb-install", (ROOT / "release/distribution/install-riffdb").read_bytes(), 0o755)
         write(staged / f"bin/{arguments.target}/riffdb", binary.read_bytes(), 0o755)
         write(staged / f"bin/{arguments.target}/riffdb-driverd", driverd.read_bytes(), 0o755)
+        write(staged / f"bin/{arguments.target}/riffdbd", server.read_bytes(), 0o755)
         for relative, (content, mode) in editor_asset_files("share/riffdb/editor").items():
             write(staged / relative, content, mode)
-        npm_packages(staged, binary, driverd, platform, epoch)
-        python_packages(staged, binary, driverd, arguments.python_wheel, platform)
+        npm_packages(staged, binary, driverd, server, platform, epoch)
+        python_packages(staged, binary, driverd, server, arguments.python_wheel, platform)
         go_proxy(staged, epoch)
         rust_packages(staged, temporary)
         artifact_inventory(staged, revision, arguments.target, clean)

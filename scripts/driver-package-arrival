@@ -165,6 +165,8 @@ def smoke_native(
         cwd=scratch,
     )
     run([str(prefix / "bin/riffdb"), "--help"], cwd=scratch)
+    run([str(prefix / "bin/riffdb-driverd"), "--help"], cwd=scratch)
+    run([str(prefix / "bin/riffdbd"), "--help"], cwd=scratch)
     assert_editor_assets(prefix / "share/riffdb/editor")
     assert_native_python_runtime(distribution, prefix)
     python_project = scratch / "native-python-scaffold"
@@ -221,6 +223,8 @@ def smoke_typescript(distribution: Path, platform_os: str, arch: str, scratch: P
         environment=environment,
     )
     run([str(project / "node_modules/.bin/riffdb"), "--help"], cwd=project, environment=environment)
+    run([str(project / "node_modules/.bin/riffdb-driverd"), "--help"], cwd=project, environment=environment)
+    run([str(project / "node_modules/.bin/riffdbd"), "--help"], cwd=project, environment=environment)
     assert_editor_assets(project / "node_modules/@riffdb/cli/editor")
     assert_conformance_manifest(
         distribution,
@@ -276,6 +280,8 @@ def smoke_python(distribution: Path, scratch: Path) -> None:
         environment=environment,
     )
     run([str(virtual / "bin/riffdb"), "--help"], cwd=scratch, environment=environment)
+    run([str(virtual / "bin/riffdb-driverd"), "--help"], cwd=scratch, environment=environment)
+    run([str(virtual / "bin/riffdbd"), "--help"], cwd=scratch, environment=environment)
     site_packages = sorted((virtual / "lib").glob("python*/site-packages/riffdb_cli/editor"))
     if len(site_packages) != 1:
         fail("Python CLI editor grammar asset root is absent or ambiguous")
