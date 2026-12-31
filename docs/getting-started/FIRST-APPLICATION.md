@@ -52,7 +52,12 @@ riffdb dev --seed --run
 runnable entrypoint (`src/`) and seed data (`riffdb/seed/01-CreateItem.jsonl`)
 out of the box. Running `riffdb dev --seed --run` starts an isolated local
 database, deploys the contract and query module, seeds the initial item, and
-runs the generated client.
+runs the generated client. With standalone release binaries, `--run` launches
+Rust (`Cargo.toml`) and Python (`pyproject.toml`) starters directly; for
+TypeScript and Go starters, run `riffdb generate && riffdb dev --seed` (or pass
+`--exec "<command>"`). For `riffdb new --language python`, install via the
+signed driver distribution installer (`riffdb-install`) or set
+`RIFFDB_APPLICATION_WHEEL` (see [Driver and CLI Packages](PACKAGE-INSTALLATION.md)).
 
 ## 2. Author the Contract (`riffdb/contract.riff`)
 

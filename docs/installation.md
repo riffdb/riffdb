@@ -1,14 +1,22 @@
 # Installation
 
-RiffDB ships three self-contained binaries on Linux (`x86_64-unknown-linux-gnu`
-and `aarch64-unknown-linux-gnu`) and Apple Silicon macOS
+RiffDB ships four self-contained binaries in its prebuilt server release
+archives for Linux x86-64 (`x86_64-unknown-linux-gnu`) and Apple Silicon macOS
 (`aarch64-apple-darwin`):
 
 - **`riffdb`** — project initialization, contract compiler, SDK code generator,
   local `riffdb dev` supervisor, and administrative CLI.
 - **`riffdbd`** — the authoritative database server and optional hosted MCP
   endpoint.
+- **`riffdb-driverd`** — local first-party Rust driver host backing the
+  TypeScript and Go SDKs.
 - **`riffdb-mcp`** — the stdio Model Context Protocol bridge for AI agents.
+
+Linux ARM64 (`aarch64-unknown-linux-gnu`) servers are distributed via the
+multi-arch container image (`ghcr.io/riffdb/riffdb:0.3.0`, **Option 2**) or
+built from source, while Linux ARM64 CLI and driver packages ship in
+`riffdb-driver-distribution-0.3.0-aarch64-unknown-linux-gnu.tar.gz` and through
+the language package registries.
 
 For application-language driver packages (`@riffdb/client`,
 `riffdb-application`, `riffdb.dev/application`, `riffdb-client-rust`), see
@@ -19,19 +27,22 @@ provisioning, see
 
 ## Option 1: Install From a Prebuilt Release Archive (Fastest)
 
-Download the verified release archive for your platform
-(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, or
-`aarch64-apple-darwin`), verify its SHA-256 checksum (`sha256sum -c` on Linux or
-`shasum -a 256 -c` on macOS), and place the three binaries on your `PATH`:
+Download the release archive for your platform (`x86_64-unknown-linux-gnu` or
+`aarch64-apple-darwin`) together with the combined `SHA256SUMS` file (and
+optionally `SHA256SUMS.sig` and `riffdb-release-allowed-signers` for signature
+verification; see [Release Verification](release.md)). Verify the archive
+checksum against `SHA256SUMS`, verify the inner bundle checksums, and place the
+binaries on your `PATH`:
 
 ```bash
-shasum -a 256 -c riffdb-0.3.0-<target>.tar.gz.sha256
+# Linux: replace `shasum -a 256` with `sha256sum` if preferred
+grep "riffdb-0.3.0-<target>.tar.gz$" SHA256SUMS | shasum -a 256 -c -
 tar -xzf riffdb-0.3.0-<target>.tar.gz
 cd riffdb-0.3.0-<target>
 shasum -a 256 -c SHA256SUMS
 
 mkdir -p "$HOME/.local/bin"
-install -m 0755 bin/riffdb bin/riffdbd bin/riffdb-mcp "$HOME/.local/bin/"
+install -m 0755 bin/riffdb bin/riffdbd bin/riffdb-driverd bin/riffdb-mcp "$HOME/.local/bin/"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -43,7 +54,12 @@ riffdb --version
 
 With `riffdb` and `riffdbd` in `$HOME/.local/bin`, you can immediately run
 `riffdb init --starter`, `riffdb generate`, and `riffdb dev` in any project
-without configuring systemd or provisioning digest keys manually.
+without configuring systemd or provisioning digest keys manually. Note that the
+server release archive does not bundle the offline `riffdb-application` Python
+wheel used by `riffdb new --language python`; for Python `riffdb new` scaffolds,
+either install via `riffdb-driver-distribution-0.3.0-<target>.tar.gz`
+(`install/riffdb-install`), set `RIFFDB_APPLICATION_WHEEL`, or use
+`riffdb init <name> --generator python --starter` with `pip install riffdb==0.3.0`.
 
 ## Option 2: Run With Docker (Persistent Container Pilot)
 

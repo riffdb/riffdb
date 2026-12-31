@@ -43,12 +43,21 @@ modules use their published runtimes; Rust uses `riffdb-client-rust`.
 The Rust CLI distribution includes its generator templates inside the packaged
 query-module crate, so compiling the installed CLI needs no RiffDB source checkout.
 
-The signed native binary installer also places the one architecture-matching
-`riffdb-application` wheel under its installation prefix at `public/python`.
-Consequently, the installed native CLI can run `riffdb new --language python`
-without `RIFFDB_APPLICATION_WHEEL`; the scaffold embeds that already verified
-wheel and pins it in `uv.lock`. A source-tree CLI still requires the explicit
-environment variable because it has no signed installation prefix.
+The signed driver distribution installer (`install/riffdb-install` inside
+`riffdb-driver-distribution-0.3.0-<target>.tar.gz`) also places the
+architecture-matching `riffdb-application` wheel under its installation prefix
+at `public/python`. Consequently, the CLI installed by `riffdb-install` can run
+`riffdb new --language python` without `RIFFDB_APPLICATION_WHEEL`; the scaffold
+embeds that already verified wheel and pins it in `uv.lock`.
+
+The standalone server release archive (`riffdb-0.3.0-<target>.tar.gz`) and a
+source checkout do **not** bundle that wheel. When using `riffdb` from the
+server archive or a source tree, either set
+`RIFFDB_APPLICATION_WHEEL=/path/to/riffdb_application-0.3.0-cp311-abi3-*.whl`
+(using the wheel from `riffdb-driver-distribution-0.3.0-<target>.tar.gz` or
+`pip download --no-deps riffdb-application==0.3.0`), or initialize an existing
+Python project with `riffdb init <name> --generator python --starter` and
+install `pip install riffdb==0.3.0`.
 
 ## Local development registries
 

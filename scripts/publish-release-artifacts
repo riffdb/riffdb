@@ -555,6 +555,30 @@ def verify_release_publication(
         fail("published consumer verification receipt digest disagrees with release provenance")
 
 
+def extract_release_notes_section(notes_file: Path, release_tag: str) -> str:
+    """Return only the top-level `# RiffDB <release_tag>` section from a cumulative changelog."""
+    raw = notes_file.read_text(encoding="utf-8")
+    target_heading = f"# RiffDB {release_tag}"
+    lines = raw.splitlines(keepends=True)
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.strip() == target_heading:
+            start_idx = idx
+            break
+    if start_idx is None:
+        fail(f"release notes file {notes_file} is missing heading '{target_heading}'")
+    end_idx = len(lines)
+    for idx in range(start_idx + 1, len(lines)):
+        stripped = lines[idx].strip()
+        if stripped.startswith("# RiffDB v") and stripped != target_heading:
+            end_idx = idx
+            break
+    section = "".join(lines[start_idx:end_idx]).strip() + "\n"
+    if not section.strip():
+        fail(f"release notes section '{target_heading}' in {notes_file} is empty")
+    return section
+
+
 def publish_release_registries(
     *,
     publication_dir: Path,
@@ -570,6 +594,7 @@ def publish_release_registries(
         fail("repository must match <owner>/<name>")
     if not notes_file.is_file() or notes_file.is_symlink():
         fail("release notes file is absent")
+    release_notes_section = extract_release_notes_section(notes_file, release_tag)
     provenance_path = publication_dir / "release-provenance-v1.json"
     if not provenance_path.is_file():
         fail("release-provenance-v1.json is absent from publication directory")
@@ -729,20 +754,23 @@ def publish_release_registries(
         )
         if existing_release.returncode == 0:
             run(["gh", "release", "delete", release_tag, "--yes"])
-        run(
-            [
-                "gh",
-                "release",
-                "create",
-                release_tag,
-                "--verify-tag",
-                "--title",
-                f"RiffDB {release_tag}",
-                "--notes-file",
-                str(notes_file),
-                *(str(asset) for asset in github_assets),
-            ]
-        )
+        with tempfile.TemporaryDirectory(prefix="riffdb-release-notes-") as notes_tmp:
+            scoped_notes_file = Path(notes_tmp) / f"RELEASE_NOTES-{release_tag}.md"
+            write_bytes(scoped_notes_file, release_notes_section.encode("utf-8"), mode=0o644)
+            run(
+                [
+                    "gh",
+                    "release",
+                    "create",
+                    release_tag,
+                    "--verify-tag",
+                    "--title",
+                    f"RiffDB {release_tag}",
+                    "--notes-file",
+                    str(scoped_notes_file),
+                    *(str(asset) for asset in github_assets),
+                ]
+            )
 
         # 2. GHCR OCI Helm Charts
         run(["helm", "push", str(helm_archive), ghcr_helm_oci])
@@ -1196,6 +1224,13 @@ def run_self_test() -> None:
         if f"  riffdb-operator-{version}.tgz\n" not in checksums_text:
             fail("self-test SHA256SUMS omitted the operator Helm chart archive")
         registry_receipt = scratch / "registry-receipt.json"
+        scoped_notes = extract_release_notes_section(
+            ROOT / "release/RELEASE_NOTES.md", release_tag
+        )
+        if f"# RiffDB {release_tag}" not in scoped_notes:
+            fail("self-test scoped release notes omitted target release heading")
+        if "# RiffDB v0.2.5" in scoped_notes or "epoch 1, writer 5" in scoped_notes:
+            fail("self-test scoped release notes leaked historical v0.2.5 notes")
         receipt_doc = publish_release_registries(
             publication_dir=pub_out,
             release_tag=release_tag,

@@ -53,8 +53,12 @@ Or scaffold a complete standalone application repository with seed data:
 ```bash
 riffdb new item-desk --language typescript
 cd item-desk
-riffdb dev --seed --run
+riffdb generate
+riffdb dev --seed
 ```
+
+Use `--run` with Rust (`Cargo.toml`) or Python (`pyproject.toml`) starters, or
+pass `--exec "<command>"` to run any command against the ephemeral dev server.
 
 Continue with [Your First Application](getting-started/FIRST-APPLICATION.md) for
 a complete step-by-step tutorial in TypeScript, Python, Go, and Rust.

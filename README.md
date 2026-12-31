@@ -133,10 +133,11 @@ See [Driver and CLI Packages](https://docs.riffdb.com/getting-started/PACKAGE-IN
 ### Scaffold and run a live local app
 
 ```bash
-# Create a runnable standalone project (supports: typescript, python, rust, go)
+# Create a standalone project (supports: typescript, python, rust, go)
 riffdb new order-desk --language typescript
 cd order-desk
-riffdb dev --seed --run
+riffdb generate
+riffdb dev --seed
 ```
 
 Or initialize inside an existing repository:
@@ -148,7 +149,7 @@ riffdb generate
 riffdb dev
 ```
 
-`riffdb dev` compiles your `.riff` contract and `.riffq` queries, locks their cryptographic identities, generates typed client bindings offline, and boots an isolated ephemeral `riffdbd` server with seeded data and scoped credentials — without exposing raw schema IDs, field masks, encoded keys, or kernel RPCs to application code.
+`riffdb dev --seed` compiles your `.riff` contract and `.riffq` queries, locks their cryptographic identities, generates typed client bindings offline, boots an isolated ephemeral `riffdbd` server with seeded data and scoped credentials, and writes connection info to `.riffdb/dev/` — without exposing raw schema IDs, field masks, encoded keys, or kernel RPCs to application code. Add `--run` to execute Rust (`Cargo.toml`) or Python (`pyproject.toml`) starters directly, or `--exec "<command>"` to run any command against the live dev server. (For `riffdb new --language python`, install via the driver distribution installer or set `RIFFDB_APPLICATION_WHEEL`; see [Driver and CLI Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html).)
 
 Next steps: [Your First Application](https://docs.riffdb.com/getting-started/FIRST-APPLICATION.html) · [Database-Shaped Project Workflow](https://docs.riffdb.com/getting-started/DATABASE-WORKFLOW.html) · [Agent Application Quickstart](https://docs.riffdb.com/getting-started/AGENT-APPLICATION-QUICKSTART.html) · [Contract Reference](https://docs.riffdb.com/contracts/index.html) · [RiffQL Reference](https://docs.riffdb.com/riffql/LANGUAGE.html)
 

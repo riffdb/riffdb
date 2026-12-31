@@ -102,8 +102,15 @@ table, fixture digest, export posture, downgrade posture, or known limitations
 are absent or stale.
 
 The current durable format identity is the v2 marker at epoch `2`, layout `1`,
-minimum reader `7`, writer `7`, beside the v1 fence marker at epoch `2`,
-writer `7`. Writer 7 (`ADR-0039` Amendments 2 and 3) enforces the 4 MiB
+minimum reader `10`, writer `10`, beside the v1 fence marker at epoch `2`,
+writer `10` (matching `release/durable-format-manifest-v1.json`). Writer 10
+(`ADR-0392`) adds authoritative V3 projection sources on Catalog V3, the
+`<db>.derived` sidecar binding (`sidecar_binding/v1`), and follower sidecar
+projection generations. Writer 9 (`ADR-0422`) advanced Raft control-plane
+replication records, and writer 8 (`ADR-0429`) scoped idempotency and saga
+visibility to capability lineages (writers 6 through 9 were pre-`0.3.0`
+development identities that were never released standalone). Writer 7
+(`ADR-0039` Amendments 2 and 3) enforces the 4 MiB
 per-command write cap, pre-sequence journal-frame admission, and 128-byte /
 32-revision vector observation bounds. Writer 6 (`ADR-0420`) added the
 `command_locators` table, whose rows locate each retained command's
@@ -115,8 +122,8 @@ command and two per event its tombstone covers, and at most 1,536 when it
 removes more than one segment. Writer 5 (`ADR-0418`) added journal frame
 version 7, whose closed kinds `OutboxTransition` and `EventConsumerTransition`
 carry outbox status and event-consumer transitions through the group-commit
-journal. Every writer-6 or earlier store, backup and archive, including those
-development builds wrote, is refused with
+journal. Every writer-9 or earlier store, backup and archive — including
+`0.2.5` (epoch 1) and development builds — is refused with
 `RDB-FORMAT-0101 unsupported_format` and the action `create_new_database`. Downgrade is unsupported. A format marker from another epoch or
 writer is not evidence that its bytes are readable merely because a decoder
 accepts some records.
@@ -576,11 +583,16 @@ for the experimental path and remaining recovery limits.
 Writer 2 introduced logical journal frame version 4 for bounded retention
 pruning, writer 4 added frame version 5 (`SourceReclamation`), writer 5 added
 frame version 7 (`OutboxTransition`, `EventConsumerTransition`), writer 6 added
-durable command locators and pending-outbox rows (`ADR-0420`), and current
-writer 7 enforces the 4 MiB per-command write cap, pre-sequence journal-frame
-admission, and 128-byte / 32-revision vector bounds (`ADR-0039`). Frozen version 2, 3, and 4 frames remain readable; the physical extent
-format and existing record encodings are unchanged. A binary for an earlier
-writer identity refuses a newer unit instead of attempting a downgrade.
+durable command locators and pending-outbox rows (`ADR-0420`), writer 7
+enforced the 4 MiB per-command write cap, pre-sequence journal-frame
+admission, and 128-byte / 32-revision vector bounds (`ADR-0039`), writer 8
+added capability-lineage outcome and saga scoping (`ADR-0429`), writer 9
+advanced Raft control-plane replication records (`ADR-0422`), and current
+writer 10 adds authoritative V3 projection sources and `<db>.derived` sidecar
+binding (`ADR-0392`). Frozen version 2, 3, and 4 frames remain readable; the
+physical extent format and existing record encodings are unchanged. A binary
+for an earlier writer identity refuses a newer unit instead of attempting a
+downgrade.
 
 An earlier writer's unit is refused with `RDB-FORMAT-0101` and action
 `create_new_database`; there is no offline or online format upgrade. The
