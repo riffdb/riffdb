@@ -1950,6 +1950,7 @@ fn run_dev(invocation: DevInvocation<'_>, output: Option<OutputMode>) -> ExitCod
                 watch: invocation.watch,
                 run: invocation.run,
                 exec: invocation.exec,
+                go_runner_package: invocation.go_runner_package,
                 seed: invocation.seed,
                 seed_dir: invocation.seed_dir,
                 seed_concurrency: invocation.seed_concurrency,
@@ -2033,6 +2034,9 @@ fn resolve_dev_script(
     current_executable: Option<&Path>,
     manifest_directory: &Path,
 ) -> Option<PathBuf> {
+    if std::env::var_os("RIFFDB_DEV_FORCE_STANDALONE").is_some_and(|v| v == "1") {
+        return None;
+    }
     if let Some(installed_script) = current_executable
         .and_then(Path::parent)
         .map(|directory| directory.join("riffdb-dev"))

@@ -39,26 +39,26 @@ never opens storage directly.
 ## First successful loop
 
 Initialize a starter project in an existing or new directory, generate a typed
-SDK offline, and run against an ephemeral local database:
+SDK offline, and execute a named application query against an ephemeral local
+database:
 
 ```bash
 mkdir item-desk && cd item-desk
 riffdb init item-desk --generator typescript --starter
 riffdb generate
-riffdb dev --exec 'riffdb --endpoint "$RIFFDB_ENDPOINT" --credential-file "$RIFFDB_CREDENTIAL_FILE" server health'
+riffdb dev --exec 'riffdb --endpoint "$RIFFDB_ENDPOINT" --credential-file "$RIFFDB_CREDENTIAL_FILE" query run-named ItemPage --contract-lineage ItemDesk --contract-version 1 --param item_id=018f0f8b-7c6d-7e31-8a4f-2c2d37a52b10'
 ```
 
-Or scaffold a complete standalone application repository with seed data:
+Or scaffold a complete standalone application repository with seed data (all
+four languages — `typescript`, `python`, `rust`, `go` — support
+`riffdb dev --seed --run`; run `npm ci` first for TypeScript):
 
 ```bash
 riffdb new item-desk --language typescript
 cd item-desk
-riffdb generate
-riffdb dev --seed
+npm ci
+riffdb dev --seed --run
 ```
-
-Use `--run` with Rust (`Cargo.toml`) or Python (`pyproject.toml`) starters, or
-pass `--exec "<command>"` to run any command against the ephemeral dev server.
 
 Continue with [Your First Application](getting-started/FIRST-APPLICATION.md) for
 a complete step-by-step tutorial in TypeScript, Python, Go, and Rust.

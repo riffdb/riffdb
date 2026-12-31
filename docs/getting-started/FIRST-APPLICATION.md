@@ -51,13 +51,12 @@ riffdb dev --seed --run
 `riffdb new` supports `--language rust|typescript|go|python` and includes a
 runnable entrypoint (`src/`) and seed data (`riffdb/seed/01-CreateItem.jsonl`)
 out of the box. Running `riffdb dev --seed --run` starts an isolated local
-database, deploys the contract and query module, seeds the initial item, and
-runs the generated client. With standalone release binaries, `--run` launches
-Rust (`Cargo.toml`) and Python (`pyproject.toml`) starters directly; for
-TypeScript and Go starters, run `riffdb generate && riffdb dev --seed` (or pass
-`--exec "<command>"`). For `riffdb new --language python`, install via the
-signed driver distribution installer (`riffdb-install`) or set
-`RIFFDB_APPLICATION_WHEEL` (see [Driver and CLI Packages](PACKAGE-INSTALLATION.md)).
+database (plus `riffdb-driverd` for TypeScript and Go), deploys the contract
+and query module, seeds the initial item, and runs the generated client. For a
+fresh TypeScript starter without pre-materialized `node_modules/`, run `npm ci`
+first. For `riffdb new --language python`, install via the signed driver
+distribution installer (`riffdb-install`) or set `RIFFDB_APPLICATION_WHEEL`
+(see [Driver and CLI Packages](PACKAGE-INSTALLATION.md)).
 
 ## 2. Author the Contract (`riffdb/contract.riff`)
 
@@ -253,6 +252,12 @@ offline:
 ```bash
 riffdb generate
 ```
+
+*(If you started from **Option B** (`riffdb new`), which already generated an
+earlier `riffdb.application.lock.json` for the starter contract, run
+`riffdb application lock --write` before `riffdb generate` so the lockfile is
+updated for your new `TaskTracker` manifest instead of failing with
+`RDB-AL008`.)*
 
 `riffdb generate` verifies that every declared command and query compiles within
 its static scan and byte bounds, writes `riffdb.application.lock.json`, and

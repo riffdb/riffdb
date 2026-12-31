@@ -312,6 +312,7 @@ if ((generic_application)); then
                 echo "application role $role_symbol has global tenant_scope; remove --tenant" >&2
                 exit 2
             fi
+            unset RIFFDB_TENANT
             ;;
         tenant)
             if ((tenant_set)); then
@@ -890,16 +891,17 @@ fi
 if ((acceptance)) && ((generic_application)); then
     if [[ -f "$application_root/Cargo.toml" ]]; then
         app_patch="patch.crates-io.riffdb-client-rust.path=\"$repo_root/crates/riffdb-client-rust\""
-        RIFFDB_ENDPOINT="$endpoint" \
-            RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
-            RIFFDB_DATABASE=default \
-            RIFFDB_TENANT="$effective_tenant" \
-            CARGO_TARGET_DIR="$cargo_target_dir/application-alpha" \
-            cargo run --quiet --offline \
-            --manifest-path "$application_root/Cargo.toml" \
-            --config "$app_patch" \
-            -- "$endpoint" "$work_root/profile.credential" default \
-            >"$work_root/generated-application-client.stdout"
+        (
+            if [[ -n "$effective_tenant" ]]; then export RIFFDB_TENANT="$effective_tenant"; else unset RIFFDB_TENANT; fi
+            RIFFDB_ENDPOINT="$endpoint" \
+                RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
+                RIFFDB_DATABASE=default \
+                CARGO_TARGET_DIR="$cargo_target_dir/application-alpha" \
+                cargo run --quiet --offline \
+                --manifest-path "$application_root/Cargo.toml" \
+                --config "$app_patch" \
+                -- "$endpoint" "$work_root/profile.credential" default
+        ) >"$work_root/generated-application-client.stdout"
         [[ -s "$work_root/generated-application-client.stdout" ]] || {
             echo "generated Rust application client returned no typed page result" >&2
             exit 1
@@ -910,10 +912,10 @@ if ((acceptance)) && ((generic_application)); then
         (
             cd "$application_root"
             uv sync --locked >/dev/null
+            if [[ -n "$effective_tenant" ]]; then export RIFFDB_TENANT="$effective_tenant"; else unset RIFFDB_TENANT; fi
             RIFFDB_ENDPOINT="$endpoint" \
                 RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
                 RIFFDB_DATABASE=default \
-                RIFFDB_TENANT="$effective_tenant" \
                 PYTHONPATH=src uv run --locked --with "$source_python_wheel" \
                 python -m "$python_package" \
                 "$endpoint" "$work_root/profile.credential" default
@@ -979,12 +981,12 @@ if ((exec_set)); then
     set +e
     (
         cd "$exec_root"
+        if [[ -n "$effective_tenant" ]]; then export RIFFDB_TENANT="$effective_tenant"; else unset RIFFDB_TENANT; fi
         RIFFDB_DEV_ROOT="$work_root" \
             RIFFDB_ENDPOINT="$endpoint" \
             RIFFDB_DATABASE=default \
             RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
             RIFFDB_DRIVER_SOCKET="$driver_socket" \
-            RIFFDB_TENANT="$effective_tenant" \
             sh -c "$exec_command"
     )
     exec_status=$?
@@ -1007,21 +1009,23 @@ if ((run)); then
     fi
     if [[ -f "$application_root/Cargo.toml" ]]; then
         app_patch="patch.crates-io.riffdb-client-rust.path=\"$repo_root/crates/riffdb-client-rust\""
-        RIFFDB_ENDPOINT="$endpoint" \
-            RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
-            RIFFDB_DATABASE=default \
-            RIFFDB_TENANT="$effective_tenant" \
-            CARGO_TARGET_DIR="$cargo_target_dir/application-alpha" \
-            cargo run --quiet --offline \
-            --manifest-path "$application_root/Cargo.toml" \
-            --config "$app_patch" \
-            -- "$endpoint" "$work_root/profile.credential" default
+        (
+            if [[ -n "$effective_tenant" ]]; then export RIFFDB_TENANT="$effective_tenant"; else unset RIFFDB_TENANT; fi
+            RIFFDB_ENDPOINT="$endpoint" \
+                RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
+                RIFFDB_DATABASE=default \
+                CARGO_TARGET_DIR="$cargo_target_dir/application-alpha" \
+                cargo run --quiet --offline \
+                --manifest-path "$application_root/Cargo.toml" \
+                --config "$app_patch" \
+                -- "$endpoint" "$work_root/profile.credential" default
+        )
     elif [[ -f "$application_root/go.mod" ]]; then
         printf 'riffdb-dev-runner-v1\tlanguage=go\tpackage=%s\n' "$go_runner_package"
         (
             cd "$application_root"
-            RIFFDB_TENANT="$effective_tenant" \
-                GOTOOLCHAIN=local go run "$go_runner_argument" "${driver_arguments[@]}"
+            if [[ -n "$effective_tenant" ]]; then export RIFFDB_TENANT="$effective_tenant"; else unset RIFFDB_TENANT; fi
+            GOTOOLCHAIN=local go run "$go_runner_argument" "${driver_arguments[@]}"
         )
     elif [[ -f "$application_root/package.json" ]]; then
         for tool in node npm; do
@@ -1033,9 +1037,9 @@ if ((run)); then
         (
             cd "$application_root"
             unset RIFFDB_TLS_TRUST_ROOT RIFFDB_TLS_SERVER_NAME
+            if [[ -n "$effective_tenant" ]]; then export RIFFDB_TENANT="$effective_tenant"; else unset RIFFDB_TENANT; fi
             npm run --silent build
-            RIFFDB_TENANT="$effective_tenant" \
-                npm run --silent start -- "${driver_arguments[@]}"
+            npm run --silent start -- "${driver_arguments[@]}"
         )
     elif [[ -f "$application_root/pyproject.toml" ]]; then
         prepare_source_python_wheel
@@ -1043,10 +1047,10 @@ if ((run)); then
         (
             cd "$application_root"
             uv sync --locked >/dev/null
+            if [[ -n "$effective_tenant" ]]; then export RIFFDB_TENANT="$effective_tenant"; else unset RIFFDB_TENANT; fi
             RIFFDB_ENDPOINT="$endpoint" \
                 RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
                 RIFFDB_DATABASE=default \
-                RIFFDB_TENANT="$effective_tenant" \
                 PYTHONPATH=src uv run --locked --with "$source_python_wheel" \
                 python -m "$python_package" \
                 "$endpoint" "$work_root/profile.credential" default

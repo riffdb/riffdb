@@ -1280,6 +1280,17 @@ fn contract_semantic_summary(diagnostic: &riffdb_contract_compiler::CompilerDiag
         .map_or(base.clone(), |cause| format!("{base}: {}", cause.as_str()))
 }
 
+fn is_reserved_keyword_token(found: &str) -> bool {
+    found != "identifier"
+        && found
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase())
+        && found
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
 fn contract_syntax_help(diagnostic: &riffdb_contract_syntax::SyntaxDiagnostic) -> Option<String> {
     use riffdb_contract_syntax::{SyntaxConstructHint, SyntaxDiagnosticCode as Code};
 
@@ -1297,6 +1308,15 @@ fn contract_syntax_help(diagnostic: &riffdb_contract_syntax::SyntaxDiagnostic) -
             });
         }
         if !diagnostic.expected().is_empty() {
+            if let Some(found) = diagnostic.found()
+                && is_reserved_keyword_token(found)
+                && diagnostic.expected().contains(&"identifier")
+                && !diagnostic.expected().contains(&found)
+            {
+                return Some(format!(
+                    "`{found}` is a reserved keyword in `.riff` contracts and cannot be used as an identifier; choose a different name (for example, `item_{found}` or `{found}_value`); see docs/contracts/LANGUAGE.md"
+                ));
+            }
             if diagnostic.expected().contains(&",") {
                 return Some(
                     "insert `,` between adjacent fields or payload members at this span; see docs/contracts/LANGUAGE.md"
@@ -1892,6 +1912,45 @@ contract MissingComma version 1 {
                 .unwrap()
                 .contains("SECRET_VALUE")
         );
+    }
+
+    #[test]
+    fn reserved_keyword_in_field_or_input_position_explains_keyword_collision() {
+        for (keyword, source) in [
+            (
+                "version",
+                "contract Skills version 1 {\n  entity Skill {\n    key(id: uuid)\n    field version: string<32>\n  }\n}\n",
+            ),
+            (
+                "source",
+                "contract Skills version 1 {\n  entity Skill {\n    key(id: uuid)\n    field source: string<64>\n  }\n}\n",
+            ),
+            (
+                "version",
+                "contract Skills version 1 {\n  entity Skill {\n    key(version: uuid)\n  }\n}\n",
+            ),
+            (
+                "version",
+                "contract Skills version 1 {\n  entity Skill {\n    key(id: uuid)\n    field label: string<32>\n  }\n  command RegisterSkill {\n    input id: uuid\n    input version: string<32>\n    create skill = Skill(id: input.id, label: input.version) else AlreadyExists {}\n    return Created {}\n  }\n}\n",
+            ),
+        ] {
+            let error = compile_contract_source(source)
+                .expect_err("reserved keyword in identifier position");
+            let diagnostics = AuthoringDiagnostics::from_contract(
+                AuthoringSourcePath::new("riffdb/contract.riff").expect("path"),
+                &error,
+            )
+            .expect("diagnostics");
+            let diagnostic = &diagnostics.as_slice()[0];
+            assert_eq!(diagnostic.code().as_str(), "RDB-S004");
+            let help = diagnostic.help().expect("reserved keyword help");
+            assert!(
+                help.contains(&format!("`{keyword}` is a reserved keyword")),
+                "expected reserved keyword help for {keyword}, got: {help} (found={:?}, expected={:?})",
+                diagnostic.found,
+                diagnostic.expected,
+            );
+        }
     }
 
     #[test]

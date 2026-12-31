@@ -23,8 +23,21 @@ not an invitation to run an unverified binary.
 |---|---|---|---|
 | TypeScript | Node.js 20+ | `npm install --save-dev @riffdb/cli@0.3.0` | `npm install @riffdb/client@0.3.0` |
 | Python | **CPython 3.11+** (`cp311-abi3`) | `pip install riffdb-cli==0.3.0` | `pip install riffdb==0.3.0` |
-| Go | Go 1.24+ | signed binary installer | `go get riffdb.dev/application@v0.3.0` |
-| Rust | Rust 1.99.1 | `cargo install riffdb-cli --version 0.3.0` | `cargo add riffdb-client-rust@0.3.0` |
+| Go | Go 1.24+ | signed binary installer / prebuilt archive | `GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.0` (or vendored by `riffdb new --language go`) |
+| Rust | Rust 1.99.1 | prebuilt release archive (not published on crates.io) | `cargo add riffdb-client-rust@0.3.0` |
+
+> [!IMPORTANT]
+> **Local `riffdb dev` requires `riffdbd`:** `@riffdb/cli` (npm) and `riffdb-cli`
+> (PyPI) package the `riffdb` CLI and `riffdb-driverd` driver host, **not** the
+> `riffdbd` server binary. To run `riffdb dev` locally, also install `riffdbd`
+> on your `PATH` from the prebuilt server archive (see
+> [Installation](../installation.md#option-1-install-from-a-prebuilt-release-archive-fastest)).
+>
+> **Go module resolution:** `riffdb.dev/application` is distributed through the
+> signed driver distribution archive (`riffdb-driver-distribution-0.3.0-<target>.tar.gz`,
+> under `go-proxy/`) and the GitHub Release `v0.3.0.{info,mod,zip}` proxy
+> assets rather than a public vanity HTTP server. `riffdb new <app> --language go`
+> also vendors the runtime locally at `third_party/riffdb-application/`.
 
 > [!TIP]
 > **Python ABI compatibility:** The `riffdb` /

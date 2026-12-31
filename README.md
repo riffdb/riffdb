@@ -124,11 +124,13 @@ For a runnable head-to-head crash-recovery and safety suite comparing RiffDB aga
 |---|---|---|
 | **TypeScript** (Node 20+) | `npm install --save-dev @riffdb/cli@0.3.0` | `npm install @riffdb/client@0.3.0` |
 | **Python** (CPython 3.11+ `abi3`) | `pip install riffdb-cli==0.3.0` | `pip install riffdb==0.3.0` |
-| **Rust** (Rust 1.99.1) | `cargo install riffdb-cli --version 0.3.0` | `cargo add riffdb-client-rust@0.3.0` |
-| **Go** (Go 1.24+) | Prebuilt archive ([Installation](https://docs.riffdb.com/installation.html)) | `go get riffdb.dev/application@v0.3.0` |
-| **Container / Kubernetes** | `ghcr.io/riffdb/riffdb:0.3.0` | Helm (`oci://ghcr.io/riffdb/riffdb/charts/riffdb`) & Operator (`oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator`) |
+| **Rust** (Rust 1.99.1) | Prebuilt archive ([Installation](https://docs.riffdb.com/installation.html)) | `cargo add riffdb-client-rust@0.3.0` |
+| **Go** (Go 1.24+) | Prebuilt archive / driver installer ([Installation](https://docs.riffdb.com/installation.html)) | Vendored by `riffdb new --language go` or distribution `go-proxy/` ([Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html)) |
+| **Server & Kubernetes** | Prebuilt archive (`riffdb`, `riffdbd`, `riffdb-driverd`, `riffdb-mcp`) or `ghcr.io/riffdb/riffdb:0.3.0` | Helm (`oci://ghcr.io/riffdb/riffdb/charts/riffdb`) & Operator (`oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator`) |
 
-See [Driver and CLI Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html) and [Installation](https://docs.riffdb.com/installation.html) for checksum verification, Docker pilots, and systemd services.
+> **Local `riffdb dev` prerequisite:** `@riffdb/cli` (npm) and `riffdb-cli` (PyPI) bundle `riffdb` and `riffdb-driverd`, **not** the `riffdbd` server binary. To run `riffdb dev` locally, also install `riffdbd` on your `PATH` from the prebuilt release archive (see [Installation](https://docs.riffdb.com/installation.html)).
+
+See [Driver and CLI Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html) and [Installation](https://docs.riffdb.com/installation.html) for checksum verification, Docker/Podman pilots, and systemd services.
 
 ### Scaffold and run a live local app
 
@@ -136,8 +138,8 @@ See [Driver and CLI Packages](https://docs.riffdb.com/getting-started/PACKAGE-IN
 # Create a standalone project (supports: typescript, python, rust, go)
 riffdb new order-desk --language typescript
 cd order-desk
-riffdb generate
-riffdb dev --seed
+npm ci
+riffdb dev --seed --run
 ```
 
 Or initialize inside an existing repository:
@@ -149,7 +151,7 @@ riffdb generate
 riffdb dev
 ```
 
-`riffdb dev --seed` compiles your `.riff` contract and `.riffq` queries, locks their cryptographic identities, generates typed client bindings offline, boots an isolated ephemeral `riffdbd` server with seeded data and scoped credentials, and writes connection info to `.riffdb/dev/` — without exposing raw schema IDs, field masks, encoded keys, or kernel RPCs to application code. Add `--run` to execute Rust (`Cargo.toml`) or Python (`pyproject.toml`) starters directly, or `--exec "<command>"` to run any command against the live dev server. (For `riffdb new --language python`, install via the driver distribution installer or set `RIFFDB_APPLICATION_WHEEL`; see [Driver and CLI Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html).)
+`riffdb dev --seed --run` compiles your `.riff` contract and `.riffq` queries, locks their cryptographic identities, generates typed client bindings offline, boots an isolated ephemeral `riffdbd` server (and `riffdb-driverd` for TypeScript/Go) with seeded data and scoped credentials, and runs your starter — without exposing raw schema IDs, field masks, encoded keys, or kernel RPCs to application code. (For `riffdb new --language python`, install via `riffdb-driver-distribution` or set `RIFFDB_APPLICATION_WHEEL`; see [Driver and CLI Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html).)
 
 Next steps: [Your First Application](https://docs.riffdb.com/getting-started/FIRST-APPLICATION.html) · [Database-Shaped Project Workflow](https://docs.riffdb.com/getting-started/DATABASE-WORKFLOW.html) · [Agent Application Quickstart](https://docs.riffdb.com/getting-started/AGENT-APPLICATION-QUICKSTART.html) · [Contract Reference](https://docs.riffdb.com/contracts/index.html) · [RiffQL Reference](https://docs.riffdb.com/riffql/LANGUAGE.html)
 

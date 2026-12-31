@@ -126,8 +126,23 @@ backup_root = "/var/lib/riffdb/backups"
 projections_root = "/var/lib/riffdb/data/projections"
 EOF
 
-# 4. Start the container with read-only config/secrets and writable data/backups
+# 4. Start the container with read-only config/secrets and writable data/backups.
+# The image runs as UID/GID 65532:65532, so the container user must be able to
+# read the mode-0600 digest keys and write to data/ and backups/:
+#
+#   Rootless Podman (maps your host UID/GID to 65532:65532 inside the container):
+podman run -d --name riffdb-pilot \
+  --userns=keep-id:uid=65532,gid=65532 \
+  -p 127.0.0.1:7443:7443 \
+  -v "$RIFFDB_PILOT_DIR/cfg/riffdbd.toml:/etc/riffdb/riffdbd.toml:ro" \
+  -v "$RIFFDB_PILOT_DIR/secrets:/run/secrets:ro" \
+  -v "$RIFFDB_PILOT_DIR/data:/var/lib/riffdb/data" \
+  -v "$RIFFDB_PILOT_DIR/backups:/var/lib/riffdb/backups" \
+  ghcr.io/riffdb/riffdb:0.3.0
+
+#   Docker (either run as your host UID/GID or chown secrets/data/backups to 65532:65532):
 docker run -d --name riffdb-pilot \
+  --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:7443:7443 \
   -v "$RIFFDB_PILOT_DIR/cfg/riffdbd.toml:/etc/riffdb/riffdbd.toml:ro" \
   -v "$RIFFDB_PILOT_DIR/secrets:/run/secrets:ro" \
@@ -165,14 +180,17 @@ riffdb \
 
 ## Option 3: Install Language CLI & Driver Packages
 
-Each target ecosystem provides a CLI wrapper and a runtime application driver:
+Each target ecosystem provides a CLI wrapper and a runtime application driver
+(note that `@riffdb/cli` and `riffdb-cli` ship `riffdb` + `riffdb-driverd`,
+**not** `riffdbd`; install `riffdbd` from **Option 1** to use `riffdb dev`
+locally):
 
 | Ecosystem | Runtime Requirement | CLI Package | Application Driver Package |
 |---|---|---|---|
 | TypeScript / Node.js | Node.js 20+ | `npm install --save-dev @riffdb/cli` | `npm install @riffdb/client` |
 | Python (`uv` / `pip`) | **CPython 3.11+** (`cp311-abi3`) | `pip install riffdb-cli` | `pip install riffdb-application` |
-| Go | Go 1.24+ | `riffdb` release binary | `go get riffdb.dev/application@v0.3.0` |
-| Rust | Rust 1.99.1 | `riffdb` release binary | `cargo add riffdb-client-rust@0.3.0` |
+| Go | Go 1.24+ | `riffdb` release binary | `GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.0` (or vendored by `riffdb new --language go`) |
+| Rust | Rust 1.99.1 | `riffdb` release binary (not on crates.io) | `cargo add riffdb-client-rust@0.3.0` |
 
 > [!NOTE]
 > **Python ABI compatibility:** The native `riffdb-application`

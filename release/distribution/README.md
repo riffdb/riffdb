@@ -9,9 +9,10 @@ semantics, or durable-format decisions out of Rust.
 
 - `x86_64-unknown-linux-gnu`
 - `aarch64-unknown-linux-gnu`
+- `aarch64-apple-darwin` (Apple Silicon macOS)
 
-Other platforms fail closed at package resolution. The application daemon and
-driver host are Linux-only in 0.3.x.
+Other platforms (including Intel `x86_64-apple-darwin` and Windows) fail closed
+at package resolution.
 
 ## Package identities
 
@@ -19,8 +20,8 @@ driver host are Linux-only in 0.3.x.
 |---|---|---|
 | npm | `@riffdb/cli` | `@riffdb/client` |
 | PyPI | `riffdb-cli` | `riffdb` (exact alias for `riffdb-application`) |
-| Go | verified native installer | `riffdb.dev/application` |
-| Rust | `riffdb-cli` | `riffdb-client-rust` |
+| Go | verified native installer | `riffdb.dev/application` (via distribution `go-proxy/` or vendored starter) |
+| Rust | verified native installer / prebuilt archive | `riffdb-client-rust` |
 
 The existing `@riffdb/application`, `riffdb-application`, vendored Go module,
 and source-contained Rust SDK remain the explicit sealed/offline compatibility

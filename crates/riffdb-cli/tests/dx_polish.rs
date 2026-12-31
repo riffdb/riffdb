@@ -859,3 +859,281 @@ fn scaffolds_and_dev_loop_emit_toolchain_ruff_exclude_clean_permissions_and_sing
         "docs/python-driver.md must clarify cp311-abi3 ABI vs release-tested CPython 3.13/3.14"
     );
 }
+
+#[test]
+fn standalone_dev_and_init_prevent_empty_tenant_clean_sigint_watch_and_support_go_runner() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::TempDir::with_prefix("riffdb-standalone-preannounce-").expect("tempdir");
+
+    // 1. riffdb init creates .gitignore ignoring .riffdb/ (and appends idempotently).
+    let init_dir = dir.path().join("item-desk");
+    fs::create_dir_all(&init_dir).expect("create init_dir");
+    fs::write(init_dir.join(".gitignore"), "node_modules/\n").expect("seed gitignore");
+    let init_out = Command::new(riffdb_bin())
+        .current_dir(&init_dir)
+        .args([
+            "init",
+            "item-desk",
+            "--generator",
+            "typescript",
+            "--starter",
+        ])
+        .output()
+        .expect("riffdb init");
+    assert!(
+        init_out.status.success(),
+        "riffdb init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let gitignore = fs::read_to_string(init_dir.join(".gitignore")).expect("read .gitignore");
+    assert!(gitignore.contains("node_modules/"));
+    assert!(gitignore.contains(".riffdb/"));
+    let init_again = Command::new(riffdb_bin())
+        .current_dir(&init_dir)
+        .args([
+            "init",
+            "item-desk",
+            "--generator",
+            "typescript",
+            "--starter",
+        ])
+        .output()
+        .expect("idempotent riffdb init");
+    assert!(init_again.status.success());
+    let gitignore_again = fs::read_to_string(init_dir.join(".gitignore")).expect("read .gitignore");
+    assert_eq!(
+        gitignore, gitignore_again,
+        ".gitignore update must be idempotent"
+    );
+
+    // 2. Fresh TypeScript scaffold README includes `npm ci`.
+    let ts_app = dir.path().join("demo-ts");
+    let ts_new = Command::new(riffdb_bin())
+        .args([
+            "new",
+            "demo-ts",
+            "--language",
+            "typescript",
+            "--directory",
+            ts_app.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("riffdb new typescript");
+    assert!(ts_new.status.success());
+    let ts_readme = fs::read_to_string(ts_app.join("README.md")).expect("read ts README");
+    assert!(
+        ts_readme.contains("npm ci"),
+        "TypeScript scaffold README must document `npm ci`: {ts_readme}"
+    );
+
+    // Build mock riffdbd + mock riffdb binaries in a scratch bin dir for fast deterministic standalone tests.
+    let bin_dir = dir.path().join("mock-bin");
+    fs::create_dir_all(&bin_dir).expect("create mock bin");
+    let mock_riffdbd = bin_dir.join("riffdbd");
+    fs::write(
+        &mock_riffdbd,
+        "#!/usr/bin/env bash\nprintf 'riffdbd-ready-v1\\t127.0.0.1:47449\\n'\nexec sleep 60\n",
+    )
+    .expect("write mock riffdbd");
+    fs::set_permissions(&mock_riffdbd, fs::Permissions::from_mode(0o755)).expect("chmod riffdbd");
+    let mock_riffdb = bin_dir.join("riffdb");
+    fs::write(
+        &mock_riffdb,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+out=""
+for ((i=1; i<=$#; i++)); do
+  arg="${!i}"
+  if [[ "$arg" == "--bearer-output" || "$arg" == "--credential-output" ]]; then
+    j=$((i+1))
+    out="${!j}"
+  fi
+done
+if [[ -n "$out" ]]; then
+  printf 'riffdb-test-bearer\n' >"$out"
+  chmod 0600 "$out"
+fi
+printf '{"ok":true}\n'
+"#,
+    )
+    .expect("write mock riffdb");
+    fs::set_permissions(&mock_riffdb, fs::Permissions::from_mode(0o755)).expect("chmod riffdb");
+
+    // 3. Standalone `riffdb dev --exec` with global role does NOT export empty RIFFDB_TENANT.
+    let env_check = Command::new(riffdb_bin())
+        .current_dir(&init_dir)
+        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+        .env("RIFFDB_CLI_BIN", &mock_riffdb)
+        .env("RIFFDB_TENANT", "")
+        .args([
+            "dev",
+            "--exec",
+            "if [ -n \"${RIFFDB_TENANT+x}\" ]; then echo LEAKED=$RIFFDB_TENANT; exit 9; fi",
+        ])
+        .output()
+        .expect("standalone dev --exec tenant check");
+    assert!(
+        env_check.status.success(),
+        "global role must unset RIFFDB_TENANT (not export empty string): stdout={} stderr={}",
+        String::from_utf8_lossy(&env_check.stdout),
+        String::from_utf8_lossy(&env_check.stderr)
+    );
+
+    // 4. Standalone `riffdb dev` cleans up .riffdb/dev/ and work_root on SIGINT (Ctrl-C).
+    let mut dev_child = Command::new(riffdb_bin())
+        .current_dir(&init_dir)
+        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+        .env("RIFFDB_CLI_BIN", &mock_riffdb)
+        .arg("dev")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn standalone riffdb dev");
+    let stdout = dev_child.stdout.take().expect("dev stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    let mut work_root_from_ready = None;
+    for _ in 0..10 {
+        ready_line.clear();
+        if reader.read_line(&mut ready_line).unwrap_or(0) == 0 {
+            break;
+        }
+        if let Some(rest) = ready_line.strip_prefix("riffdb-dev-ready-v1\t") {
+            let cred_col = rest.split('\t').nth(1).expect("cred path in ready line");
+            work_root_from_ready = Path::new(cred_col).parent().map(Path::to_path_buf);
+            break;
+        }
+    }
+    let work_root_path = work_root_from_ready.expect("captured work_root from ready line");
+    assert!(init_dir.join(".riffdb/dev/profile.credential").is_file());
+    assert!(work_root_path.is_dir());
+    let kill_status = Command::new("kill")
+        .args(["-INT", &dev_child.id().to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(kill_status.success());
+    let status = dev_child.wait().expect("wait dev after SIGINT");
+    assert!(
+        status.success(),
+        "dev should exit cleanly on SIGINT: {status:?}"
+    );
+    assert!(
+        !init_dir.join(".riffdb/dev/profile.credential").exists(),
+        ".riffdb/dev/profile.credential must be removed on SIGINT"
+    );
+    assert!(
+        !init_dir.join(".riffdb/dev/session.json").exists(),
+        ".riffdb/dev/session.json must be removed on SIGINT"
+    );
+    assert!(
+        !work_root_path.exists(),
+        "temporary work_root {} must be removed on SIGINT",
+        work_root_path.display()
+    );
+
+    // 5. Standalone `riffdb dev --watch` regenerates on query edit and cleans up on SIGTERM.
+    let mut watch_child = Command::new(riffdb_bin())
+        .current_dir(&init_dir)
+        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+        .env("RIFFDB_CLI_BIN", &mock_riffdb)
+        .args(["dev", "--watch"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn standalone riffdb dev --watch");
+    let mut watch_reader = BufReader::new(watch_child.stdout.take().expect("watch stdout"));
+    loop {
+        let mut line = String::new();
+        assert!(watch_reader.read_line(&mut line).expect("read watch ready") > 0);
+        if line.starts_with("riffdb-dev-ready-v1\t") {
+            break;
+        }
+    }
+    let initial_ts = fs::read_to_string(init_dir.join("generated/typescript/client.ts"))
+        .expect("read initial client.ts");
+    let query_file = init_dir.join("riffdb/queries/item_page.riffq");
+    let original_query = fs::read_to_string(&query_file).expect("read starter query");
+    let edited_query = original_query.replace("            created_at\n", "");
+    assert_ne!(edited_query, original_query);
+    fs::write(&query_file, &edited_query).expect("edit query");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_regen = false;
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        if watch_reader.read_line(&mut line).unwrap_or(0) > 0
+            && line.trim() == "riffdb-dev-watch-v1\tregenerated"
+        {
+            saw_regen = true;
+            break;
+        }
+    }
+    assert!(
+        saw_regen,
+        "standalone riffdb dev --watch must regenerate on query edit"
+    );
+    let regenerated_ts = fs::read_to_string(init_dir.join("generated/typescript/client.ts"))
+        .expect("read client.ts");
+    assert_ne!(
+        regenerated_ts, initial_ts,
+        "watch regeneration must update generated client.ts after query edit"
+    );
+    assert!(
+        regenerated_ts.matches("created_at").count() < initial_ts.matches("created_at").count(),
+        "watch regeneration must drop removed projection field from generated client.ts"
+    );
+    let _ = Command::new("kill")
+        .args(["-TERM", &watch_child.id().to_string()])
+        .status();
+    let _ = watch_child.wait();
+    assert!(!init_dir.join(".riffdb/dev/profile.credential").exists());
+
+    // 6. Standalone `--go-runner-package` rejects invalid flags/paths before spawning server.
+    let go_app = dir.path().join("demo-go");
+    let go_new = Command::new(riffdb_bin())
+        .args([
+            "new",
+            "demo-go",
+            "--language",
+            "go",
+            "--directory",
+            go_app.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("riffdb new go");
+    assert!(go_new.status.success());
+    let no_run = Command::new(riffdb_bin())
+        .current_dir(&go_app)
+        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+        .env("RIFFDB_CLI_BIN", &mock_riffdb)
+        .args(["dev", "--go-runner-package", "."])
+        .output()
+        .expect("go-runner-package without --run");
+    assert_eq!(no_run.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&no_run.stderr).contains("--run"),
+        "expected --run requirement error, got: {}",
+        String::from_utf8_lossy(&no_run.stderr)
+    );
+
+    let traversal = Command::new(riffdb_bin())
+        .current_dir(&go_app)
+        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+        .env("RIFFDB_CLI_BIN", &mock_riffdb)
+        .args(["dev", "--run", "--go-runner-package", "../escape"])
+        .output()
+        .expect("go-runner-package traversal");
+    assert_eq!(traversal.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&traversal.stderr).contains("cannot traverse"),
+        "expected traversal rejection, got: {}",
+        String::from_utf8_lossy(&traversal.stderr)
+    );
+}

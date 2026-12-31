@@ -4080,6 +4080,15 @@ step is required."
         }
         ScaffoldLanguage::Typescript => {
             "\
+For a freshly scaffolded TypeScript repository without pre-materialized\n\
+`node_modules/`, install the locked dev dependencies first:\n\
+\n\
+```text\n\
+npm ci\n\
+npm run check\n\
+npm run build\n\
+```\n\
+\n\
 In TypeScript application code, import `exactMoney` or `exactDecimal` from\n\
 `@riffdb/application` and pass their results directly to generated command\n\
 methods. These helpers parse decimal text exactly and remove any need to encode\n\
