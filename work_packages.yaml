@@ -49875,3 +49875,52 @@ work_packages:
     - Updated riffdb new --language rust to emit rust-toolchain.toml (1.99.1), strip internal template comments and cargo-machete metadata from materialized Cargo.toml, synchronize templates/application/Cargo.toml and Cargo.lock to 0.3.0 (wired into scripts/bump-version and removing the stale 0.2.5->0.1.0 sed rewrite in scripts/agent-application-alpha-package), and emit language-specific README.md guidance with natural JSON scalar seed examples.
     - Excluded generated bindings in templates/application/pyproject.toml [tool.ruff], added # ruff: noqa to templates/generators/python/client.py.j2, deduplicated exact-lock stdout in scripts/riffdb-dev and scripts/riffdb-dev-installed, explicitly set mode 0644 on workspace lock/generated files in atomic_write_absolute while keeping .riffdb state 0700/0600, and updated docs/getting-started/AGENT-APPLICATION-QUICKSTART.md and docs/python-driver.md.
     - Verified RED-then-GREEN via OBL-0447-4 (scaffolds_and_dev_loop_emit_toolchain_ruff_exclude_clean_permissions_and_single_status), bump-version --check/--self-test, check-generated, check-sdk-runtimes, and handbook check.
+- id: WP-1068
+  name: Decision-selected mutation coverage for bulk conditional init_or_mutate
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0448 decision 1 so commit validation evaluates compiler-sealed decision predicates to determine exact selected conditional binding slots per ordinal and allows unselected conditional bindings to remain None during commit-check value assembly.
+  requirements: []
+  required_adrs: [ADR-0448, ADR-0039, ADR-0177, ADR-0424]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0448-decision-selected-mutation-coverage-and-constant-write-graph-charging.md
+  - crates/riffdb-commit/**
+  - tests/**
+  deliverables:
+  - "Decision-selected mutation coverage and optional unselected conditional bindings in crates/riffdb-commit/src/command_validation.rs."
+  - "Public-boundary RED-then-GREEN proof OBL-0448-1 in tests/."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1068
+  - cargo test -p riffdb-commit
+  exit_gate: OBL-0448-1 passes RED-then-GREEN, commit validation enforces uniqueness on executed mutations, and riffdbd remains ready.
+  standing_design_tests:
+    interface_safety: No public option weakens duplicate-target refusal or commit-check enforcement; unselected conditional bindings cannot smuggle mutations.
+    scale: Decision predicate verification in commit validation is O(ordinals * decisions * arms), bounded by existing collection and decision-arm caps.
+  human_review_triggers: *id001
+- id: WP-1069
+  name: Exact constant literal byte charging in command_write_graph_bytes
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0448 decision 2 so static command write-graph accounting charges unconditionally assigned constant literal expressions at their exact canonical encoded byte length instead of field type maximum while preserving the 4 MiB ceiling and conservative existing-row bounds.
+  requirements: []
+  required_adrs: [ADR-0448, ADR-0039, ADR-0177, ADR-0424]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0448-decision-selected-mutation-coverage-and-constant-write-graph-charging.md
+  - crates/riffdb-contract-ir/**
+  - crates/riffdb-contract-compiler/**
+  - tests/**
+  deliverables:
+  - "Exact constant byte charging (direct_constant_bytes) in crates/riffdb-contract-ir/src/plan.rs."
+  - "Public-boundary RED-then-GREEN proof OBL-0448-2 in crates/riffdb-contract-compiler/tests/ or tests/."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1069
+  - cargo test -p riffdb-contract-ir -p riffdb-contract-compiler
+  exit_gate: OBL-0448-2 passes RED-then-GREEN and 4 MiB write-graph ceiling remains enforced.
+  standing_design_tests:
+    interface_safety: Unoverwritten Mutate/InitOrMutate fields retain maximum_typed_value_bytes; MAX_COMMAND_WRITE_GRAPH_BYTES_V1 stays 4 MiB.
+    scale: Compile-time constant byte sizing is O(1) per field with zero runtime overhead.
+  human_review_triggers: *id001

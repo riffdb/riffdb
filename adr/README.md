@@ -480,6 +480,7 @@ record with no front matter.
 | [0445](0445-multi-tenant-security-quotas-key-rotation-and-online-raft-database-lifecycle.md) | Multi-Tenant Security Quotas Key Rotation And Online Raft Database Lifecycle | Accepted | surface |
 | [0446](0446-high-density-multi-database-worker-pools-compact-cache-and-raft-storage-hibernation.md) | High-Density Multi-Database Worker Pools Compact Cache And Raft Storage Hibernation | Accepted | guarantee |
 | [0447](0447-cli-diagnostic-spans-typescript-error-parity-go-codegen-polish-and-scaffold-ergonomics.md) | CLI diagnostic spans, TypeScript error parity, Go codegen polish, and scaffold ergonomics | Accepted | surface |
+| [0448](0448-decision-selected-mutation-coverage-and-constant-write-graph-charging.md) | Decision-selected mutation coverage and constant write-graph charging | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
