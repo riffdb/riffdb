@@ -12,8 +12,19 @@ use super::*;
 use serde_json::Value;
 use std::process::Command;
 
-/// The `riffdb` CLI binary, built into this test's own target directory.
+/// The `riffdb` CLI binary: uses the pre-built sibling binary exported by
+/// `scripts/nextest-sibling-binaries` when available, falling back to building
+/// into this test's own target directory.
 pub(super) fn riffdb_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("RIFFDB_TEST_RIFFDB_BIN") {
+        let candidate = PathBuf::from(path);
+        assert!(
+            candidate.is_file(),
+            "RIFFDB_TEST_RIFFDB_BIN does not exist: {}",
+            candidate.display()
+        );
+        return candidate;
+    }
     let daemon = PathBuf::from(env!("CARGO_BIN_EXE_riffdbd-control-plane-fixture"));
     let profile = daemon.parent().expect("a profile directory");
     let target = profile.parent().expect("a target directory");

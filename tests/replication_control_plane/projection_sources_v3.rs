@@ -641,6 +641,8 @@ async fn wait_for_commit_pruned(
     deadline: Instant,
 ) {
     let step_deadline = deadline.min(Instant::now() + Duration::from_secs(120));
+    let mut last_carry_nudge = Instant::now();
+    let mut carry_nudge_idx = 0_u64;
     loop {
         match client
             .get_commit(
@@ -681,6 +683,28 @@ async fn wait_for_commit_pruned(
             panic!(
                 "node {node_id} retention watermark never pruned commit {commit_sequence} (locators={locators:?}, health={health:?})"
             );
+        }
+        // On Standard profile (ADR-0413 Amendment 2), follower hold advances
+        // persist on carrying transactions at most once per `HOLD_ADVANCE_INTERVAL`
+        // (1 s). If a follower finished catching up or bootstrapping after the
+        // filler burst ended, an idle primary would have no carrying checkpoint
+        // to advance `SOURCE_HOLDS`; periodically write a bounded batch of
+        // non-projected 40 KiB `PadMetric` commits on filler key `100` so a
+        // Standard checkpoint runs and carries pending hold advances.
+        if last_carry_nudge.elapsed() >= Duration::from_secs(3) {
+            for step in 0_u64..64 {
+                let pad = incompressible_note(carry_nudge_idx * 1000 + step + 1, 40_000);
+                let _ = invoke_pad_metric(
+                    client,
+                    caller,
+                    &format!("carry-nudge-{node_id}-{commit_sequence}-{carry_nudge_idx}-{step}"),
+                    100,
+                    &pad,
+                )
+                .await;
+            }
+            carry_nudge_idx += 1;
+            last_carry_nudge = Instant::now();
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -1197,6 +1221,10 @@ async fn a_follower_promoted_after_a_prune_serves_prunes_and_seeds_a_follower() 
         // at the pre-fork frontier `head1`.
         voters.start(1, &[]);
         let mut d_client = wait_for_primary_quorum_ready(&voters, designee, deadline).await;
+        {
+            let mut n1_client = wait_for_node_ready_client(&voters, 1, deadline).await;
+            let _ = query_metric_totals(&mut n1_client, &caller, &ids, head1, deadline).await;
+        }
         let fork_epoch_after_restart = {
             let health = d_client
                 .health(

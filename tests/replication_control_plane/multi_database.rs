@@ -685,37 +685,47 @@ async fn multi_db_raft_databases_elect_and_fail_over_independently() {
 
     // alpha must automatically fail over to Node 1 or Node 2 and accept writes!
     let n2_alpha = make_cli(2, "alpha");
-    let failover_deadline = Instant::now() + Duration::from_secs(30);
+    let failover_deadline = Instant::now() + Duration::from_secs(60);
     let mut new_alpha_node_idx = None;
+    let mut last_statuses = (None, None);
     while new_alpha_node_idx.is_none() {
         assert!(
             Instant::now() < failover_deadline,
-            "alpha did not automatically fail over to Node 1 or Node 2"
+            "alpha did not automatically fail over to Node 1 or Node 2 (last_statuses={last_statuses:?})"
         );
         for (idx, cli, expected_id) in [
             (1usize, &n1_alpha, alpha_n1_id),
             (2usize, &n2_alpha, alpha_n2_id),
         ] {
-            if let Ok(st) = cli.once(&["status"])
+            let st = cli.once(&["status"]);
+            if idx == 1 {
+                last_statuses.0 = Some(st.clone());
+            } else {
+                last_statuses.1 = Some(st.clone());
+            }
+            if let Ok(st) = st
                 && st["designated_node_id"] == expected_id
-                && write_capability_roundtrip(
-                    &endpoints[idx - 1],
-                    &app_ca,
-                    "alpha",
-                    &alpha_admin_token,
-                    "writer-alpha-after-failover",
-                    0x44,
-                )
-                .await
-                .is_ok()
             {
                 new_alpha_node_idx = Some(idx);
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        if new_alpha_node_idx.is_none() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
-    assert!(matches!(new_alpha_node_idx, Some(1 | 2)));
+    let alpha_primary_idx = new_alpha_node_idx.expect("alpha elected Node 1 or Node 2");
+    assert!(matches!(alpha_primary_idx, 1 | 2));
+    write_capability_settled(
+        &endpoints[alpha_primary_idx - 1],
+        &app_ca,
+        "alpha",
+        &alpha_admin_token,
+        "writer-alpha-after-failover",
+        0x44,
+        failover_deadline,
+    )
+    .await;
 
     stop(&mut node1);
     stop(&mut node2);

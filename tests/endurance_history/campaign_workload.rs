@@ -61,36 +61,45 @@ fn resolve_bins() -> &'static CampaignBins {
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join("target"));
         let debug_dir = target_dir.join("debug");
-        let riffdb = debug_dir.join("riffdb");
-        let riffdbd = debug_dir.join("riffdbd");
-        let driverd = debug_dir.join("riffdb-driverd");
-        let workload = debug_dir.join("campaign_workload");
-        let python_native = debug_dir.join("lib_native.so");
+        let native_name = if cfg!(target_os = "macos") {
+            "lib_native.dylib"
+        } else {
+            "lib_native.so"
+        };
+        let riffdb = std::env::var_os("RIFFDB_TEST_RIFFDB_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| debug_dir.join("riffdb"));
+        let riffdbd = std::env::var_os("RIFFDB_TEST_RIFFDBD_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| debug_dir.join("riffdbd"));
+        let driverd = std::env::var_os("RIFFDB_TEST_RIFFDB_DRIVERD_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| debug_dir.join("riffdb-driverd"));
+        let workload = std::env::var_os("RIFFDB_TEST_CAMPAIGN_WORKLOAD_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| debug_dir.join("campaign_workload"));
+        let python_native = std::env::var_os("RIFFDB_PG_PYTHON_NATIVE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| debug_dir.join(native_name));
 
-        if !riffdb.is_file() || !riffdbd.is_file() || !driverd.is_file() || !workload.is_file() {
+        let mut build_args: Vec<&str> = Vec::new();
+        if !riffdb.is_file() {
+            build_args.extend(["-p", "riffdb-cli", "--bin", "riffdb"]);
+        }
+        if !riffdbd.is_file() {
+            build_args.extend(["-p", "riffdb-server", "--bin", "riffdbd"]);
+        }
+        if !driverd.is_file() {
+            build_args.extend(["-p", "riffdb-driver-host", "--bin", "riffdb-driverd"]);
+        }
+        if !workload.is_file() {
+            build_args.extend(["-p", "riffdb-ticketdesk", "--bin", "campaign_workload"]);
+        }
+        if !build_args.is_empty() {
             let status = Command::new("cargo")
                 .current_dir(&root)
-                .args([
-                    "build",
-                    "--locked",
-                    "--quiet",
-                    "-p",
-                    "riffdb-cli",
-                    "--bin",
-                    "riffdb",
-                    "-p",
-                    "riffdb-server",
-                    "--bin",
-                    "riffdbd",
-                    "-p",
-                    "riffdb-driver-host",
-                    "--bin",
-                    "riffdb-driverd",
-                    "-p",
-                    "riffdb-ticketdesk",
-                    "--bin",
-                    "campaign_workload",
-                ])
+                .args(["build", "--locked", "--quiet"])
+                .args(&build_args)
                 .status()
                 .expect("build campaign binaries");
             assert!(status.success(), "cargo build for campaign binaries failed");
@@ -113,11 +122,9 @@ fn resolve_bins() -> &'static CampaignBins {
                 "cargo build for riffdb-client-python-native failed"
             );
         }
-        assert!(
-            python_native.is_file(),
-            "missing {}",
-            python_native.display()
-        );
+        for path in [&riffdb, &riffdbd, &driverd, &workload, &python_native] {
+            assert!(path.is_file(), "missing {}", path.display());
+        }
         CampaignBins {
             riffdb,
             riffdbd,

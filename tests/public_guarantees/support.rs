@@ -1700,21 +1700,38 @@ impl McpSession {
                 "arguments": arguments
             }
         });
-        let resp = mcp_http_post(
-            self.address,
-            &self.bearer_token,
-            Some(&self.session_id),
-            &serde_json::to_vec(&body)?,
-        )?;
-        if resp.status != 200 {
-            return Err(format!(
-                "MCP tools/call({name}) returned HTTP {}: {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            )
-            .into());
+        let payload = serde_json::to_vec(&body)?;
+        // Fast optimized test runs can exceed ADR-0008's post-authentication
+        // hosted MCP burst (16 calls, 4/s refill) when exercising many tool
+        // calls on one principal; retry boundedly on transport rate limiting.
+        for attempt in 0..10 {
+            let resp = mcp_http_post(
+                self.address,
+                &self.bearer_token,
+                Some(&self.session_id),
+                &payload,
+            )?;
+            if resp.status != 200 {
+                return Err(format!(
+                    "MCP tools/call({name}) returned HTTP {}: {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                )
+                .into());
+            }
+            let parsed = parse_mcp_json_body(&resp)?;
+            let rate_limited = parsed
+                .get("error")
+                .and_then(|err| err.get("message"))
+                .and_then(Value::as_str)
+                == Some("request rate limited");
+            if rate_limited && attempt < 9 {
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            return Ok(parsed);
         }
-        parse_mcp_json_body(&resp)
+        unreachable!("loop always returns on final attempt")
     }
 }
 

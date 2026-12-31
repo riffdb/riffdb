@@ -617,24 +617,7 @@ fn collect_mcp_grouped_rollup_pages(
                 serde_json::Value::String(cursor.clone()),
             );
         }
-        // Fast optimized runs can exceed ADR-0008's post-authentication MCP
-        // burst (16 calls, 4/s refill) across consecutive wide-page sweeps on
-        // the same hosted principal; retry boundedly on transport rate limit.
-        let mut rpc_resp = serde_json::Value::Null;
-        for attempt in 0..8 {
-            let candidate = call(mcp_tool, serde_json::Value::Object(args.clone()))?;
-            let rate_limited = candidate
-                .get("error")
-                .and_then(|err| err.get("message"))
-                .and_then(serde_json::Value::as_str)
-                == Some("request rate limited");
-            if rate_limited && attempt < 7 {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                continue;
-            }
-            rpc_resp = candidate;
-            break;
-        }
+        let rpc_resp = call(mcp_tool, serde_json::Value::Object(args))?;
         let raw_bytes = serde_json::to_vec(&rpc_resp)?.len();
         if raw_bytes > 4_194_304 {
             return Err(
@@ -806,24 +789,7 @@ fn collect_mcp_wide_pages(
                 serde_json::Value::String(cursor.clone()),
             );
         }
-        // Fast optimized runs can exceed ADR-0008's post-authentication MCP
-        // burst (16 calls, 4/s refill) across consecutive wide-page sweeps on
-        // the same hosted principal; retry boundedly on transport rate limit.
-        let mut rpc_resp = serde_json::Value::Null;
-        for attempt in 0..8 {
-            let candidate = call(mcp_tool, serde_json::Value::Object(args.clone()))?;
-            let rate_limited = candidate
-                .get("error")
-                .and_then(|err| err.get("message"))
-                .and_then(serde_json::Value::as_str)
-                == Some("request rate limited");
-            if rate_limited && attempt < 7 {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                continue;
-            }
-            rpc_resp = candidate;
-            break;
-        }
+        let rpc_resp = call(mcp_tool, serde_json::Value::Object(args))?;
         let raw_bytes = serde_json::to_vec(&rpc_resp)?.len();
         if raw_bytes > 4_194_304 {
             return Err(

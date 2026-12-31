@@ -9,6 +9,8 @@
 #   RIFFDB_TEST_RIFFDB_MCP_BIN      `riffdb-mcp` (riffdb-mcp-stdio)
 #   RIFFDB_TEST_RIFFDBD_BIN         `riffdbd` (riffdb-server)
 #   RIFFDB_TEST_RIFFDB_DRIVERD_BIN  `riffdb-driverd` (riffdb-driver-host)
+#   RIFFDB_TEST_CAMPAIGN_WORKLOAD_BIN
+#                                   `campaign_workload` (riffdb-ticketdesk)
 #   RIFFDB_TEST_RIFFDBD_ONLINE_CUTOVER_FIXTURE_BIN
 #                                   `riffdbd-online-cutover-fixture`
 #                                   (riffdb-server with test-fixtures)
@@ -84,6 +86,7 @@ for binary in "$@"; do
     riffdb-mcp) plain+=(riffdb-mcp-stdio:riffdb-mcp:RIFFDB_TEST_RIFFDB_MCP_BIN) ;;
     riffdbd) plain+=(riffdb-server:riffdbd:RIFFDB_TEST_RIFFDBD_BIN) ;;
     riffdb-driverd) plain+=(riffdb-driver-host:riffdb-driverd:RIFFDB_TEST_RIFFDB_DRIVERD_BIN) ;;
+    campaign_workload) plain+=(riffdb-ticketdesk:campaign_workload:RIFFDB_TEST_CAMPAIGN_WORKLOAD_BIN) ;;
     riffdbd-online-cutover-fixture) fixture=true ;;
     riffdb-client-python-native) python_native=true ;;
     *)

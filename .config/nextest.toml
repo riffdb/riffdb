@@ -32,6 +32,10 @@ slow-timeout = { period = "60s", terminate-after = 20 }
 command = { command-line = "scripts/nextest-sibling-binaries riffdb-client-python-native", relative-to = "workspace-root" }
 slow-timeout = { period = "60s", terminate-after = 20 }
 
+[scripts.setup.sibling-campaign-workload]
+command = { command-line = "scripts/nextest-sibling-binaries campaign_workload", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 20 }
+
 [[profile.default.scripts]]
 filter = 'binary_id(=riffdb-server::consumer_batched_acknowledgement) | binary_id(=riffdb-server::capability_lineage_outcomes) | binary_id(=riffdb-server::replication_control_plane) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::endurance_history)'
 setup = "sibling-clients"
@@ -43,6 +47,10 @@ setup = "sibling-daemons"
 [[profile.default.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-server::capability_lineage_outcomes) | binary_id(=riffdb-testkit-server::endurance_history)'
 setup = "sibling-python-native"
+
+[[profile.default.scripts]]
+filter = 'binary_id(=riffdb-testkit-server::endurance_history)'
+setup = "sibling-campaign-workload"
 
 [profile.ci]
 fail-fast = false
@@ -341,6 +349,13 @@ slow-timeout = { period = "30s", terminate-after = 10, grace-period = "10s" }
 filter = 'binary_id(=riffdb-testkit-server::release_format_compatibility) & test(=checked_release_manifest_and_fixture_inventory_are_current)'
 slow-timeout = { period = "30s", terminate-after = 12, grace-period = "10s" }
 
+[[profile.ci.overrides]]
+# ADR-0392 WP-993 follower rollover crash proof runs three full Hardened-profile
+# primary + follower crash/restart/rebuild lifecycles in one test; give it 240 s
+# under 4-vCPU CI load while keeping every crash edge and assertion.
+filter = 'binary_id(=riffdb-server::projection_sources_v3) & test(=follower_wp993::follower_rolls_over_before_applying_a_closure_breaking_prune)'
+slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+
 [[profile.ci.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence) | binary_id(=riffdb-testkit-server::saga_authority_boundary) | binary_id(=riffdb-testkit-server::zero_downtime_evolution)'
 list-wrapper = "harnessless"
@@ -361,3 +376,7 @@ setup = "sibling-daemons"
 [[profile.ci.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-server::capability_lineage_outcomes) | binary_id(=riffdb-testkit-server::endurance_history)'
 setup = "sibling-python-native"
+
+[[profile.ci.scripts]]
+filter = 'binary_id(=riffdb-testkit-server::endurance_history)'
+setup = "sibling-campaign-workload"

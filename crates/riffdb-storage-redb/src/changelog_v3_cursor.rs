@@ -1160,9 +1160,18 @@ pub(crate) fn fork_answer(
         return Ok((history.lineage(), Answer::Foreign));
     }
     let answer = if after == tail {
-        match fork_anchor(access, lineage, after) {
-            Ok(Some((_, anchor))) => Answer::Anchor(anchor),
-            Ok(None) | Err(_) => Answer::Unreadable,
+        if history.anchor().sequence().get() != 1 || history.minimum_resume() != history.anchor() {
+            // A subsequent lossless switchover (or retention advancement) moved
+            // this incarnation's minimum resume anchor past the initial fork
+            // receipt at sequence 1; the predecessor follower at `tail` is a
+            // valid prefix that must rebuild via `BehindAnchor` rather than
+            // retrying `Unreadable` forever.
+            Answer::BehindAnchor
+        } else {
+            match fork_anchor(access, lineage, after) {
+                Ok(Some((_, anchor))) => Answer::Anchor(anchor),
+                Ok(None) | Err(_) => Answer::Unreadable,
+            }
         }
     } else if after.sequence() < tail.sequence() {
         Answer::BehindAnchor

@@ -704,20 +704,21 @@ impl Binding {
             })?;
         // Wait until the metrics watch publishes the committed membership so
         // immediate follow-up checks (`members_caught_up`, `propose_membership`
-        // for the next phase) never observe the pre-change membership.
+        // for the next phase) never observe the pre-change membership. Check
+        // the current snapshot first so already-current callers (and
+        // deterministic simulation) schedule no extra timer.
         let mut watch = self.raft.metrics();
         let target = Some(response.log_id);
-        let _ = seam_ports::timeout(self.lease_duration, async {
-            loop {
-                if *watch.borrow_watched().membership_config.log_id() >= target {
-                    break;
+        if *watch.borrow_watched().membership_config.log_id() < target {
+            let _ = seam_ports::timeout(self.lease_duration, async {
+                while *watch.borrow_watched().membership_config.log_id() < target {
+                    if watch.changed().await.is_err() {
+                        break;
+                    }
                 }
-                if watch.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
-        .await;
+            })
+            .await;
+        }
         Ok(())
     }
 

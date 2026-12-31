@@ -290,6 +290,7 @@ async fn read_all(
 ) -> BTreeMap<u64, (i64, i64)> {
     let mut rows = BTreeMap::new();
     let mut cursor = None;
+    let deadline = Instant::now() + wait;
     loop {
         let response = client
             .query_projection(
@@ -311,11 +312,25 @@ async fn read_all(
             )
             .await
             .unwrap();
-        let Some(v1::query_projection_response::Result::Ready(ready)) = response.result else {
-            panic!(
-                "{node}: projection not Ready at applied sequence {sequence}: {:?}",
-                response.result
-            )
+        let ready = match response.result {
+            Some(v1::query_projection_response::Result::Ready(ready)) => ready,
+            // Server-side `wait_nanos` waits on lag once a projection is active,
+            // but initial `Building` returns immediately; retry within `wait`
+            // on the first page when the caller explicitly granted a wait budget.
+            Some(v1::query_projection_response::Result::Degraded(degraded))
+                if rows.is_empty()
+                    && matches!(
+                        degraded.reason.and_then(|r| r.reason),
+                        Some(v1::projection_unavailable_reason::Reason::Building(_))
+                    )
+                    && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+            other => {
+                panic!("{node}: projection not Ready at applied sequence {sequence}: {other:?}")
+            }
         };
         assert_eq!(
             ready
@@ -540,12 +555,15 @@ async fn standard_follower_sustains_burst_projection_tail_under_async_materializ
     assert_eq!(on_primary, recompute(&events));
 
     follower_applied(&mut reader, &admin, head).await;
+    // ADR-0392 decision 12: follower acknowledgement and applied-frontier
+    // visibility are independent of projection replay on tailing frames; wait
+    // server-side via `QueryProjection` for the background worker to catch up.
     let on_follower = read_all(
         &mut reader,
         &caller,
         &projection,
         head,
-        Duration::ZERO,
+        PRIMARY_WAIT,
         "follower",
     )
     .await;

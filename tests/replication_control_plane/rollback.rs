@@ -103,7 +103,8 @@ async fn switchover_settled(
             "switchover {from} -> {target} timed out"
         );
         match switchover(voters, from, target, fresh_request_id()).await {
-            Ok(Ok(status)) => break status,
+            Ok(Ok(status)) if status.designated_node_id == target => break status,
+            Ok(Ok(_)) => backoff.pause_async().await,
             Ok(Err(
                 v1::ClusterRefusal::TargetBehind
                 | v1::ClusterRefusal::InProgress

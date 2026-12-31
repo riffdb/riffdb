@@ -972,20 +972,57 @@ async fn a_designee_with_an_unmaterialized_suffix_replays_it_before_it_serves() 
         // journal tail; only release `fifo` once node 2 enters promotion drain
         // (`promotion-submitted\t2`, deterministic barrier, no sleep) so
         // Continue promotion itself materializes the unmaterialized suffix
-        // before serving.
-        let req = fresh_request_id();
+        // before serving. Retry transient `TargetBehind`/lease-miss answers so
+        // `expect_line` never stalls waiting for a switchover that already ended.
         let mut sw_client = voters.fixture.client(name(1)).await;
         let sw_admin = voters.admin.clone();
+        let sw_deadline = deadline;
         let switchover_task = tokio::spawn(async move {
-            sw_client
-                .change_cluster(
-                    v1::ChangeClusterRequest {
-                        request_id: req,
-                        change: Some(v1::change_cluster_request::Change::SwitchoverTo(2)),
-                    },
-                    &sw_admin,
-                )
-                .await
+            loop {
+                assert!(
+                    Instant::now() < sw_deadline,
+                    "Continue switchover to node 2 timed out"
+                );
+                let resp = sw_client
+                    .change_cluster(
+                        v1::ChangeClusterRequest {
+                            request_id: fresh_request_id(),
+                            change: Some(v1::change_cluster_request::Change::SwitchoverTo(2)),
+                        },
+                        &sw_admin,
+                    )
+                    .await;
+                match resp {
+                    Ok(v1::ChangeClusterResponse {
+                        result: Some(v1::change_cluster_response::Result::Changed(status)),
+                    }) if status.designated_node_id == 2 => return status,
+                    Ok(v1::ChangeClusterResponse {
+                        result: Some(v1::change_cluster_response::Result::Changed(_)),
+                    }) => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Ok(v1::ChangeClusterResponse {
+                        result: Some(v1::change_cluster_response::Result::Refused(code)),
+                    }) if code == v1::ClusterRefusal::TargetBehind as i32
+                        || code == v1::ClusterRefusal::InProgress as i32
+                        || code == v1::ClusterRefusal::NotLeader as i32 =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(err)
+                        if matches!(
+                            err.public_error().map(|p| p.kind()),
+                            Some(
+                                riffdb_errors::PublicErrorKind::StorageUnavailable
+                                    | riffdb_errors::PublicErrorKind::OutcomeUnknown
+                            )
+                        ) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    other => panic!("expected completed switchover, got {other:?}"),
+                }
+            }
         });
         expect_line(
             voters.node(2),
@@ -993,13 +1030,7 @@ async fn a_designee_with_an_unmaterialized_suffix_replays_it_before_it_serves() 
             deadline,
         );
         release_fifo(&fifo);
-        let sw_resp = switchover_task
-            .await
-            .expect("switchover task")
-            .expect("switchover RPC");
-        let Some(v1::change_cluster_response::Result::Changed(status)) = sw_resp.result else {
-            panic!("expected completed switchover, got {sw_resp:?}");
-        };
+        let status = switchover_task.await.expect("switchover task");
         assert_eq!(status.designated_node_id, 2);
 
         let _ = await_serving_primary(&voters, 2, deadline).await;

@@ -897,8 +897,9 @@ async fn real_daemon_fault_matrix_over_frozen_seeds_holds_single_writer_and_no_l
                 "seed {seed:#x}: switchover timed out"
             );
             match switchover(&voters, primary, transfer_target, fresh_request_id()).await {
-                Ok(Ok(_)) => break,
-                Ok(Err(
+                Ok(Ok(status)) if status.designated_node_id == transfer_target => break,
+                Ok(Ok(_))
+                | Ok(Err(
                     v1::ClusterRefusal::InProgress
                     | v1::ClusterRefusal::TargetBehind
                     | v1::ClusterRefusal::NotLeader,
@@ -927,6 +928,11 @@ async fn real_daemon_fault_matrix_over_frozen_seeds_holds_single_writer_and_no_l
         let after_sw_seq =
             record_write_released(&voters, &mut history, primary, take_probe(), deadline).await;
         await_follower_applied(&voters, former_primary, after_sw_seq, deadline).await;
+        // Ensure LEARNER has crossed the Phase 4 fork before Phase 5 kills the
+        // primary on odd seeds (creating a second fork): ADR-0410 anchors one
+        // predecessor incarnation, so a learner two forks behind cannot cross
+        // in place before Phase 6 ReplaceVoter.
+        await_follower_applied(&voters, LEARNER, after_sw_seq, deadline).await;
 
         // Kill at designation/transfer boundary: on odd seeds kill the newly
         // transferred primary right after designation; on even seeds kill a

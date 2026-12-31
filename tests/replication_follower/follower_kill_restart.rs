@@ -10,6 +10,8 @@ use riffdb_client_rust::{
     CallMetadata, NamedQuery, QueryOptions, RiffDbClient, app_v1, v1,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -65,9 +67,12 @@ const QUERY: &str = "query NoteTitle(
 }
 ";
 const ORGANIZATION: u8 = 0x47;
-/// The first note's id and request id, clear of the fixture's request ids.
-const FIRST: u8 = 0x40;
-const WRITES: u8 = 96;
+/// The first note's id, clear of the fixture's request ids.
+const FIRST: u32 = 0x40;
+/// Minimum writes committed; the writer keeps committing until after the
+/// follower restarts so optimized builds never finish the batch early.
+const MIN_WRITES: u32 = 96;
+const MAX_WRITES: u32 = 4096;
 /// Writes the follower applies before it is killed, and the writes the
 /// primary makes durable while it is down.
 const BEFORE_KILL: u64 = 12;
@@ -201,7 +206,22 @@ async fn authority(
     CallMetadata::authenticated(BearerCredential::new(&created.token).unwrap())
 }
 
-fn create_note(id: u8) -> v1::ExecuteCommandRequest {
+fn note_uuid(id: u32) -> [u8; 16] {
+    let mut bytes = [0x40_u8; 16];
+    bytes[12..16].copy_from_slice(&id.to_be_bytes());
+    bytes
+}
+
+fn note_request_id(id: u32) -> Vec<u8> {
+    let mut random = [0x50_u8; 10];
+    random[6..10].copy_from_slice(&id.to_be_bytes());
+    riffdb_types::RequestId::from_unix_milliseconds_and_random(1000, random)
+        .unwrap()
+        .as_bytes()
+        .to_vec()
+}
+
+fn create_note(id: u32) -> v1::ExecuteCommandRequest {
     let mut fields = [
         (
             "idempotency_key",
@@ -211,7 +231,10 @@ fn create_note(id: u8) -> v1::ExecuteCommandRequest {
             "organization_id",
             v1::value::Kind::UuidValue(vec![ORGANIZATION; 16]),
         ),
-        ("note_id", v1::value::Kind::UuidValue(vec![id; 16])),
+        (
+            "note_id",
+            v1::value::Kind::UuidValue(note_uuid(id).to_vec()),
+        ),
         ("title", v1::value::Kind::StringValue(format!("note {id}"))),
     ]
     .into_iter()
@@ -223,7 +246,7 @@ fn create_note(id: u8) -> v1::ExecuteCommandRequest {
     .collect::<Vec<_>>();
     fields.sort_by(|left, right| left.name.cmp(&right.name));
     v1::ExecuteCommandRequest {
-        request_id: request_id(id),
+        request_id: note_request_id(id),
         command_name: "CreateNote".into(),
         expected_contract_version: Some(1),
         input: Some(v1::Value {
@@ -232,7 +255,7 @@ fn create_note(id: u8) -> v1::ExecuteCommandRequest {
     }
 }
 
-fn title_query(module: [u8; 32], note: u8, head: u64) -> NamedQuery {
+fn title_query(module: [u8; 32], note: u32, head: u64) -> NamedQuery {
     NamedQuery::new(
         ApplicationContract::Active,
         QUERY_NAME,
@@ -244,7 +267,7 @@ fn title_query(module: [u8; 32], note: u8, head: u64) -> NamedQuery {
             ),
             (
                 "note_id".into(),
-                ApplicationValue::Uuid(ApplicationUuid::from_bytes([note; 16])),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes(note_uuid(note))),
             ),
         ]),
         None,
@@ -340,15 +363,22 @@ async fn a_follower_killed_alone_under_load_restarts_catches_up_and_serves_a_cau
     fixture.configure_follower(lineage, &replication);
     let mut follower = fixture.start("follower", Some("follower"));
 
-    // The primary commits continuously in its own task for the whole test.
+    // The primary commits continuously in its own task until after the follower
+    // has been killed, restarted, and resumed; at least MIN_WRITES are written.
     let (published, mut progress) = watch::channel(Vec::new());
+    let keep_writing = Arc::new(AtomicBool::new(true));
+    let writer_keep = Arc::clone(&keep_writing);
     let writer = tokio::spawn(async move {
-        for id in FIRST..FIRST + WRITES {
+        let mut written = 0_u32;
+        while written < MAX_WRITES && (written < MIN_WRITES || writer_keep.load(Ordering::Acquire))
+        {
+            let id = FIRST + written;
             let response = client.execute(create_note(id), &caller).await.unwrap();
             assert_eq!(response.outcome_type, "Created");
             published.send_modify(|commits| commits.push(response.commit_sequence));
+            written += 1;
         }
-        caller
+        (caller, written)
     });
 
     // The follower applies part of the stream, then is killed mid-stream.
@@ -358,7 +388,7 @@ async fn a_follower_killed_alone_under_load_restarts_catches_up_and_serves_a_cau
     assert!(!killed.status.success(), "the follower must die by SIGKILL");
     let killed_at = progress.borrow().len();
     assert!(
-        killed_at < usize::from(WRITES),
+        !writer.is_finished(),
         "the primary must still be writing when the follower is killed"
     );
     assert_killed_store_premise(&fixture.database("follower"));
@@ -380,26 +410,28 @@ async fn a_follower_killed_alone_under_load_restarts_catches_up_and_serves_a_cau
             cause.collect::<Vec<_>>().join("\n")
         );
     }
-    let restarted_at = progress.borrow().len();
     assert!(
-        restarted_at < usize::from(WRITES),
+        !writer.is_finished(),
         "the primary must still be writing when the follower restarts"
     );
+    keep_writing.store(false, Ordering::Release);
 
-    let caller = writer.await.unwrap();
+    let (caller, total_written) = writer.await.unwrap();
+    assert!(total_written >= MIN_WRITES);
+    let last_id = FIRST + total_written - 1;
     let last = *progress.borrow().last().unwrap();
     super::wait_for_commit(&fixture, &admin, last).await;
     let result = fixture
         .application_client_for("follower")
         .await
-        .execute_named_query(title_query(module, FIRST + WRITES - 1, last), &caller)
+        .execute_named_query(title_query(module, last_id, last), &caller)
         .await
         .expect("the restarted follower serves a causal read of the last write");
     assert_eq!(result.outcome, "Found");
     assert!(result.application_head >= last);
     assert_eq!(
         result.fields["note"].records[0].fields["title"],
-        ApplicationValue::String(format!("note {}", FIRST + WRITES - 1))
+        ApplicationValue::String(format!("note {last_id}"))
     );
 
     stop(&mut follower);
