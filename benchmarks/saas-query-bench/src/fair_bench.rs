@@ -463,7 +463,7 @@ const FAIR_QUERY_SOURCES: [(&str, &str); 6] = [
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FairScale {
-    /// Fast end-to-end verification scale (600 384-dim docs, 600 logs, 1k invoices, 1k tasks).
+    /// Fast end-to-end verification scale (1,600 384-dim docs, 600 logs, 1k invoices, 1k tasks).
     Smoke,
     /// Full steady-state benchmark scale (10,000 384-dim docs, 10,000 logs, 20,000 invoices, 20,000 tasks).
     Full,
@@ -492,7 +492,7 @@ impl FairScale {
     #[must_use]
     pub const fn docs_per_org(self) -> usize {
         match self {
-            Self::Smoke => 300,
+            Self::Smoke => 800,
             Self::Full => 2_000,
         }
     }
@@ -641,7 +641,7 @@ impl FairWorkloadKind {
                 "Both sides retrieve stemmed text hits first (RiffDB text_index vs PG19 GIN tsvector) then rerank those hits by exact 384-dim cosine + RRF (no HNSW)"
             }
             Self::TrigramRegexSnippets => {
-                "RiffDB pattern_index 3-gram prefilter + Thompson NFA vs PG19 GIN gin_trgm_ops + ~* + regexp_replace"
+                "RiffDB pattern_index 3-gram prefilter + Thompson NFA vs PG19 GiST gist_trgm_ops(siglen=256) + ~* + regexp_replace"
             }
             Self::SlaQuantilesWindow => {
                 "RiffDB covering-index quantiles/stddev vs PG19 covering-index single-sort PERCENTILE_DISC(ARRAY[...]) + native STDDEV_POP"
@@ -2709,6 +2709,9 @@ impl FairPostgresWorker {
                     body_tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED,
                     PRIMARY KEY (org_id, doc_id)
                 ) PARTITION BY LIST (org_id);
+                -- Keep 384-dim vectors inline (no out-of-line TOAST pointer chasing) so both
+                -- HNSW planner page-count estimates and hybrid rerank vector reads are fast.
+                ALTER TABLE fair_search_docs ALTER COLUMN embedding SET STORAGE PLAIN;
 
                 CREATE TABLE fair_doc_projects (
                     org_id TEXT NOT NULL,
@@ -2885,7 +2888,7 @@ impl FairPostgresWorker {
                      CREATE INDEX idx_fair_docs_p{org_idx}_fts \
                          ON fair_search_docs_p{org_idx} USING GIN (body_tsv);
                      CREATE INDEX idx_fair_logs_p{org_idx}_trgm \
-                         ON fair_service_logs_p{org_idx} USING GIN (line gin_trgm_ops);"
+                         ON fair_service_logs_p{org_idx} USING GIST (line gist_trgm_ops(siglen=256));"
                 ))
                 .map_err(|e| format!("pg build partition {org_idx} indexes: {e}"))?;
         }
@@ -2898,11 +2901,15 @@ impl FairPostgresWorker {
                 CREATE INDEX idx_fair_sla_covering
                     ON fair_sla_tasks (org_id, completed_at_ms DESC, task_id DESC)
                     INCLUDE (severity, environment, title, duration_ms);
-                VACUUM ANALYZE;
-                CHECKPOINT;
                 "#,
             )
-            .map_err(|e| format!("pg build covering indexes & analyze: {e}"))?;
+            .map_err(|e| format!("pg build covering indexes: {e:?}"))?;
+        client
+            .batch_execute("VACUUM ANALYZE;")
+            .map_err(|e| format!("pg vacuum analyze: {e:?}"))?;
+        client
+            .batch_execute("CHECKPOINT;")
+            .map_err(|e| format!("pg checkpoint: {e:?}"))?;
 
         Ok((pg_version, pgvector_version, seed_t0.elapsed()))
     }
@@ -2910,9 +2917,12 @@ impl FairPostgresWorker {
     fn connect(postgres_url: &str, profile: PostgresProfile) -> Result<Self, String> {
         let mut client =
             Client::connect(postgres_url, NoTls).map_err(|e| format!("pg worker connect: {e}"))?;
+        // Standard SSD / warm-cache planner setting (`random_page_cost = 1.1`) alongside
+        // `hnsw.ef_search = 64` so PostgreSQL naturally selects its partitioned HNSW index
+        // instead of falling back to brute-force Seq Scan under spinning-disk defaults (4.0).
         client
-            .batch_execute("SET hnsw.ef_search = 64;")
-            .map_err(|e| format!("SET hnsw.ef_search: {e}"))?;
+            .batch_execute("SET hnsw.ef_search = 64; SET random_page_cost = 1.1;")
+            .map_err(|e| format!("SET hnsw.ef_search / random_page_cost: {e}"))?;
         let stmt_vector = client
             .prepare(pg_sql_for(FairWorkloadKind::HnswVectorTopkJoin, profile))
             .map_err(|e| format!("prepare vector: {e}"))?;
@@ -3064,8 +3074,8 @@ fn capture_and_verify_pg_plans(
     let mut client =
         Client::connect(postgres_url, NoTls).map_err(|e| format!("pg explain connect: {e}"))?;
     client
-        .batch_execute("SET hnsw.ef_search = 64;")
-        .map_err(|e| format!("SET hnsw.ef_search: {e}"))?;
+        .batch_execute("SET hnsw.ef_search = 64; SET random_page_cost = 1.1;")
+        .map_err(|e| format!("SET hnsw.ef_search / random_page_cost: {e}"))?;
 
     let mut plans = Vec::new();
     for profile in [PostgresProfile::Minimal, PostgresProfile::SafeApp] {
@@ -3181,7 +3191,7 @@ fn capture_and_verify_pg_plans(
                 FairWorkloadKind::TrigramRegexSnippets => {
                     if !indexes.iter().any(|i| i.contains("_trgm")) {
                         return Err(format!(
-                            "fairness gate failed: PG {:?} trigram_regex_snippets did not use GIN trigram index (indexes={indexes:?}, nodes={node_types:?})",
+                            "fairness gate failed: PG {:?} trigram_regex_snippets did not use pg_trgm index (indexes={indexes:?}, nodes={node_types:?})",
                             profile
                         ));
                     }
@@ -3744,7 +3754,7 @@ mod tests {
         assert_eq!(artifacts.query_module.queries().len(), 6);
         let ds = FairDataset::generate(FairScale::Smoke);
         assert_eq!(ds.orgs.len(), 2);
-        assert_eq!(ds.docs.len(), 600);
+        assert_eq!(ds.docs.len(), 1_600);
         assert_eq!(ds.docs[0].embedding.len(), FAIR_VECTOR_DIM);
         assert_eq!(ds.vector_queries.len(), 32);
         for vq in &ds.vector_queries {

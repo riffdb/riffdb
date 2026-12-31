@@ -214,6 +214,7 @@ pub(crate) struct VectorJoin<'a> {
     pub(crate) program: &'a QueryAccessProgramV1,
     pub(crate) parameters: &'a QueryParameters,
     pub(crate) policy: &'a riffdb_policy::PolicyScopedView,
+    pub(crate) ann_configured: bool,
 }
 
 impl VectorJoin<'_> {
@@ -258,10 +259,23 @@ impl VectorJoin<'_> {
             .query_executor
             .as_ref()
             .ok_or_else(PublicError::storage_unavailable)?;
-        let ranked = riffdb_query_executor::QueryNearestPage {
-            rows,
-            scanned_rows: nearest.scanned_rows,
+        // For ANN-configured vector fields (ADR-0255), the columnar vector provider
+        // already enforced the contract's ANN partition ceiling (`MAX_VECTOR_ANN_THRESHOLD_ROWS_PER_ORG`)
+        // for both warm approximate HNSW searches and cold-cache / pageable exact
+        // fallbacks, and returned only the pre-ranked top-K rows. Bound the scan
+        // count passed to the dependent join executor to the exact-scan fuel
+        // allowance so ANN partitions larger than `MAX_EXACT_VECTOR_PARTITION_ROWS_V1`
+        // (500) are not refused as `FuelExhausted`, while undeclared exact-only fields
+        // continue to enforce the exact ceiling unchanged.
+        let scanned_rows = if self.ann_configured {
+            nearest
+                .scanned_rows
+                .min(riffdb_types::MAX_EXACT_VECTOR_PARTITION_ROWS_V1)
+                .max(rows.len() as u64)
+        } else {
+            nearest.scanned_rows
         };
+        let ranked = riffdb_query_executor::QueryNearestPage { rows, scanned_rows };
         let snapshot =
             riffdb_query_executor::with_ingress_page_budget_v1(context.ingress(), || {
                 executor.execute_vector_join(

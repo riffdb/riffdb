@@ -3859,6 +3859,11 @@ async fn execute_projected_vector_named_query(
         .schema()
         .vector_field_spec(source.internal_entity_id(), source.internal_field_id())
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    let ann_configured = bundle
+        .bundle()
+        .schema()
+        .vector_ann_spec(source.internal_entity_id(), source.internal_field_id())
+        .is_some();
     let production = bundle
         .bundle()
         .schema()
@@ -4075,6 +4080,7 @@ async fn execute_projected_vector_named_query(
                 program: &program,
                 parameters: &parameters,
                 policy: row_policy.as_ref(),
+                ann_configured,
             }),
         ) {
             Ok(paginated) => paginated,

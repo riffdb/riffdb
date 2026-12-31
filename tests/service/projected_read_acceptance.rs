@@ -2656,6 +2656,8 @@ struct CacheControlledVectorProvider {
     organization: [u8; 16],
     /// Each request's K and whether it required the exact search path.
     requests: std::sync::Mutex<Vec<(u32, bool)>>,
+    /// Partition scan count reported by the vector provider.
+    scanned_rows: u64,
 }
 
 /// Exact distance order of the five documents.
@@ -2723,7 +2725,7 @@ impl riffdb_service::VectorProjectionPort for CacheControlledVectorProvider {
                 primary_key_fields: primary_key_fields.clone(),
                 projected_fields: vec![*title],
                 rows,
-                scanned_rows: 5,
+                scanned_rows: self.scanned_rows,
                 search_kind,
                 ann_stats: None,
             },
@@ -2750,6 +2752,7 @@ fn vector_pages_keep_one_ranking_when_the_graph_cache_warms_between_pages() {
             fields: std::sync::OnceLock::new(),
             organization,
             requests: std::sync::Mutex::new(Vec::new()),
+            scanned_rows: 5,
         });
         let (mut harness, module_hash) = ServiceHarness::vector_board_named_query(
             "SimilarDocuments",
@@ -4171,6 +4174,7 @@ fn named_vector_join_hydrates_only_matching_tickets_at_the_ranked_epoch() {
             fields: std::sync::OnceLock::new(),
             organization,
             requests: std::sync::Mutex::new(Vec::new()),
+            scanned_rows: 5,
         });
         let query = SIMILAR_DOCUMENTS_QUERY
             .replace("freshness available", "freshness bounded max_lag_ms 1000")
@@ -4285,6 +4289,127 @@ fn named_vector_join_hydrates_only_matching_tickets_at_the_ranked_epoch() {
                 .and_then(|error| error.application_code_hint()),
             Some(riffdb_errors::ApplicationErrorCode::CursorInvalid)
         );
+        harness.stop_coordinator();
+    });
+}
+
+/// An ANN-configured vector-join query over an organization partition larger
+/// than `MAX_EXACT_VECTOR_PARTITION_ROWS_V1` (500) must hydrate its dependent
+/// join rows on both warm HNSW (`Approximate`) and cold-cache (`Exact`) paths
+/// instead of failing with `ResponseTooLarge` (`FuelExhausted`).
+#[test]
+// req: QRY-001, QRY-002, VEC-009, VEC-011
+fn named_approximate_vector_join_succeeds_above_exact_scan_ceiling() {
+    run_async_threads(4, async move {
+        let organization = uuid(0x46);
+        let provider = Arc::new(CacheControlledVectorProvider {
+            expected_limits: (None, None),
+            epoch: std::sync::OnceLock::new(),
+            warm: std::sync::atomic::AtomicBool::new(true),
+            fields: std::sync::OnceLock::new(),
+            organization,
+            requests: std::sync::Mutex::new(Vec::new()),
+            scanned_rows: 2_000,
+        });
+        let query = SIMILAR_DOCUMENTS_QUERY
+            .replace("$k: Limit<4> = 2", "$k: Limit<4> = 4")
+            .replace(
+                "return Found { results: results { document_id title } }",
+                r#"many tickets from Ticket
+                for each doc in results
+                where organization_id == $organization_id && project_id == doc.document_id
+                order by status asc, ticket_id asc
+                take 2 per doc
+            return Found { results: results { document_id title tickets: tickets { title } } }"#,
+            );
+        let (mut harness, module_hash) =
+            ServiceHarness::vector_board_named_query("SimilarDocuments", &query, provider.clone());
+        provider
+            .fields
+            .set(harness.vector_board_document_fields())
+            .unwrap();
+        let ticket = harness.create_ticket_request(
+            "ann-joined",
+            organization,
+            uuid(0x88),
+            similar_document_id(2),
+            uuid(0x52),
+            uuid(0x53),
+            "Open",
+            "ann-joined",
+        );
+        let epoch = journaled(&harness, 0x70, ticket).await;
+        provider.epoch.set(epoch).unwrap();
+
+        let request = || {
+            NamedSymbolicQueryRequest::new(
+                SymbolicContractSelector::active(),
+                "SimilarDocuments".to_owned(),
+                Some(module_hash),
+                SymbolicQueryParameters::new(BTreeMap::from([
+                    (
+                        "organization_id".to_owned(),
+                        SubmittedValue::Uuid(organization),
+                    ),
+                    (
+                        "query_vec".to_owned(),
+                        SubmittedValue::Vector(
+                            riffdb_types::CanonicalVector::new(vec![1., 0., 0., 0.]).unwrap(),
+                        ),
+                    ),
+                ]))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+
+        // Approximate (HNSW) search on a 2,000-row partition succeeds through the dependent join.
+        let (ctx, _guard) = harness.context(0x71);
+        let page = harness
+            .service
+            .execute_named_symbolic_query(ctx, request())
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "approximate vector join above 500 partition rows must succeed: {:?}",
+                    failure.public_error()
+                )
+            });
+        let Some(SymbolicResultField::Many(rows)) = page.fields().get("results") else {
+            panic!("ranked roots")
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].fields()["document_id"],
+            CanonicalValue::Uuid(similar_document_id(2))
+        );
+        assert_eq!(rows[0].nested()["tickets"].len(), 1);
+        assert_eq!(
+            rows[0].nested()["tickets"][0].fields()["title"],
+            CanonicalValue::string("ann-joined").unwrap()
+        );
+
+        // Cold-cache exact fallback on the same ANN-configured field with 2,000
+        // partition rows also hydrates the dependent join while the HNSW graph warms.
+        provider
+            .warm
+            .store(false, std::sync::atomic::Ordering::Release);
+        let (ctx, _guard) = harness.context(0x72);
+        let cold_page = harness
+            .service
+            .execute_named_symbolic_query(ctx, request())
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "cold-cache exact fallback on ANN-configured vector join must succeed: {:?}",
+                    failure.public_error()
+                )
+            });
+        let Some(SymbolicResultField::Many(cold_rows)) = cold_page.fields().get("results") else {
+            panic!("ranked roots")
+        };
+        assert_eq!(cold_rows.len(), 1);
+        assert_eq!(cold_rows[0].nested()["tickets"].len(), 1);
         harness.stop_coordinator();
     });
 }
