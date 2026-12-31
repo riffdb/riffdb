@@ -1,9 +1,10 @@
 //! Checked wire observations. No constructor here authenticates a remote peer.
 use riffdb_auth::{ChangelogHistoryPointV3 as Point, ChangelogTransactionSequence as Sequence};
 use riffdb_proto::v1;
+#[cfg(any(test, feature = "client"))]
+use riffdb_service::PrimaryFenceSourceEvidenceV1 as EvidenceV1;
 use riffdb_service::{
-    PrimaryFenceRequestV1, PrimaryFenceSourceEvidenceV1 as EvidenceV1,
-    PrimaryFenceSourceEvidenceV2 as Evidence, ReplicationFailure as Failure,
+    PrimaryFenceRequestV1, PrimaryFenceSourceEvidenceV2 as Evidence, ReplicationFailure as Failure,
     ReplicationStreamErrorV3 as Error,
 };
 use riffdb_types::{

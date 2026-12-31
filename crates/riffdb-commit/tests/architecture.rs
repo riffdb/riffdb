@@ -473,7 +473,7 @@ fn command_validation_seals_one_exact_attempt_before_index_or_record_authority()
         "facts.matches_command(resolved.plan(), normalized_input)",
         "struct TransactionCurrentValues",
         "input: CanonicalRecord",
-        "bindings: Box<[PositionedBindingRecord]>",
+        "bindings: Box<[Option<PositionedBindingRecord>]>",
         "roots: Box<[PositionedRootRecord]>",
         "record.schema_binding().matches_plan(plan)",
     ] {

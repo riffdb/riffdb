@@ -1115,11 +1115,11 @@ fn create_user(key: &str, user: u32, email: &str) -> TestResult<ApplicationComma
     )
 }
 
-fn is_execution_failure(error: &ApplicationClientError) -> bool {
+fn is_unique_conflict_rejection(error: &ApplicationClientError) -> bool {
     matches!(
         error,
         ApplicationClientError::Client(ClientError::Application(error))
-            if error.code() == riffdb_client_rust::ApplicationErrorCode::CommandExecutionFailed
+            if error.code() == riffdb_client_rust::ApplicationErrorCode::InputInvalid
     )
 }
 
@@ -1248,13 +1248,13 @@ async fn resume_behind_an_unpublished_commit(end: ResumedEnd) -> TestResult<()> 
         ResumedEnd::FailsOnUniqueEmail => {
             let failed = resumed.expect_err("the resumed command conflicts with the rival");
             assert!(
-                is_execution_failure(&failed),
-                "the resumed pending admission fails as an execution failure, got: {failed:?}"
+                is_unique_conflict_rejection(&failed),
+                "the resumed pending admission fails as InputInvalid on unique conflict, got: {failed:?}"
             );
-            let replayed = repeated.expect_err("the stored execution failure replays");
+            let replayed = repeated.expect_err("the stored unique-conflict rejection replays");
             assert!(
-                is_execution_failure(&replayed),
-                "the stored execution failure replays, got: {replayed:?}"
+                is_unique_conflict_rejection(&replayed),
+                "the stored unique-conflict rejection replays, got: {replayed:?}"
             );
             None
         }

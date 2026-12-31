@@ -255,7 +255,16 @@ fn parse_rust_enum_variants_with_subcommands(
         {
             if let Some((_, ty_part)) = trimmed.split_once(':') {
                 let raw_ty = ty_part.trim().trim_end_matches(',').trim();
-                let short_ty = raw_ty.rsplit("::").next().unwrap_or(raw_ty).to_owned();
+                let unwrapped = raw_ty
+                    .strip_prefix("Option<")
+                    .and_then(|s| s.strip_suffix('>'))
+                    .unwrap_or(raw_ty)
+                    .trim();
+                let short_ty = unwrapped
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(unwrapped)
+                    .to_owned();
                 if let Some(last) = variants.last_mut() {
                     last.1 = Some(short_ty);
                 }

@@ -16,10 +16,12 @@
 //! credential changes nothing.
 
 use super::*;
+#[cfg(feature = "client")]
+use riffdb_proto::control::{CONTROL_APPEND_BATCH_PATH_V1, MAX_CONTROL_APPEND_BATCH_BYTES_V1};
 use riffdb_proto::control::{
-    CONTROL_APPEND_BATCH_PATH_V1, CONTROL_PLANE_SERVICE_V1, ControlAppendBatchReplyItemV1,
-    ControlAppendBatchReplyStatusV1, ControlAppendBatchRequestV1, ControlAppendBatchResponseV1,
-    ControlRpcMethodV1, ControlRpcRouteV1, MAX_CONTROL_APPEND_BATCH_BYTES_V1,
+    CONTROL_PLANE_SERVICE_V1, ControlAppendBatchReplyItemV1, ControlAppendBatchReplyStatusV1,
+    ControlAppendBatchRequestV1, ControlAppendBatchResponseV1, ControlRpcMethodV1,
+    ControlRpcRouteV1,
 };
 
 /// The DER leaf certificate a connection's TLS client presented, carried

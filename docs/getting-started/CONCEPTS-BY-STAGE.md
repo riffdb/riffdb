@@ -24,17 +24,22 @@ needs it.
 For ordinary local development, you only need three commands:
 
 ```bash
-riffdb check        # compile sources, refresh lock and typed SDK bindings
-riffdb dev          # start a local database and watch or run your app
-riffdb push         # deploy reviewed changes to a running database
+# Compile sources, refresh lock, and regenerate typed SDK bindings
+riffdb check
+# Start a local database and watch or run your app
+riffdb dev
+# Deploy reviewed changes to a running database
+riffdb push
 ```
 
 When a local `riffdb dev` session is running in another terminal, inspect it
 with:
 
 ```bash
-riffdb dev status   # concise session, contract, module, and surface summary
-riffdb dev inspect  # detailed entities, commands, queries, indexes, and quick commands
+# Concise session, contract, module, and surface summary
+riffdb dev status
+# Detailed entities, commands, queries, indexes, and quick commands
+riffdb dev inspect
 ```
 
 The lower-level `riffdb application ...`, `riffdb contract ...`,

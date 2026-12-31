@@ -1648,7 +1648,7 @@ fn publish_compiled_application_lock(
     for (path, bytes) in &compiled.outputs {
         atomic_write_workspace(root, path, bytes)?;
     }
-    cache_current_contract_source(source_path, root, lineage, version);
+    cache_current_contract_source(source_path, root, version);
     archive_compiled_migrations(root, compiled, version);
     let lock_path = workspace_lock_path(root, lock_path)?;
     atomic_write_absolute(&lock_path, compiled.lock.canonical_bytes())?;
@@ -1678,7 +1678,7 @@ fn publish_compiled_project_lock(
             atomic_write_workspace(root, path, bytes)?;
         }
     }
-    cache_current_contract_source(source_path, root, lineage, version);
+    cache_current_contract_source(source_path, root, version);
     archive_compiled_migrations(root, compiled, version);
     let lock_path = workspace_lock_path(root, None)?;
     atomic_write_absolute(&lock_path, compiled.lock.canonical_bytes())
@@ -3253,20 +3253,14 @@ fn find_lineage_source_matching(
     None
 }
 
-fn cache_current_contract_source(source_path: &Path, root: &Path, lineage: &str, version: u64) {
+fn cache_current_contract_source(source_path: &Path, root: &Path, version: u64) {
     let Ok(contract_source) = application_contract_source(source_path) else {
         return;
     };
-    let cache_dir = lineage_cache_dir(root, lineage);
-    if fs::create_dir_all(&cache_dir).is_ok() {
-        let _ = atomic_write_absolute(
-            &cache_dir.join(format!("v{version}.riff")),
-            contract_source.as_bytes(),
-        );
-    }
     // Persist the current contract source in version-controlled `generated/lineage/`
     // starting at v1 so a teammate checking out v1 without `.riffdb/` who upgrades
-    // directly to v2 retains `v1.riff` for `riffdb dev` lineage replay.
+    // directly to v2 retains `v1.riff` for `riffdb dev` lineage replay without
+    // creating `.riffdb/` during offline locking.
     let gen_dir = generated_lineage_dir(root);
     if fs::create_dir_all(&gen_dir).is_ok() {
         let _ = atomic_write_absolute(
@@ -4207,11 +4201,26 @@ fn write_repository(
         )
         .as_bytes(),
     )?;
+    let generator_name = match language {
+        ScaffoldLanguage::Rust => "rust",
+        ScaffoldLanguage::Go => "go",
+        ScaffoldLanguage::Typescript => "typescript",
+        ScaffoldLanguage::Python => "python",
+    };
+    let project_toml = format!(
+        "[client]\nendpoint = \"http://127.0.0.1:7443\"\ndatabase = \"default\"\n\n[project]\nschema = \"riffdb.application.json\"\ngenerators = [\"{generator_name}\"]\n"
+    );
+    write_file(root, "riffdb.toml", project_toml.as_bytes())?;
     write_file(root, "riffdb.application.json", application_source)?;
     write_file(root, DEFAULT_LOCK_PATH, application_lock)?;
     write_file(root, EXACT_MANIFEST_PATH, exact_manifest)?;
     write_file(root, binding_path, binding_contents.as_bytes())?;
     write_file(root, CONTRACT_BUNDLE_ARTIFACT_PATH, contract_bundle)?;
+    write_file(
+        root,
+        "generated/lineage/v1.riff",
+        contract_source.as_bytes(),
+    )?;
     write_file(
         root,
         "README.md",

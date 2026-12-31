@@ -332,6 +332,23 @@ fn riffdb_new_emits_pretty_v7_single_language_scaffold() {
             app_dir.join(expected_path).is_file(),
             "missing selected binding {expected_path}"
         );
+        assert!(
+            app_dir.join("riffdb.toml").is_file(),
+            "riffdb new --language {language} must emit riffdb.toml for push/diff/status/migrate"
+        );
+        let riffdb_toml =
+            fs::read_to_string(app_dir.join("riffdb.toml")).expect("read riffdb.toml");
+        assert!(
+            riffdb_toml.contains(&format!("generators = [\"{expected_key}\"]")),
+            "riffdb.toml for {language} must select {expected_key}, got:\n{riffdb_toml}"
+        );
+        assert_eq!(
+            fs::read_to_string(app_dir.join("generated/lineage/v1.riff"))
+                .expect("read generated/lineage/v1.riff"),
+            fs::read_to_string(app_dir.join("riffdb/contract.riff"))
+                .expect("read riffdb/contract.riff"),
+            "riffdb new --language {language} must persist generated/lineage/v1.riff matching v1 contract"
+        );
         for forbidden in forbidden_paths {
             assert!(
                 !app_dir.join(forbidden).exists(),
