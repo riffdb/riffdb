@@ -660,7 +660,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "riffdb-client-rust"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -679,21 +679,21 @@ dependencies = [
 
 [[package]]
 name = "riffdb-config"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ring",
 ]
 
 [[package]]
 name = "riffdb-errors"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-types",
 ]
 
 [[package]]
 name = "riffdb-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "crc32c",
@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-types"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "caseless",
  "hmac",

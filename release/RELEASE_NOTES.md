@@ -1,3 +1,35 @@
+# RiffDB v0.3.1
+
+`v0.3.1` is a drop-in compatible patch release in the `0.3.x` series (same durable epoch 2, writer 10 format; same gRPC/MCP wire protocol; same contract/query IR) delivering correctness fixes surfaced by downstream adapter qualification (`riffdb-langgraph`, `riffdb-mlflow`), bundled single-install CLI distribution, major developer-experience upgrades, the Astro Starlight documentation portal, PostgreSQL 19 benchmark comparators, and dependency security/maintenance upgrades.
+
+## Engine, compiler, and query fixes
+
+- **Decision-selected mutation coverage & constant write-graph charging (`ADR-0448`, `WP-1068`, `WP-1069`):**
+  - Commit validation now evaluates compiler-sealed `decide` predicates per batch ordinal so unselected branch-local `init_or_mutate` slots do not trigger false duplicate-target `Integrity` / `AuditUnavailable` faults, while still enforcing strict target uniqueness and commit checks across all executed mutations (`riffdb-langgraph`).
+  - Static command write-graph accounting (`RDB-C020`) now charges unconditionally assigned constant literal expressions at their canonical encoded byte length instead of field type maximum while preserving type-maximum charges for unoverwritten `InitOrMutate` initializers and retaining the 4 MiB write-graph ceiling (`riffdb-mlflow`).
+- **Schema evolution, vector streaming, and reactive watch fixes:**
+  - Preserved `text_index` identities across contract upgrades and fixed sorted-query schema evolution, child-entity vector deployment, unique conflict lifting, and migration vector diagnostics.
+  - Allowed non-alphabetical watch parameters in reactive live queries and fixed 4096-dimension V2 columnar vector streaming.
+  - Fixed anonymous-return Python query code generation.
+
+## CLI, packaging, and developer experience
+
+- **Bundled `riffdbd` in CLI packages:** npm `@riffdb/cli`, PyPI `riffdb-cli`, and `riffdb-install` now bundle `riffdbd` directly so `riffdb new` and `riffdb dev` work out of the box from a single install.
+- **New workflow commands:** Added `riffdb check`, `riffdb dev status`, and `riffdb dev inspect`, with `v2+` evolved contract support, online dev migration replay, archived contract/migration lineage under `generated/lineage/`, and `riffdb.toml` + v1 lineage emission in `riffdb new`.
+- **Watch mode and process hygiene:** Fixed `--watch` semantic diffing, SDK hash parity, live deploy/rebind, single-reload sync-manifest handling, order-independent sessions, SIGTERM wrapper propagation, and reparented grandchild process-tree cleanup.
+- **Diagnostics and guides:** Upgraded `RDB-S004` keyword help, Python fallback diagnostics, and lock diagnostics; added progressive DX guides (`CONCEPTS-BY-STAGE`, `DATA-MODEL-DESIGN`, `DYNAMIC-TABLES`, `EVOLUTION-WALKTHROUGH`) backed by executable cookbook tests.
+
+## Documentation portal, dependencies, and PostgreSQL 19 benchmarks
+
+- **Astro Starlight handbook:** Migrated the public documentation site from mdBook to Astro Starlight with `llms.txt` / `llms-full.txt`, raw Markdown views, installable agent skills, custom `.riff`/`.riffq` Shiki syntax highlighting, and generated versioned grammar references.
+- **Dependency upgrades:** Upgraded Rust (including `openraft 0.10.2`), TypeScript, Astro, and Python dependencies across workspace and example lockfiles.
+- **C4D native PostgreSQL 19.0 benchmark report (`290be9cdd`, 31 December 2026):**
+  Moved all active PostgreSQL comparators and CI preflights from PostgreSQL 18 to PostgreSQL 19 (preserving validation of historical PostgreSQL 18.4 receipts) and verified the full suite on an 8-vCPU `AMD EPYC 9B45` host (`native_loopback`, `same_device: true`, PostgreSQL `19.0`, 3-run medians) in [v0.3.1-native-postgresql-19-c4d-2026-12.md](https://github.com/riffdb/riffdb/blob/v0.3.1/docs/performance/v0.3.1-native-postgresql-19-c4d-2026-12.md):
+  - 7-read `adr_0339` mix (`c = 32`, public gRPC): RiffDB **21,106 QPS** (`3,472 µs` p99) vs native PostgreSQL 19.0 `safe-app` **19,441 QPS** (`6,453 µs` p99; **+8.6% QPS, −46.2% p99**) and `minimal` **21,235 QPS** (`5,988 µs` p99; QPS parity, **−42.0% p99**); in-process RiffDB **349,230 QPS** (`89 µs` p99).
+  - Unary advanced reads (`c = 1`, public gRPC): stemmed fuzzy BM25 + snippets **7,953 QPS** (`119 µs` p50, **2.06×–2.20× faster** than PG 19.0) and hybrid vector + BM25 RRF **7,615 QPS** (`121 µs` p50, **2.20×–2.37× faster** than PG 19.0).
+  - `saas_analytics_mix` (`c = 32`): RiffDB public gRPC **26,377 QPS** (`2,441 µs` p99) vs native PostgreSQL 19.0 `safe-app` **24,936 QPS** (`4,621 µs` p99; **+5.8% QPS, −47.2% p99**) and `minimal` **28,904 QPS** (`4,339 µs` p99; **−43.7% p99**).
+  - `app-baseline` (`c = 8`, both profiles `eligible: true` and `stable: true`): interactive RiffDB **12,631 ops/s** (`245.8 µs` p50 / `2,490.4 µs` p99) vs native PostgreSQL 19.0 `minimal` **53,436 ops/s** (`25.6 µs` p50 / `1,179.6 µs` p99); write-only RiffDB **2,384 ops/s** (`2,228.2 µs` p50 / `2,752.5 µs` p95 / `28,311.6 µs` p99) vs native PostgreSQL 19.0 `minimal` **8,518 ops/s** (`917.5 µs` p50 / `1,245.2 µs` p95 / `1,703.9 µs` p99).
+
 # RiffDB v0.3.0
 
 ## Capability lineage and durable compatibility

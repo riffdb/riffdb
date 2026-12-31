@@ -1,0 +1,272 @@
+contract DriverConformance version 1 {
+  enum AccountState {
+    Open,
+    Closed,
+  }
+
+  entity Item {
+    key (organization_id: uuid, item_id: uuid)
+    field title: string<128>
+    field secret token_digest: string<128>
+    field created_at: timestamp
+    index by_title (organization_id, title, item_id) text_key(title, binary_utf8_v1)
+    index by_item_title (organization_id, item_id, title) text_key(title, binary_utf8_v1)
+  }
+
+  entity OneTimeToken {
+    key (organization_id: uuid, token_id: uuid)
+    field identifier: string<256>
+    field secret value: string<512>
+    field expires_at: timestamp
+    field issued_at: timestamp
+    delete_policy no_inbound
+  }
+
+  entity BudgetAccount {
+    key (organization_id: uuid, account_id: uuid)
+    field state: AccountState
+    field credit_limit: i64
+    field spent: i64
+    field note: string<128>
+  }
+
+  entity WideNote {
+    key (organization_id: uuid, note_seq: i64)
+    field note_text: string<1048576>
+    field note_blob: bytes<1048576>
+    index by_seq (organization_id, note_seq)
+  }
+
+  entity Slot {
+    key (organization_id: uuid, slot_id: uuid)
+    field capacity: i64
+    field held: i64
+  }
+
+  aggregate ItemRoot {
+    root Item
+    partition_by organization_id
+    conflict_key (organization_id, item_id)
+  }
+
+  aggregate TokenRoot {
+    root OneTimeToken
+    partition_by organization_id
+    conflict_key (organization_id, token_id)
+  }
+
+  aggregate BudgetAccountRoot {
+    root BudgetAccount
+    partition_by organization_id
+    conflict_key (organization_id, account_id)
+    invariant within_budget: spent <= credit_limit
+  }
+
+  aggregate WideNoteRoot {
+    root WideNote
+    partition_by organization_id
+    conflict_key (organization_id, note_seq)
+  }
+
+  aggregate SlotRoot {
+    root Slot
+    partition_by organization_id
+    conflict_key (organization_id, slot_id)
+    invariant within_capacity: held <= capacity
+  }
+
+  workflow BudgetAccountLifecycle {
+    entity BudgetAccount
+    state state
+    initial Open
+    transition ReviseNote from (Open) to Open
+  }
+
+  command CreateItem {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input item_id: uuid
+    input title: string<128>
+    input token_digest: string<128>
+    idempotency_key idempotency_key
+    create Item(organization_id, item_id) as item
+      else ItemExists { item_id: item_id }
+    set item.title = title
+    set item.token_digest = token_digest
+    set item.created_at = tx.time
+    return Created {}
+  }
+
+  command IssueToken {
+    input request_id: uuid
+    input organization_id: uuid
+    input token_id: uuid
+    input identifier: string<256>
+    input value: string<512>
+    input expires_at: timestamp
+    service issued_at: transaction_time
+    idempotency_key request_id
+    create OneTimeToken(organization_id, token_id) as token else TokenAlreadyExists {}
+    set token.identifier = identifier
+    set token.value = value
+    set token.expires_at = expires_at
+    set token.issued_at = issued_at
+    return TokenIssued { token_id: token.token_id, issued_at: token.issued_at }
+  }
+
+  command ConsumeToken {
+    input request_id: uuid
+    input organization_id: uuid
+    input token_id: uuid
+    idempotency_key request_id
+    delete OneTimeToken(organization_id, token_id) as token else TokenMissing {}
+    require token_unexpired: tx.time <= token.expires_at else TokenExpired {}
+    return TokenConsumed {
+      token_id: token.token_id,
+      identifier: token.identifier,
+      value: token.value reveals token.value,
+      expires_at: token.expires_at,
+      issued_at: token.issued_at
+    }
+  }
+
+  command OpenBudgetAccount {
+    input request_id: string<128>
+    input organization_id: uuid
+    input account_id: uuid
+    input credit_limit: i64
+    input note: string<128>
+    idempotency_key request_id
+    create BudgetAccount(organization_id, account_id) as account
+      else AccountExists {}
+    set account.credit_limit = credit_limit
+    set account.spent = 0
+    set account.note = note
+    return AccountOpened { spent: account.spent }
+  }
+
+  command RecordSpend {
+    input request_id: string<128>
+    input organization_id: uuid
+    input account_id: uuid
+    input amount: i64
+    idempotency_key request_id
+    mutate BudgetAccount(organization_id, account_id) as account
+      else AccountMissing {}
+    set account.spent = account.spent + amount
+    return SpendRecorded { spent: account.spent }
+  }
+
+  command ReviseBudgetNote {
+    input request_id: string<128>
+    input organization_id: uuid
+    input account_id: uuid
+    input expected_revision: u64
+    input note: string<128>
+    idempotency_key request_id
+    mutate BudgetAccount(organization_id, account_id) as account
+      else AccountMissing {}
+    transition ReviseNote on account revision expected_revision
+      stale StaleRevision {}
+      illegal AccountClosed {}
+    overwrite account.note = note
+    return NoteRevised { note: account.note }
+  }
+
+  command WriteWideNote {
+    input request_id: string<128>
+    input organization_id: uuid
+    input note_seq: i64
+    input note_text: string<1048576>
+    input note_blob: bytes<1048576>
+    idempotency_key request_id
+    create WideNote(organization_id, note_seq) as note
+      else NoteExists {}
+    set note.note_text = note_text
+    set note.note_blob = note_blob
+    return WideNoteWritten { note_seq: note.note_seq }
+  }
+
+  command RaiseCreditLimit {
+    input request_id: string<128>
+    input organization_id: uuid
+    input account_id: uuid
+    input credit_limit: i64
+    idempotency_key request_id
+    mutate BudgetAccount(organization_id, account_id) as account
+      else AccountMissing {}
+    overwrite account.credit_limit = credit_limit
+    return CreditLimitRaised { credit_limit: account.credit_limit }
+  }
+
+  command OpenSlot {
+    input request_id: string<128>
+    input organization_id: uuid
+    input slot_id: uuid
+    input capacity: i64
+    idempotency_key request_id
+    create Slot(organization_id, slot_id) as slot
+      else SlotExists {}
+    set slot.capacity = capacity
+    set slot.held = 0
+    return SlotOpened { held: slot.held }
+  }
+
+  command HoldSlot {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input slot_id: uuid
+    input quantity: i64
+    idempotency_key idempotency_key
+    mutate Slot(organization_id, slot_id) as slot
+      else SlotMissing {}
+    set slot.held = slot.held + quantity
+    return SlotHeld { quantity: quantity }
+  }
+
+  command ReleaseSlot {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input slot_id: uuid
+    input quantity: i64
+    idempotency_key idempotency_key
+    mutate Slot(organization_id, slot_id) as slot
+      else SlotMissing {}
+    set slot.held = slot.held - quantity
+    return SlotReleased { held: slot.held }
+  }
+
+  role SlotBookingOrchestrator {
+    commands (
+      HoldSlot,
+      ReleaseSlot,
+      RecordSpend
+    )
+  }
+
+  saga BookSlot {
+    partition_by organization_id
+    input idempotency_key: string<128>
+    input saga_id: uuid
+    input organization_id: uuid
+    input slot_id: uuid
+    input account_id: uuid
+    input quantity: i64
+    input amount: i64
+    idempotency_key idempotency_key
+    execution_role SlotBookingOrchestrator
+
+    step hold {
+      command HoldSlot(idempotency_key, organization_id, slot_id, quantity)
+      compensate ReleaseSlot(idempotency_key, organization_id, slot_id, hold.quantity)
+      on SlotHeld (effectful) => next charge
+      on SlotMissing (no_effect) => abort SlotUnavailable { slot_id: slot_id }
+    }
+
+    step charge {
+      command RecordSpend(idempotency_key, organization_id, account_id, amount)
+      on SpendRecorded (effectful) => complete SlotBooked { spent: charge.spent }
+      on AccountMissing (no_effect) => compensate BookingRolledBack { slot_id: slot_id }
+    }
+  }
+}

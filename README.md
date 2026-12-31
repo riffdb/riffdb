@@ -6,7 +6,7 @@ RiffDB unifies ACID transactions, online schema migrations, bounded analytics, f
 
 [Handbook](https://docs.riffdb.com/) · [Learn in Six Stages](https://docs.riffdb.com/getting-started/CONCEPTS-BY-STAGE.html) · [60-Second Quickstart](#60-second-quickstart) · [Why RiffDB](#why-riffdb) · [Benchmarks](#verified-performance-v030-vs-native-postgresql-187) · [Kubernetes & HA](#architecture--production-deployment) · [Security](https://docs.riffdb.com/security.html)
 
-> **Current release:** `0.3.0` (`MIT OR Apache-2.0`) · Linux (`x86_64`, `aarch64`) and Apple Silicon macOS (`aarch64-apple-darwin`) · First-party SDKs for **Rust, TypeScript, Python, and Go** + native **MCP**.
+> **Current release:** `0.3.1` (`MIT OR Apache-2.0`) · Linux (`x86_64`, `aarch64`) and Apple Silicon macOS (`aarch64-apple-darwin`) · First-party SDKs for **Rust, TypeScript, Python, and Go** + native **MCP**.
 
 ---
 
@@ -122,11 +122,11 @@ For a runnable head-to-head crash-recovery and safety suite comparing RiffDB aga
 
 | Ecosystem | CLI + Local Server (`riffdb`, `riffdbd`, `riffdb-driverd`) | Application Runtime |
 |---|---|---|
-| **TypeScript** (Node 20+) | `npm install -g @riffdb/cli@0.3.0` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client@0.3.0` |
-| **Python** (CPython 3.11+ `abi3`) | `pip install riffdb-cli==0.3.0` | `pip install riffdb==0.3.0` |
-| **Rust** (Rust 1.99.1) | Prebuilt archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.0 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.0` |
+| **TypeScript** (Node 20+) | `npm install -g @riffdb/cli@0.3.1` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client@0.3.1` |
+| **Python** (CPython 3.11+ `abi3`) | `pip install riffdb-cli==0.3.1` | `pip install riffdb==0.3.1` |
+| **Rust** (Rust 1.99.1) | Prebuilt archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.1 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.1` |
 | **Go** (Go 1.24+) | Prebuilt archive / driver installer ([Installation](https://docs.riffdb.com/installation.html)) | Vendored by `riffdb new --language go` or distribution `go-proxy/` ([Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html)) |
-| **Server & Kubernetes** | Prebuilt archive (`riffdb`, `riffdbd`, `riffdb-driverd`, `riffdb-mcp`) or `ghcr.io/riffdb/riffdb:0.3.0` | Helm (`oci://ghcr.io/riffdb/riffdb/charts/riffdb`) & Operator (`oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator`) |
+| **Server & Kubernetes** | Prebuilt archive (`riffdb`, `riffdbd`, `riffdb-driverd`, `riffdb-mcp`) or `ghcr.io/riffdb/riffdb:0.3.1` | Helm (`oci://ghcr.io/riffdb/riffdb/charts/riffdb`) & Operator (`oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator`) |
 
 > `@riffdb/cli` (npm), `riffdb-cli` (PyPI), and the signed driver installer (`riffdb-install`) bundle `riffdb`, `riffdbd`, and `riffdb-driverd` together so `riffdb dev --seed --run` works without a separate server download. (`riffdb-cli` and `riffdb-server` are not published on crates.io yet while upstream `redb` integrates RiffDB's storage patch; install them via the prebuilt archive or `cargo install --git ... --locked`.)
 
@@ -153,25 +153,25 @@ riffdb dev
 
 Day-to-day development centers on three commands — `riffdb check` (compile, lock, and generate bindings offline), `riffdb dev` (run a live local database and app; inspect with `riffdb dev status` / `riffdb dev inspect`), and `riffdb push` (deploy to a persistent server).
 
-`riffdb dev --seed --run` compiles your `.riff` contract and `.riffq` queries, locks their cryptographic identities, generates typed client bindings offline, boots an isolated ephemeral `riffdbd` server (and `riffdb-driverd` for TypeScript/Go) with seeded data and scoped credentials, and runs your starter — without exposing raw schema IDs, field masks, encoded keys, or kernel RPCs to application code. (If you installed `@riffdb/cli` locally with `--save-dev`, prefix commands with `npx riffdb`. For `riffdb new --language python`, both `pip install riffdb-cli==0.3.0` and the signed driver installer `riffdb-install` bundle the Python wheel automatically; from the standalone server archive, set `RIFFDB_APPLICATION_WHEEL`.)
+`riffdb dev --seed --run` compiles your `.riff` contract and `.riffq` queries, locks their cryptographic identities, generates typed client bindings offline, boots an isolated ephemeral `riffdbd` server (and `riffdb-driverd` for TypeScript/Go) with seeded data and scoped credentials, and runs your starter — without exposing raw schema IDs, field masks, encoded keys, or kernel RPCs to application code. (If you installed `@riffdb/cli` locally with `--save-dev`, prefix commands with `npx riffdb`. For `riffdb new --language python`, both `pip install riffdb-cli==0.3.1` and the signed driver installer `riffdb-install` bundle the Python wheel automatically; from the standalone server archive, set `RIFFDB_APPLICATION_WHEEL`.)
 
 New to RiffDB? Start with [Learn RiffDB in Six Stages](https://docs.riffdb.com/getting-started/CONCEPTS-BY-STAGE.html) (introducing concepts only as you need them), then explore [Your First Application](https://docs.riffdb.com/getting-started/FIRST-APPLICATION.html), [How to Design Your First Data Model](https://docs.riffdb.com/getting-started/DATA-MODEL-DESIGN.html), [Build a Dynamic Table](https://docs.riffdb.com/riffql/DYNAMIC-TABLES.html), [Evolving a Populated Application](https://docs.riffdb.com/contracts/EVOLUTION-WALKTHROUGH.html), and [Agent Application Quickstart](https://docs.riffdb.com/getting-started/AGENT-APPLICATION-QUICKSTART.html).
 
 ---
 
-## Verified Performance (`v0.3.0` vs Native PostgreSQL 18.7)
+## Verified Performance (`v0.3.1` vs Native PostgreSQL 19.0)
 
-Measured on an 8-vCPU `AMD EPYC 9B45` host (30 GiB RAM, balanced durable SSD, `same_device: true`) with both RiffDB `0.3.0` (clean release binaries over public gRPC) and native PostgreSQL `18.7` (`fsync = on`, `synchronous_commit = on`) running on host loopback. PostgreSQL `safe-app` adds the same application-level safety checks, tenant scoping, and structured read paths; `minimal` is bare SQL. Full tables and methodology live in [v0.3.0 vs Native PostgreSQL 18.7 on C4D](docs/performance/v0.3.0-native-postgresql-c4d-2026-12.md).
+Measured on an 8-vCPU `AMD EPYC 9B45` host (30 GiB RAM, balanced durable SSD, `same_device: true`) with both RiffDB `0.3.1` (clean release binaries over public gRPC) and native PostgreSQL `19.0` (`fsync = on`, `synchronous_commit = on`) running on host loopback. PostgreSQL `safe-app` adds the same application-level safety checks, tenant scoping, and structured read paths; `minimal` is bare SQL. Full tables and methodology live in [v0.3.1 vs Native PostgreSQL 19.0 on C4D](docs/performance/v0.3.1-native-postgresql-19-c4d-2026-12.md).
 
-| Workload | RiffDB `0.3.0` (public gRPC) | Native PG `safe-app` | Native PG `minimal` | Takeaway |
+| Workload | RiffDB `0.3.1` (public gRPC) | Native PG `safe-app` | Native PG `minimal` | Takeaway |
 |---|---:|---:|---:|---|
-| **Stemmed fuzzy BM25 + snippets** (`c = 1`) | **8,301 QPS** (`116 µs` p50) | 3,678 QPS (`271 µs`) | 3,948 QPS (`251 µs`) | **2.10×–2.26× faster** than PG |
-| **Hybrid vector (HNSW) + BM25 RRF** (`c = 1`) | **7,132 QPS** (`132 µs` p50) | 3,220 QPS (`308 µs`) | 3,454 QPS (`288 µs`) | **2.06×–2.21× faster** than PG |
-| **SLA quantiles + dispersion + tags** (`c = 8`) | **30,004 QPS** (`527 µs` p99) | 22,669 QPS (`495 µs`) | 23,233 QPS (`480 µs`) | **+29%–32% QPS** over PG |
-| **7-read advanced SaaS mix** (`c = 32`) | **21,694 QPS** (`3,287 µs` p99) | 18,857 QPS (`6,036 µs` p99) | 21,696 QPS (`6,005 µs` p99) | **+15% QPS vs safe-app**, **45% lower p99** |
-| **SaaS analytics mix** (`c = 32`) | **27,338 QPS** (`2,523 µs` p99) | 24,916 QPS (`4,508 µs` p99) | 28,988 QPS (`4,837 µs` p99) | **+9.7% QPS vs safe-app**, **44–48% lower p99** |
-| **OLTP interactive baseline** (85R/15W, `c = 8`) | 12,872 ops/s (`246 µs` p50) | — | **51,302 ops/s** (`26 µs` p50) | Bare PG leads on raw single-row OLTP |
-| **OLTP write-only baseline** (100% writes, `c = 8`) | 2,430 ops/s (`2,097 µs` p50) | — | **8,205 ops/s** (`950 µs` p50) | PG leads on unguarded write-only throughput |
+| **Stemmed fuzzy BM25 + snippets** (`c = 1`) | **7,953 QPS** (`119 µs` p50) | 3,611 QPS (`275 µs`) | 3,862 QPS (`256 µs`) | **2.06×–2.20× faster** than PG 19 |
+| **Hybrid vector (HNSW) + BM25 RRF** (`c = 1`) | **7,615 QPS** (`121 µs` p50) | 3,214 QPS (`308 µs`) | 3,456 QPS (`287 µs`) | **2.20×–2.37× faster** than PG 19 |
+| **SLA quantiles + dispersion + tags** (`c = 8`) | **29,566 QPS** (`544 µs` p99) | 22,997 QPS (`506 µs`) | 23,090 QPS (`517 µs`) | **+28%–29% QPS** over PG 19 |
+| **7-read advanced SaaS mix** (`c = 32`) | **21,106 QPS** (`3,472 µs` p99) | 19,441 QPS (`6,453 µs` p99) | 21,235 QPS (`5,988 µs` p99) | **+8.6% QPS vs safe-app**, **42–46% lower p99** |
+| **SaaS analytics mix** (`c = 32`) | **26,377 QPS** (`2,441 µs` p99) | 24,936 QPS (`4,621 µs` p99) | 28,904 QPS (`4,339 µs` p99) | **+5.8% QPS vs safe-app**, **44–47% lower p99** |
+| **OLTP interactive baseline** (85R/15W, `c = 8`) | 12,631 ops/s (`246 µs` p50) | — | **53,436 ops/s** (`26 µs` p50) | Bare PG leads on raw single-row OLTP |
+| **OLTP write-only baseline** (100% writes, `c = 8`) | 2,384 ops/s (`2,228 µs` p50) | — | **8,518 ops/s** (`918 µs` p50) | PG leads on unguarded write-only throughput |
 
 > **Honest scope:** RiffDB is engineered for multi-tenant SaaS workloads where transactions, invariants, search, vectors, analytics, and events live in one boundary. On bare single-row interactive or write-only OLTP without RiffDB's compiled command, idempotency, provenance, and projection envelope, native PostgreSQL is faster. Multi-node partitioned write placement and distributed cross-partition consensus remain outside the `0.3.x` series (see [Compatibility](https://docs.riffdb.com/compatibility.html) and [Multi-Node Release Qualification](https://docs.riffdb.com/operations/MULTI-NODE-QUALIFICATION.html)).
 
@@ -219,7 +219,7 @@ Choose the packaging path that matches your operational footprint:
 
 ```bash
 helm install riffdb-operator oci://ghcr.io/riffdb/riffdb/charts/riffdb-operator \
-  --version 0.3.0 \
+  --version 0.3.1 \
   --namespace riffdb-system \
   --create-namespace
 ```
@@ -252,7 +252,7 @@ Shipped binaries:
 - **`riffdb`** — project scaffolding, contract/RiffQL compiler, offline SDK generator, local `riffdb dev` supervisor, and admin CLI.
 - **`riffdb-driverd`** — local first-party Rust driver host backing the TypeScript and Go SDKs.
 - **`riffdb-mcp`** — stdio Model Context Protocol bridge over the public gRPC client.
-- **`riffdb-operator`** (`crates/riffdb-operator`) — first-party Rust Kubernetes Operator (`ghcr.io/riffdb/riffdb-operator:0.3.0`).
+- **`riffdb-operator`** (`crates/riffdb-operator`) — first-party Rust Kubernetes Operator (`ghcr.io/riffdb/riffdb-operator:0.3.1`).
 
 For a quick source-tree systemd install on Linux:
 

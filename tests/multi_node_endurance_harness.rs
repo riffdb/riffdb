@@ -1383,6 +1383,69 @@ fn release_tag_requires_a_qualifying_multi_node_endurance_receipt() {
         "check-version-topology --release-tag v0.3.0 must fail without a qualifying receipt"
     );
 
+    // Patch releases (e.g. v0.3.1) inherit the committed minor-series v0.3.0 qualifying
+    // receipt while new minor releases (v0.4.0) and cross-series receipts still fail closed.
+    let v030_dir = root.join("release/evidence/multi-node-endurance/v0.3.0");
+    if v030_dir.join(files::RECEIPT).exists() {
+        assert_eq!(
+            riffdb_testkit_server::endurance::freeze::resolve_release_evidence_dir(&root, "v0.3.1"),
+            v030_dir
+        );
+        assert_eq!(
+            riffdb_testkit_server::endurance::freeze::resolve_release_evidence_dir(&root, "v0.4.0"),
+            root.join("release/evidence/multi-node-endurance/v0.4.0")
+        );
+        let patch_verdict = verify_release_tag(&ReleaseCheckOptions {
+            release_tag: "v0.3.1",
+            repository: &root,
+            evidence_dir: &v030_dir,
+            ledger: &v030_dir.join("ledger.json"),
+            history_dir: None,
+            expected_artifact_sha256: None,
+            expected_binaries_dir: None,
+            require_clean_product_diff: false,
+        })
+        .expect("verify v0.3.1 against committed v0.3.0 receipt");
+        assert!(
+            patch_verdict.passed,
+            "v0.3.1 must inherit committed v0.3.0 qualifying receipt: {patch_verdict:?}"
+        );
+        let wrong_series = verify_release_tag(&ReleaseCheckOptions {
+            release_tag: "v0.4.1",
+            repository: &root,
+            evidence_dir: &v030_dir,
+            ledger: &v030_dir.join("ledger.json"),
+            history_dir: None,
+            expected_artifact_sha256: None,
+            expected_binaries_dir: None,
+            require_clean_product_diff: false,
+        })
+        .expect("verify v0.4.1 against v0.3.0 receipt");
+        assert!(
+            !wrong_series.passed
+                && wrong_series
+                    .findings
+                    .iter()
+                    .any(|f| f.code == FindingCode::Drift),
+            "v0.4.1 must reject v0.3.0 receipt with Drift: {wrong_series:?}"
+        );
+        let new_minor = verify_release_tag(&ReleaseCheckOptions {
+            release_tag: "v0.4.0",
+            repository: &root,
+            evidence_dir: &root.join("release/evidence/multi-node-endurance/v0.4.0"),
+            ledger: &v030_dir.join("ledger.json"),
+            history_dir: None,
+            expected_artifact_sha256: None,
+            expected_binaries_dir: None,
+            require_clean_product_diff: false,
+        })
+        .expect("verify v0.4.0 without its own receipt");
+        assert!(
+            !new_minor.passed,
+            "v0.4.0 must fail closed without a v0.4.0 qualifying receipt: {new_minor:?}"
+        );
+    }
+
     // 7. ADR-0385 decision 19 freeze-fit gate & catalog prerequisite parser (including WP-992).
     assert_eq!(
         freeze_fit_projected_ms(5_600_000),

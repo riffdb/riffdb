@@ -1,6 +1,6 @@
 # Compatibility
 
-RiffDB `0.3.0` uses Semantic Versioning. Compatibility in the `0.3.x` series is
+RiffDB `0.3.1` uses Semantic Versioning. Compatibility in the `0.3.x` series is
 checked at explicit boundaries; it is not a blanket promise that arbitrary
 commits can be mixed.
 
@@ -108,7 +108,7 @@ writer `10` (matching `release/durable-format-manifest-v1.json`). Writer 10
 `<db>.derived` sidecar binding (`sidecar_binding/v1`), and follower sidecar
 projection generations. Writer 9 (`ADR-0422`) advanced Raft control-plane
 replication records, and writer 8 (`ADR-0429`) scoped idempotency and saga
-visibility to capability lineages (writers 6 through 9 were pre-`0.3.0`
+visibility to capability lineages (writers 6 through 9 were pre-`0.3.1`
 development identities that were never released standalone). Writer 7
 (`ADR-0039` Amendments 2 and 3) enforces the 4 MiB
 per-command write cap, pre-sequence journal-frame admission, and 128-byte /

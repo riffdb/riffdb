@@ -71,11 +71,11 @@ fn direct_dependency_slice_is_exact() {
     assert_eq!(
         dependency_lines,
         [
-            "riffdb-observability = { version = \"0.3.0\", path = \"../riffdb-observability\", default-features = false }",
+            "riffdb-observability = { version = \"0.3.1\", path = \"../riffdb-observability\", default-features = false }",
             "base64 = { version = \"=0.23.1\", default-features = false, features = [\"alloc\"] }",
             "getrandom = { version = \"=0.4.4\", default-features = false }",
-            "riffdb-storage-api = { version = \"0.3.0\", path = \"../riffdb-storage-api\", default-features = false }",
-            "riffdb-types = { version = \"0.3.0\", path = \"../riffdb-types\", default-features = false }",
+            "riffdb-storage-api = { version = \"0.3.1\", path = \"../riffdb-storage-api\", default-features = false }",
+            "riffdb-types = { version = \"0.3.1\", path = \"../riffdb-types\", default-features = false }",
             "zeroize = { version = \"=1.9.2\", default-features = false, features = [\"alloc\"] }",
         ]
     );

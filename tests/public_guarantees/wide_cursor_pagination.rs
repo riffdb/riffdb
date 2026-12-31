@@ -273,7 +273,9 @@ pub(crate) async fn run() -> TestResult<()> {
             let Some(DriverValue::Bytes(blob_b64)) = rec.get("payload_blob") else {
                 return Err("driver span missing payload_blob".into());
             };
-            let blob = BASE64.decode(blob_b64)?;
+            let blob = BASE64
+                .decode(blob_b64)
+                .map_err(|e| format!("driver span base64 decode failed: {e}"))?;
             driver_collected.push((span_id.clone(), seq_str.parse::<i64>()?, text.clone(), blob));
         }
 
@@ -870,7 +872,9 @@ fn collect_mcp_wide_pages(
                 .get("payload_blob")
                 .and_then(serde_json::Value::as_str)
                 .ok_or("MCP span missing payload_blob")?;
-            let blob = BASE64.decode(blob_b64)?;
+            let blob = BASE64
+                .decode(blob_b64)
+                .map_err(|e| format!("driver span base64 decode failed: {e}"))?;
             collected.push((span_id, seq_no, text, blob));
         }
 

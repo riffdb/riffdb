@@ -2606,7 +2606,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "riffdb-api-grpc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -2630,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-api-mcp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2657,14 +2657,14 @@ dependencies = [
 
 [[package]]
 name = "riffdb-app-baseline-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "riffdb-application"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-compiler",
  "riffdb-contract-ir",
@@ -2675,7 +2675,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-auth"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -2688,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-bench-root"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rustix",
  "tempfile",
@@ -2696,7 +2696,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-catalog"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-compiler",
  "riffdb-contract-ir",
@@ -2713,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -2743,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-client-python-native"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "pyo3",
@@ -2757,7 +2757,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-client-rust"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -2778,7 +2778,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-columnar"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rand 0.8.8",
  "riffdb-bench-root",
@@ -2795,7 +2795,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-commit"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-auth",
  "riffdb-catalog",
@@ -2817,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-config"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -2826,7 +2826,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-conflict"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "loom",
  "riffdb-observability",
@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-contract-compiler"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "proptest",
  "riffdb-contract-ir",
@@ -2846,7 +2846,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-contract-ir"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "proptest",
  "riffdb-types",
@@ -2854,7 +2854,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-contract-syntax"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "lalrpop",
  "lalrpop-util",
@@ -2864,7 +2864,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-diagnostics"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-compiler",
  "riffdb-contract-ir",
@@ -2879,7 +2879,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-driver-host"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "riffdb-application",
@@ -2898,14 +2898,14 @@ dependencies = [
 
 [[package]]
 name = "riffdb-errors"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-types",
 ]
 
 [[package]]
 name = "riffdb-idempotency"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-storage-api",
  "riffdb-types",
@@ -2913,7 +2913,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-invariant"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-compiler",
  "riffdb-contract-ir",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-mcp-stdio"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "riffdb-api-mcp",
@@ -2937,7 +2937,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-observability"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-errors",
  "riffdb-types",
@@ -2948,14 +2948,14 @@ dependencies = [
 
 [[package]]
 name = "riffdb-operation-registry"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-types",
 ]
 
 [[package]]
 name = "riffdb-operator"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "futures-util",
@@ -2987,7 +2987,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-outbox"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cap-std",
  "redb",
@@ -2998,7 +2998,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-policy"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-auth",
  "riffdb-contract-compiler",
@@ -3014,7 +3014,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-production-refusals"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-proto",
  "riffdb-storage-api",
@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-projection"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-catalog",
  "riffdb-contract-compiler",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "crc",
@@ -3056,7 +3056,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-query-compiler"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-compiler",
  "riffdb-contract-ir",
@@ -3068,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-query-executor"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-auth",
  "riffdb-contract-compiler",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-query-ir"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-compiler",
  "riffdb-contract-ir",
@@ -3095,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-query-module"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "minijinja",
  "riffdb-client-rust",
@@ -3113,11 +3113,11 @@ dependencies = [
 
 [[package]]
 name = "riffdb-reactive-syntax"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "riffdb-replication"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures-util",
  "openraft",
@@ -3134,14 +3134,14 @@ dependencies = [
 
 [[package]]
 name = "riffdb-riffql-syntax"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-types",
 ]
 
 [[package]]
 name = "riffdb-runtime"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-compiler",
  "riffdb-contract-ir",
@@ -3153,7 +3153,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-scheduler"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-types",
  "tokio",
@@ -3161,7 +3161,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "cap-std",
@@ -3232,7 +3232,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-service"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "riffdb-application",
@@ -3265,7 +3265,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-sim"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "redb",
  "riffdb-catalog",
@@ -3286,7 +3286,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-storage-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "prost",
  "riffdb-contract-compiler",
@@ -3301,7 +3301,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-storage-redb"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cap-std",
  "redb",
@@ -3329,7 +3329,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-testkit"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-auth",
  "riffdb-bench-root",
@@ -3345,7 +3345,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-testkit-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "proptest",
@@ -3393,7 +3393,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-ticketdesk"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-client-rust",
  "riffdb-config",
@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-types"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "caseless",
  "hmac",

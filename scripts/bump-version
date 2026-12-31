@@ -28,6 +28,7 @@ JSON_VERSION_FILES = [
     ("clients/editor/tree-sitter-riff/package.json", "version"),
     ("clients/editor/tree-sitter-riffql/package.json", "version"),
     ("clients/editor/vscode-riffdb/package.json", "version"),
+    ("docs-site/package.json", "version"),
     ("crates/riffdb-cli/assets/editor/tree-sitter-riff/package.json", "version"),
     ("crates/riffdb-cli/assets/editor/tree-sitter-riffql/package.json", "version"),
 ]
@@ -299,15 +300,23 @@ def bump_root(root: Path, new_version: str) -> None:
 
     topology_path = root / "release/version-topology-v1.json"
     durable_path = root / "release/durable-format-manifest-v1.json"
+    pairs_path = root / "fixtures/compatibility/release-pairs-v1.json"
+    single_release_window = (
+        pairs_path.is_file() and not load_json(pairs_path).get("edges")
+    )
 
     topology = load_json(topology_path)
     old_version = str(topology["release"])
     topology["release"] = new_version
     if isinstance(topology.get("supported_release_window"), dict):
+        if single_release_window:
+            topology["supported_release_window"]["minimum"] = new_version
         topology["supported_release_window"]["maximum"] = new_version
     for domain in topology.get("domains", []):
         scalars = domain.get("manifest_scalar_assertions")
         if isinstance(scalars, dict) and "maximum_supported_source_release" in scalars:
+            if single_release_window and "minimum_supported_source_release" in scalars:
+                scalars["minimum_supported_source_release"] = new_version
             scalars["maximum_supported_source_release"] = new_version
     save_json(topology_path, topology)
 
@@ -317,6 +326,12 @@ def bump_root(root: Path, new_version: str) -> None:
         rf"\g<1>{new_version}\2",
         durable_text,
     )
+    if single_release_window:
+        durable_text = re.sub(
+            r'("minimum_supported_source_release":\s*")[^"]+(")',
+            rf"\g<1>{new_version}\2",
+            durable_text,
+        )
     durable_text = re.sub(
         r'("maximum_supported_source_release":\s*")[^"]+(")',
         rf"\g<1>{new_version}\2",
@@ -329,7 +344,6 @@ def bump_root(root: Path, new_version: str) -> None:
     )
     durable_path.write_text(durable_text, encoding="utf-8", newline="\n")
 
-    pairs_path = root / "fixtures/compatibility/release-pairs-v1.json"
     if pairs_path.is_file():
         pairs_text = pairs_path.read_text(encoding="utf-8")
         pairs_text = re.sub(

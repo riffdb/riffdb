@@ -10,7 +10,7 @@ publish = false
 ignored = ["riffdb-client-rust", "tokio"]
 
 [dependencies]
-riffdb-client-rust = { version = "0.3.0", default-features = false }
+riffdb-client-rust = { version = "0.3.1", default-features = false }
 tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
 
 [lints.rust]

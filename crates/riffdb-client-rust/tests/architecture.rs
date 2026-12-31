@@ -100,7 +100,7 @@ fn reviewed_transport_and_entropy_graph_remains_exact() {
     ));
     assert!(manifest.contains("default-features = false, features = [\"client\"]"));
     assert!(manifest.contains(
-        "riffdb-config = { version = \"0.3.0\", path = \"../riffdb-config\", default-features = false }"
+        "riffdb-config = { version = \"0.3.1\", path = \"../riffdb-config\", default-features = false }"
     ));
     assert!(manifest.contains(
         "rustls-pki-types = { version = \"=1.16.0\", default-features = false, features = [\"std\"] }"

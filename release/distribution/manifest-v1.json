@@ -1,10 +1,10 @@
 {
   "schema": "riffdb.driver-distribution-plan/v1",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "status": "alpha",
   "durable_format": {
     "path": "release/durable-format-manifest-v1.json",
-    "sha256": "0653b871d057a8c7a7caabe923bff44680105bdc7ab31b435bd38355d7b7329f"
+    "sha256": "8c63df297c5b58f5b89db1ca891064018cbf499af4a73af87a1293133d2723c9"
   },
   "platforms": [
     {

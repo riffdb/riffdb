@@ -7,8 +7,8 @@ compiler IDs, storage keys, or an authorization bypass.
 ## Install
 
 ```bash
-npm install -g @riffdb/cli@0.3.0
-npm install @riffdb/client@0.3.0
+npm install -g @riffdb/cli@0.3.1
+npm install @riffdb/client@0.3.1
 ```
 
 ## Four-step application story

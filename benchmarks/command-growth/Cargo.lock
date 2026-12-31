@@ -674,7 +674,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "riffdb-auth"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64",
  "getrandom",
@@ -686,14 +686,14 @@ dependencies = [
 
 [[package]]
 name = "riffdb-bench-root"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "riffdb-catalog"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-ir",
  "riffdb-invariant",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-columnar"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-ir",
  "riffdb-policy",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-command-growth"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-bench-root",
  "riffdb-storage-redb",
@@ -725,14 +725,14 @@ dependencies = [
 
 [[package]]
 name = "riffdb-contract-ir"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-types",
 ]
 
 [[package]]
 name = "riffdb-contract-syntax"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "lalrpop",
  "lalrpop-util",
@@ -741,14 +741,14 @@ dependencies = [
 
 [[package]]
 name = "riffdb-errors"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-types",
 ]
 
 [[package]]
 name = "riffdb-invariant"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-ir",
  "riffdb-types",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-observability"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-errors",
  "riffdb-types",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-policy"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-auth",
  "riffdb-contract-ir",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64",
  "crc32c",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-query-compiler"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-ir",
  "riffdb-query-ir",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-query-ir"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-contract-ir",
  "riffdb-riffql-syntax",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-query-module"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "minijinja",
  "riffdb-contract-ir",
@@ -826,18 +826,18 @@ dependencies = [
 
 [[package]]
 name = "riffdb-reactive-syntax"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "riffdb-riffql-syntax"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "riffdb-types",
 ]
 
 [[package]]
 name = "riffdb-storage-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "prost",
  "riffdb-contract-ir",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-storage-redb"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cap-std",
  "redb",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-types"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "caseless",
  "hmac",
@@ -1131,18 +1131,18 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unicode-normalization"
-version = "0.1.26"
+version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
 dependencies = [
  "tinyvec",
 ]
 
 [[package]]
 name = "unicode-segmentation"
-version = "1.14.0"
+version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
+checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
 name = "unicode-xid"

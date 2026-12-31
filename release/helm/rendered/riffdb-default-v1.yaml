@@ -6,10 +6,10 @@ metadata:
   name: riffdb-config
   namespace: riffdb-alpha
   labels:
-    helm.sh/chart: riffdb-0.3.0
+    helm.sh/chart: riffdb-0.3.1
     app.kubernetes.io/name: riffdb
     app.kubernetes.io/instance: riffdb
-    app.kubernetes.io/version: "0.3.0"
+    app.kubernetes.io/version: "0.3.1"
     app.kubernetes.io/managed-by: Helm
 data:
   riffdbd.toml: |
@@ -77,10 +77,10 @@ metadata:
   name: riffdb-proxy-config
   namespace: riffdb-alpha
   labels:
-    helm.sh/chart: riffdb-0.3.0
+    helm.sh/chart: riffdb-0.3.1
     app.kubernetes.io/name: riffdb
     app.kubernetes.io/instance: riffdb
-    app.kubernetes.io/version: "0.3.0"
+    app.kubernetes.io/version: "0.3.1"
     app.kubernetes.io/managed-by: Helm
 data:
   haproxy.cfg: |
@@ -107,10 +107,10 @@ metadata:
   name: riffdb-backups
   namespace: riffdb-alpha
   labels:
-    helm.sh/chart: riffdb-0.3.0
+    helm.sh/chart: riffdb-0.3.1
     app.kubernetes.io/name: riffdb
     app.kubernetes.io/instance: riffdb
-    app.kubernetes.io/version: "0.3.0"
+    app.kubernetes.io/version: "0.3.1"
     app.kubernetes.io/managed-by: Helm
   annotations:
     # Backups must outlive the release. Losing them with an uninstall would
@@ -131,10 +131,10 @@ metadata:
   name: riffdb-proxy
   namespace: riffdb-alpha
   labels:
-    helm.sh/chart: riffdb-0.3.0
+    helm.sh/chart: riffdb-0.3.1
     app.kubernetes.io/name: riffdb
     app.kubernetes.io/instance: riffdb
-    app.kubernetes.io/version: "0.3.0"
+    app.kubernetes.io/version: "0.3.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   selector:
@@ -154,10 +154,10 @@ metadata:
   name: riffdb
   namespace: riffdb-alpha
   labels:
-    helm.sh/chart: riffdb-0.3.0
+    helm.sh/chart: riffdb-0.3.1
     app.kubernetes.io/name: riffdb
     app.kubernetes.io/instance: riffdb
-    app.kubernetes.io/version: "0.3.0"
+    app.kubernetes.io/version: "0.3.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   # Readiness gates traffic, but the server must be addressable while it is
@@ -180,10 +180,10 @@ metadata:
   name: riffdb-proxy
   namespace: riffdb-alpha
   labels:
-    helm.sh/chart: riffdb-0.3.0
+    helm.sh/chart: riffdb-0.3.1
     app.kubernetes.io/name: riffdb
     app.kubernetes.io/instance: riffdb
-    app.kubernetes.io/version: "0.3.0"
+    app.kubernetes.io/version: "0.3.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   replicas: 1
@@ -236,10 +236,10 @@ metadata:
   name: riffdb
   namespace: riffdb-alpha
   labels:
-    helm.sh/chart: riffdb-0.3.0
+    helm.sh/chart: riffdb-0.3.1
     app.kubernetes.io/name: riffdb
     app.kubernetes.io/instance: riffdb
-    app.kubernetes.io/version: "0.3.0"
+    app.kubernetes.io/version: "0.3.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   serviceName: riffdb
@@ -257,7 +257,7 @@ spec:
       annotations:
         # Roll the pod when the rendered configuration changes, so a values edit
         # applies rather than sitting inert until the next unrelated restart.
-        riffdb.dev/config-checksum: 81e385f46d5907b3fdd9279ec4fc9c7ddf5715eba12867cda4cdceecd6ec3a00
+        riffdb.dev/config-checksum: cf9a7db074484e8ad1f00e8acd07bf40f0e001604f3c1a57a5a3915118e2580e
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 25
@@ -265,7 +265,7 @@ spec:
         # Copies secret material into a memory-backed volume with restricted
         # modes. riffdbd refuses group- or world-readable key files.
         - name: protect-server-secrets
-          image: riffdb:0.3.0
+          image: riffdb:0.3.1
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsUser: 0
@@ -291,7 +291,7 @@ spec:
               mountPath: /protected
       containers:
         - name: riffdbd
-          image: riffdb:0.3.0
+          image: riffdb:0.3.1
           imagePullPolicy: IfNotPresent
           command: ["riffdbd", "--config", "/etc/riffdb/riffdbd.toml"]
           securityContext:

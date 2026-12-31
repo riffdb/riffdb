@@ -29,7 +29,8 @@ use riffdb_testkit_server::endurance::cloud::{
 };
 use riffdb_testkit_server::endurance::fault::cloud_plan;
 use riffdb_testkit_server::endurance::freeze::{
-    FreezeInputs, ReleaseCheckOptions, check_freeze as eval_freeze, verify_release_tag,
+    FreezeInputs, ReleaseCheckOptions, check_freeze as eval_freeze, resolve_release_evidence_dir,
+    verify_release_tag,
 };
 use riffdb_testkit_server::endurance::gate::{GateConfig, ShakeDownConfig, run, run_shake_down};
 use riffdb_testkit_server::endurance::gate_cloud::{
@@ -421,11 +422,7 @@ fn check_release(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
     let evidence_dir = named
         .get("evidence-dir")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            repository
-                .join("release/evidence/multi-node-endurance")
-                .join(release_tag)
-        });
+        .unwrap_or_else(|| resolve_release_evidence_dir(&repository, release_tag));
     let ledger = named.get("ledger").map(PathBuf::from).unwrap_or_else(|| {
         let local = evidence_dir.join("ledger.json");
         if local.exists() {

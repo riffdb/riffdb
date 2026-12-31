@@ -1,13 +1,13 @@
 # Driver and CLI Packages
 
-RiffDB's `0.3.0` distribution tells the same application story in Rust, Go,
+RiffDB's `0.3.1` distribution tells the same application story in Rust, Go,
 TypeScript, and Python. The language packages are delivery vessels around the
 first-party Rust driver boundary; they do not reimplement TLS, credentials,
 retry, cancellation, public-error validation, or read-after-commit semantics.
 
 ## Supported platforms
 
-The signed `0.3.0` package set supports:
+The signed `0.3.1` package set supports:
 
 - `x86_64-unknown-linux-gnu`
 - `aarch64-unknown-linux-gnu`
@@ -21,10 +21,10 @@ not an invitation to run an unverified binary.
 
 | Language | Runtime requirement | CLI + local server (`riffdb`, `riffdbd`, `riffdb-driverd`) | Application runtime |
 |---|---|---|---|
-| TypeScript | Node.js 20+ | `npm install -g @riffdb/cli@0.3.0` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client@0.3.0` |
-| Python | **CPython 3.11+** (`cp311-abi3`) | `pip install riffdb-cli==0.3.0` | `pip install riffdb==0.3.0` |
-| Go | Go 1.24+ | signed binary installer / prebuilt archive | `GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.0` (or vendored by `riffdb new --language go`) |
-| Rust | Rust 1.99.1 | prebuilt release archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.0 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.0` |
+| TypeScript | Node.js 20+ | `npm install -g @riffdb/cli@0.3.1` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client@0.3.1` |
+| Python | **CPython 3.11+** (`cp311-abi3`) | `pip install riffdb-cli==0.3.1` | `pip install riffdb==0.3.1` |
+| Go | Go 1.24+ | signed binary installer / prebuilt archive | `GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.1` (or vendored by `riffdb new --language go`) |
+| Rust | Rust 1.99.1 | prebuilt release archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.1 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.1` |
 
 > [!IMPORTANT]
 > **Self-contained local development:** `@riffdb/cli` (npm), `riffdb-cli`
@@ -34,11 +34,11 @@ not an invitation to run an unverified binary.
 > `riffdb-server` are not published on crates.io yet while upstream `redb`
 > integrates RiffDB's storage patch; install them from the prebuilt release
 > archive ([Installation](../installation.md#option-1-install-from-a-prebuilt-release-archive-fastest))
-> or via `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.0 --locked riffdb-cli riffdb-server`.
+> or via `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.1 --locked riffdb-cli riffdb-server`.
 >
 > **Go module resolution:** `riffdb.dev/application` is distributed through the
-> signed driver distribution archive (`riffdb-driver-distribution-0.3.0-<target>.tar.gz`,
-> under `go-proxy/`) and the GitHub Release `v0.3.0.{info,mod,zip}` proxy
+> signed driver distribution archive (`riffdb-driver-distribution-0.3.1-<target>.tar.gz`,
+> under `go-proxy/`) and the GitHub Release `v0.3.1.{info,mod,zip}` proxy
 > assets rather than a public vanity HTTP server. `riffdb new <app> --language go`
 > also vendors the runtime locally at `third_party/riffdb-application/`.
 
@@ -49,32 +49,32 @@ not an invitation to run an unverified binary.
 > evaluation or worker process using `uv`:
 > ```bash
 > uv venv --python 3.13 .venv && source .venv/bin/activate
-> uv pip install riffdb==0.3.0
+> uv pip install riffdb==0.3.1
 > ```
 
 The Python `riffdb` package is an exact install alias for the normative
-`riffdb-application==0.3.0` implementation package. Generated Python modules
+`riffdb-application==0.3.1` implementation package. Generated Python modules
 therefore continue to import `riffdb_application`. Go and TypeScript generated
 modules use their published runtimes; Rust uses `riffdb-client-rust`.
 The Rust CLI distribution includes its generator templates inside the packaged
 query-module crate, so compiling the installed CLI needs no RiffDB source checkout.
 
 The PyPI `riffdb-cli` wheel and the signed driver distribution installer
-(`install/riffdb-install` inside `riffdb-driver-distribution-0.3.0-<target>.tar.gz`)
+(`install/riffdb-install` inside `riffdb-driver-distribution-0.3.1-<target>.tar.gz`)
 both place the architecture-matching `riffdb-application` wheel under
 `public/python`. Consequently, `riffdb` installed via `pip install riffdb-cli`
 or `riffdb-install` can run `riffdb new --language python` without
 `RIFFDB_APPLICATION_WHEEL`; the scaffold embeds that verified wheel and pins it
 in `uv.lock`.
 
-The standalone server release archive (`riffdb-0.3.0-<target>.tar.gz`) and a
+The standalone server release archive (`riffdb-0.3.1-<target>.tar.gz`) and a
 source checkout do **not** bundle that wheel. When using `riffdb` from the
 server archive or a source tree, either set
-`RIFFDB_APPLICATION_WHEEL=/path/to/riffdb_application-0.3.0-cp311-abi3-*.whl`
-(using the wheel from `riffdb-driver-distribution-0.3.0-<target>.tar.gz` or
-`pip download --no-deps riffdb-application==0.3.0`), or initialize an existing
+`RIFFDB_APPLICATION_WHEEL=/path/to/riffdb_application-0.3.1-cp311-abi3-*.whl`
+(using the wheel from `riffdb-driver-distribution-0.3.1-<target>.tar.gz` or
+`pip download --no-deps riffdb-application==0.3.1`), or initialize an existing
 Python project with `riffdb init <name> --generator python --starter` and
-install `pip install riffdb==0.3.0`.
+install `pip install riffdb==0.3.1`.
 
 ## Local development registries
 
@@ -111,10 +111,10 @@ Build 42 maps to these exact versions and project-local settings:
 
 | Ecosystem | Version | External-repository configuration |
 |---|---|---|
-| npm | `0.3.0-dev.42` | `npm install @riffdb/client@0.3.0-dev.42 --registry http://127.0.0.1:4873/` |
-| Python | `0.3.0.dev42` | `pip install riffdb==0.3.0.dev42 --index-url http://127.0.0.1:4874/python/simple/` |
-| Go | `v0.3.0-dev.42` | `GONOSUMDB=riffdb.dev/application GOPROXY=http://127.0.0.1:4874/go,off go get riffdb.dev/application@v0.3.0-dev.42` |
-| Rust | `0.3.0-dev.42` | Add registry `riffdb-dev` with index `sparse+http://127.0.0.1:4874/cargo/index/`, then depend on exact version `=0.3.0-dev.42`. |
+| npm | `0.3.1-dev.42` | `npm install @riffdb/client@0.3.1-dev.42 --registry http://127.0.0.1:4873/` |
+| Python | `0.3.1.dev42` | `pip install riffdb==0.3.1.dev42 --index-url http://127.0.0.1:4874/python/simple/` |
+| Go | `v0.3.1-dev.42` | `GONOSUMDB=riffdb.dev/application GOPROXY=http://127.0.0.1:4874/go,off go get riffdb.dev/application@v0.3.1-dev.42` |
+| Rust | `0.3.1-dev.42` | Add registry `riffdb-dev` with index `sparse+http://127.0.0.1:4874/cargo/index/`, then depend on exact version `=0.3.1-dev.42`. |
 
 Use repository-local configuration or command flags in consumers. Stop the
 foreground lifecycle command to close both ports. The publication under

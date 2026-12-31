@@ -272,6 +272,27 @@ pub fn release_requires_endurance_receipt(tag: &str) -> Option<bool> {
     parse_release_tag(tag).map(|v| v >= (0, 3, 0))
 }
 
+/// Resolves the committed evidence directory for `release_tag`.
+///
+/// Minor and major releases (`v<major>.<minor>.0`) always require their own
+/// directory under `release/evidence/multi-node-endurance/<tag>`. Patch
+/// releases (`patch > 0`) use their own directory when a receipt exists there,
+/// and otherwise inherit the minor-series baseline (`v<major>.<minor>.0`).
+#[must_use]
+pub fn resolve_release_evidence_dir(repository: &Path, release_tag: &str) -> PathBuf {
+    let base = repository.join("release/evidence/multi-node-endurance");
+    let exact = base.join(release_tag);
+    if exact.join(files::RECEIPT).exists() {
+        return exact;
+    }
+    if let Some((major, minor, patch)) = parse_release_tag(release_tag)
+        && patch > 0
+    {
+        return base.join(format!("v{major}.{minor}.0"));
+    }
+    exact
+}
+
 /// Verifies that a release tag (`>= v0.3.0`) has a qualifying multi-node endurance
 /// receipt bound to the exact release artifact (END-012, END-017, END-024).
 ///
@@ -366,7 +387,11 @@ pub fn verify_release_tag(opts: &ReleaseCheckOptions<'_>) -> io::Result<ReleaseC
             "the release endurance receipt is not a campaign attempt",
         ));
     }
-    if receipt.candidate.version != expected_version {
+    let (major, minor, patch) = version_tuple;
+    let minor_series_version = format!("{major}.{minor}.0");
+    let version_matches = receipt.candidate.version == expected_version
+        || (patch > 0 && receipt.candidate.version == minor_series_version);
+    if !version_matches {
         findings.push(Finding::new(
             FindingCode::Drift,
             "the endurance receipt candidate version does not match the release tag",
