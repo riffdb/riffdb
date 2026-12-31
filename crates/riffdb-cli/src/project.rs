@@ -317,6 +317,8 @@ struct StandaloneDevGuard {
     driver_child: Option<Child>,
     application_root: PathBuf,
     work_root: PathBuf,
+    socket_dir: Option<PathBuf>,
+    published_endpoint: Option<String>,
 }
 
 impl Drop for StandaloneDevGuard {
@@ -337,9 +339,22 @@ impl Drop for StandaloneDevGuard {
         let dev_safe = fs::symlink_metadata(&dev_dir)
             .map(|m| !m.file_type().is_symlink())
             .unwrap_or(false);
-        if dot_safe && dev_safe {
-            let _ = fs::remove_file(dev_dir.join("session.json"));
-            let _ = fs::remove_file(dev_dir.join("profile.credential"));
+        if dot_safe
+            && dev_safe
+            && let Some(expected_endpoint) = self.published_endpoint.as_deref()
+        {
+            let session_path = dev_dir.join("session.json");
+            let owns_session = fs::read(&session_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|json| json["endpoint"].as_str() == Some(expected_endpoint));
+            if owns_session {
+                let _ = fs::remove_file(&session_path);
+                let _ = fs::remove_file(dev_dir.join("profile.credential"));
+            }
+        }
+        if let Some(socket_dir) = self.socket_dir.take() {
+            let _ = fs::remove_dir_all(socket_dir);
         }
         let _ = fs::remove_dir_all(&self.work_root);
     }
@@ -596,14 +611,15 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
     } else {
         None
     };
-    let driver_runner = options.run && (is_go_repo || is_ts_repo);
     let resolved_driverd = driverd_bin.map(|p| absolutize_executable_path(application_root, p));
-    if driver_runner && resolved_driverd.is_none() {
+    if options.run && (is_go_repo || is_ts_repo) && resolved_driverd.is_none() {
         eprintln!(
             "riffdb dev --run for Go or TypeScript requires riffdb-driverd in the same directory or on PATH"
         );
         return ExitCode::FAILURE;
     }
+    let driver_runner = (options.run && (is_go_repo || is_ts_repo))
+        || (options.exec.is_some() && (is_go_repo || is_ts_repo) && resolved_driverd.is_some());
 
     let Ok(work_root_buf) = create_standalone_work_dir() else {
         eprintln!("riffdb dev could not create temporary workspace");
@@ -615,6 +631,8 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
         driver_child: None,
         application_root: application_root.to_path_buf(),
         work_root: work_root_buf.clone(),
+        socket_dir: None,
+        published_endpoint: None,
     };
     let backups_dir = work_root.join("backups");
     let projections_dir = work_root.join("projections");
@@ -805,7 +823,13 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
         return ExitCode::FAILURE;
     }
 
-    if !deploy_dev_application_artifacts(
+    let initial_query_module_version = manifest["query_modules"]
+        .as_array()
+        .and_then(|modules| modules.first())
+        .and_then(|module| module["version"].as_u64())
+        .unwrap_or(1);
+
+    if deploy_dev_application_artifacts(
         &riffdb_bin,
         application_root,
         work_root,
@@ -817,46 +841,25 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
         contract_rel,
         contract_lineage,
         contract_version,
-    ) {
+        None,
+    )
+    .is_none()
+    {
         return ExitCode::FAILURE;
     }
 
     let profile_cred_path = work_root.join("profile.credential");
-    let principal = format!("app:{application_name}");
-    let mut bind_args: Vec<&OsStr> = vec![
-        OsStr::new("--endpoint"),
-        OsStr::new(&endpoint),
-        OsStr::new("--output"),
-        OsStr::new("json"),
-        OsStr::new("--credential-file"),
-        operator_cred_path.as_os_str(),
-        OsStr::new("role"),
-        OsStr::new("bind"),
-        exact_manifest_path.as_os_str(),
-        OsStr::new("--role"),
-        OsStr::new(role_symbol),
-    ];
-    if !effective_tenant.is_empty() {
-        bind_args.push(OsStr::new("--tenant"));
-        bind_args.push(OsStr::new(&effective_tenant));
-    }
-    bind_args.extend_from_slice(&[
-        OsStr::new("--principal"),
-        OsStr::new(&principal),
-        OsStr::new("--actor-kind"),
-        OsStr::new("service"),
-        OsStr::new("--lifetime-seconds"),
-        OsStr::new("86400"),
-        OsStr::new("--audience"),
-        OsStr::new("riffdb-grpc-loopback"),
-        OsStr::new("--credential-output"),
-        profile_cred_path.as_os_str(),
-    ]);
-    if !run_cli_json_step(
+    if !bind_dev_role_credential(
         &riffdb_bin,
         application_root,
-        &bind_args,
+        &exact_manifest_path,
+        &endpoint,
+        &operator_cred_path,
+        &profile_cred_path,
         tls_ca_path.as_deref(),
+        application_name,
+        role_symbol,
+        &effective_tenant,
     ) {
         eprintln!("riffdb dev role bind failed");
         return ExitCode::FAILURE;
@@ -884,9 +887,10 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
             contract_lineage,
             contract_version,
         ) {
-            Ok((child, socket, args)) => {
-                guard.driver_child = Some(child);
-                Some((socket, args))
+            Ok(launch) => {
+                guard.driver_child = Some(launch.child);
+                guard.socket_dir = launch.extra_socket_dir;
+                Some((launch.socket, launch.args))
             }
             Err(message) => {
                 eprintln!("{message}");
@@ -968,6 +972,7 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
         eprintln!("riffdb dev could not publish .riffdb/dev session files");
         return ExitCode::FAILURE;
     }
+    guard.published_endpoint = Some(endpoint.clone());
 
     if let Err(error) = writeln!(
         io::stdout(),
@@ -1003,7 +1008,7 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
             cmd.env("RIFFDB_TLS_TRUST_ROOT", ca);
         }
         apply_dev_tenant_env(&mut cmd, &effective_tenant);
-        return run_child_with_signal_cleanup(&mut cmd, &signal_code);
+        return run_child_with_signal_cleanup(&mut guard, &mut cmd, &signal_code);
     }
 
     if options.run {
@@ -1021,13 +1026,13 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
                 .env("RIFFDB_DATABASE", "default")
                 .env("RIFFDB_CREDENTIAL_FILE", &profile_cred_path);
             apply_dev_tenant_env(&mut cmd, &effective_tenant);
-            return run_child_with_signal_cleanup(&mut cmd, &signal_code);
+            return run_child_with_signal_cleanup(&mut guard, &mut cmd, &signal_code);
         }
         if is_go_repo {
             let Some(go_arg) = go_runner_arg.as_deref() else {
                 return ExitCode::from(2);
             };
-            let Some((_, ref driver_args)) = driver_launch else {
+            let Some((ref driver_socket, ref driver_args)) = driver_launch else {
                 return ExitCode::FAILURE;
             };
             let go_pkg_display = options
@@ -1045,12 +1050,13 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
                 .args(driver_args)
                 .current_dir(application_root)
                 .env("GOTOOLCHAIN", "local")
-                .env("RIFFDB_DEV_ROOT", work_root);
+                .env("RIFFDB_DEV_ROOT", work_root)
+                .env("RIFFDB_DRIVER_SOCKET", driver_socket);
             apply_dev_tenant_env(&mut cmd, &effective_tenant);
-            return run_child_with_signal_cleanup(&mut cmd, &signal_code);
+            return run_child_with_signal_cleanup(&mut guard, &mut cmd, &signal_code);
         }
         if is_ts_repo {
-            let Some((_, ref driver_args)) = driver_launch else {
+            let Some((ref driver_socket, ref driver_args)) = driver_launch else {
                 return ExitCode::FAILURE;
             };
             let mut build_cmd = ProcessCommand::new("npm");
@@ -1059,7 +1065,8 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
                 .current_dir(application_root)
                 .env_remove("RIFFDB_TLS_TRUST_ROOT")
                 .env_remove("RIFFDB_TLS_SERVER_NAME");
-            let build_code = run_child_with_signal_cleanup(&mut build_cmd, &signal_code);
+            let build_code =
+                run_child_with_signal_cleanup(&mut guard, &mut build_cmd, &signal_code);
             if build_code != ExitCode::SUCCESS {
                 return build_code;
             }
@@ -1070,9 +1077,10 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
                 .current_dir(application_root)
                 .env_remove("RIFFDB_TLS_TRUST_ROOT")
                 .env_remove("RIFFDB_TLS_SERVER_NAME")
-                .env("RIFFDB_DEV_ROOT", work_root);
+                .env("RIFFDB_DEV_ROOT", work_root)
+                .env("RIFFDB_DRIVER_SOCKET", driver_socket);
             apply_dev_tenant_env(&mut start_cmd, &effective_tenant);
-            return run_child_with_signal_cleanup(&mut start_cmd, &signal_code);
+            return run_child_with_signal_cleanup(&mut guard, &mut start_cmd, &signal_code);
         }
         if application_root.join("pyproject.toml").is_file() {
             let pkg = application_name.replace('-', "_");
@@ -1102,7 +1110,7 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
                 .env("RIFFDB_DATABASE", "default")
                 .env("RIFFDB_CREDENTIAL_FILE", &profile_cred_path);
             apply_dev_tenant_env(&mut cmd, &effective_tenant);
-            return run_child_with_signal_cleanup(&mut cmd, &signal_code);
+            return run_child_with_signal_cleanup(&mut guard, &mut cmd, &signal_code);
         }
         eprintln!(
             "standalone riffdb dev --run supports Cargo.toml, go.mod, package.json, or pyproject.toml, or use --exec \"<command>\""
@@ -1118,16 +1126,20 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
         &mut guard,
         application_root,
         &source_path,
+        &exact_manifest_path,
         &riffdb_bin,
         work_root,
         &endpoint,
         &operator_cred_path,
+        &profile_cred_path,
         tls_ca_path.as_deref(),
+        role_symbol,
+        &effective_tenant,
         options,
         initial_watch_snapshot,
+        initial_query_module_version,
         &signal_code,
-    );
-    ExitCode::SUCCESS
+    )
 }
 
 fn apply_dev_tenant_env(cmd: &mut ProcessCommand, effective_tenant: &str) {
@@ -1183,6 +1195,52 @@ fn validate_go_runner_package(application_root: &Path, raw: &str) -> Result<Stri
 }
 
 #[allow(clippy::too_many_arguments)]
+fn bind_dev_role_credential(
+    riffdb_bin: &Path,
+    application_root: &Path,
+    exact_manifest_path: &Path,
+    endpoint: &str,
+    operator_cred_path: &Path,
+    profile_cred_path: &Path,
+    tls_ca_path: Option<&Path>,
+    application_name: &str,
+    role_symbol: &str,
+    effective_tenant: &str,
+) -> bool {
+    let principal = format!("app:{application_name}");
+    let mut bind_args: Vec<&OsStr> = vec![
+        OsStr::new("--endpoint"),
+        OsStr::new(endpoint),
+        OsStr::new("--output"),
+        OsStr::new("json"),
+        OsStr::new("--credential-file"),
+        operator_cred_path.as_os_str(),
+        OsStr::new("role"),
+        OsStr::new("bind"),
+        exact_manifest_path.as_os_str(),
+        OsStr::new("--role"),
+        OsStr::new(role_symbol),
+    ];
+    if !effective_tenant.is_empty() {
+        bind_args.push(OsStr::new("--tenant"));
+        bind_args.push(OsStr::new(effective_tenant));
+    }
+    bind_args.extend_from_slice(&[
+        OsStr::new("--principal"),
+        OsStr::new(&principal),
+        OsStr::new("--actor-kind"),
+        OsStr::new("service"),
+        OsStr::new("--lifetime-seconds"),
+        OsStr::new("86400"),
+        OsStr::new("--audience"),
+        OsStr::new("riffdb-grpc-loopback"),
+        OsStr::new("--credential-output"),
+        profile_cred_path.as_os_str(),
+    ]);
+    run_cli_json_step(riffdb_bin, application_root, &bind_args, tls_ca_path)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn deploy_dev_application_artifacts(
     riffdb_bin: &Path,
     application_root: &Path,
@@ -1195,7 +1253,8 @@ fn deploy_dev_application_artifacts(
     contract_rel: &str,
     contract_lineage: &str,
     contract_version: u64,
-) -> bool {
+    query_module_version_override: Option<u64>,
+) -> Option<Option<String>> {
     let contract_path = application_root.join(contract_rel);
     if !run_cli_json_step(
         riffdb_bin,
@@ -1214,15 +1273,18 @@ fn deploy_dev_application_artifacts(
         tls_ca_path,
     ) {
         eprintln!("riffdb dev contract deploy failed");
-        return false;
+        return None;
     }
 
+    let mut deployed_query_module_hash = None;
     if let Some(first_module) = manifest["query_modules"]
         .as_array()
         .and_then(|modules| modules.first())
     {
         let module_name = first_module["name"].as_str().unwrap_or(application_name);
-        let module_version = first_module["version"].as_u64().unwrap_or(1).to_string();
+        let module_version = query_module_version_override
+            .unwrap_or_else(|| first_module["version"].as_u64().unwrap_or(1))
+            .to_string();
         let contract_version_str = contract_version.to_string();
         if let Some(queries) = first_module["queries"].as_array()
             && !queries.is_empty()
@@ -1231,12 +1293,12 @@ fn deploy_dev_application_artifacts(
             let _ = fs::remove_dir_all(&staged_dir);
             if fs::create_dir_all(&staged_dir).is_err() {
                 eprintln!("riffdb dev could not stage query module");
-                return false;
+                return None;
             }
             for (index, entry) in queries.iter().enumerate() {
                 let Some(rel) = entry["source"].as_str() else {
                     eprintln!("query module entry is missing source path");
-                    return false;
+                    return None;
                 };
                 if fs::copy(
                     application_root.join(rel),
@@ -1245,10 +1307,10 @@ fn deploy_dev_application_artifacts(
                 .is_err()
                 {
                     eprintln!("riffdb dev could not copy query source: {rel}");
-                    return false;
+                    return None;
                 }
             }
-            if !run_cli_json_step(
+            let Some(deploy_response) = run_cli_json_step_output(
                 riffdb_bin,
                 application_root,
                 &[
@@ -1273,10 +1335,13 @@ fn deploy_dev_application_artifacts(
                     OsStr::new(&contract_version_str),
                 ],
                 tls_ca_path,
-            ) {
+            ) else {
                 eprintln!("riffdb dev query deploy failed");
-                return false;
-            }
+                return None;
+            };
+            deployed_query_module_hash = deploy_response["result"]["module_hash"]
+                .as_str()
+                .map(str::to_owned);
         }
     }
 
@@ -1303,9 +1368,70 @@ fn deploy_dev_application_artifacts(
         )
     {
         eprintln!("riffdb dev application deploy failed");
-        return false;
+        return None;
     }
-    true
+    Some(deployed_query_module_hash)
+}
+
+fn stage_watch_role_manifest(
+    application_root: &Path,
+    source_path: &Path,
+    work_root: &Path,
+    deployed_module_version: u64,
+) -> Option<(PathBuf, PathBuf)> {
+    let stage_root = work_root.join("watch-role");
+    let _ = fs::remove_dir_all(&stage_root);
+    fs::create_dir_all(&stage_root).ok()?;
+    let source_bytes = fs::read(source_path).ok()?;
+    let mut staged_source: serde_json::Value = serde_json::from_slice(&source_bytes).ok()?;
+    let contract_rel = staged_source["contract"]["source"].as_str()?;
+    let contract_dst = stage_root.join(contract_rel);
+    fs::create_dir_all(contract_dst.parent()?).ok()?;
+    fs::copy(application_root.join(contract_rel), &contract_dst).ok()?;
+    if let Some(modules) = staged_source["query_modules"].as_array_mut() {
+        for (idx, module) in modules.iter_mut().enumerate() {
+            if idx == 0
+                && let Some(obj) = module.as_object_mut()
+            {
+                obj.insert(
+                    "version".to_owned(),
+                    serde_json::Value::from(deployed_module_version),
+                );
+            }
+            if let Some(queries) = module["queries"].as_array() {
+                for query in queries {
+                    if let Some(rel) = query["source"].as_str() {
+                        let dst = stage_root.join(rel);
+                        fs::create_dir_all(dst.parent()?).ok()?;
+                        fs::copy(application_root.join(rel), &dst).ok()?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(reactive_modules) = staged_source["reactive_modules"].as_array() {
+        for module in reactive_modules {
+            if let Some(rel) = module["source"].as_str() {
+                let dst = stage_root.join(rel);
+                fs::create_dir_all(dst.parent()?).ok()?;
+                fs::copy(application_root.join(rel), &dst).ok()?;
+            }
+        }
+    }
+    let staged_source_path = stage_root.join("riffdb.application.json");
+    let staged_bytes = serde_json::to_vec_pretty(&staged_source).ok()?;
+    write_private_file(&staged_source_path, &staged_bytes).ok()?;
+    crate::scaffold::write_application_lock(&staged_source_path, None).ok()?;
+    crate::scaffold::generate_application(&staged_source_path, true, None).ok()?;
+    let manifest_out = stage_root.join("generated/riffdb.application.exact.json");
+    manifest_out.is_file().then_some((stage_root, manifest_out))
+}
+
+struct StandaloneDriverLaunch {
+    child: Child,
+    socket: PathBuf,
+    extra_socket_dir: Option<PathBuf>,
+    args: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1323,7 +1449,7 @@ fn start_standalone_driver_host(
     role_symbol: &str,
     contract_lineage: &str,
     contract_version: u64,
-) -> Result<(Child, PathBuf, Vec<String>), &'static str> {
+) -> Result<StandaloneDriverLaunch, &'static str> {
     let lock_path = application_root.join("riffdb.application.lock.json");
     let lock_bytes =
         fs::read(&lock_path).map_err(|_| "riffdb.application.lock.json is unavailable")?;
@@ -1382,7 +1508,15 @@ fn start_standalone_driver_host(
             (catalog_out, hash)
         };
 
-    let driver_socket = work_root.join("riffdb-driver.sock");
+    let candidate_socket = work_root.join("d.sock");
+    let (driver_socket, extra_socket_dir) = if candidate_socket.as_os_str().len() <= 96 {
+        (candidate_socket, None)
+    } else {
+        let short_dir = create_short_socket_dir()
+            .map_err(|_| "riffdb dev could not allocate short socket directory")?;
+        let sock = short_dir.join("d.sock");
+        (sock, Some(short_dir))
+    };
     let driver_toml = format!(
         "[driver]\nsocket = \"{}\"\n\n[application]\nlock_file = \"{}\"\nmanifest_file = \"{}\"\noperation_catalog_file = \"{}\"\ndatabase = \"default\"\nrole = \"{role_symbol}\"\n\n[remote]\nendpoint = \"{endpoint}\"\ntls_trust_root = \"{}\"\ntls_server_name = \"127.0.0.1\"\ncredential_file = \"{}\"\npool_connections = 2\nstreams_per_connection = 64\n",
         driver_socket.display(),
@@ -1415,6 +1549,9 @@ fn start_standalone_driver_host(
     if !driver_socket.exists() {
         let _ = driver_child.kill();
         let _ = driver_child.wait();
+        if let Some(dir) = extra_socket_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
         return Err("development application driver host did not become ready");
     }
 
@@ -1436,7 +1573,12 @@ fn start_standalone_driver_host(
         contract_version.to_string(),
         bundle_hash,
     ];
-    Ok((driver_child, driver_socket, args))
+    Ok(StandaloneDriverLaunch {
+        child: driver_child,
+        socket: driver_socket,
+        extra_socket_dir,
+        args,
+    })
 }
 
 fn spawn_termination_signal_listener() -> Arc<AtomicU8> {
@@ -1477,7 +1619,122 @@ fn spawn_termination_signal_listener() -> Arc<AtomicU8> {
     signal_code
 }
 
-fn run_child_with_signal_cleanup(cmd: &mut ProcessCommand, signal_code: &AtomicU8) -> ExitCode {
+fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    const MAX_PIDS: usize = 256;
+    #[cfg(target_os = "linux")]
+    {
+        let mut children_by_parent: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                    continue;
+                };
+                let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+                    continue;
+                };
+                let mut fields = after_comm.split_whitespace();
+                let _state = fields.next();
+                if let Some(ppid) = fields.next().and_then(|value| value.parse::<u32>().ok()) {
+                    children_by_parent.entry(ppid).or_default().push(pid);
+                }
+            }
+        }
+        let mut result = Vec::new();
+        let mut stack = vec![root_pid];
+        while let Some(parent) = stack.pop() {
+            if let Some(children) = children_by_parent.get(&parent) {
+                for &child_pid in children {
+                    if result.len() >= MAX_PIDS {
+                        break;
+                    }
+                    result.push(child_pid);
+                    stack.push(child_pid);
+                }
+            }
+        }
+        result.reverse();
+        result
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut result = Vec::new();
+        let mut stack = vec![root_pid];
+        while let Some(parent) = stack.pop() {
+            let Ok(output) = ProcessCommand::new("pgrep")
+                .args(["-P", &parent.to_string()])
+                .output()
+            else {
+                break;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            for token in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+                if result.len() >= MAX_PIDS {
+                    break;
+                }
+                if let Ok(child_pid) = token.parse::<u32>() {
+                    result.push(child_pid);
+                    stack.push(child_pid);
+                }
+            }
+        }
+        result.reverse();
+        result
+    }
+}
+
+fn send_signal_to_pids(signal: &str, pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let mut cmd = ProcessCommand::new("kill");
+    cmd.arg(signal);
+    for pid in pids {
+        cmd.arg(pid.to_string());
+    }
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn terminate_process_tree(child: &mut Child) {
+    let root_pid = child.id();
+    let mut targets = collect_descendant_pids(root_pid);
+    targets.push(root_pid);
+    send_signal_to_pids("-TERM", &targets);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            let remaining = collect_descendant_pids(root_pid);
+            if !remaining.is_empty() {
+                send_signal_to_pids("-KILL", &remaining);
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut remaining = collect_descendant_pids(root_pid);
+    remaining.push(root_pid);
+    send_signal_to_pids("-KILL", &remaining);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_child_with_signal_cleanup(
+    guard: &mut StandaloneDevGuard,
+    cmd: &mut ProcessCommand,
+    signal_code: &AtomicU8,
+) -> ExitCode {
     let Ok(mut child) = cmd.spawn() else {
         return ExitCode::FAILURE;
     };
@@ -1496,13 +1753,29 @@ fn run_child_with_signal_cleanup(cmd: &mut ProcessCommand, signal_code: &AtomicU
                 };
             }
             Ok(None) => {}
-            Err(_) => return ExitCode::FAILURE,
+            Err(_) => {
+                terminate_process_tree(&mut child);
+                return ExitCode::FAILURE;
+            }
         }
         let sig = signal_code.load(Ordering::Acquire);
         if sig != 0 {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_process_tree(&mut child);
             return ExitCode::from(sig);
+        }
+        if let Some(ref mut server) = guard.server_child
+            && server.try_wait().ok().flatten().is_some()
+        {
+            eprintln!("riffdb dev: development server exited unexpectedly");
+            terminate_process_tree(&mut child);
+            return ExitCode::FAILURE;
+        }
+        if let Some(ref mut driver) = guard.driver_child
+            && driver.try_wait().ok().flatten().is_some()
+        {
+            eprintln!("riffdb dev: development driver host exited unexpectedly");
+            terminate_process_tree(&mut child);
+            return ExitCode::FAILURE;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1562,23 +1835,42 @@ fn wait_for_dev_shutdown(
     guard: &mut StandaloneDevGuard,
     application_root: &Path,
     source_path: &Path,
+    exact_manifest_path: &Path,
     riffdb_bin: &Path,
     work_root: &Path,
     endpoint: &str,
     operator_cred_path: &Path,
+    profile_cred_path: &Path,
     tls_ca_path: Option<&Path>,
+    role_symbol: &str,
+    effective_tenant: &str,
     options: &StandaloneDevOptions<'_>,
     mut last_snapshot: BTreeMap<PathBuf, (u128, u64)>,
+    initial_query_module_version: u64,
     signal_code: &AtomicU8,
-) {
+) -> ExitCode {
+    let mut active_query_module_version = initial_query_module_version;
     loop {
         if signal_code.load(Ordering::Acquire) != 0 {
-            break;
+            return ExitCode::SUCCESS;
         }
         if let Some(ref mut child) = guard.server_child
             && child.try_wait().ok().flatten().is_some()
         {
-            break;
+            if signal_code.load(Ordering::Acquire) != 0 {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("riffdb dev: development server exited unexpectedly");
+            return ExitCode::FAILURE;
+        }
+        if let Some(ref mut driver) = guard.driver_child
+            && driver.try_wait().ok().flatten().is_some()
+        {
+            if signal_code.load(Ordering::Acquire) != 0 {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("riffdb dev: development driver host exited unexpectedly");
+            return ExitCode::FAILURE;
         }
         std::thread::sleep(Duration::from_millis(200));
         if options.watch && signal_code.load(Ordering::Acquire) == 0 {
@@ -1587,33 +1879,109 @@ fn wait_for_dev_shutdown(
                 last_snapshot = current;
                 match lock_and_generate_for_dev(application_root, source_path, options) {
                     Ok(()) => {
-                        if let Ok(bytes) = fs::read(
-                            application_root.join("generated/riffdb.application.exact.json"),
-                        ) && let Ok(manifest) =
-                            serde_json::from_slice::<serde_json::Value>(&bytes)
-                            && let (Some(app_name), Some(c_rel), Some(c_lineage), Some(c_ver)) = (
-                                manifest["application"].as_str(),
-                                manifest["contract"]["source"].as_str(),
-                                manifest["contract"]["lineage"].as_str(),
-                                manifest["contract"]["version"].as_u64(),
-                            )
-                        {
-                            let _ = deploy_dev_application_artifacts(
-                                riffdb_bin,
-                                application_root,
-                                work_root,
-                                endpoint,
-                                operator_cred_path,
-                                tls_ca_path,
-                                &manifest,
-                                app_name,
-                                c_rel,
-                                c_lineage,
-                                c_ver,
+                        let deployed = fs::read(exact_manifest_path)
+                            .ok()
+                            .and_then(|bytes| {
+                                serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                            })
+                            .and_then(|manifest| {
+                                let app_name = manifest["application"].as_str()?;
+                                let c_rel = manifest["contract"]["source"].as_str()?;
+                                let c_lineage = manifest["contract"]["lineage"].as_str()?;
+                                let c_ver = manifest["contract"]["version"].as_u64()?;
+                                let manifest_mod_ver = manifest["query_modules"]
+                                    .as_array()
+                                    .and_then(|modules| modules.first())
+                                    .and_then(|module| module["version"].as_u64())
+                                    .unwrap_or(1);
+                                let next_mod_ver = if manifest_mod_ver > active_query_module_version
+                                {
+                                    manifest_mod_ver
+                                } else {
+                                    active_query_module_version.saturating_add(1)
+                                };
+                                let _deployed_mod_hash = deploy_dev_application_artifacts(
+                                    riffdb_bin,
+                                    application_root,
+                                    work_root,
+                                    endpoint,
+                                    operator_cred_path,
+                                    tls_ca_path,
+                                    &manifest,
+                                    app_name,
+                                    c_rel,
+                                    c_lineage,
+                                    c_ver,
+                                    Some(next_mod_ver),
+                                )?;
+                                let (bind_cwd, bind_manifest) = if next_mod_ver == manifest_mod_ver
+                                {
+                                    (
+                                        application_root.to_path_buf(),
+                                        exact_manifest_path.to_path_buf(),
+                                    )
+                                } else {
+                                    stage_watch_role_manifest(
+                                        application_root,
+                                        source_path,
+                                        work_root,
+                                        next_mod_ver,
+                                    )?
+                                };
+                                let next_cred = work_root.join("profile.credential.next");
+                                let bound_ok = bind_dev_role_credential(
+                                    riffdb_bin,
+                                    &bind_cwd,
+                                    &bind_manifest,
+                                    endpoint,
+                                    operator_cred_path,
+                                    &next_cred,
+                                    tls_ca_path,
+                                    app_name,
+                                    role_symbol,
+                                    effective_tenant,
+                                );
+                                if !bound_ok {
+                                    let _ = fs::remove_file(&next_cred);
+                                    return None;
+                                }
+                                if fs::rename(&next_cred, profile_cred_path).is_err() {
+                                    let _ = fs::remove_file(&next_cred);
+                                    return None;
+                                }
+                                // Refresh .riffdb/dev/profile.credential if this session still owns it.
+                                let session_path =
+                                    application_root.join(".riffdb/dev/session.json");
+                                let owns_session = fs::read(&session_path)
+                                    .ok()
+                                    .and_then(|bytes| {
+                                        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                                    })
+                                    .is_some_and(|json| {
+                                        json["endpoint"].as_str() == Some(endpoint)
+                                    });
+                                if owns_session {
+                                    let _ = publish_dev_session_files(
+                                        application_root,
+                                        profile_cred_path,
+                                        endpoint,
+                                        c_lineage,
+                                        c_ver,
+                                        role_symbol,
+                                        effective_tenant,
+                                    );
+                                }
+                                Some(next_mod_ver)
+                            });
+                        if let Some(new_ver) = deployed {
+                            active_query_module_version = new_ver;
+                            let _ = writeln!(io::stdout(), "riffdb-dev-watch-v1\tregenerated");
+                            let _ = io::stdout().flush();
+                        } else {
+                            eprintln!(
+                                "riffdb dev --watch: live deployment failed; waiting for next save"
                             );
                         }
-                        let _ = writeln!(io::stdout(), "riffdb-dev-watch-v1\tregenerated");
-                        let _ = io::stdout().flush();
                     }
                     Err(message) => {
                         eprintln!("riffdb dev --watch: {message}");
@@ -1729,6 +2097,23 @@ fn resolve_standalone_binary(
         .map(|candidate| absolutize_executable_path(application_root, &candidate))
 }
 
+fn create_short_socket_dir() -> io::Result<PathBuf> {
+    let base = Path::new("/tmp");
+    for _ in 0..16 {
+        let suffix = random_hex_32()?;
+        let candidate = base.join(format!("rd-{}", &suffix[..8]));
+        match DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "unable to allocate short riffdb socket directory",
+    ))
+}
+
 fn create_standalone_work_dir() -> io::Result<PathBuf> {
     let base = std::env::temp_dir();
     for _ in 0..16 {
@@ -1769,27 +2154,33 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+fn run_cli_json_step_output(
+    riffdb_bin: &Path,
+    cwd: &Path,
+    args: &[&OsStr],
+    tls_ca_path: Option<&Path>,
+) -> Option<serde_json::Value> {
+    let mut cmd = ProcessCommand::new(riffdb_bin);
+    if let Some(ca) = tls_ca_path {
+        cmd.arg("--tls-trust-root").arg(ca);
+    }
+    let output = cmd.args(args).current_dir(cwd).output().ok()?;
+    if !output.status.success() {
+        let _ = io::stderr().write_all(&output.stdout);
+        let _ = io::stderr().write_all(&output.stderr);
+        return None;
+    }
+    let json = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
+    (json["ok"].as_bool() == Some(true)).then_some(json)
+}
+
 fn run_cli_json_step(
     riffdb_bin: &Path,
     cwd: &Path,
     args: &[&OsStr],
     tls_ca_path: Option<&Path>,
 ) -> bool {
-    let mut cmd = ProcessCommand::new(riffdb_bin);
-    if let Some(ca) = tls_ca_path {
-        cmd.arg("--tls-trust-root").arg(ca);
-    }
-    let Ok(output) = cmd.args(args).current_dir(cwd).output() else {
-        return false;
-    };
-    if !output.status.success() {
-        let _ = io::stderr().write_all(&output.stdout);
-        let _ = io::stderr().write_all(&output.stderr);
-        return false;
-    }
-    serde_json::from_slice::<serde_json::Value>(&output.stdout)
-        .ok()
-        .is_some_and(|json| json["ok"].as_bool() == Some(true))
+    run_cli_json_step_output(riffdb_bin, cwd, args, tls_ca_path).is_some()
 }
 
 #[allow(clippy::too_many_arguments)]

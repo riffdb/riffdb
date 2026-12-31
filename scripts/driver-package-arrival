@@ -282,6 +282,22 @@ def smoke_python(distribution: Path, scratch: Path) -> None:
     run([str(virtual / "bin/riffdb"), "--help"], cwd=scratch, environment=environment)
     run([str(virtual / "bin/riffdb-driverd"), "--help"], cwd=scratch, environment=environment)
     run([str(virtual / "bin/riffdbd"), "--help"], cwd=scratch, environment=environment)
+    python_pip_project = scratch / "pip-python-scaffold"
+    pip_scaffold_env = dict(environment)
+    pip_scaffold_env.pop("RIFFDB_APPLICATION_WHEEL", None)
+    run(
+        [
+            str(virtual / "bin/riffdb"),
+            "new",
+            "pip-python-scaffold",
+            "--language",
+            "python",
+            "--directory",
+            str(python_pip_project),
+        ],
+        cwd=scratch,
+        environment=pip_scaffold_env,
+    )
     site_packages = sorted((virtual / "lib").glob("python*/site-packages/riffdb_cli/editor"))
     if len(site_packages) != 1:
         fail("Python CLI editor grammar asset root is absent or ambiguous")

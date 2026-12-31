@@ -127,6 +127,40 @@ class CandidateInventory(unittest.TestCase):
         self.assertFalse(READINESS.validate_multi_db_rehearsal_receipt({**receipt, "rolling_driver_restart": False}))
         self.assertFalse(READINESS.validate_multi_db_rehearsal_receipt({**receipt, "server_restart": False}))
 
+    def test_public_driver_archive_inventory_requires_cli_driverd_and_server(self):
+        import io
+        import json
+        import tarfile
+        import sys
+        sys.path.insert(0, str(ROOT / "tests/announcement_readiness"))
+        import public_assets
+
+        def build_driver_tarball(path: Path, binaries: list[str]) -> None:
+            with tarfile.open(path, "w:gz") as archive:
+                meta = json.dumps({"revision": "a" * 40, "source_clean": True}).encode()
+                info = tarfile.TarInfo("x86_64-unknown-linux-gnu/metadata/artifacts-v1.json")
+                info.size = len(meta)
+                archive.addfile(info, io.BytesIO(meta))
+                for name in binaries:
+                    body = f"synthetic {name}\n".encode()
+                    member = tarfile.TarInfo(f"x86_64-unknown-linux-gnu/bin/x86_64-unknown-linux-gnu/{name}")
+                    member.size = len(body)
+                    member.mode = 0o755
+                    archive.addfile(member, io.BytesIO(body))
+
+        complete = self.root / "driver-complete.tar.gz"
+        incomplete = self.root / "driver-incomplete.tar.gz"
+        build_driver_tarball(complete, ["riffdb", "riffdb-driverd", "riffdbd"])
+        build_driver_tarball(incomplete, ["riffdb", "riffdb-driverd"])
+        self.assertEqual(
+            public_assets.archive_identity(complete)["driver_binaries"],
+            ["riffdb", "riffdb-driverd", "riffdbd"],
+        )
+        self.assertNotEqual(
+            public_assets.archive_identity(incomplete)["driver_binaries"],
+            ["riffdb", "riffdb-driverd", "riffdbd"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

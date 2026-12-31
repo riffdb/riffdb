@@ -122,7 +122,7 @@ For a runnable head-to-head crash-recovery and safety suite comparing RiffDB aga
 
 | Ecosystem | CLI + Local Server (`riffdb`, `riffdbd`, `riffdb-driverd`) | Application Runtime |
 |---|---|---|
-| **TypeScript** (Node 20+) | `npm install --save-dev @riffdb/cli@0.3.0` | `npm install @riffdb/client@0.3.0` |
+| **TypeScript** (Node 20+) | `npm install -g @riffdb/cli@0.3.0` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client@0.3.0` |
 | **Python** (CPython 3.11+ `abi3`) | `pip install riffdb-cli==0.3.0` | `pip install riffdb==0.3.0` |
 | **Rust** (Rust 1.99.1) | Prebuilt archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.0 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.0` |
 | **Go** (Go 1.24+) | Prebuilt archive / driver installer ([Installation](https://docs.riffdb.com/installation.html)) | Vendored by `riffdb new --language go` or distribution `go-proxy/` ([Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html)) |
@@ -151,7 +151,7 @@ riffdb generate
 riffdb dev
 ```
 
-`riffdb dev --seed --run` compiles your `.riff` contract and `.riffq` queries, locks their cryptographic identities, generates typed client bindings offline, boots an isolated ephemeral `riffdbd` server (and `riffdb-driverd` for TypeScript/Go) with seeded data and scoped credentials, and runs your starter — without exposing raw schema IDs, field masks, encoded keys, or kernel RPCs to application code. (For `riffdb new --language python`, install via `riffdb-driver-distribution` or set `RIFFDB_APPLICATION_WHEEL`; see [Driver and CLI Packages](https://docs.riffdb.com/getting-started/PACKAGE-INSTALLATION.html).)
+`riffdb dev --seed --run` compiles your `.riff` contract and `.riffq` queries, locks their cryptographic identities, generates typed client bindings offline, boots an isolated ephemeral `riffdbd` server (and `riffdb-driverd` for TypeScript/Go) with seeded data and scoped credentials, and runs your starter — without exposing raw schema IDs, field masks, encoded keys, or kernel RPCs to application code. (If you installed `@riffdb/cli` locally with `--save-dev`, prefix commands with `npx riffdb`. For `riffdb new --language python`, both `pip install riffdb-cli==0.3.0` and the signed driver installer `riffdb-install` bundle the Python wheel automatically; from the standalone server archive, set `RIFFDB_APPLICATION_WHEEL`.)
 
 Next steps: [Your First Application](https://docs.riffdb.com/getting-started/FIRST-APPLICATION.html) · [Database-Shaped Project Workflow](https://docs.riffdb.com/getting-started/DATABASE-WORKFLOW.html) · [Agent Application Quickstart](https://docs.riffdb.com/getting-started/AGENT-APPLICATION-QUICKSTART.html) · [Contract Reference](https://docs.riffdb.com/contracts/index.html) · [RiffQL Reference](https://docs.riffdb.com/riffql/LANGUAGE.html)
 

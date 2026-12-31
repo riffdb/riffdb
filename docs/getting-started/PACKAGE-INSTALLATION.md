@@ -21,9 +21,9 @@ not an invitation to run an unverified binary.
 
 | Language | Runtime requirement | CLI + local server (`riffdb`, `riffdbd`, `riffdb-driverd`) | Application runtime |
 |---|---|---|---|
-| TypeScript | Node.js 20+ | `npm install --save-dev @riffdb/cli@0.3.0` | `npm install @riffdb/client@0.3.0` |
+| TypeScript | Node.js 20+ | `npm install -g @riffdb/cli@0.3.0` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client@0.3.0` |
 | Python | **CPython 3.11+** (`cp311-abi3`) | `pip install riffdb-cli==0.3.0` | `pip install riffdb==0.3.0` |
-| Go | Go 1.24+ | signed binary installer / prebuilt archive | `GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.0` (or vendored by `riffdb new --language go`) |
+| Go | Go 1.24+ | signed binary installer / prebuilt archive | `GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.0` (or vendored by `riffdb new --language go`) |
 | Rust | Rust 1.99.1 | prebuilt release archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.0 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.0` |
 
 > [!IMPORTANT]
@@ -59,12 +59,13 @@ modules use their published runtimes; Rust uses `riffdb-client-rust`.
 The Rust CLI distribution includes its generator templates inside the packaged
 query-module crate, so compiling the installed CLI needs no RiffDB source checkout.
 
-The signed driver distribution installer (`install/riffdb-install` inside
-`riffdb-driver-distribution-0.3.0-<target>.tar.gz`) also places the
-architecture-matching `riffdb-application` wheel under its installation prefix
-at `public/python`. Consequently, the CLI installed by `riffdb-install` can run
-`riffdb new --language python` without `RIFFDB_APPLICATION_WHEEL`; the scaffold
-embeds that already verified wheel and pins it in `uv.lock`.
+The PyPI `riffdb-cli` wheel and the signed driver distribution installer
+(`install/riffdb-install` inside `riffdb-driver-distribution-0.3.0-<target>.tar.gz`)
+both place the architecture-matching `riffdb-application` wheel under
+`public/python`. Consequently, `riffdb` installed via `pip install riffdb-cli`
+or `riffdb-install` can run `riffdb new --language python` without
+`RIFFDB_APPLICATION_WHEEL`; the scaffold embeds that verified wheel and pins it
+in `uv.lock`.
 
 The standalone server release archive (`riffdb-0.3.0-<target>.tar.gz`) and a
 source checkout do **not** bundle that wheel. When using `riffdb` from the
@@ -112,7 +113,7 @@ Build 42 maps to these exact versions and project-local settings:
 |---|---|---|
 | npm | `0.3.0-dev.42` | `npm install @riffdb/client@0.3.0-dev.42 --registry http://127.0.0.1:4873/` |
 | Python | `0.3.0.dev42` | `pip install riffdb==0.3.0.dev42 --index-url http://127.0.0.1:4874/python/simple/` |
-| Go | `v0.3.0-dev.42` | `GOPROXY=http://127.0.0.1:4874/go,off go get riffdb.dev/application@v0.3.0-dev.42` |
+| Go | `v0.3.0-dev.42` | `GONOSUMDB=riffdb.dev/application GOPROXY=http://127.0.0.1:4874/go,off go get riffdb.dev/application@v0.3.0-dev.42` |
 | Rust | `0.3.0-dev.42` | Add registry `riffdb-dev` with index `sparse+http://127.0.0.1:4874/cargo/index/`, then depend on exact version `=0.3.0-dev.42`. |
 
 Use repository-local configuration or command flags in consumers. Stop the

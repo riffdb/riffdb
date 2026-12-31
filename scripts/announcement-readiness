@@ -174,7 +174,7 @@ def inspect_driver_distribution(root: Path, product: dict) -> dict:
             raise CandidateError("driver_distribution_inventory")
     if actual != seen | {"metadata/artifacts-v1.json", "checksums.sha256", "checksums.sha256.sig"}:
         raise CandidateError("driver_distribution_inventory")
-    for binary in ("riffdb", "riffdb-driverd"):
+    for binary in ("riffdb", "riffdb-driverd", "riffdbd"):
         if sha256(root / "bin/x86_64-unknown-linux-gnu" / binary) != product["binary_sha256"][binary]:
             raise CandidateError("driver_distribution_binary_mismatch")
     return {"source_clean": True, "revision": inventory["revision"],

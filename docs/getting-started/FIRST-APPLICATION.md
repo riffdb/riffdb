@@ -54,9 +54,17 @@ out of the box. Running `riffdb dev --seed --run` starts an isolated local
 database (plus `riffdb-driverd` for TypeScript and Go), deploys the contract
 and query module, seeds the initial item, and runs the generated client. For a
 fresh TypeScript starter without pre-materialized `node_modules/`, run `npm ci`
-first. For `riffdb new --language python`, install via the signed driver
-distribution installer (`riffdb-install`) or set `RIFFDB_APPLICATION_WHEEL`
-(see [Driver and CLI Packages](PACKAGE-INSTALLATION.md)).
+first.
+
+> [!NOTE]
+> The TaskTracker walkthrough in Sections 2–5 below builds a TypeScript
+> `TaskTracker` application starting from **Option A** (or a fresh directory).
+> If you continue inside an **Option B** starter created with
+> `riffdb new --language rust`, either keep `"rust": "src/generated.rs"` in
+> `riffdb.application.json`, remove `riffdb/seed/01-CreateItem.jsonl`, and
+> replace the `CreateItem` call in `src/main.rs` with `create_task` /
+> `complete_task` / `list_tasks` — or start Sections 2–5 in a fresh directory
+> initialized with Option A.
 
 ## 2. Author the Contract (`riffdb/contract.riff`)
 
@@ -273,9 +281,9 @@ connection variables to your application process:
 
 - **Rust & Python**: `RIFFDB_ENDPOINT`, `RIFFDB_CREDENTIAL_FILE`, and
   `RIFFDB_DATABASE=default`.
-- **TypeScript & Go**: `RIFFDB_DRIVER_SOCKET` and the compiler-verified
-  `RIFFDB_DRIVER_HANDSHAKE` (or positional runner arguments when started via
-  `riffdb dev --run`).
+- **TypeScript & Go**: `RIFFDB_DRIVER_SOCKET` (used by `connectFromEnv` under
+  both `riffdb dev --run` and `riffdb dev --exec`) plus positional runner
+  arguments when started via `riffdb dev --run`.
 
 Generated `TaskTrackerClient` bindings across all four languages provide:
 

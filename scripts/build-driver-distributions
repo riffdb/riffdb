@@ -335,6 +335,7 @@ Requires-Python: >=3.11
             "riffdb_cli/bin/riffdb": (binary.read_bytes(), 0o755),
             "riffdb_cli/bin/riffdb-driverd": (driverd.read_bytes(), 0o755),
             "riffdb_cli/bin/riffdbd": (server.read_bytes(), 0o755),
+            f"riffdb_cli/public/python/{runtime_wheel.name}": (runtime_wheel.read_bytes(), 0o644),
             f"{cli_dist}/METADATA": (cli_metadata, 0o644),
             f"{cli_dist}/WHEEL": ((f"Wheel-Version: 1.0\nGenerator: riffdb-wp601\nRoot-Is-Purelib: false\nTag: py3-none-{platform['python_tag']}\n").encode(), 0o644),
             f"{cli_dist}/entry_points.txt": (

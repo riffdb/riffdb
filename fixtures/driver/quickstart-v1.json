@@ -27,7 +27,7 @@
   "languages": {
     "go": {
       "tools": "verified RiffDB binary installer",
-      "runtime": "go get riffdb.dev/application@v0.3.0",
+      "runtime": "GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.0",
       "language_query_command": "go run ."
     },
     "python": {
@@ -36,12 +36,12 @@
       "language_query_command": "python -m inventory"
     },
     "rust": {
-      "tools": "cargo install riffdb-cli --version 0.3.0 --locked",
+      "tools": "cargo install --git https://github.com/riffdb/riffdb --tag v0.3.0 --locked riffdb-cli riffdb-server",
       "runtime": "cargo add riffdb-client-rust@0.3.0",
       "language_query_command": "cargo run"
     },
     "typescript": {
-      "tools": "npm install --save-dev @riffdb/cli@0.3.0",
+      "tools": "npm install -g @riffdb/cli@0.3.0",
       "runtime": "npm install @riffdb/client@0.3.0",
       "language_query_command": "npm start"
     }

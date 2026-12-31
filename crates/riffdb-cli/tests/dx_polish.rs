@@ -932,32 +932,37 @@ fn standalone_dev_and_init_prevent_empty_tenant_clean_sigint_watch_and_support_g
     // Build mock riffdbd + mock riffdb binaries in a scratch bin dir for fast deterministic standalone tests.
     let bin_dir = dir.path().join("mock-bin");
     fs::create_dir_all(&bin_dir).expect("create mock bin");
+    let mock_log = dir.path().join("mock-cli.log");
     let mock_riffdbd = bin_dir.join("riffdbd");
     fs::write(
         &mock_riffdbd,
-        "#!/usr/bin/env bash\nprintf 'riffdbd-ready-v1\\t127.0.0.1:47449\\n'\nexec sleep 60\n",
+        "#!/usr/bin/env bash\nprintf 'riffdbd-ready-v1\\t127.0.0.1:%s\\n' \"${MOCK_RIFFDBD_PORT:-47449}\"\nif [[ \"${MOCK_RIFFDBD_EXIT_EARLY:-0}\" == \"1\" ]]; then\n  sleep 0.2\n  exit 1\nfi\nexec sleep 60\n",
     )
     .expect("write mock riffdbd");
     fs::set_permissions(&mock_riffdbd, fs::Permissions::from_mode(0o755)).expect("chmod riffdbd");
     let mock_riffdb = bin_dir.join("riffdb");
     fs::write(
         &mock_riffdb,
-        r#"#!/usr/bin/env bash
+        format!(
+            r#"#!/usr/bin/env bash
 set -euo pipefail
+printf '%s\n' "$*" >>"{}"
 out=""
 for ((i=1; i<=$#; i++)); do
-  arg="${!i}"
+  arg="${{!i}}"
   if [[ "$arg" == "--bearer-output" || "$arg" == "--credential-output" ]]; then
     j=$((i+1))
-    out="${!j}"
+    out="${{!j}}"
   fi
 done
 if [[ -n "$out" ]]; then
   printf 'riffdb-test-bearer\n' >"$out"
   chmod 0600 "$out"
 fi
-printf '{"ok":true}\n'
+printf '{{"ok":true}}\n'
 "#,
+            mock_log.display()
+        ),
     )
     .expect("write mock riffdb");
     fs::set_permissions(&mock_riffdb, fs::Permissions::from_mode(0o755)).expect("chmod riffdb");
@@ -1087,11 +1092,131 @@ printf '{"ok":true}\n'
         regenerated_ts.matches("created_at").count() < initial_ts.matches("created_at").count(),
         "watch regeneration must drop removed projection field from generated client.ts"
     );
+    let cli_log = fs::read_to_string(&mock_log).expect("read mock cli log");
+    assert!(
+        cli_log.contains("query deploy") && cli_log.contains("--module-version 2"),
+        "watch reload must advance deployed query module version to 2: {cli_log}"
+    );
+    assert!(
+        cli_log.contains("watch-role/generated/riffdb.application.exact.json"),
+        "watch reload must re-bind role credential against the newly deployed module version: {cli_log}"
+    );
     let _ = Command::new("kill")
         .args(["-TERM", &watch_child.id().to_string()])
         .status();
     let _ = watch_child.wait();
     assert!(!init_dir.join(".riffdb/dev/profile.credential").exists());
+
+    // 5b. Unexpected riffdbd exit causes standalone `riffdb dev` to exit non-zero.
+    let early_exit = Command::new(riffdb_bin())
+        .current_dir(&init_dir)
+        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+        .env("RIFFDB_CLI_BIN", &mock_riffdb)
+        .env("MOCK_RIFFDBD_EXIT_EARLY", "1")
+        .args(["dev"])
+        .output()
+        .expect("run dev with dying server");
+    assert!(
+        !early_exit.status.success(),
+        "unexpected riffdbd death must fail non-zero, got: {:?}",
+        early_exit.status
+    );
+
+    // 5c. Concurrent sessions do not clobber each other's .riffdb/dev session files.
+    let mut s1 = Command::new(riffdb_bin())
+        .current_dir(&init_dir)
+        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+        .env("RIFFDB_CLI_BIN", &mock_riffdb)
+        .env("MOCK_RIFFDBD_PORT", "47451")
+        .args(["dev"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn session 1");
+    let mut s1_reader = BufReader::new(s1.stdout.take().expect("s1 stdout"));
+    loop {
+        let mut line = String::new();
+        assert!(s1_reader.read_line(&mut line).expect("s1 ready") > 0);
+        if line.starts_with("riffdb-dev-ready-v1\t") {
+            break;
+        }
+    }
+    let mut s2 = Command::new(riffdb_bin())
+        .current_dir(&init_dir)
+        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+        .env("RIFFDB_CLI_BIN", &mock_riffdb)
+        .env("MOCK_RIFFDBD_PORT", "47452")
+        .args(["dev"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn session 2");
+    let mut s2_reader = BufReader::new(s2.stdout.take().expect("s2 stdout"));
+    loop {
+        let mut line = String::new();
+        assert!(s2_reader.read_line(&mut line).expect("s2 ready") > 0);
+        if line.starts_with("riffdb-dev-ready-v1\t") {
+            break;
+        }
+    }
+    let _ = Command::new("kill")
+        .args(["-INT", &s1.id().to_string()])
+        .status();
+    let _ = s1.wait();
+    let surviving_session =
+        fs::read_to_string(init_dir.join(".riffdb/dev/session.json")).expect("session 2 survives");
+    assert!(surviving_session.contains("47452"));
+    assert!(init_dir.join(".riffdb/dev/profile.credential").is_file());
+    let _ = Command::new("kill")
+        .args(["-INT", &s2.id().to_string()])
+        .status();
+    let _ = s2.wait();
+    assert!(!init_dir.join(".riffdb/dev/session.json").exists());
+    assert!(!init_dir.join(".riffdb/dev/profile.credential").exists());
+
+    // 5d. SIGTERM to supervisor kills grandchild processes spawned under --exec.
+    let grandchild_pid_file = dir.path().join("grandchild.pid");
+    let mut tree_child = Command::new(riffdb_bin())
+        .current_dir(&init_dir)
+        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+        .env("RIFFDB_CLI_BIN", &mock_riffdb)
+        .args([
+            "dev",
+            "--exec",
+            &format!(
+                "sh -c 'sleep 60 & echo $! >\"{}\"; wait'",
+                grandchild_pid_file.display()
+            ),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn tree dev");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !grandchild_pid_file.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let grandchild_pid = fs::read_to_string(&grandchild_pid_file)
+        .expect("grandchild pid")
+        .trim()
+        .to_owned();
+    let _ = Command::new("kill")
+        .args(["-TERM", &tree_child.id().to_string()])
+        .status();
+    let _ = tree_child.wait();
+    let still_alive = Command::new("kill")
+        .args(["-0", &grandchild_pid])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        !still_alive,
+        "grandchild PID {grandchild_pid} must be terminated when supervisor receives SIGTERM"
+    );
 
     // 6. Standalone `--go-runner-package` rejects invalid flags/paths before spawning server.
     let go_app = dir.path().join("demo-go");

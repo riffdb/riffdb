@@ -114,7 +114,7 @@ def public_release_assets_are_anonymously_available_and_checksum_complete(versio
         "driver_checksum_complete": entries.get(driver) == driver_digest,
         "candidate_revision_matches": identity["source_revision"] == revision,
         "driver_revision_matches": driver_identity["driver_source_revision"] == revision and driver_identity["driver_source_clean"],
-        "driver_inventory_complete": driver_identity["driver_binaries"] == ["riffdb", "riffdb-driverd"],
+        "driver_inventory_complete": driver_identity["driver_binaries"] == ["riffdb", "riffdb-driverd", "riffdbd"],
         "image_revision_matches": False,
         "image_binary_checksums_match": False,
     }
