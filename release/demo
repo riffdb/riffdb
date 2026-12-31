@@ -156,15 +156,42 @@ jq -e '
   and .result.outcome_type == "BudgetCreated"
 ' "$work_root/create.json" >/dev/null
 
-"${client[@]}" command execute AllocateBudget \
-    --input "$allocate_input" >"$work_root/allocate.json"
-jq -e '
-  .schema == "riffdb.cli.output/v1"
-  and .command == "command.execute"
-  and .ok == true
-  and .result.status == "committed"
-  and .result.outcome_type == "Allocated"
-' "$work_root/allocate.json" >/dev/null
+# Compete for the same $100.00 budget using two concurrent $80.00 requests with
+# distinct idempotency keys, then retry the winner and verify $20.00 remains.
+jq '(.fields[] | select(.name == "idempotency_key") | .value.value) = "other-request"' \
+    "$allocate_input" >"$work_root/other.json"
+"${client[@]}" command execute AllocateBudget --input "$allocate_input" >"$work_root/one.json" &
+first=$!
+"${client[@]}" command execute AllocateBudget --input "$work_root/other.json" >"$work_root/two.json" &
+second=$!
+wait "$first"
+wait "$second"
+
+if jq -e '.result.outcome_type == "Allocated"' "$work_root/one.json" >/dev/null; then
+    winner="$allocate_input"
+    cp "$work_root/one.json" "$work_root/allocate.json"
+else
+    winner="$work_root/other.json"
+    cp "$work_root/two.json" "$work_root/allocate.json"
+fi
+"${client[@]}" command execute AllocateBudget --input "$winner" >"$work_root/retry.json"
+
+# Decimal 20.00 has signed coefficient 2000 (base64 B9A=) at scale 2.
+jq -es '
+  all(.[]; .schema == "riffdb.cli.output/v1"
+    and .command == "command.execute"
+    and .ok == true)
+  and ([.[0,1].result.status] | all(. == "committed"))
+  and ([.[0,1].result.outcome_type] | sort) == ["Allocated", "InsufficientBudget"]
+  and .[2].result.status == "replayed"
+  and .[2].result.outcome_type == "Allocated"
+  and .[2].result.commit_sequence == "2"
+  and .[2].result.outcome.fields[1].value.coefficient_twos_complement == "B9A="
+  and .[2].result.outcome.fields[1].value.scale == 2
+' "$work_root/one.json" "$work_root/two.json" "$work_root/retry.json" >/dev/null
+jq -r '.result | [.status, .outcome_type, "commit " + .commit_sequence] | @tsv' \
+    "$work_root/one.json" "$work_root/two.json" "$work_root/retry.json"
+printf '%s\n' 'Remaining budget verified at $20.00'
 commit_sequence="$(
     jq -er '
       .result.commit_sequence

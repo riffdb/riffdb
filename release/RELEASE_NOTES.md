@@ -145,15 +145,28 @@ replace the earlier snapshot-blob projection cache (`ADR-0392`, `WP-991`–`WP-9
   verified by `./scripts/check-version-topology --release-tag v0.3.0`. Release
   `0.3.0` also includes the subsequent `ADR-0445`/`ADR-0446` (`WP-1054`–`WP-1063`)
   multi-database and operator additions merged after `3620bd61c`.
-- **C4D native PostgreSQL 18.7 benchmark report:** Published in
-  [docs/performance/v0.3.0-native-postgresql-c4d-2026-12.md](../docs/performance/v0.3.0-native-postgresql-c4d-2026-12.md)
-  on an 8-vCPU `AMD EPYC 9B45` host (`native_loopback`, `same_device: true`):
-  at `c = 32`, public gRPC RiffDB delivered `27,678 QPS` (`2,425 µs` p99) on
-  `saas_analytics_mix` (+8.9% QPS / −46.4% p99 vs native PostgreSQL `safe-app`)
-  and `20,520 QPS` (`3,542 µs` p99) on the 7-read `adr_0339` mix (+3.7% QPS /
-  −42.4% p99 vs `safe-app`), while `CPC-014` non-control-plane overhead checks
-  improved by `+6.22%` interactive (`−25.00%` p99) and `+12.18%` write-only
-  (`−61.67%` p99) against pre-`WP-983`.
+- **C4D native PostgreSQL 18.7 benchmark report (Section 5, `c661f5d6a`, 30 December 2026):**
+  Published in
+  [v0.3.0-native-postgresql-c4d-2026-12.md (Section 5)](https://github.com/riffdb/riffdb/blob/v0.3.0/docs/performance/v0.3.0-native-postgresql-c4d-2026-12.md#5-final-pre-030-c4d-verification-c661f5d6a-30-december-2026)
+  on an 8-vCPU `AMD EPYC 9B45` host (`native_loopback`, `same_device: true`,
+  3-run medians):
+  - `saas_analytics_mix` (`c = 32`): RiffDB public gRPC **27,338 QPS**
+    (`2,523 µs` p99) vs native PostgreSQL `safe-app` **24,916 QPS**
+    (`4,508 µs` p99; **+9.7% QPS, −44.0% p99**) and `minimal` **28,988 QPS**
+    (`4,837 µs` p99; **−5.7% QPS, −47.8% p99**).
+  - 7-read `adr_0339` mix (`c = 32`, public gRPC): RiffDB **21,694 QPS**
+    (`3,287 µs` p99) vs native PostgreSQL `safe-app` **18,857 QPS**
+    (`6,036 µs` p99; **+15.0% QPS, −45.5% p99**) and `minimal` **21,696 QPS**
+    (`6,005 µs` p99; QPS parity, **−45.3% p99**).
+  - `app-baseline` (`c = 8`, both profiles `eligible: true` and `stable: true`):
+    interactive RiffDB **12,872 ops/s** (`246 µs` p50 / `2,359 µs` p99) vs
+    native PostgreSQL `minimal` **51,302 ops/s** (`26 µs` p50 / `1,180 µs` p99);
+    write-only RiffDB **2,430 ops/s** (`2,097 µs` p50 / `2,753 µs` p95 /
+    `25,166 µs` p99) vs native PostgreSQL `minimal` **8,205 ops/s**
+    (`950 µs` p50 / `1,311 µs` p95 / `1,770 µs` p99).
+  - `CPC-014` non-control-plane overhead checks (Section 3) improved by
+    **+6.22%** interactive (**−25.00%** p99) and **+12.18%** write-only
+    (**−61.67%** p99) against pre-`WP-983`.
 
 # RiffDB v0.2.5
 
