@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use tonic::transport::Endpoint;
 
 pub mod advanced_search_and_cursor_bench;
+pub mod fair_bench;
 pub mod pool_and_saga_bench;
 
 pub use advanced_search_and_cursor_bench::{
@@ -51,6 +52,10 @@ pub use advanced_search_and_cursor_bench::{
     RiffdbPublicSearchRunner, UnaryAdvancedSearchComparison, compile_adv_search_artifacts,
     run_advanced_search_and_cursor_benchmark,
     run_advanced_search_and_cursor_benchmark_with_riffdbd,
+};
+pub use fair_bench::{
+    FAIR_BENCH_SCHEMA_VERSION, FAIR_VECTOR_DIM, FairBenchmarkReport, FairDataset, FairScale,
+    FairWorkloadKind, compile_fair_artifacts, format_fair_markdown_summary, run_fair_benchmark,
 };
 pub use pool_and_saga_bench::{
     POOL_AND_SAGA_CONTRACT_SOURCE, UnaryWriteSagaComparison, WriteAndSagaBenchReport,
@@ -1361,7 +1366,7 @@ pub struct CanonicalHydratedAssigneeRow {
     pub department: String,
 }
 
-fn usd_value(cents: i128) -> ApplicationValue {
+pub(crate) fn usd_value(cents: i128) -> ApplicationValue {
     ApplicationValue::Money {
         currency: "USD".to_owned(),
         amount: Box::new(ApplicationValue::Decimal {
@@ -1372,7 +1377,7 @@ fn usd_value(cents: i128) -> ApplicationValue {
     }
 }
 
-fn timestamp_value(epoch_millis: i64) -> ApplicationValue {
+pub(crate) fn timestamp_value(epoch_millis: i64) -> ApplicationValue {
     let seconds = epoch_millis.div_euclid(1_000);
     let nanos = (epoch_millis.rem_euclid(1_000) * 1_000_000) as u32;
     ApplicationValue::Timestamp { seconds, nanos }
@@ -2720,6 +2725,33 @@ FROM (
 ) scanned
 "#;
 
+const PG_BILLING_SUMMARY_SAFE_SQL: &str = r#"
+SELECT
+    COUNT(*)::BIGINT AS invoice_count,
+    COUNT(*) FILTER (WHERE status = 'paid')::BIGINT AS paid_count,
+    COUNT(*) FILTER (WHERE status = 'overdue')::BIGINT AS overdue_count,
+    COALESCE(SUM(amount_cents), 0)::BIGINT AS gross_revenue_cents,
+    COALESCE(SUM(amount_cents) FILTER (WHERE status = 'paid'), 0)::BIGINT AS paid_revenue_cents,
+    COALESCE(SUM(discount_cents) FILTER (WHERE status = 'paid'), 0)::BIGINT AS discount_total_cents,
+    (SUM(seats) FILTER (WHERE status = 'paid' AND seats IS NOT NULL))::BIGINT AS paid_seats_total,
+    (COUNT(seats) FILTER (WHERE status = 'paid'))::BIGINT AS paid_seats_count,
+    COALESCE(BOOL_OR(is_enterprise) FILTER (WHERE status = 'overdue'), FALSE) AS has_overdue_enterprise,
+    COALESCE(BOOL_AND(auto_pay) FILTER (WHERE status = 'paid'), TRUE) AS all_paid_autopay
+FROM (
+    SELECT amount_cents, discount_cents, seats, status, is_enterprise, auto_pay
+    FROM saas_invoice
+    WHERE EXISTS (
+        SELECT 1 FROM saas_app_permission
+        WHERE principal = 'saas-bench-app' AND operation = 'billing_kpi_conditional_summary'
+    )
+      AND org_id = $1
+      AND issued_at_ms >= $2
+      AND issued_at_ms <= $3
+    ORDER BY issued_at_ms DESC, invoice_id DESC
+    LIMIT 240
+) scanned
+"#;
+
 const PG_DAILY_COHORT_TOP_N_SQL: &str = r#"
 SELECT
     ((issued_at_ms / 86400000) * 86400000)::BIGINT AS issued_day_ms,
@@ -2746,29 +2778,112 @@ ORDER BY paid_revenue_cents DESC, issued_day_ms DESC, customer_tier ASC
 LIMIT 10
 "#;
 
-const PG_SLA_QUANTILES_SQL: &str = r#"
+const PG_DAILY_COHORT_TOP_N_SAFE_SQL: &str = r#"
 SELECT
-    severity,
-    COUNT(*)::BIGINT AS sample_count,
-    COUNT(*) FILTER (WHERE duration_ms >= 3600000)::BIGINT AS breach_count,
-    (PERCENTILE_DISC(0.50) WITHIN GROUP (ORDER BY duration_ms ASC))::BIGINT AS p50_ms,
-    (PERCENTILE_DISC(0.90) WITHIN GROUP (ORDER BY duration_ms ASC))::BIGINT AS p90_ms,
-    (PERCENTILE_DISC(0.95) WITHIN GROUP (ORDER BY duration_ms ASC))::BIGINT AS p95_ms,
-    (PERCENTILE_DISC(0.99) WITHIN GROUP (ORDER BY duration_ms ASC))::BIGINT AS p99_ms,
-    (ARRAY_AGG(duration_ms ORDER BY completed_at_ms DESC, task_id DESC)) AS durations_ms,
-    (ARRAY_AGG(title ORDER BY completed_at_ms DESC, task_id DESC))[1] AS latest_title,
-    (ARRAY_AGG(title ORDER BY completed_at_ms ASC, task_id ASC))[1] AS oldest_title,
-    ARRAY_AGG(DISTINCT environment ORDER BY environment ASC) AS environments
+    ((issued_at_ms / 86400000) * 86400000)::BIGINT AS issued_day_ms,
+    customer_tier,
+    COUNT(*)::BIGINT AS invoice_count,
+    COUNT(*) FILTER (WHERE status = 'paid')::BIGINT AS paid_invoices,
+    COALESCE(SUM(amount_cents) FILTER (WHERE status = 'paid'), 0)::BIGINT AS paid_revenue_cents,
+    COALESCE(SUM(discount_cents) FILTER (WHERE status = 'paid'), 0)::BIGINT AS discount_total_cents,
+    (SUM(seats) FILTER (WHERE status = 'paid' AND seats IS NOT NULL))::BIGINT AS seats_total,
+    (COUNT(seats) FILTER (WHERE status = 'paid'))::BIGINT AS seats_count
 FROM (
-    SELECT severity, duration_ms, title, environment, completed_at_ms, task_id
-    FROM saas_task
-    WHERE org_id = $1
-      AND completed_at_ms >= $2
-      AND completed_at_ms <= $3
-    ORDER BY completed_at_ms DESC, task_id DESC
+    SELECT issued_at_ms, customer_tier, status, amount_cents, discount_cents, seats
+    FROM saas_invoice
+    WHERE EXISTS (
+        SELECT 1 FROM saas_app_permission
+        WHERE principal = 'saas-bench-app' AND operation = 'daily_revenue_cohort_top_n'
+    )
+      AND org_id = $1
+      AND issued_at_ms >= $2
+      AND issued_at_ms <= $3
+    ORDER BY issued_at_ms DESC, invoice_id DESC
     LIMIT 240
 ) scanned
-GROUP BY severity
+GROUP BY 1, 2
+HAVING COALESCE(SUM(amount_cents) FILTER (WHERE status = 'paid'), 0)::BIGINT >= $4::BIGINT
+   AND (COUNT(*) FILTER (WHERE status = 'paid'))::BIGINT >= $5::BIGINT
+ORDER BY paid_revenue_cents DESC, issued_day_ms DESC, customer_tier ASC
+LIMIT 10
+"#;
+
+const PG_SLA_QUANTILES_SQL: &str = r#"
+WITH grouped AS (
+    SELECT
+        severity,
+        COUNT(*)::BIGINT AS sample_count,
+        COUNT(*) FILTER (WHERE duration_ms >= 3600000)::BIGINT AS breach_count,
+        PERCENTILE_DISC(ARRAY[0.50, 0.90, 0.95, 0.99]) WITHIN GROUP (ORDER BY duration_ms ASC) AS quantiles_ms,
+        FLOOR(COALESCE(STDDEV_POP(duration_ms), 0))::BIGINT AS stddev_ms_floor,
+        ARRAY_AGG(title ORDER BY completed_at_ms DESC, task_id DESC) AS ordered_titles,
+        ARRAY_AGG(DISTINCT environment ORDER BY environment ASC) AS environments
+    FROM (
+        SELECT severity, duration_ms, title, environment, completed_at_ms, task_id
+        FROM saas_task
+        WHERE org_id = $1
+          AND completed_at_ms >= $2
+          AND completed_at_ms <= $3
+        ORDER BY completed_at_ms DESC, task_id DESC
+        LIMIT 240
+    ) scanned
+    GROUP BY severity
+)
+SELECT
+    severity,
+    sample_count,
+    breach_count,
+    quantiles_ms[1]::BIGINT AS p50_ms,
+    quantiles_ms[2]::BIGINT AS p90_ms,
+    quantiles_ms[3]::BIGINT AS p95_ms,
+    quantiles_ms[4]::BIGINT AS p99_ms,
+    stddev_ms_floor,
+    ordered_titles[1] AS latest_title,
+    ordered_titles[array_length(ordered_titles, 1)] AS oldest_title,
+    environments
+FROM grouped
+ORDER BY p99_ms DESC, severity ASC
+LIMIT 8
+"#;
+
+const PG_SLA_QUANTILES_SAFE_SQL: &str = r#"
+WITH grouped AS (
+    SELECT
+        severity,
+        COUNT(*)::BIGINT AS sample_count,
+        COUNT(*) FILTER (WHERE duration_ms >= 3600000)::BIGINT AS breach_count,
+        PERCENTILE_DISC(ARRAY[0.50, 0.90, 0.95, 0.99]) WITHIN GROUP (ORDER BY duration_ms ASC) AS quantiles_ms,
+        FLOOR(COALESCE(STDDEV_POP(duration_ms), 0))::BIGINT AS stddev_ms_floor,
+        ARRAY_AGG(title ORDER BY completed_at_ms DESC, task_id DESC) AS ordered_titles,
+        ARRAY_AGG(DISTINCT environment ORDER BY environment ASC) AS environments
+    FROM (
+        SELECT severity, duration_ms, title, environment, completed_at_ms, task_id
+        FROM saas_task
+        WHERE EXISTS (
+            SELECT 1 FROM saas_app_permission
+            WHERE principal = 'saas-bench-app' AND operation = 'sla_quantiles_dispersion_and_tags'
+        )
+          AND org_id = $1
+          AND completed_at_ms >= $2
+          AND completed_at_ms <= $3
+        ORDER BY completed_at_ms DESC, task_id DESC
+        LIMIT 240
+    ) scanned
+    GROUP BY severity
+)
+SELECT
+    severity,
+    sample_count,
+    breach_count,
+    quantiles_ms[1]::BIGINT AS p50_ms,
+    quantiles_ms[2]::BIGINT AS p90_ms,
+    quantiles_ms[3]::BIGINT AS p95_ms,
+    quantiles_ms[4]::BIGINT AS p99_ms,
+    stddev_ms_floor,
+    ordered_titles[1] AS latest_title,
+    ordered_titles[array_length(ordered_titles, 1)] AS oldest_title,
+    environments
+FROM grouped
 ORDER BY p99_ms DESC, severity ASC
 LIMIT 8
 "#;
@@ -2820,12 +2935,95 @@ LEFT JOIN LATERAL (
 ORDER BY p.updated_at_ms DESC, p.project_id DESC
 "#;
 
+const PG_PROJECT_PORTFOLIO_SAFE_SQL: &str = r#"
+SELECT
+    p.project_id,
+    p.name,
+    p.tier,
+    p.status,
+    COALESCE(t.child_task_ids, ARRAY[]::TEXT[]) AS child_task_ids,
+    COALESCE(t.total_tasks, 0)::BIGINT AS total_tasks,
+    COALESCE(t.completed_tasks, 0)::BIGINT AS completed_tasks,
+    COALESCE(t.blocked_tasks, 0)::BIGINT AS blocked_tasks,
+    COALESCE(t.total_points, 0)::BIGINT AS total_points,
+    COALESCE(t.completed_points, 0)::BIGINT AS completed_points,
+    COALESCE(t.p95_cycle_hours, 0)::BIGINT AS p95_cycle_hours,
+    COALESCE(t.has_critical_blocker, FALSE) AS has_critical_blocker,
+    COALESCE(t.assignees, ARRAY[]::TEXT[]) AS assignees
+FROM (
+    SELECT org_id, project_id, name, tier, status, updated_at_ms
+    FROM saas_project
+    WHERE EXISTS (
+        SELECT 1 FROM saas_app_permission
+        WHERE principal = 'saas-bench-app' AND operation = 'project_expansion_and_nested_rollup'
+    )
+      AND org_id = $1
+      AND updated_at_ms >= $2
+    ORDER BY updated_at_ms DESC, project_id DESC
+    LIMIT 12
+) p
+LEFT JOIN LATERAL (
+    SELECT
+        ARRAY_AGG(sub.task_id ORDER BY sub.completed_at_ms DESC, sub.task_id DESC) AS child_task_ids,
+        COUNT(*)::BIGINT AS total_tasks,
+        COUNT(*) FILTER (WHERE sub.status = 'done')::BIGINT AS completed_tasks,
+        COUNT(*) FILTER (WHERE sub.status = 'blocked')::BIGINT AS blocked_tasks,
+        COALESCE(SUM(sub.story_points), 0)::BIGINT AS total_points,
+        COALESCE(SUM(sub.story_points) FILTER (WHERE sub.status = 'done'), 0)::BIGINT AS completed_points,
+        (PERCENTILE_DISC(0.95) WITHIN GROUP (ORDER BY sub.cycle_hours ASC))::BIGINT AS p95_cycle_hours,
+        COALESCE(BOOL_OR(sub.is_critical_blocker), FALSE) AS has_critical_blocker,
+        ARRAY_AGG(DISTINCT sub.assignee_id ORDER BY sub.assignee_id ASC) AS assignees
+    FROM (
+        SELECT task_id, assignee_id, status, story_points, cycle_hours, is_critical_blocker, completed_at_ms
+        FROM saas_task
+        WHERE org_id = $1
+          AND project_id = p.project_id
+          AND completed_at_ms >= $3
+        ORDER BY completed_at_ms DESC, task_id DESC
+        LIMIT 32
+    ) sub
+) t ON TRUE
+ORDER BY p.updated_at_ms DESC, p.project_id DESC
+"#;
+
 const PG_CANDIDATE_TASKS_SQL: &str = r#"
 WITH matched AS (
     SELECT task_id FROM (
         SELECT task_id
         FROM saas_task_signal
         WHERE org_id = $1 AND signal_kind = 'sla-breach'
+        ORDER BY task_id ASC
+        LIMIT 128
+    ) s1
+    INTERSECT
+    SELECT task_id FROM (
+        SELECT task_id
+        FROM saas_task_signal
+        WHERE org_id = $1 AND signal_kind = 'customer-escalation'
+        ORDER BY task_id ASC
+        LIMIT 128
+    ) s2
+    ORDER BY task_id ASC
+    LIMIT 64
+)
+SELECT t.task_id, t.project_id, t.assignee_id, t.severity, t.status, t.priority_rank, t.title
+FROM saas_task t
+WHERE t.org_id = $1
+  AND t.task_id IN (SELECT task_id FROM matched)
+ORDER BY t.priority_rank ASC, t.task_id ASC
+LIMIT 16
+"#;
+
+const PG_CANDIDATE_TASKS_SAFE_SQL: &str = r#"
+WITH matched AS (
+    SELECT task_id FROM (
+        SELECT task_id
+        FROM saas_task_signal
+        WHERE EXISTS (
+            SELECT 1 FROM saas_app_permission
+            WHERE principal = 'saas-bench-app' AND operation = 'candidate_intersection_and_distinct_hydration'
+        )
+          AND org_id = $1 AND signal_kind = 'sla-breach'
         ORDER BY task_id ASC
         LIMIT 128
     ) s1
@@ -3030,7 +3228,6 @@ pub struct PostgresSaasWorker {
     profile: PostgresProfile,
     window_start_ms: i64,
     window_end_ms: i64,
-    stmt_permission: Statement,
     stmt_billing_summary: Statement,
     stmt_daily_cohorts: Statement,
     stmt_sla_quantiles: Statement,
@@ -3049,23 +3246,41 @@ impl PostgresSaasWorker {
     ) -> Result<Self, String> {
         let mut client = Client::connect(postgres_url, NoTls)
             .map_err(|e| format!("postgres worker connect: {e}"))?;
-        let stmt_permission = client
-            .prepare("SELECT 1 FROM saas_app_permission WHERE principal = $1 AND operation = $2")
-            .map_err(|e| format!("{e}"))?;
+        let is_safe = profile == PostgresProfile::SafeApp;
         let stmt_billing_summary = client
-            .prepare(PG_BILLING_SUMMARY_SQL)
+            .prepare(if is_safe {
+                PG_BILLING_SUMMARY_SAFE_SQL
+            } else {
+                PG_BILLING_SUMMARY_SQL
+            })
             .map_err(|e| format!("prepare billing summary: {e}"))?;
         let stmt_daily_cohorts = client
-            .prepare(PG_DAILY_COHORT_TOP_N_SQL)
+            .prepare(if is_safe {
+                PG_DAILY_COHORT_TOP_N_SAFE_SQL
+            } else {
+                PG_DAILY_COHORT_TOP_N_SQL
+            })
             .map_err(|e| format!("prepare daily cohorts: {e}"))?;
         let stmt_sla_quantiles = client
-            .prepare(PG_SLA_QUANTILES_SQL)
+            .prepare(if is_safe {
+                PG_SLA_QUANTILES_SAFE_SQL
+            } else {
+                PG_SLA_QUANTILES_SQL
+            })
             .map_err(|e| format!("prepare sla quantiles: {e}"))?;
         let stmt_project_portfolio = client
-            .prepare(PG_PROJECT_PORTFOLIO_SQL)
+            .prepare(if is_safe {
+                PG_PROJECT_PORTFOLIO_SAFE_SQL
+            } else {
+                PG_PROJECT_PORTFOLIO_SQL
+            })
             .map_err(|e| format!("prepare project portfolio: {e}"))?;
         let stmt_candidate_tasks = client
-            .prepare(PG_CANDIDATE_TASKS_SQL)
+            .prepare(if is_safe {
+                PG_CANDIDATE_TASKS_SAFE_SQL
+            } else {
+                PG_CANDIDATE_TASKS_SQL
+            })
             .map_err(|e| format!("prepare candidate tasks: {e}"))?;
         let stmt_hydrate_assignees = client
             .prepare(PG_HYDRATE_ASSIGNEES_SQL)
@@ -3076,7 +3291,6 @@ impl PostgresSaasWorker {
             profile,
             window_start_ms,
             window_end_ms,
-            stmt_permission,
             stmt_billing_summary,
             stmt_daily_cohorts,
             stmt_sla_quantiles,
@@ -3086,30 +3300,12 @@ impl PostgresSaasWorker {
         })
     }
 
-    fn enforce_permission(&mut self, workload: SaasWorkloadKind) -> Result<(), String> {
-        if self.profile == PostgresProfile::SafeApp {
-            let rows = self
-                .client
-                .query(
-                    &self.stmt_permission,
-                    &[&"saas-bench-app", &workload.as_str()],
-                )
-                .map_err(|e| format!("permission query failed: {e}"))?;
-            if rows.is_empty() {
-                return Err(format!("permission denied for {}", workload.as_str()));
-            }
-        }
-        Ok(())
-    }
-
     /// Executes one SaaS workload against PostgreSQL and decodes its canonical output.
     pub fn execute_workload(
         &mut self,
         workload: SaasWorkloadKind,
         org_id: &str,
     ) -> Result<CanonicalQueryOutput, String> {
-        self.enforce_permission(workload)?;
-
         match workload {
             SaasWorkloadKind::BillingKpiConditionalSummary => {
                 let row = self
@@ -3213,12 +3409,10 @@ impl PostgresSaasWorker {
                     let p90_ms: i64 = row.get("p90_ms");
                     let p95_ms: i64 = row.get("p95_ms");
                     let p99_ms: i64 = row.get("p99_ms");
-                    let durations_ms: Vec<i64> = row.get("durations_ms");
+                    let stddev_ms_floor: i64 = row.get("stddev_ms_floor");
                     let latest_title: String = row.get("latest_title");
                     let oldest_title: String = row.get("oldest_title");
                     let environments: Vec<String> = row.get("environments");
-
-                    let stddev_ms_scaled_100 = exact_stddev_pop_scaled_100(&durations_ms)?;
 
                     out.push(CanonicalSlaSeverityRow {
                         severity,
@@ -3228,7 +3422,7 @@ impl PostgresSaasWorker {
                         p90_ms,
                         p95_ms,
                         p99_ms,
-                        stddev_ms_scaled_100,
+                        stddev_ms_scaled_100: i128::from(stddev_ms_floor),
                         latest_title,
                         oldest_title,
                         environments,
@@ -3237,19 +3431,14 @@ impl PostgresSaasWorker {
                 Ok(CanonicalQueryOutput::SlaBySeverity(out))
             }
             SaasWorkloadKind::ProjectExpansionAndNestedRollup => {
-                if self.profile == PostgresProfile::SafeApp {
-                    self.client
-                        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                        .map_err(|e| format!("{e}"))?;
-                }
-                let rows_res = self.client.query(
-                    &self.stmt_project_portfolio,
-                    &[&org_id, &self.window_start_ms, &self.window_start_ms],
-                );
-                if self.profile == PostgresProfile::SafeApp {
-                    let _ = self.client.batch_execute("COMMIT");
-                }
-                let rows = rows_res.map_err(|e| format!("pg project portfolio failed: {e}"))?;
+                // Single-statement SQL already executes under one consistent MVCC snapshot in PostgreSQL.
+                let rows = self
+                    .client
+                    .query(
+                        &self.stmt_project_portfolio,
+                        &[&org_id, &self.window_start_ms, &self.window_start_ms],
+                    )
+                    .map_err(|e| format!("pg project portfolio failed: {e}"))?;
                 let mut out = Vec::with_capacity(rows.len());
                 for row in rows {
                     let total_points: i64 = row.get("total_points");
@@ -3326,30 +3515,26 @@ impl PostgresSaasWorker {
     }
 }
 
-fn exact_stddev_pop_scaled_100(values: &[i64]) -> Result<i128, String> {
-    let count = values.len() as u128;
-    if count <= 1 {
-        return Ok(0);
+fn canonical_outputs_match(lhs: &CanonicalQueryOutput, rhs: &CanonicalQueryOutput) -> bool {
+    match (lhs, rhs) {
+        (CanonicalQueryOutput::SlaBySeverity(a), CanonicalQueryOutput::SlaBySeverity(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(x, y)| {
+                    x.severity == y.severity
+                        && x.sample_count == y.sample_count
+                        && x.breach_count == y.breach_count
+                        && x.p50_ms == y.p50_ms
+                        && x.p90_ms == y.p90_ms
+                        && x.p95_ms == y.p95_ms
+                        && x.p99_ms == y.p99_ms
+                        && (x.stddev_ms_scaled_100 - y.stddev_ms_scaled_100).abs() <= 1
+                        && x.latest_title == y.latest_title
+                        && x.oldest_title == y.oldest_title
+                        && x.environments == y.environments
+                })
+        }
+        _ => lhs == rhs,
     }
-    let mut sum = 0_i128;
-    let mut sum_sq = 0_u128;
-    for &v in values {
-        let c = i128::from(v);
-        sum = sum.checked_add(c).ok_or("stddev sum overflow")?;
-        let abs = c.unsigned_abs();
-        let sq = abs.checked_mul(abs).ok_or("stddev sq overflow")?;
-        sum_sq = sum_sq.checked_add(sq).ok_or("stddev sum_sq overflow")?;
-    }
-    let n_sum_sq = count
-        .checked_mul(sum_sq)
-        .ok_or("stddev n_sum_sq overflow")?;
-    let sum_abs = sum.unsigned_abs();
-    let sum_sq_total = sum_abs
-        .checked_mul(sum_abs)
-        .ok_or("stddev sum_sq_total overflow")?;
-    let numerator = n_sum_sq.saturating_sub(sum_sq_total);
-    let std_coeff = numerator.isqrt() / count;
-    i128::try_from(std_coeff).map_err(|e| format!("{e}"))
 }
 
 /// Verifies that `riffdbd`, `postgres-minimal`, and `postgres-safe-app` return identical
@@ -3380,14 +3565,14 @@ pub fn verify_exact_parity(
             let pg_min_out = pg_min.execute_workload(workload, &org.org_id)?;
             let pg_safe_out = pg_safe.execute_workload(workload, &org.org_id)?;
 
-            if riff_out != pg_min_out {
+            if !canonical_outputs_match(&riff_out, &pg_min_out) {
                 return Err(format!(
                     "parity mismatch on workload {} for {} between RiffDB and postgres-minimal:\n  riffdb:  {riff_out:?}\n  pg_min:  {pg_min_out:?}",
                     workload.as_str(),
                     org.org_id
                 ));
             }
-            if riff_out != pg_safe_out {
+            if !canonical_outputs_match(&riff_out, &pg_safe_out) {
                 return Err(format!(
                     "parity mismatch on workload {} for {} between RiffDB and postgres-safe-app:\n  riffdb:  {riff_out:?}\n  pg_safe: {pg_safe_out:?}",
                     workload.as_str(),

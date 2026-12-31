@@ -227,6 +227,23 @@ fn count(reader: &mut super::Reader<'_>) -> Result<usize, OwnedCapacityInspectio
         .map_err(|_| OwnedCapacityInspectionErrorV1)
 }
 
+/// Strict upper bound on `unicode_words().count()` for an ASCII string: every
+/// UAX #29 word contains at least one alphanumeric byte, and contiguous ASCII
+/// alphanumeric bytes never split into multiple words (punctuation like `'` or
+/// `.` can only merge runs, never split one).
+fn ascii_word_count_upper_bound(value: &str) -> usize {
+    let mut runs = 0usize;
+    let mut in_run = false;
+    for byte in value.bytes() {
+        let alnum = byte.is_ascii_alphanumeric();
+        if alnum && !in_run {
+            runs += 1;
+        }
+        in_run = alnum;
+    }
+    runs
+}
+
 fn rebuild_maximum(
     mut scope: riffdb_types::OwnedCapacityInspectionScopeV1<'_>,
     config: &TokenizedTextConfigV1,
@@ -239,6 +256,7 @@ fn rebuild_maximum(
         inspection.prospective_btree::<EntityKeyHash, DocumentV1>(documents.len())?;
         inspection.prospective_btree::<EntityKeyHash, ()>(documents.len())?;
         let mut encoded = add(128, mul(8, config.fields.len())?)?;
+        let mut max_field_term_bytes = 0usize;
         for document in documents {
             let TokenizedTextMutationV1::Upsert {
                 key,
@@ -259,17 +277,26 @@ fn rebuild_maximum(
             for (_, value) in fields {
                 let (terms, term_bytes) = match config.analyzer {
                     TextAnalyzerV1::KeywordV1 => (1, value.len()),
-                    // Word spans are disjoint nonempty UTF-8 slices. Their
-                    // count and total source length are bounded by source bytes;
-                    // folding uses the existing frozen expansion constant, and
-                    // Porter2 stemming never expands beyond folded length.
+                    // Word spans are disjoint nonempty UTF-8 slices. For ASCII
+                    // text, folding only lowercases A..=Z (1x expansion) and
+                    // word count is strictly bounded by alphanumeric runs. For
+                    // non-ASCII text, charge full frozen expansion and byte count.
                     TextAnalyzerV1::StandardV1
                     | TextAnalyzerV1::EnglishStemV1
-                    | TextAnalyzerV1::EnglishStemV2 => (
-                        value.len(),
-                        mul(value.len(), UNICODE_FOLD_V1_MAXIMUM_EXPANSION)?,
-                    ),
+                    | TextAnalyzerV1::EnglishStemV2 => {
+                        if value.is_ascii() {
+                            (ascii_word_count_upper_bound(value), value.len())
+                        } else {
+                            (
+                                value.len(),
+                                mul(value.len(), UNICODE_FOLD_V1_MAXIMUM_EXPANSION)?,
+                            )
+                        }
+                    }
                 };
+                if term_bytes > max_field_term_bytes {
+                    max_field_term_bytes = term_bytes;
+                }
                 inspection
                     .allocation(mul(2 * size_of::<String>(), terms)?, align_of::<String>())?;
                 // Analyzer-owned terms, copied document terms and posting keys,
@@ -278,20 +305,6 @@ fn rebuild_maximum(
                     add(mul(6, term_bytes)?, mul(512, terms)?)?,
                     align_of::<u8>(),
                 )?;
-                if matches!(
-                    config.analyzer,
-                    TextAnalyzerV1::StandardV1
-                        | TextAnalyzerV1::EnglishStemV1
-                        | TextAnalyzerV1::EnglishStemV2
-                ) {
-                    // NFKC's bounded decomposition/recomposition workspace,
-                    // stable-sort scratch and successive String growth are
-                    // independently admitted. Pinned normalization uses an
-                    // eight-byte decomposition cell and four-byte composition
-                    // cell; 256 bytes per expanded source byte covers their
-                    // geometric growth, sort scratch and intermediate strings.
-                    inspection.allocation(mul(256, term_bytes)?, align_of::<usize>())?;
-                }
                 inspection.prospective_btree::<(FieldId, String), BTreeMap<EntityKeyHash, TokenizedPostingV1>>(terms)?;
                 // Each term may own a separate posting-document tree: admit
                 // its root as well as its member node and allocator metadata.
@@ -307,6 +320,20 @@ fn rebuild_maximum(
                     add(16, add(mul(64, terms)?, mul(2, term_bytes)?)?)?,
                 )?;
             }
+        }
+        if matches!(
+            config.analyzer,
+            TextAnalyzerV1::StandardV1
+                | TextAnalyzerV1::EnglishStemV1
+                | TextAnalyzerV1::EnglishStemV2
+        ) {
+            // NFKC's bounded decomposition/recomposition workspace,
+            // stable-sort scratch and successive String growth are allocated
+            // per single field analyzed sequentially, then dropped before the
+            // next field. Charging 256 bytes per expanded byte of the largest
+            // field bounds the transient normalization peak soundly without
+            // multiplying transient scratch by total document count.
+            inspection.allocation(mul(256, max_field_term_bytes)?, align_of::<usize>())?;
         }
         // Canonical encoder starts empty and grows geometrically. Its output
         // includes both per-document terms and redundant posting dictionaries.
@@ -537,6 +564,45 @@ mod tests {
                 TokenizedTextErrorV1::DuplicateDocumentMutation
             ))
         ));
+        assert_eq!(budget.observation().unwrap().owned_bytes, 0);
+        assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn tokenized_rebuild_admits_realistic_multi_sentence_partition_without_nfkc_overcharge() {
+        let budget = ProviderBudget::new();
+        let config = TokenizedTextConfigV1::new(
+            [7; 32],
+            TextAnalyzerV1::EnglishStemV2,
+            vec![TokenizedTextFieldV1::new(FieldId::new(1).unwrap(), 10).unwrap()],
+        )
+        .unwrap();
+        let body = "Incident report on search-indexer in us-central1: consensus monitor observed repeated raft leader election churn while quorum heartbeats exceeded timeout budgets across availability zones. Operators inspected voter term transitions and follower append latency to stabilize cluster leadership.";
+        let mut documents = Vec::with_capacity(1_000);
+        for id in 1..=1_000_u32 {
+            let mut builder =
+                riffdb_types::EntityKeyBuilder::new(riffdb_types::EntityTypeId::new(1).unwrap());
+            builder.push_u32(id).unwrap();
+            documents.push(
+                TokenizedTextMutationV1::upsert(
+                    builder.finish().unwrap(),
+                    vec![(FieldId::new(1).unwrap(), format!("{body} #{id:04}"))],
+                    CanonicalRecord::new(vec![]).unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        let admitted = TokenizedTextPartitionIndexV1::rebuild_admitted_v1(
+            &config,
+            PartitionKeyHash::from_bytes([9; 32]),
+            ProjectionGeneration::new(1).unwrap(),
+            CommitSequence::new(1).unwrap(),
+            &documents,
+            &budget,
+        )
+        .expect("1,000 multi-sentence ASCII English docs must fit within ProviderBudget");
+        assert_eq!(admitted.document_count(), 1_000);
+        drop(admitted);
         assert_eq!(budget.observation().unwrap().owned_bytes, 0);
         assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
     }

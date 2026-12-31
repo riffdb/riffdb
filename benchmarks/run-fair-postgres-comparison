@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Fair, real-scale, idiomatic RiffDB (public gRPC) vs native PostgreSQL 19 + pgvector HNSW benchmark.
+#
+# Usage:
+#   ./benchmarks/run-fair-postgres-comparison --self-test
+#   ./benchmarks/run-fair-postgres-comparison --smoke [--json-out <path>] [--markdown-out <path>]
+#   ./benchmarks/run-fair-postgres-comparison --full  [--json-out <path>] [--markdown-out <path>]
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT}"
+
+MODE="smoke"
+JSON_OUT=""
+MARKDOWN_OUT=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --self-test)
+            MODE="self-test"
+            shift
+            ;;
+        --smoke)
+            MODE="smoke"
+            shift
+            ;;
+        --full)
+            MODE="full"
+            shift
+            ;;
+        --json-out)
+            JSON_OUT="${2:?missing --json-out path}"
+            shift 2
+            ;;
+        --markdown-out)
+            MARKDOWN_OUT="${2:?missing --markdown-out path}"
+            shift 2
+            ;;
+        *)
+            echo "error: unknown argument '$1'" >&2
+            echo "usage: $0 [--self-test|--smoke|--full] [--json-out <path>] [--markdown-out <path>]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+BENCH_MANIFEST="${ROOT}/benchmarks/saas-query-bench/Cargo.toml"
+BENCH_TARGET_DIR="${ROOT}/target/saas-query-bench"
+
+if [[ "${MODE}" == "self-test" ]]; then
+    cargo run --locked --quiet --manifest-path "${BENCH_MANIFEST}" --target-dir "${BENCH_TARGET_DIR}" -- self-test
+    exit 0
+fi
+
+source benchmarks/lib/native-postgres.sh
+
+DB_ROOT="${RIFFDB_BENCH_DB_ROOT:-${ROOT}/target/perf-db/fair-postgres-comparison}"
+mkdir -p "${DB_ROOT}"
+WORKDIR="$(mktemp -d "${DB_ROOT}/run.XXXXXX")"
+cleanup() {
+    benchmark_pg_stop || return 1
+    rm -rf "${WORKDIR}"
+}
+trap cleanup EXIT
+
+RIFFDBD_BIN="${RIFFDBD_BIN:-${ROOT}/target/release/riffdbd}"
+echo "==> Building release binaries (riffdbd + riffdb-saas-query-bench)..." >&2
+if [[ "${SKIP_BUILD_RIFFDBD:-0}" != "1" ]]; then
+    cargo build --locked --release --bin riffdbd >&2
+fi
+cargo build --locked --release --manifest-path "${BENCH_MANIFEST}" --target-dir "${BENCH_TARGET_DIR}" >&2
+
+BENCH_BIN="${BENCH_TARGET_DIR}/release/riffdb-saas-query-bench"
+
+RIFFDB_WORKDIR="${WORKDIR}/riffdb"
+mkdir -p "${RIFFDB_WORKDIR}"
+
+POSTGRES_URL="${POSTGRES_URL:-}"
+if [[ -z "${POSTGRES_URL}" ]]; then
+    benchmark_pg_start "$WORKDIR" postgres postgres 128 "${RIFFDB_BENCH_PG_MAJOR:-19}" 512MB
+    POSTGRES_URL=$benchmark_pg_url
+    # Verify pgvector extension is installed before spending time seeding RiffDB.
+    if ! benchmark_pg_sql -Atc "SELECT 1 FROM pg_available_extensions WHERE name = 'vector'" | grep -qx '1'; then
+        echo "error: PostgreSQL pgvector extension is not installed; fair HNSW/hybrid comparison refuses scalar fallbacks." >&2
+        exit 1
+    fi
+fi
+
+RUN_ARGS=(
+    fair
+    --riffdbd-bin "${RIFFDBD_BIN}"
+    --work-dir "${RIFFDB_WORKDIR}"
+    --postgres-url "${POSTGRES_URL}"
+    --scale "${MODE}"
+)
+
+if [[ -n "${JSON_OUT}" ]]; then
+    RUN_ARGS+=(--json-out "${JSON_OUT}")
+fi
+if [[ -n "${MARKDOWN_OUT}" ]]; then
+    RUN_ARGS+=(--markdown-out "${MARKDOWN_OUT}")
+fi
+
+"${BENCH_BIN}" "${RUN_ARGS[@]}"

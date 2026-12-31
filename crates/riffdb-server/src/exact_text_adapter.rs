@@ -4095,29 +4095,46 @@ fn persist_checked_predicate_slot(
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct TokenizedRebuildWeight {
-    total_text_bytes: u64,
+    total_terms: u64,
+    total_term_bytes: u64,
+    max_field_term_bytes: u64,
     total_output_bytes: u64,
+}
+
+fn ascii_word_runs(value: &str) -> u64 {
+    let mut runs = 0u64;
+    let mut in_run = false;
+    for byte in value.bytes() {
+        let alnum = byte.is_ascii_alphanumeric();
+        if alnum && !in_run {
+            runs += 1;
+        }
+        in_run = alnum;
+    }
+    runs
 }
 
 /// Strict mathematical lower bound on `TokenizedTextPartitionIndexV1::rebuild_admitted_v1`'s
 /// internal reservation (independent of `active_owners` or `has_prior_epoch`).
 /// Mirrors the unconditional `allocation_upper_bound` terms in
 /// `riffdb_projection::tokenized_text_admission::rebuild_maximum`:
-/// - `StandardV1 | EnglishStemV1 | EnglishStemV2`: `2 * 256 * (len * UNICODE_FOLD_V1_MAXIMUM_EXPANSION)`
-/// - `KeywordV1`: `2 * 6 * len`
+/// - `StandardV1 | EnglishStemV1 | EnglishStemV2`: `2 * 256 * max_field_term_bytes + 2 * 6 * total_term_bytes + 2 * 512 * total_terms`
+/// - `KeywordV1`: `2 * 6 * total_term_bytes`
 /// - `output`: `2 * output_len + 2 * (4 * output_len) = 10 * output_len`
 fn tokenized_rebuild_lower_bound(
     analyzer: riffdb_types::TextAnalyzerV1,
     weight: TokenizedRebuildWeight,
 ) -> Option<u64> {
     let text_lower = match analyzer {
-        riffdb_types::TextAnalyzerV1::KeywordV1 => weight.total_text_bytes.checked_mul(12)?,
+        riffdb_types::TextAnalyzerV1::KeywordV1 => weight.total_term_bytes.checked_mul(12)?,
         riffdb_types::TextAnalyzerV1::StandardV1
         | riffdb_types::TextAnalyzerV1::EnglishStemV1
-        | riffdb_types::TextAnalyzerV1::EnglishStemV2 => weight
-            .total_text_bytes
-            .checked_mul(u64::try_from(riffdb_types::UNICODE_FOLD_V1_MAXIMUM_EXPANSION).ok()?)?
-            .checked_mul(512)?,
+        | riffdb_types::TextAnalyzerV1::EnglishStemV2 => {
+            let nfkc = weight.max_field_term_bytes.checked_mul(512)?;
+            let bytes = weight.total_term_bytes.checked_mul(12)?;
+            let terms = weight.total_terms.checked_mul(1024)?;
+            nfkc.checked_add(bytes)?.checked_add(terms)?
+        }
     };
     let output_lower = weight.total_output_bytes.checked_mul(10)?;
     text_lower.checked_add(output_lower)
@@ -4382,9 +4399,22 @@ fn read_complete_tokenized_partition(
         let output_encoded = riffdb_types::canonical_record_encoded_len(&output)
             .map_err(|_| RebuildFailure::Integrity)?;
         for (_, text) in &fields {
-            weight.total_text_bytes = weight
-                .total_text_bytes
-                .saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
+            let (terms, term_bytes) = if text.is_ascii() {
+                (
+                    ascii_word_runs(text),
+                    u64::try_from(text.len()).unwrap_or(u64::MAX),
+                )
+            } else {
+                let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+                let exp = u64::try_from(riffdb_types::UNICODE_FOLD_V1_MAXIMUM_EXPANSION)
+                    .unwrap_or(u64::MAX);
+                (len, len.saturating_mul(exp))
+            };
+            weight.total_terms = weight.total_terms.saturating_add(terms);
+            weight.total_term_bytes = weight.total_term_bytes.saturating_add(term_bytes);
+            if term_bytes > weight.max_field_term_bytes {
+                weight.max_field_term_bytes = term_bytes;
+            }
         }
         weight.total_output_bytes = weight
             .total_output_bytes
@@ -6611,51 +6641,58 @@ query SearchDocuments($org_id: Document.org_id, $query: Document.title,
     // req: FTS-002, FTS-007
     fn both_english_analyzers_charge_folded_bytes_and_refuse_overflow() {
         use riffdb_types::TextAnalyzerV1::{EnglishStemV1, EnglishStemV2};
-        let folded = u64::try_from(riffdb_types::UNICODE_FOLD_V1_MAXIMUM_EXPANSION).unwrap();
         for analyzer in [EnglishStemV1, EnglishStemV2] {
-            let cost = |total_text_bytes| {
+            let cost = |max_field_term_bytes, total_terms, total_term_bytes| {
                 tokenized_rebuild_lower_bound(
                     analyzer,
                     TokenizedRebuildWeight {
-                        total_text_bytes,
+                        total_terms,
+                        total_term_bytes,
+                        max_field_term_bytes,
                         total_output_bytes: 7,
                     },
                 )
             };
-            assert_eq!(cost(3), Some(3 * folded * 512 + 70));
+            assert_eq!(cost(54, 3, 54), Some(54 * 512 + 54 * 12 + 3 * 1024 + 70));
             assert!(
-                cost(10 * 1024 * 1024).unwrap()
+                cost(1024, 1_100_000, 10 * 1024 * 1024).unwrap()
                     > riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES
             );
-            assert_eq!(cost(u64::MAX), None);
+            assert_eq!(cost(u64::MAX, 0, 0), None);
         }
     }
 
     // req: FTS-007
     #[test]
     fn tokenized_rebuild_lower_bound_detects_over_budget_analyzer_work() {
-        // 1,000 docs * 10 KiB = 10 MiB text under StandardV1 expands past 1 GiB
+        // 1,200,000 indexed terms across a partition expands past 1 GiB
         // inside `rebuild_admitted_v1` even though `SourceRowsWork` fits easily.
         let over = tokenized_rebuild_lower_bound(
             riffdb_types::TextAnalyzerV1::StandardV1,
             TokenizedRebuildWeight {
-                total_text_bytes: 1_000 * 10 * 1024,
+                total_terms: 1_200_000,
+                total_term_bytes: 10 * 1024 * 1024,
+                max_field_term_bytes: 10 * 1024,
                 total_output_bytes: 1_000 * 64,
             },
         )
         .unwrap();
         assert!(over > riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES);
 
-        // Small partition stays strictly below the 1 GiB budget.
-        let small = tokenized_rebuild_lower_bound(
+        // Realistic 2,000-doc multi-sentence English partition stays below 1 GiB.
+        let realistic = tokenized_rebuild_lower_bound(
             riffdb_types::TextAnalyzerV1::StandardV1,
             TokenizedRebuildWeight {
-                total_text_bytes: 64 * 64,
-                total_output_bytes: 64 * 128,
+                total_terms: 2_000 * 45,
+                total_term_bytes: 2_000 * 280,
+                max_field_term_bytes: 300,
+                total_output_bytes: 2_000 * 320,
             },
         )
         .unwrap();
-        assert!(small < riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES / 10);
+        assert!(
+            realistic < riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES / 5
+        );
     }
 }
 

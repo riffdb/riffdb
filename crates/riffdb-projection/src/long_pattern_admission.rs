@@ -99,18 +99,24 @@ impl AdmittedLongPatternBuilderV1 {
                 LongPatternProviderErrorV1::RowBound,
             ));
         }
-        let maximum = row_maximum(
+        let (persistent_maximum, transient_maximum) = row_maximum(
             self.work.inspection_scope()?,
             self.provider.profile(),
-            source.len(),
+            source,
             release.len(),
         )
         .map_err(|_| BudgetUnavailable)?;
-        let row = self.budget.reserve(maximum)?;
+        let row = self.budget.reserve(persistent_maximum)?;
+        let transient = (transient_maximum > 0)
+            .then(|| self.budget.reserve(transient_maximum))
+            .transpose()?;
         self.work.absorb(row)?;
-        self.provider
+        let result = self
+            .provider
             .upsert(key, source, release.to_vec())
-            .map_err(LongPatternAdmissionErrorV1::Provider)
+            .map_err(LongPatternAdmissionErrorV1::Provider);
+        drop(transient);
+        result
     }
     /// Settle one complete immutable provider; captures retain its actual charge.
     pub fn finish(
@@ -124,32 +130,60 @@ impl AdmittedLongPatternBuilderV1 {
 fn row_maximum(
     mut scope: riffdb_types::OwnedCapacityInspectionScopeV1<'_>,
     profile: LongPatternProfileV1,
-    source: usize,
+    source: &str,
     release: usize,
-) -> Result<u64, OwnedCapacityInspectionErrorV1> {
+) -> Result<(u64, u64), OwnedCapacityInspectionErrorV1> {
     let matched = match profile {
-        LongPatternProfileV1::BinaryUtf8V1 => source,
+        LongPatternProfileV1::BinaryUtf8V1 => source.len(),
+        // ASCII text folds 1:1 (only A..=Z -> a..=z); non-ASCII text charges full frozen expansion.
+        LongPatternProfileV1::UnicodeFoldV1 if source.is_ascii() => source.len(),
         LongPatternProfileV1::UnicodeFoldV1 => source
+            .len()
             .checked_mul(UNICODE_FOLD_V1_MAXIMUM_EXPANSION)
             .ok_or(OwnedCapacityInspectionErrorV1)?,
     };
     let grams = matched.saturating_sub(2);
-    let report = OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
-        inspection.prospective_btree::<EntityKeyHash, LongPatternRowV1>(1)?;
-        inspection.prospective_btree::<[u8; 3], BTreeSet<EntityKeyHash>>(grams)?;
-        // Every gram can own an independent posting-set root, in
-        // addition to its member node and allocator metadata.
-        inspection.prospective_btree::<EntityKeyHash, ()>(
-            grams.checked_mul(2).ok_or(OwnedCapacityInspectionErrorV1)?,
-        )?;
-        inspection.allocation(
-            grams
-                .checked_mul(512)
-                .ok_or(OwnedCapacityInspectionErrorV1)?,
-            align_of::<usize>(),
-        )?;
-        // Generated grams are retained before deduplication, and normalization
-        // owns independent decomposition, composition, sort and String buffers.
+    let persistent_report =
+        OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
+            inspection.prospective_btree::<EntityKeyHash, LongPatternRowV1>(1)?;
+            inspection.prospective_btree::<[u8; 3], BTreeSet<EntityKeyHash>>(grams)?;
+            // Every gram can own an independent posting-set root, in
+            // addition to its member node and allocator metadata.
+            inspection.prospective_btree::<EntityKeyHash, ()>(
+                grams.checked_mul(2).ok_or(OwnedCapacityInspectionErrorV1)?,
+            )?;
+            inspection.allocation(
+                grams
+                    .checked_mul(512)
+                    .ok_or(OwnedCapacityInspectionErrorV1)?,
+                align_of::<usize>(),
+            )?;
+            inspection.allocation(
+                matched
+                    .checked_mul(2)
+                    .ok_or(OwnedCapacityInspectionErrorV1)?,
+                align_of::<u8>(),
+            )?;
+            inspection.allocation(
+                grams.checked_mul(6).ok_or(OwnedCapacityInspectionErrorV1)?,
+                align_of::<[u8; 3]>(),
+            )?;
+            inspection.allocation(
+                release
+                    .checked_mul(2)
+                    .ok_or(OwnedCapacityInspectionErrorV1)?,
+                align_of::<u8>(),
+            )?;
+            Ok(())
+        })?;
+    let persistent = persistent_report
+        .unshared_bytes()
+        .checked_add(4096)
+        .ok_or(OwnedCapacityInspectionErrorV1)?;
+    drop(persistent_report);
+    let transient_report = OwnedCapacityInspectionV1::preview_with(scope, |inspection| {
+        // Normalization owns independent decomposition, composition, sort and
+        // String buffers that are released as soon as `upsert` returns.
         let transform = if profile == LongPatternProfileV1::UnicodeFoldV1 {
             256
         } else {
@@ -161,22 +195,10 @@ fn row_maximum(
                 .ok_or(OwnedCapacityInspectionErrorV1)?,
             align_of::<usize>(),
         )?;
-        inspection.allocation(
-            grams.checked_mul(6).ok_or(OwnedCapacityInspectionErrorV1)?,
-            align_of::<[u8; 3]>(),
-        )?;
-        inspection.allocation(
-            release
-                .checked_mul(2)
-                .ok_or(OwnedCapacityInspectionErrorV1)?,
-            align_of::<u8>(),
-        )?;
         Ok(())
     })?;
-    report
-        .unshared_bytes()
-        .checked_add(4096)
-        .ok_or(OwnedCapacityInspectionErrorV1)
+    let transient = transient_report.unshared_bytes();
+    Ok((persistent, transient))
 }
 
 impl LongPatternPartitionV1 {
@@ -487,5 +509,34 @@ mod tests {
         assert_eq!(&*recovered, &original);
         drop(recovered);
         assert_eq!(budget.observation().unwrap().owned_bytes, 0);
+    }
+
+    #[test]
+    fn long_pattern_builder_admits_five_hundred_ascii_log_lines_under_unicode_fold() {
+        let budget = ProviderBudget::new();
+        let bounds = LongPatternBoundsV1::new(
+            8_000, 144_000, 500, 16_777_216, 10_000, 65_535, 2_000_000, 16_777_216, 8_000, 144_000,
+            8_000, 500, 16_777_216, 200,
+        )
+        .unwrap();
+        let mut builder =
+            AdmittedLongPatternBuilderV1::new(LongPatternProfileV1::UnicodeFoldV1, bounds, &budget)
+                .unwrap();
+        for idx in 1..=500_u32 {
+            let mut key = [0u8; 32];
+            key[28..32].copy_from_slice(&idx.to_be_bytes());
+            let line = format!(
+                "info [conn-{:04}] svc=search-indexer region=us-central1 heartbeat ok latency_us={}",
+                1000 + (idx % 900),
+                120 + (idx % 400)
+            );
+            builder
+                .upsert(EntityKeyHash::from_bytes(key), &line, &idx.to_be_bytes())
+                .expect("500 ASCII log lines must fit within ProviderBudget");
+        }
+        let provider = builder.finish().unwrap();
+        drop(provider);
+        assert_eq!(budget.observation().unwrap().owned_bytes, 0);
+        assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
     }
 }
