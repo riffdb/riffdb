@@ -19,8 +19,8 @@ riffdb-types = { version = "0.3.0", path = "../../crates/riffdb-types", default-
 riffdb-proto = { version = "0.3.0", path = "../../crates/riffdb-proto", default-features = false }
 serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
-sha2 = { version = "=0.11.1", default-features = false }
-tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "io-util", "rt-multi-thread", "sync", "time"] }
+sha2 = { version = "=0.11.3", default-features = false }
+tokio = { version = "=1.55.1", default-features = false, features = ["macros", "net", "io-util", "rt-multi-thread", "sync", "time"] }
 tonic = { version = "=0.14.9", default-features = false, features = ["channel"] }
 
 # The Linux rehearsal shares CLOCK_MONOTONIC with its bounded Python controller.
