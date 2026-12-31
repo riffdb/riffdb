@@ -1093,13 +1093,19 @@ printf '{{"ok":true}}\n'
         "watch regeneration must drop removed projection field from generated client.ts"
     );
     let cli_log = fs::read_to_string(&mock_log).expect("read mock cli log");
+    let deploy_count_after_edit = cli_log.matches("query deploy").count();
     assert!(
-        cli_log.contains("query deploy") && cli_log.contains("--module-version 2"),
-        "watch reload must advance deployed query module version to 2: {cli_log}"
+        deploy_count_after_edit >= 2 && cli_log.contains("--module-version 1"),
+        "watch reload at same module version must redeploy exact version 1 matching generated bindings: {cli_log}"
     );
-    assert!(
-        cli_log.contains("watch-role/generated/riffdb.application.exact.json"),
-        "watch reload must re-bind role credential against the newly deployed module version: {cli_log}"
+    // Saving the query file with unchanged bytes must NOT trigger a spurious reload or re-bind.
+    fs::write(&query_file, &edited_query).expect("touch query with identical bytes");
+    std::thread::sleep(Duration::from_millis(450));
+    let cli_log_after_noop = fs::read_to_string(&mock_log).expect("read mock cli log after noop");
+    assert_eq!(
+        cli_log_after_noop.matches("query deploy").count(),
+        deploy_count_after_edit,
+        "saving an unchanged file must not trigger a spurious watch reload or capability rebind"
     );
     let _ = Command::new("kill")
         .args(["-TERM", &watch_child.id().to_string()])
@@ -1123,61 +1129,71 @@ printf '{{"ok":true}}\n'
         early_exit.status
     );
 
-    // 5c. Concurrent sessions do not clobber each other's .riffdb/dev session files.
-    let mut s1 = Command::new(riffdb_bin())
-        .current_dir(&init_dir)
-        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
-        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
-        .env("RIFFDB_CLI_BIN", &mock_riffdb)
-        .env("MOCK_RIFFDBD_PORT", "47451")
-        .args(["dev"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn session 1");
-    let mut s1_reader = BufReader::new(s1.stdout.take().expect("s1 stdout"));
-    loop {
-        let mut line = String::new();
-        assert!(s1_reader.read_line(&mut line).expect("s1 ready") > 0);
-        if line.starts_with("riffdb-dev-ready-v1\t") {
-            break;
+    // 5c. Concurrent sessions work in BOTH shutdown orders (older-first AND newer-first).
+    for close_newer_first in [false, true] {
+        let mut s1 = Command::new(riffdb_bin())
+            .current_dir(&init_dir)
+            .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+            .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+            .env("RIFFDB_CLI_BIN", &mock_riffdb)
+            .env("MOCK_RIFFDBD_PORT", "47451")
+            .args(["dev"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn session 1");
+        let mut s1_reader = BufReader::new(s1.stdout.take().expect("s1 stdout"));
+        loop {
+            let mut line = String::new();
+            assert!(s1_reader.read_line(&mut line).expect("s1 ready") > 0);
+            if line.starts_with("riffdb-dev-ready-v1\t") {
+                break;
+            }
         }
-    }
-    let mut s2 = Command::new(riffdb_bin())
-        .current_dir(&init_dir)
-        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
-        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
-        .env("RIFFDB_CLI_BIN", &mock_riffdb)
-        .env("MOCK_RIFFDBD_PORT", "47452")
-        .args(["dev"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn session 2");
-    let mut s2_reader = BufReader::new(s2.stdout.take().expect("s2 stdout"));
-    loop {
-        let mut line = String::new();
-        assert!(s2_reader.read_line(&mut line).expect("s2 ready") > 0);
-        if line.starts_with("riffdb-dev-ready-v1\t") {
-            break;
+        let mut s2 = Command::new(riffdb_bin())
+            .current_dir(&init_dir)
+            .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+            .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+            .env("RIFFDB_CLI_BIN", &mock_riffdb)
+            .env("MOCK_RIFFDBD_PORT", "47452")
+            .args(["dev"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn session 2");
+        let mut s2_reader = BufReader::new(s2.stdout.take().expect("s2 stdout"));
+        loop {
+            let mut line = String::new();
+            assert!(s2_reader.read_line(&mut line).expect("s2 ready") > 0);
+            if line.starts_with("riffdb-dev-ready-v1\t") {
+                break;
+            }
         }
+        let (first_to_stop, second_to_stop, expected_surviving_port) = if close_newer_first {
+            (&mut s2, &mut s1, "47451")
+        } else {
+            (&mut s1, &mut s2, "47452")
+        };
+        let _ = Command::new("kill")
+            .args(["-INT", &first_to_stop.id().to_string()])
+            .status();
+        let _ = first_to_stop.wait();
+        let surviving_session = fs::read_to_string(init_dir.join(".riffdb/dev/session.json"))
+            .expect("surviving session must remain discoverable");
+        assert!(
+            surviving_session.contains(expected_surviving_port),
+            "expected surviving session on port {expected_surviving_port} (close_newer_first={close_newer_first}), got: {surviving_session}"
+        );
+        assert!(init_dir.join(".riffdb/dev/profile.credential").is_file());
+        let _ = Command::new("kill")
+            .args(["-INT", &second_to_stop.id().to_string()])
+            .status();
+        let _ = second_to_stop.wait();
+        assert!(!init_dir.join(".riffdb/dev/session.json").exists());
+        assert!(!init_dir.join(".riffdb/dev/profile.credential").exists());
     }
-    let _ = Command::new("kill")
-        .args(["-INT", &s1.id().to_string()])
-        .status();
-    let _ = s1.wait();
-    let surviving_session =
-        fs::read_to_string(init_dir.join(".riffdb/dev/session.json")).expect("session 2 survives");
-    assert!(surviving_session.contains("47452"));
-    assert!(init_dir.join(".riffdb/dev/profile.credential").is_file());
-    let _ = Command::new("kill")
-        .args(["-INT", &s2.id().to_string()])
-        .status();
-    let _ = s2.wait();
-    assert!(!init_dir.join(".riffdb/dev/session.json").exists());
-    assert!(!init_dir.join(".riffdb/dev/profile.credential").exists());
 
-    // 5d. SIGTERM to supervisor kills grandchild processes spawned under --exec.
+    // 5d. SIGTERM kills grandchildren even when a grandchild ignores SIGTERM and gets reparented.
     let grandchild_pid_file = dir.path().join("grandchild.pid");
     let mut tree_child = Command::new(riffdb_bin())
         .current_dir(&init_dir)
@@ -1188,7 +1204,7 @@ printf '{{"ok":true}}\n'
             "dev",
             "--exec",
             &format!(
-                "sh -c 'sleep 60 & echo $! >\"{}\"; wait'",
+                "sh -c '(trap \"\" TERM; echo $$ >\"{}\"; exec sleep 60) & wait'",
                 grandchild_pid_file.display()
             ),
         ])
@@ -1215,7 +1231,42 @@ printf '{{"ok":true}}\n'
         .is_ok_and(|s| s.success());
     assert!(
         !still_alive,
-        "grandchild PID {grandchild_pid} must be terminated when supervisor receives SIGTERM"
+        "SIGTERM-ignoring grandchild PID {grandchild_pid} must be SIGKILLed when supervisor exits"
+    );
+
+    // 5e. Python fallback without `uv` or `riffdb_application` prints actionable install guidance.
+    let py_fallback_dir = dir.path().join("py-fallback");
+    fs::create_dir_all(&py_fallback_dir).expect("create py fallback dir");
+    let py_init = Command::new(riffdb_bin())
+        .current_dir(&py_fallback_dir)
+        .args(["init", "py-fallback", "--generator", "python", "--starter"])
+        .output()
+        .expect("init py fallback");
+    assert!(py_init.status.success());
+    fs::write(
+        py_fallback_dir.join("pyproject.toml"),
+        "[project]\nname = \"py-fallback\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write pyproject.toml");
+    let py_bin_dir = dir.path().join("py-no-runtime-bin");
+    fs::create_dir_all(&py_bin_dir).expect("create py bin dir");
+    let fake_python = py_bin_dir.join("python3");
+    fs::write(&fake_python, "#!/usr/bin/env bash\nexit 1\n").expect("write fake python3");
+    fs::set_permissions(&fake_python, fs::Permissions::from_mode(0o755)).expect("chmod python3");
+    let py_run = Command::new(riffdb_bin())
+        .current_dir(&py_fallback_dir)
+        .env("RIFFDB_DEV_FORCE_STANDALONE", "1")
+        .env("RIFFDB_SERVER_BIN", &mock_riffdbd)
+        .env("RIFFDB_CLI_BIN", &mock_riffdb)
+        .env("PATH", format!("{}:/usr/bin:/bin", py_bin_dir.display()))
+        .args(["dev", "--run"])
+        .output()
+        .expect("run python fallback");
+    assert!(!py_run.status.success());
+    let py_stderr = String::from_utf8_lossy(&py_run.stderr);
+    assert!(
+        py_stderr.contains("pip install riffdb=="),
+        "expected actionable pip install guidance, got: {py_stderr}"
     );
 
     // 6. Standalone `--go-runner-package` rejects invalid flags/paths before spawning server.
