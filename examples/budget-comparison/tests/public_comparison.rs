@@ -94,7 +94,7 @@ fn public_comparison_adapter_dependency_boundary_is_frozen() {
             "riffdb-proto = { path = \"../../../crates/riffdb-proto\", version = \"0.3.1\", default-features = false }\n",
             "riffdb-types = { path = \"../../../crates/riffdb-types\", version = \"0.3.1\", default-features = false }\n",
             "tokio = { version = \"=1.54.1\", default-features = false, features = [\"macros\", \"rt-multi-thread\"] }\n",
-            "tonic = { version = \"=0.14.9\", default-features = false, features = [\"channel\", \"codegen\"] }\n",
+            "tonic = { version = \"=0.14.11\", default-features = false, features = [\"channel\", \"codegen\"] }\n",
         )
     );
 

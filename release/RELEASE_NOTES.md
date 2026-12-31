@@ -22,7 +22,7 @@
 ## Documentation portal, dependencies, and PostgreSQL 19 benchmarks
 
 - **Astro Starlight handbook:** Migrated the public documentation site from mdBook to Astro Starlight with `llms.txt` / `llms-full.txt`, raw Markdown views, installable agent skills, custom `.riff`/`.riffq` Shiki syntax highlighting, and generated versioned grammar references.
-- **Dependency upgrades:** Upgraded Rust (including `openraft 0.10.2`), TypeScript, Astro, and Python dependencies across workspace and example lockfiles.
+- **Dependency upgrades:** Upgraded Rust, TypeScript, Astro, and Python dependencies across workspace and example lockfiles.
 - **C4D native PostgreSQL 19.0 benchmark report (`290be9cdd`, 31 December 2026):**
   Moved all active PostgreSQL comparators and CI preflights from PostgreSQL 18 to PostgreSQL 19 (preserving validation of historical PostgreSQL 18.4 receipts) and verified the full suite on an 8-vCPU `AMD EPYC 9B45` host (`native_loopback`, `same_device: true`, PostgreSQL `19.0`, 3-run medians) in [v0.3.1-native-postgresql-19-c4d-2026-12.md](https://github.com/riffdb/riffdb/blob/v0.3.1/docs/performance/v0.3.1-native-postgresql-19-c4d-2026-12.md):
   - 7-read `adr_0339` mix (`c = 32`, public gRPC): RiffDB **21,106 QPS** (`3,472 µs` p99) vs native PostgreSQL 19.0 `safe-app` **19,441 QPS** (`6,453 µs` p99; **+8.6% QPS, −46.2% p99**) and `minimal` **21,235 QPS** (`5,988 µs` p99; QPS parity, **−42.0% p99**); in-process RiffDB **349,230 QPS** (`89 µs` p99).
