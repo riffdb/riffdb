@@ -24,6 +24,7 @@ use crate::{
 mod commit_coverage;
 mod indexed_selection;
 mod service_values;
+mod write_graph;
 mod write_proofs;
 use commit_coverage::{validate_commit_checks, validate_root_validation_reads};
 pub use indexed_selection::{
@@ -34,6 +35,10 @@ use indexed_selection::{
     is_selected_root_conflict_dependency, validate_binding_plans, validate_indexed_selection,
 };
 pub use service_values::{ServiceValueKind, ServiceValueSchema};
+use write_graph::{
+    AggregateElementSource, binding_field_expression_maps, charge_record_fields_with_constants,
+    direct_aggregate_source,
+};
 
 /// Maximum bindings, instructions, fields, or outcomes in one owner.
 pub const MAX_COMMAND_ITEMS: usize = 4_096;
@@ -3516,53 +3521,15 @@ fn command_binding_write_graph_bytes(
     }) else {
         return Ok(unaggregated);
     };
-    let mut expressions_by_field = entity
-        .primary_key_fields()
-        .iter()
-        .copied()
-        .zip(binding.key_expressions().iter().copied())
-        .collect::<BTreeMap<_, _>>();
-    expressions_by_field.extend(
-        binding
-            .initializer()
-            .iter()
-            .map(|field| (field.field_id(), field.expression())),
-    );
-    for instruction in active_instructions {
-        match instruction {
-            Instruction::SetField {
-                binding: target,
-                field,
-                value,
-                ..
-            }
-            | Instruction::SetEmbedding {
-                binding: target,
-                field,
-                value,
-                ..
-            } if *target == binding.id() => {
-                expressions_by_field.insert(*field, *value);
-            }
-            _ => {}
-        }
-    }
-    let mut sources = Vec::new();
-    let mut per_record_fixed = 6usize;
-    for field in entity.record().fields() {
-        per_record_fixed = checked_index_derivation_add(per_record_fixed, 4)?;
-        if let Some(source) = expressions_by_field
-            .get(&field.id())
-            .and_then(|expression| direct_aggregate_source(expressions, *expression))
-        {
-            sources.push(source);
-        } else {
-            per_record_fixed = checked_index_derivation_add(
-                per_record_fixed,
-                maximum_typed_value_bytes(field.value_type(), schema, 1)?,
-            )?;
-        }
-    }
+    let (expressions_by_field, unconditional_expressions_by_field) =
+        binding_field_expression_maps(entity, binding, active_instructions, true);
+    let (per_record_fixed, sources) = charge_record_fields_with_constants(
+        entity.record(),
+        expressions,
+        &expressions_by_field,
+        &unconditional_expressions_by_field,
+        schema,
+    )?;
     let fixed_single = per_record_fixed.min(riffdb_types::MAX_CANONICAL_DOCUMENT_BYTES);
     let fixed_total = checked_index_derivation_mul(
         2,
@@ -3613,22 +3580,13 @@ fn command_event_write_graph_bytes(
         .iter()
         .map(|mapping| (mapping.field_id(), mapping.expression()))
         .collect::<BTreeMap<_, _>>();
-    let mut sources = Vec::new();
-    let mut per_event_fixed = 6usize;
-    for field in declared.payload().fields() {
-        per_event_fixed = checked_index_derivation_add(per_event_fixed, 4)?;
-        if let Some(source) = mappings
-            .get(&field.id())
-            .and_then(|expression| direct_aggregate_source(expressions, *expression))
-        {
-            sources.push(source);
-        } else {
-            per_event_fixed = checked_index_derivation_add(
-                per_event_fixed,
-                maximum_typed_value_bytes(field.value_type(), schema, 1)?,
-            )?;
-        }
-    }
+    let (per_event_fixed, sources) = charge_record_fields_with_constants(
+        declared.payload(),
+        expressions,
+        &mappings,
+        &mappings,
+        schema,
+    )?;
     let fixed_single = per_event_fixed.min(riffdb_types::MAX_CANONICAL_DOCUMENT_BYTES);
     let fixed_payload = checked_index_derivation_mul(fixed_single, copies)?;
     let coeff = aggregate_copy_charge(sources)?;
@@ -3875,25 +3833,6 @@ fn maximum_command_request_bytes(
     }
     let canonical_bytes = maximum_record_value_bytes(input.record(), schema, 0)?;
     Ok(request_bytes.max(canonical_bytes))
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum AggregateElementSource {
-    Whole,
-    Field(FieldId),
-}
-
-fn direct_aggregate_source(
-    expressions: &ExpressionArena,
-    expression: ExprId,
-) -> Option<AggregateElementSource> {
-    match expressions.get(expression)?.kind() {
-        ExpressionKind::CollectionElement => Some(AggregateElementSource::Whole),
-        ExpressionKind::CollectionElementField(field) => {
-            Some(AggregateElementSource::Field(*field))
-        }
-        _ => None,
-    }
 }
 
 fn aggregate_copy_charge<I>(sources: I) -> Result<usize, IrValidationError>
@@ -4172,53 +4111,15 @@ fn aggregate_binding_graph_charge(
             copy_coefficient: 0,
         });
     }
-    let mut expressions_by_field = entity
-        .primary_key_fields()
-        .iter()
-        .copied()
-        .zip(binding.key_expressions().iter().copied())
-        .collect::<BTreeMap<_, _>>();
-    expressions_by_field.extend(
-        binding
-            .initializer()
-            .iter()
-            .map(|field| (field.field_id(), field.expression())),
-    );
-    for instruction in instructions {
-        match instruction {
-            Instruction::SetField {
-                binding: target,
-                field,
-                value,
-                ..
-            }
-            | Instruction::SetEmbedding {
-                binding: target,
-                field,
-                value,
-                ..
-            } if *target == binding.id() => {
-                expressions_by_field.insert(*field, *value);
-            }
-            _ => {}
-        }
-    }
-    let mut sources = Vec::new();
-    let mut per_record_fixed = 6usize;
-    for field in entity.record().fields() {
-        per_record_fixed = checked_index_derivation_add(per_record_fixed, 4)?;
-        if let Some(source) = expressions_by_field
-            .get(&field.id())
-            .and_then(|expression| direct_aggregate_source(expressions, *expression))
-        {
-            sources.push(source);
-        } else {
-            per_record_fixed = checked_index_derivation_add(
-                per_record_fixed,
-                maximum_typed_value_bytes(field.value_type(), schema, 1)?,
-            )?;
-        }
-    }
+    let (expressions_by_field, unconditional_expressions_by_field) =
+        binding_field_expression_maps(entity, binding, instructions, true);
+    let (per_record_fixed, sources) = charge_record_fields_with_constants(
+        entity.record(),
+        expressions,
+        &expressions_by_field,
+        &unconditional_expressions_by_field,
+        schema,
+    )?;
     Ok(AggregateGraphCharge {
         fixed_bytes: checked_index_derivation_mul(per_record_fixed, expansion.maximum_elements())?,
         copy_coefficient: aggregate_copy_charge(sources)?,
@@ -4249,22 +4150,13 @@ fn aggregate_event_graph_charge(
         .iter()
         .map(|mapping| (mapping.field_id(), mapping.expression()))
         .collect::<BTreeMap<_, _>>();
-    let mut sources = Vec::new();
-    let mut per_event_fixed = 6usize;
-    for field in declared.payload().fields() {
-        per_event_fixed = checked_index_derivation_add(per_event_fixed, 4)?;
-        if let Some(source) = mappings
-            .get(&field.id())
-            .and_then(|expression| direct_aggregate_source(expressions, *expression))
-        {
-            sources.push(source);
-        } else {
-            per_event_fixed = checked_index_derivation_add(
-                per_event_fixed,
-                maximum_typed_value_bytes(field.value_type(), schema, 1)?,
-            )?;
-        }
-    }
+    let (per_event_fixed, sources) = charge_record_fields_with_constants(
+        declared.payload(),
+        expressions,
+        &mappings,
+        &mappings,
+        schema,
+    )?;
     Ok(AggregateGraphCharge {
         fixed_bytes: checked_index_derivation_mul(per_event_fixed, expansion.maximum_elements())?,
         copy_coefficient: aggregate_copy_charge(sources)?,
@@ -4426,56 +4318,15 @@ fn validate_aggregate_collection_graph_bytes(
             continue;
         }
 
-        let mut expressions_by_field = BTreeMap::new();
-        for (field, expression) in entity
-            .primary_key_fields()
-            .iter()
-            .copied()
-            .zip(binding.key_expressions().iter().copied())
-        {
-            expressions_by_field.insert(field, expression);
-        }
-        for instruction in repeated_instructions {
-            match instruction {
-                Instruction::SetField {
-                    binding: target,
-                    field,
-                    value,
-                    ..
-                }
-                | Instruction::SetEmbedding {
-                    binding: target,
-                    field,
-                    value,
-                    ..
-                } if *target == binding.id() => {
-                    expressions_by_field.insert(*field, *value);
-                }
-                _ => {}
-            }
-        }
-        let mut sources = Vec::new();
-        let mut per_record_fixed = 6usize;
-        for field in entity.record().fields() {
-            per_record_fixed =
-                per_record_fixed
-                    .checked_add(4)
-                    .ok_or(IrValidationError::SizeOverflow {
-                        kind: "collection aggregate fixed entity bytes",
-                    })?;
-            let source = expressions_by_field
-                .get(&field.id())
-                .and_then(|expression| direct_aggregate_source(expressions, *expression));
-            if let Some(source) = source {
-                sources.push(source);
-            } else {
-                per_record_fixed = per_record_fixed
-                    .checked_add(maximum_typed_value_bytes(field.value_type(), schema, 1)?)
-                    .ok_or(IrValidationError::SizeOverflow {
-                        kind: "collection aggregate fixed entity bytes",
-                    })?;
-            }
-        }
+        let (expressions_by_field, unconditional_expressions_by_field) =
+            binding_field_expression_maps(entity, binding, repeated_instructions, false);
+        let (per_record_fixed, sources) = charge_record_fields_with_constants(
+            entity.record(),
+            expressions,
+            &expressions_by_field,
+            &unconditional_expressions_by_field,
+            schema,
+        )?;
         fixed_bytes = fixed_bytes
             .checked_add(
                 per_record_fixed
@@ -4518,28 +4369,13 @@ fn validate_aggregate_collection_graph_bytes(
             .iter()
             .map(|mapping| (mapping.field_id(), mapping.expression()))
             .collect::<BTreeMap<_, _>>();
-        let mut sources = Vec::new();
-        let mut per_event_fixed = 6usize;
-        for field in declared.payload().fields() {
-            per_event_fixed =
-                per_event_fixed
-                    .checked_add(4)
-                    .ok_or(IrValidationError::SizeOverflow {
-                        kind: "collection aggregate fixed event bytes",
-                    })?;
-            let source = mappings
-                .get(&field.id())
-                .and_then(|expression| direct_aggregate_source(expressions, *expression));
-            if let Some(source) = source {
-                sources.push(source);
-            } else {
-                per_event_fixed = per_event_fixed
-                    .checked_add(maximum_typed_value_bytes(field.value_type(), schema, 1)?)
-                    .ok_or(IrValidationError::SizeOverflow {
-                        kind: "collection aggregate fixed event bytes",
-                    })?;
-            }
-        }
+        let (per_event_fixed, sources) = charge_record_fields_with_constants(
+            declared.payload(),
+            expressions,
+            &mappings,
+            &mappings,
+            schema,
+        )?;
         fixed_bytes = fixed_bytes
             .checked_add(
                 per_event_fixed

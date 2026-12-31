@@ -1526,7 +1526,14 @@ pub(super) fn validate_transaction_current_command_parts(
         return Ok(CheckedCommandDecision::ZeroMutation);
     }
 
-    let coverage = prove_mutation_coverage(resolved, facts, evaluated, current)?;
+    let coverage = prove_mutation_coverage(
+        resolved,
+        normalized_input,
+        logical_time,
+        facts,
+        evaluated,
+        current,
+    )?;
     if resolved.plan().commit_checks().is_empty() {
         return Ok(CheckedCommandDecision::NonZero(coverage));
     }
@@ -1991,6 +1998,8 @@ pub(super) fn dependencies_from_current(
 
 fn prove_mutation_coverage(
     resolved: &ResolvedExecutablePlan,
+    normalized_input: &CanonicalRecord,
+    logical_time: LogicalTime,
     facts: &riffdb_invariant::CommandTargetFacts,
     evaluated: &EvaluatedCommand,
     current: &TransactionCurrentState,
@@ -2095,6 +2104,19 @@ fn prove_mutation_coverage(
             )
         })
         .collect::<std::collections::BTreeSet<_>>();
+    let selected_conditional_slots = if plan.decisions().is_empty() {
+        BTreeSet::new()
+    } else {
+        select_active_decision_binding_slots(
+            resolved,
+            normalized_input,
+            logical_time,
+            facts,
+            evaluated,
+            current,
+            &mutation_by_target,
+        )?
+    };
     let mut mutable_targets = BTreeMap::<EntityTarget, BindingId>::new();
     let mut mutation_index_by_binding = vec![None; request.binding_targets().len()];
     for (slot, ((plan_index, target), observation)) in facts
@@ -2111,6 +2133,11 @@ fn prove_mutation_coverage(
         if binding.mode() == BindingMode::Read {
             continue;
         }
+        if conditional_bindings.contains(&binding.id())
+            && !selected_conditional_slots.contains(&slot)
+        {
+            continue;
+        }
         if mutable_targets
             .insert(target.clone(), binding.id())
             .is_some()
@@ -2118,9 +2145,6 @@ fn prove_mutation_coverage(
             return Err(CommandValidationError::integrity());
         }
         let Some(mutation_index) = mutation_by_target.remove(target) else {
-            if conditional_bindings.contains(&binding.id()) {
-                continue;
-            }
             return Err(CommandValidationError::integrity());
         };
         let mutation = &evaluated.mutations()[mutation_index];
@@ -2273,11 +2297,450 @@ fn prove_mutation_coverage(
     Ok(mutation_index_by_binding.into_boxed_slice())
 }
 
+struct DecisionPredicateValues<'a> {
+    input: &'a CanonicalRecord,
+    collection_element: Option<&'a CanonicalValue>,
+    logical_time: LogicalTime,
+    bindings: &'a [Option<PositionedBindingRecord>],
+    roots: &'a [Option<PositionedRootRecord>],
+}
+
+impl ExpressionValueSource for DecisionPredicateValues<'_> {
+    fn input_field(&self, field: FieldId) -> Option<CanonicalValue> {
+        record_field(self.input, field).cloned()
+    }
+
+    fn collection_element(&self) -> Option<CanonicalValue> {
+        self.collection_element.cloned()
+    }
+
+    fn collection_element_field(&self, field: FieldId) -> Option<CanonicalValue> {
+        let CanonicalValue::Record(record) = self.collection_element? else {
+            return None;
+        };
+        record_field(record, field).cloned()
+    }
+
+    fn complete_binding(&self, binding: BindingId) -> Option<CanonicalValue> {
+        self.bindings
+            .get(binding.get() as usize)
+            .and_then(Option::as_ref)
+            .filter(|position| position.id == binding)
+            .map(|position| CanonicalValue::Record(position.record.clone()))
+    }
+
+    fn bound_field(&self, binding: BindingId, field: FieldId) -> Option<CanonicalValue> {
+        self.bindings
+            .get(binding.get() as usize)
+            .and_then(Option::as_ref)
+            .filter(|position| position.id == binding)
+            .and_then(|position| record_field(&position.record, field))
+            .cloned()
+    }
+
+    fn root_validation_field(
+        &self,
+        read: RootValidationReadId,
+        field: FieldId,
+    ) -> Option<CanonicalValue> {
+        self.roots
+            .get(read.get() as usize)
+            .and_then(Option::as_ref)
+            .filter(|position| position.id == read)
+            .and_then(|position| record_field(&position.record, field))
+            .cloned()
+    }
+
+    fn transaction_time(&self) -> Option<LogicalTime> {
+        Some(self.logical_time)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_decision_predicate_binding(
+    resolved: &ResolvedExecutablePlan,
+    normalized_input: &CanonicalRecord,
+    collection_element: Option<&CanonicalValue>,
+    logical_time: LogicalTime,
+    binding: &riffdb_contract_ir::BindingPlan,
+    target: &EntityTarget,
+    observation: &EntityObservation,
+    bindings: &mut [Option<PositionedBindingRecord>],
+    roots: &[Option<PositionedRootRecord>],
+) -> Result<(), CommandValidationError> {
+    let plan = resolved.plan();
+    let schema = resolved.bundle().bundle().schema();
+    let entity = schema
+        .entity(binding.entity_type())
+        .ok_or_else(CommandValidationError::integrity)?;
+    let record = match observation {
+        EntityObservation::Present(stored) => {
+            materialize_current_entity_record(schema, entity, target, stored, resolved.reference())?
+        }
+        EntityObservation::Absent(absent_target)
+            if binding.mode() == BindingMode::ObserveOrInitialize =>
+        {
+            if absent_target != target {
+                return Err(CommandValidationError::integrity());
+            }
+            let key_values = binding
+                .key_schema()
+                .decode_entity(target.key())
+                .map_err(|_| CommandValidationError::integrity())?;
+            if key_values.len() != entity.primary_key_fields().len() {
+                return Err(CommandValidationError::integrity());
+            }
+            let mut fields = entity
+                .primary_key_fields()
+                .iter()
+                .copied()
+                .zip(key_values)
+                .collect::<BTreeMap<FieldId, CanonicalValue>>();
+            let initial =
+                CanonicalRecord::new(fields.iter().map(|(id, val)| (*id, val.clone())).collect())
+                    .map_err(|_| CommandValidationError::integrity())?;
+            bindings[binding.id().get() as usize] = Some(PositionedBindingRecord {
+                id: binding.id(),
+                record: initial,
+            });
+            for initialized in binding.initializer() {
+                let value = {
+                    let values = DecisionPredicateValues {
+                        input: normalized_input,
+                        collection_element,
+                        logical_time,
+                        bindings,
+                        roots,
+                    };
+                    evaluate_expression(plan.expressions(), initialized.expression(), &values)
+                        .map_err(|_| CommandValidationError::integrity())?
+                };
+                fields.insert(initialized.field_id(), value);
+                let updated = CanonicalRecord::new(
+                    fields.iter().map(|(id, val)| (*id, val.clone())).collect(),
+                )
+                .map_err(|_| CommandValidationError::integrity())?;
+                bindings[binding.id().get() as usize] = Some(PositionedBindingRecord {
+                    id: binding.id(),
+                    record: updated,
+                });
+            }
+            CanonicalRecord::new(fields.into_iter().collect())
+                .map_err(|_| CommandValidationError::integrity())?
+        }
+        EntityObservation::Absent(_) => return Err(CommandValidationError::integrity()),
+    };
+    bindings[binding.id().get() as usize] = Some(PositionedBindingRecord {
+        id: binding.id(),
+        record,
+    });
+    Ok(())
+}
+
+/// Evaluates compiler-sealed decision predicates against `current` observations
+/// to determine the exact binding slots selected by `Apply` arms (`ADR-0448`).
+fn select_active_decision_binding_slots(
+    resolved: &ResolvedExecutablePlan,
+    normalized_input: &CanonicalRecord,
+    logical_time: LogicalTime,
+    facts: &riffdb_invariant::CommandTargetFacts,
+    evaluated: &EvaluatedCommand,
+    current: &TransactionCurrentState,
+    mutation_by_target: &BTreeMap<EntityTarget, usize>,
+) -> Result<BTreeSet<usize>, CommandValidationError> {
+    let plan = resolved.plan();
+    let schema = resolved.bundle().bundle().schema();
+    let request = evaluated.validation_request();
+    let branch_bindings = plan
+        .decisions()
+        .iter()
+        .flat_map(|decision| {
+            decision
+                .when_arms()
+                .iter()
+                .map(riffdb_contract_ir::CommandDecisionArmV1::action)
+                .chain(std::iter::once(decision.else_action()))
+                .flat_map(riffdb_contract_ir::CommandDecisionActionV1::bindings)
+                .copied()
+        })
+        .collect::<BTreeSet<_>>();
+
+    let mut slot_by_binding_and_ordinal = BTreeMap::<(Option<u16>, BindingId), usize>::new();
+    for (slot, (plan_index, ordinal)) in facts
+        .binding_plan_indices()
+        .iter()
+        .zip(facts.binding_element_ordinals())
+        .enumerate()
+    {
+        if slot_by_binding_and_ordinal
+            .insert((*ordinal, BindingId::new(*plan_index)), slot)
+            .is_some()
+        {
+            return Err(CommandValidationError::integrity());
+        }
+    }
+
+    let mut bindings = vec![None; plan.bindings().len()];
+    let mut roots = vec![None; plan.root_validation_reads().len()];
+    let mut selected_slots = BTreeSet::new();
+
+    let materialize_roots_for = |target_ordinal: Option<u16>,
+                                 roots: &mut [Option<PositionedRootRecord>]|
+     -> Result<(), CommandValidationError> {
+        for (((plan_index, ordinal), target), observation) in facts
+            .root_validation_plan_indices()
+            .iter()
+            .zip(facts.root_validation_element_ordinals())
+            .zip(request.root_validation_targets())
+            .zip(current.root_validations())
+        {
+            if *ordinal != target_ordinal {
+                continue;
+            }
+            let read = plan
+                .root_validation_reads()
+                .get(*plan_index as usize)
+                .ok_or_else(CommandValidationError::integrity)?;
+            let entity = schema
+                .entity(read.entity_type())
+                .ok_or_else(CommandValidationError::integrity)?;
+            let EntityObservation::Present(record) = observation else {
+                return Err(CommandValidationError::integrity());
+            };
+            let projected = materialize_current_entity_record(
+                schema,
+                entity,
+                target,
+                record,
+                resolved.reference(),
+            )?;
+            roots[*plan_index as usize] = Some(PositionedRootRecord {
+                id: read.id(),
+                record: projected,
+            });
+        }
+        Ok(())
+    };
+
+    // 1. Shared (non-collection-local) bindings, roots, and decisions.
+    for (slot, (((plan_index, ordinal), target), observation)) in facts
+        .binding_plan_indices()
+        .iter()
+        .zip(facts.binding_element_ordinals())
+        .zip(request.binding_targets())
+        .zip(current.bindings())
+        .enumerate()
+    {
+        if ordinal.is_some() {
+            continue;
+        }
+        let binding = plan
+            .bindings()
+            .get(*plan_index as usize)
+            .ok_or_else(CommandValidationError::integrity)?;
+        if branch_bindings.contains(&binding.id()) {
+            continue;
+        }
+        if matches!(
+            binding.mode(),
+            BindingMode::Read | BindingMode::ObserveOrInitialize
+        ) {
+            materialize_decision_predicate_binding(
+                resolved,
+                normalized_input,
+                None,
+                logical_time,
+                binding,
+                target,
+                observation,
+                &mut bindings,
+                &roots,
+            )?;
+        } else if let Some(&mutation_index) = mutation_by_target.get(target) {
+            let entity = schema
+                .entity(binding.entity_type())
+                .ok_or_else(CommandValidationError::integrity)?;
+            let post = project_post_image_for_executing_plan(
+                schema,
+                entity,
+                target,
+                evaluated.mutations()[mutation_index].post_image().fields(),
+            )?;
+            bindings[*plan_index as usize] = Some(PositionedBindingRecord {
+                id: binding.id(),
+                record: post,
+            });
+        } else {
+            let _ = slot;
+        }
+    }
+    materialize_roots_for(None, &mut roots)?;
+
+    let evaluate_decisions_for = |target_ordinal: Option<u16>,
+                                  element: Option<&CanonicalValue>,
+                                  collection_local: bool,
+                                  bindings: &mut [Option<PositionedBindingRecord>],
+                                  roots: &[Option<PositionedRootRecord>],
+                                  selected_slots: &mut BTreeSet<usize>|
+     -> Result<(), CommandValidationError> {
+        for decision in plan
+            .decisions()
+            .iter()
+            .filter(|decision| decision.collection_local() == collection_local)
+        {
+            let mut chosen = decision.else_action();
+            for arm in decision.when_arms() {
+                let values = DecisionPredicateValues {
+                    input: normalized_input,
+                    collection_element: element,
+                    logical_time,
+                    bindings,
+                    roots,
+                };
+                match evaluate_expression(plan.expressions(), arm.predicate(), &values) {
+                    Ok(CanonicalValue::Bool(true)) => {
+                        chosen = arm.action();
+                        break;
+                    }
+                    Ok(CanonicalValue::Bool(false)) => {}
+                    _ => return Err(CommandValidationError::integrity()),
+                }
+            }
+            match chosen {
+                riffdb_contract_ir::CommandDecisionActionV1::NoEffect => {}
+                riffdb_contract_ir::CommandDecisionActionV1::Reject(_) => {
+                    return Err(CommandValidationError::integrity());
+                }
+                riffdb_contract_ir::CommandDecisionActionV1::Apply {
+                    bindings: owned, ..
+                } => {
+                    let decision_slot = *slot_by_binding_and_ordinal
+                        .get(&(target_ordinal, decision.binding()))
+                        .ok_or_else(CommandValidationError::integrity)?;
+                    selected_slots.insert(decision_slot);
+                    if let Some(&mutation_index) =
+                        mutation_by_target.get(&request.binding_targets()[decision_slot])
+                    {
+                        let binding_plan = plan
+                            .bindings()
+                            .get(decision.binding().get() as usize)
+                            .ok_or_else(CommandValidationError::integrity)?;
+                        let entity = schema
+                            .entity(binding_plan.entity_type())
+                            .ok_or_else(CommandValidationError::integrity)?;
+                        let post = project_post_image_for_executing_plan(
+                            schema,
+                            entity,
+                            &request.binding_targets()[decision_slot],
+                            evaluated.mutations()[mutation_index].post_image().fields(),
+                        )?;
+                        bindings[decision.binding().get() as usize] =
+                            Some(PositionedBindingRecord {
+                                id: decision.binding(),
+                                record: post,
+                            });
+                    }
+                    for branch_binding_id in owned {
+                        let branch_plan = plan
+                            .bindings()
+                            .get(branch_binding_id.get() as usize)
+                            .ok_or_else(CommandValidationError::integrity)?;
+                        if branch_plan.mode() != BindingMode::Read {
+                            let branch_slot = *slot_by_binding_and_ordinal
+                                .get(&(target_ordinal, *branch_binding_id))
+                                .ok_or_else(CommandValidationError::integrity)?;
+                            selected_slots.insert(branch_slot);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    evaluate_decisions_for(
+        None,
+        None,
+        false,
+        &mut bindings,
+        &roots,
+        &mut selected_slots,
+    )?;
+
+    // 2. Collection-local bindings, roots, and decisions per ordinal.
+    if let Some(expansion) = plan.collection_expansion() {
+        let CanonicalValue::List(elements) =
+            record_field(normalized_input, expansion.input_field())
+                .ok_or_else(CommandValidationError::integrity)?
+        else {
+            return Err(CommandValidationError::integrity());
+        };
+        let first_binding = expansion.first_binding().get() as usize;
+        let binding_end = first_binding
+            .checked_add(expansion.binding_count())
+            .ok_or_else(CommandValidationError::integrity)?;
+        let shared_roots = roots.clone();
+        for (element_index, element) in elements.values().iter().enumerate() {
+            let ordinal =
+                u16::try_from(element_index).map_err(|_| CommandValidationError::integrity())?;
+            bindings[first_binding..binding_end].fill(None);
+            let mut local_roots = shared_roots.clone();
+            for (((plan_index, slot_ordinal), target), observation) in facts
+                .binding_plan_indices()
+                .iter()
+                .zip(facts.binding_element_ordinals())
+                .zip(request.binding_targets())
+                .zip(current.bindings())
+            {
+                if *slot_ordinal != Some(ordinal) {
+                    continue;
+                }
+                let binding = plan
+                    .bindings()
+                    .get(*plan_index as usize)
+                    .ok_or_else(CommandValidationError::integrity)?;
+                if branch_bindings.contains(&binding.id()) {
+                    continue;
+                }
+                if matches!(
+                    binding.mode(),
+                    BindingMode::Read | BindingMode::ObserveOrInitialize
+                ) {
+                    materialize_decision_predicate_binding(
+                        resolved,
+                        normalized_input,
+                        Some(element),
+                        logical_time,
+                        binding,
+                        target,
+                        observation,
+                        &mut bindings,
+                        &local_roots,
+                    )?;
+                }
+            }
+            materialize_roots_for(Some(ordinal), &mut local_roots)?;
+            evaluate_decisions_for(
+                Some(ordinal),
+                Some(element),
+                true,
+                &mut bindings,
+                &local_roots,
+                &mut selected_slots,
+            )?;
+        }
+    }
+
+    Ok(selected_slots)
+}
+
+#[derive(Clone)]
 struct PositionedBindingRecord {
     id: BindingId,
     record: CanonicalRecord,
 }
 
+#[derive(Clone)]
 struct PositionedRootRecord {
     id: RootValidationReadId,
     record: CanonicalRecord,
@@ -2288,7 +2751,7 @@ struct TransactionCurrentValues {
     input: CanonicalRecord,
     collection_element: Option<CanonicalValue>,
     logical_time: LogicalTime,
-    bindings: Box<[PositionedBindingRecord]>,
+    bindings: Box<[Option<PositionedBindingRecord>]>,
     roots: Box<[PositionedRootRecord]>,
 }
 
@@ -2317,6 +2780,7 @@ impl ExpressionValueSource for TransactionCurrentValues {
     fn complete_binding(&self, binding: BindingId) -> Option<CanonicalValue> {
         self.bindings
             .get(binding.get() as usize)
+            .and_then(Option::as_ref)
             .filter(|position| position.id == binding)
             .map(|position| CanonicalValue::Record(position.record.clone()))
     }
@@ -2324,6 +2788,7 @@ impl ExpressionValueSource for TransactionCurrentValues {
     fn bound_field(&self, binding: BindingId, field: FieldId) -> Option<CanonicalValue> {
         self.bindings
             .get(binding.get() as usize)
+            .and_then(Option::as_ref)
             .filter(|position| position.id == binding)
             .and_then(|position| record_field(&position.record, field))
             .cloned()
@@ -2360,6 +2825,21 @@ fn assemble_transaction_current_values(
     let plan = resolved.plan();
     let schema = resolved.bundle().bundle().schema();
     let request = evaluated.validation_request();
+    let conditional_bindings = plan
+        .decisions()
+        .iter()
+        .flat_map(|decision| {
+            std::iter::once(decision.binding()).chain(
+                decision
+                    .when_arms()
+                    .iter()
+                    .map(|arm| arm.action())
+                    .chain(std::iter::once(decision.else_action()))
+                    .flat_map(riffdb_contract_ir::CommandDecisionActionV1::bindings)
+                    .copied(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
     let mut bindings = (0..plan.bindings().len())
         .map(|_| None)
         .collect::<Vec<Option<PositionedBindingRecord>>>();
@@ -2412,11 +2892,12 @@ fn assemble_transaction_current_values(
             | BindingMode::Create
             | BindingMode::InitOrMutate
             | BindingMode::Delete => {
-                let mutation_index = coverage
-                    .get(slot)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(CommandValidationError::integrity)?;
+                let Some(mutation_index) = coverage.get(slot).copied().flatten() else {
+                    if conditional_bindings.contains(&binding.id()) {
+                        continue;
+                    }
+                    return Err(CommandValidationError::integrity());
+                };
                 evaluated
                     .mutations()
                     .get(mutation_index)
@@ -2455,10 +2936,7 @@ fn assemble_transaction_current_values(
             return Err(CommandValidationError::integrity());
         }
     }
-    let bindings = bindings
-        .into_iter()
-        .map(|binding| binding.ok_or_else(CommandValidationError::integrity))
-        .collect::<Result<Vec<_>, _>>()?;
+    let bindings = bindings.into_boxed_slice();
 
     let mut roots = (0..plan.root_validation_reads().len())
         .map(|_| None)
@@ -2532,7 +3010,7 @@ fn assemble_transaction_current_values(
         input: normalized_input.clone(),
         collection_element,
         logical_time,
-        bindings: bindings.into_boxed_slice(),
+        bindings,
         roots: roots.into_boxed_slice(),
     })
 }
@@ -4673,6 +5151,8 @@ contract ReadOnlyValidation version 1 {
 
         let coverage = prove_mutation_coverage(
             &fixture.prepared.resolved,
+            &fixture.prepared.input,
+            fixture.prepared.logical_time,
             &derive_input_command_facts(
                 fixture.prepared.resolved.plan(),
                 fixture.prepared.input.clone(),

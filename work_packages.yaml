@@ -49899,6 +49899,13 @@ work_packages:
     interface_safety: No public option weakens duplicate-target refusal or commit-check enforcement; unselected conditional bindings cannot smuggle mutations.
     scale: Decision predicate verification in commit validation is O(ordinals * decisions * arms), bounded by existing collection and decision-arm caps.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-31'
+    decisions_taken:
+    - Added select_active_decision_binding_slots in crates/riffdb-commit/src/command_validation.rs so commit validation evaluates compiler-sealed decision predicates against current observations, normalized input, logical time, and earlier decision post-images to determine exact active conditional binding slots per ordinal.
+    - Enforced target uniqueness and mutation coverage strictly across unconditional plus decision-selected conditional slots while storing TransactionCurrentValues.bindings as Option<PositionedBindingRecord> so unselected conditional bindings remain None during per-ordinal commit checks.
+    - Verified RED-then-GREEN against live riffdbd via OBL-0448-1 (bulk_decision_conditional_init_or_mutate_commits_and_preserves_duplicate_refusal in tests/grpc/p1_riffdbd_restart/bulk_decision_init_or_mutate.rs) covering else+when, else+else, when+else, clean when+when duplicate-target refusal, and follow-up server readiness.
 - id: WP-1069
   name: Exact constant literal byte charging in command_write_graph_bytes
   tier: guarantee
@@ -49924,3 +49931,10 @@ work_packages:
     interface_safety: Unoverwritten Mutate/InitOrMutate fields retain maximum_typed_value_bytes; MAX_COMMAND_WRITE_GRAPH_BYTES_V1 stays 4 MiB.
     scale: Compile-time constant byte sizing is O(1) per field with zero runtime overhead.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-31'
+    decisions_taken:
+    - Extracted crates/riffdb-contract-ir/src/plan/write_graph.rs (keeping plan.rs below the 10,000-line file-size ceiling) and added direct_constant_bytes using riffdb_types::canonical_value_encoded_len for ExpressionKind::Constant(value) across command_binding_write_graph_bytes, command_event_write_graph_bytes, aggregate_binding_graph_charge, aggregate_event_graph_charge, and validate_collection_command_graph_bytes.
+    - Charged constant encoded bytes only for unconditionally assigned fields (primary_key_fields, Create initializers, or unconditional SetField) while retaining maximum_typed_value_bytes for unoverwritten Mutate/InitOrMutate fields and keeping MAX_COMMAND_WRITE_GRAPH_BYTES_V1 at 4 MiB.
+    - Verified RED-then-GREEN via OBL-0448-2 (bulk_command_constant_literal_assignment_charges_encoded_constant_bytes in crates/riffdb-contract-compiler/tests/bulk_adapters.rs) proving 1000-item bulk empty-string assignments compile while oversized literal assignments still fail closed with RDB-C020.
