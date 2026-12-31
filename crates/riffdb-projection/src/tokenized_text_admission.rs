@@ -796,6 +796,51 @@ mod tests {
             }
         }
         assert_eq!(retained.len(), 10);
+
+        // Also retain 5 concurrent 500-log `LongPatternPartitionV1` slots (and
+        // their checkpoints) in the exact same `ProviderBudget`, matching the
+        // 15-slot multi-org full fair benchmark topology.
+        let lp_bounds = riffdb_types::LongPatternBoundsV1::new(
+            256, 2048, 500, 16_777_216, 65_535, 262_144, 16_777_216, 256, 256, 128, 128, 500,
+            16_777_216, 200,
+        )
+        .unwrap();
+        let mut retained_lp = Vec::new();
+        for org_idx in 0..5_u8 {
+            let mut builder = crate::AdmittedLongPatternBuilderV1::new(
+                riffdb_types::LongPatternProfileV1::UnicodeFoldV1,
+                lp_bounds,
+                &budget,
+            )
+            .unwrap_or_else(|e| panic!("org {org_idx} long pattern builder new failed: {e:?}"));
+            for log_id in 1..=500_u32 {
+                let mut key_b = riffdb_types::EntityKeyBuilder::new(
+                    riffdb_types::EntityTypeId::new(2).unwrap(),
+                );
+                key_b.push_u32(u32::from(org_idx) * 1000 + log_id).unwrap();
+                let key_hash = riffdb_types::EntityKeyHash::from_bytes(
+                    *riffdb_types::hash_entity_key(key_b.finish().unwrap().as_bytes()).as_bytes(),
+                );
+                let line = format!(
+                    "error [conn-400{}] svc=search-indexer region=us-central1 leader lease timeout seq={log_id}",
+                    log_id % 10
+                );
+                builder
+                    .upsert(key_hash, &line, line.as_bytes())
+                    .unwrap_or_else(|e| panic!("org {org_idx} log {log_id} upsert failed: {e:?}"));
+            }
+            let settled_lp = builder
+                .finish()
+                .unwrap_or_else(|e| panic!("org {org_idx} long pattern finish failed: {e:?}"));
+            let ckpt = settled_lp
+                .to_checkpoint_bytes_admitted_v1(&budget)
+                .unwrap_or_else(|e| panic!("org {org_idx} long pattern ckpt failed: {e:?}"));
+            assert!(!ckpt.is_empty());
+            drop(ckpt);
+            retained_lp.push(settled_lp);
+        }
+        assert_eq!(retained_lp.len(), 5);
+        drop(retained_lp);
         drop(retained);
         assert_eq!(budget.observation().unwrap().owned_bytes, 0);
         assert_eq!(budget.observation().unwrap().reserved_bytes, 0);

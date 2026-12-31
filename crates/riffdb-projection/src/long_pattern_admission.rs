@@ -145,16 +145,17 @@ fn row_maximum(
     let grams = matched.saturating_sub(2);
     let persistent_report =
         OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
-            inspection.prospective_btree::<EntityKeyHash, LongPatternRowV1>(1)?;
-            inspection.prospective_btree::<[u8; 3], BTreeSet<EntityKeyHash>>(grams)?;
-            // Every gram can own an independent posting-set root, in
-            // addition to its member node and allocator metadata.
-            inspection.prospective_btree::<EntityKeyHash, ()>(
-                grams.checked_mul(2).ok_or(OwnedCapacityInspectionErrorV1)?,
-            )?;
+            inspection.prospective_single_btree::<EntityKeyHash, LongPatternRowV1>(1)?;
+            // One outer `postings` BTreeMap: `sum (g_i / 5 + 1) >= (sum g_i) / 5 + 1`.
+            inspection.prospective_single_btree::<[u8; 3], BTreeSet<EntityKeyHash>>(grams)?;
+            // Forest of inner `BTreeSet<EntityKeyHash>`s: for D nonempty sets
+            // summing to P <= grams, `sum (n_t / 5 + 1) <= P <= grams` nodes,
+            // plus D * 272 B per-set `allocation_upper_bound` slack bounded by
+            // `140 * grams` inside `allocation_upper_bound`'s 2x factor.
+            inspection.prospective_btree::<EntityKeyHash, ()>(grams)?;
             inspection.allocation(
                 grams
-                    .checked_mul(512)
+                    .checked_mul(140)
                     .ok_or(OwnedCapacityInspectionErrorV1)?,
                 align_of::<usize>(),
             )?;
