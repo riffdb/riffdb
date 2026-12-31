@@ -102,3 +102,77 @@ fn cross_partition_and_hidden_predicate_fields_fail_before_deployment() {
         if values[0].code() == ReactiveCompileDiagnosticCode::TypeMismatch)
     );
 }
+
+#[test]
+fn two_parameter_watch_compiles_in_any_parameter_declaration_order() {
+    use riffdb_query_module::{
+        NamedQuerySource, QueryModule, QueryModuleCandidate, QueryModuleName, QueryModuleVersion,
+    };
+
+    let contract = compile_contract_source(
+        r#"
+contract Board version 1 {
+  entity Task {
+    key (workspace_id: uuid, task_id: uuid)
+    field sprint_id: uuid
+    field title: string<64>
+    index by_sprint (workspace_id, sprint_id, task_id)
+  }
+  aggregate Tasks {
+    root Task
+    partition_by workspace_id
+    conflict_key (workspace_id, task_id)
+  }
+}
+"#,
+    )
+    .expect("board contract");
+    let query_module = QueryModule::compile(
+        QueryModuleCandidate::new(
+            QueryModuleName::new("board").expect("module"),
+            QueryModuleVersion::new(1).expect("version"),
+            vec![
+                NamedQuerySource::new(
+                    "SprintTasks",
+                    r#"
+query SprintTasks(
+  $workspace_id: Task.workspace_id,
+  $sprint_id: Task.sprint_id
+) {
+  many tasks from Task
+    where workspace_id == $workspace_id && sprint_id == $sprint_id
+    order by task_id asc
+    take 20
+  return Found { tasks: tasks { task_id title } }
+  outcomes Found
+}
+"#,
+                )
+                .expect("query"),
+            ],
+        )
+        .expect("candidate"),
+        &contract,
+    )
+    .expect("query module");
+
+    for params in [
+        "$workspace_id: Task.workspace_id, $sprint_id: Task.sprint_id",
+        "$sprint_id: Task.sprint_id, $workspace_id: Task.workspace_id",
+    ] {
+        let reactive_source = format!(
+            r#"
+reactive BoardLive version 1 {{
+  watch WatchSprint({params}) query SprintTasks updates reset;
+}}
+"#
+        );
+        let plan = compile_reactive_source(
+            &reactive_source,
+            &contract,
+            std::slice::from_ref(&query_module),
+        )
+        .unwrap_or_else(|err| panic!("watch with params `{params}` must compile: {err:?}"));
+        assert_eq!(plan.operations().len(), 1);
+    }
+}

@@ -2988,22 +2988,31 @@ async fn deploy_module(
     request: DeployQueryModuleRequest,
 ) -> ServiceResult<DeployQueryModuleResult> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::DeployQueryModule;
-    let bundle =
-        prepare_selected_contract(&service, &context, request.contract.selection(), OPERATION)
-            .await?;
+    let (bundle, active) = prepare_selected_contract_for_query(
+        &service,
+        &context,
+        request.contract.selection(),
+        OPERATION,
+    )
+    .await?;
     ensure_selected_hash(&request.contract, &bundle)?;
+    let lineage_bundles: &[riffdb_catalog::ValidatedContractBundle] = active
+        .as_ref()
+        .filter(|snapshot| snapshot.pointer().lineage() == bundle.lineage())
+        .map_or(&[], |snapshot| snapshot.lineage_bundles());
     let module =
-        ValidatedQueryModule::compile(request.candidate, &bundle).map_err(|error| match error {
-            QueryModuleCatalogError::CompilerInvariant => {
-                service.internal_failure(OPERATION, InternalDefect::CompilerInvariant)
-            }
-            QueryModuleCatalogError::InvalidModule
-            | QueryModuleCatalogError::ContractMismatch
-            | QueryModuleCatalogError::IdentityMismatch => application_validation_failure(
-                ValidationCode::InvalidValue,
-                ApplicationErrorCode::QueryInvalid,
-            ),
-        })?;
+        ValidatedQueryModule::compile_with_lineage(request.candidate, &bundle, lineage_bundles)
+            .map_err(|error| match error {
+                QueryModuleCatalogError::CompilerInvariant => {
+                    service.internal_failure(OPERATION, InternalDefect::CompilerInvariant)
+                }
+                QueryModuleCatalogError::InvalidModule
+                | QueryModuleCatalogError::ContractMismatch
+                | QueryModuleCatalogError::IdentityMismatch => application_validation_failure(
+                    ValidationCode::InvalidValue,
+                    ApplicationErrorCode::QueryInvalid,
+                ),
+            })?;
     let descriptor = QueryModuleDescriptor::from_module(&module);
     let operation = OperationRequest::deploy_query_module(
         bundle.lineage().clone(),

@@ -804,6 +804,45 @@ fn an_added_role_or_row_policy_on_an_existing_entity_requires_acknowledgement() 
     }
 }
 
+#[test]
+fn adding_required_vector_field_to_existing_entity_reports_vector_specific_migration_cause() {
+    let v1 = r#"contract SearchApp version 1 {
+  entity Doc {
+    key (org_id: uuid, doc_id: uuid)
+    field title: string<80>
+  }
+  aggregate Docs { root Doc partition_by org_id conflict_key (org_id, doc_id) }
+}
+"#;
+    let v2 = r#"contract SearchApp version 2 {
+  entity Doc {
+    key (org_id: uuid, doc_id: uuid)
+    field title: string<80>
+    vector_field embedding(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-11-30",
+      replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000)
+  }
+  aggregate Docs { root Doc partition_by org_id conflict_key (org_id, doc_id) }
+}
+"#;
+    let mig = "migration SearchApp from 1 to 2 {}\n";
+    let parent = compile_contract_source(v1).expect("v1 compiles");
+    let error = compile_contract_migration_successor(v2, mig, &parent)
+        .expect_err("adding required vector field without proof must fail");
+    let diags = match &error {
+        riffdb_contract_compiler::CompilationError::Semantic(diags) => diags.as_slice(),
+        other => panic!("expected semantic diagnostic, got {other:?}"),
+    };
+    assert!(
+        diags.iter().any(|d| {
+            d.code() == CompilerDiagnosticCode::MissingMigrationProof
+                && d.cause()
+                    == Some(riffdb_contract_compiler::CompilerDiagnosticCause::MigrationRequiredVectorFieldAdded)
+        }),
+        "expected MigrationRequiredVectorFieldAdded cause on RDB-C028, got: {diags:?}"
+    );
+}
+
 const SIGNATURE_GENESIS: &str = r#"contract Signatures version 1 {
   entity Item {
     key (item_id: uuid)

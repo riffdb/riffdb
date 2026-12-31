@@ -633,12 +633,22 @@ pub fn compile_migration_source(
         }
     }
 
-    for key in required_fields.keys() {
+    for (key, (_entity, field)) in &required_fields {
         if !proofs.contains_key(key) {
-            diagnostics.push(CompilerDiagnostic::new(
-                CompilerDiagnosticCode::MissingMigrationProof,
-                document.migration.span,
-            ));
+            let diagnostic = if field.value_type().tag() == riffdb_contract_ir::ValueTypeTag::Vector
+            {
+                CompilerDiagnostic::new(
+                    CompilerDiagnosticCode::MissingMigrationProof,
+                    document.migration.span,
+                )
+                .with_cause(CompilerDiagnosticCause::MigrationRequiredVectorFieldAdded)
+            } else {
+                CompilerDiagnostic::new(
+                    CompilerDiagnosticCode::MissingMigrationProof,
+                    document.migration.span,
+                )
+            };
+            diagnostics.push(diagnostic);
         }
     }
     for entity in &required_rekeys {

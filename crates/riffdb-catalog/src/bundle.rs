@@ -713,16 +713,18 @@ impl ActiveCatalogSnapshot {
         &self,
         query_repo: &Q,
     ) -> Result<CatalogServingWindowV1, CatalogError> {
+        let lineage_bundles = self.lineage_bundles();
         let mut members = Vec::with_capacity(self.serving_window_bundles().len());
         for bundle in self.serving_window_bundles() {
-            let query_module = load_member_active_query_module(query_repo, bundle)?;
+            let query_module =
+                load_member_active_query_module(query_repo, bundle, lineage_bundles)?;
             members.push(ServingVersionMemberV1::new(
                 bundle.clone(),
                 query_module,
                 Vec::new(),
             )?);
         }
-        CatalogServingWindowV1::new(members)
+        Ok(CatalogServingWindowV1::new(members)?.with_lineage_bundles(lineage_bundles.to_vec()))
     }
 
     /// Loads [`CatalogServingWindowV1`] and binds verified reactive modules by hash to their owning members.
@@ -756,8 +758,12 @@ impl ActiveCatalogSnapshot {
                     .read_query_module(*dependency)?
                     .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidBundle))?;
                 dependencies.push(
-                    ValidatedQueryModule::from_stored(&stored_query, bundle)
-                        .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidBundle))?,
+                    ValidatedQueryModule::from_stored_with_lineage(
+                        &stored_query,
+                        bundle,
+                        self.lineage_bundles(),
+                    )
+                    .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidBundle))?,
                 );
             }
             let validated = ValidatedReactiveModule::from_stored(&stored, bundle, &dependencies)
@@ -767,9 +773,11 @@ impl ActiveCatalogSnapshot {
                 .or_default()
                 .push(validated);
         }
+        let lineage_bundles = self.lineage_bundles();
         let mut members = Vec::with_capacity(self.serving_window_bundles().len());
         for bundle in self.serving_window_bundles() {
-            let query_module = load_member_active_query_module(query_repo, bundle)?;
+            let query_module =
+                load_member_active_query_module(query_repo, bundle, lineage_bundles)?;
             let reactive = reactive_by_version
                 .remove(&bundle.contract_version())
                 .unwrap_or_default();
@@ -779,7 +787,7 @@ impl ActiveCatalogSnapshot {
                 reactive,
             )?);
         }
-        CatalogServingWindowV1::new(members)
+        Ok(CatalogServingWindowV1::new(members)?.with_lineage_bundles(lineage_bundles.to_vec()))
     }
 
     /// Attaches catalog-proved [`QueryLineageMaterializationV1`] rules (`NullFillMask`
@@ -1265,6 +1273,7 @@ fn compute_serving_floor_and_shims<R: CatalogRepository>(
 fn load_member_active_query_module<Q: QueryModuleRepository>(
     query_repo: &Q,
     bundle: &ValidatedContractBundle,
+    lineage_bundles: &[ValidatedContractBundle],
 ) -> Result<Option<ValidatedQueryModule>, CatalogError> {
     let Some(pointer) = query_repo.read_active_query_module(
         bundle.lineage(),
@@ -1277,8 +1286,9 @@ fn load_member_active_query_module<Q: QueryModuleRepository>(
     let stored = query_repo
         .read_query_module(pointer.module_hash())?
         .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
-    let validated = ValidatedQueryModule::from_stored(&stored, bundle)
-        .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+    let validated =
+        ValidatedQueryModule::from_stored_with_lineage(&stored, bundle, lineage_bundles)
+            .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
     Ok(Some(validated))
 }
 

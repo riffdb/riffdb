@@ -637,7 +637,7 @@ impl AuthoringDiagnostics {
                     )
                     .map(|value| {
                         value
-                            .with_help(Some(query_plan_help(diagnostic.code())))
+                            .with_help(Some(query_plan_help_for(diagnostic)))
                             .with_refusal_class(diagnostic.refusal_class())
                     })
                 })
@@ -1440,6 +1440,16 @@ fn query_plan_summary(diagnostic: &riffdb_query_compiler::PlannerDiagnostic) -> 
 /// Static repair text for every query-planner code an application author can
 /// encounter. Keeping this match exhaustive makes a newly added code fail to
 /// compile until its authoring repair is defined.
+fn query_plan_help_for(diagnostic: &riffdb_query_compiler::PlannerDiagnostic) -> &'static str {
+    if diagnostic.code() == riffdb_query_compiler::PlannerDiagnosticCode::ExactTextProvider {
+        let summary = diagnostic.summary();
+        if summary.contains("order") || summary.contains("exact predicate") {
+            return "add `nulls first` or `nulls last` on non-key order fields that may be optional or absent in earlier contract versions, keep primary-key tie-breakers ascending without null placement, or provide the complete contract lineage from version 1; see docs/riffql/PLANNING.md";
+        }
+    }
+    query_plan_help(diagnostic.code())
+}
+
 const fn query_plan_help(code: riffdb_query_compiler::PlannerDiagnosticCode) -> &'static str {
     use riffdb_query_compiler::PlannerDiagnosticCode as Code;
     match code {

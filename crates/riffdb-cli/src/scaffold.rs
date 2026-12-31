@@ -117,7 +117,7 @@ pub(crate) enum ScaffoldError {
     InvalidApplicationName,
     CompileContract,
     CompileQuery,
-    CompileReactive,
+    CompileReactive(String),
     CompileRole,
     Manifest,
     ApplicationSource,
@@ -142,7 +142,7 @@ impl fmt::Display for ScaffoldError {
             }
             Self::CompileContract => "the built-in application contract did not compile",
             Self::CompileQuery => "the built-in application query did not compile",
-            Self::CompileReactive => "the application reactive module did not compile",
+            Self::CompileReactive(detail) => return formatter.write_str(detail),
             Self::CompileRole => "the built-in application role did not compile",
             Self::Manifest => "the generated application manifest is invalid",
             Self::ApplicationSource => "the symbolic application source is invalid",
@@ -316,8 +316,8 @@ fn generate_legacy_application(manifest_path: &Path) -> Result<(), ScaffoldError
         queries,
     )
     .map_err(|_| ScaffoldError::CompileQuery)?;
-    let module =
-        QueryModule::compile(candidate, &contract).map_err(|_| ScaffoldError::CompileQuery)?;
+    let module = compile_query_module_with_workspace_lineage(root, candidate, &contract, &[])
+        .map_err(|_| ScaffoldError::CompileQuery)?;
     if module.identity() != module_manifest.module_hash() {
         return Err(ScaffoldError::IdentityMismatch);
     }
@@ -1540,6 +1540,11 @@ fn publish_compiled_application_lock(
     compiled: &CompiledSymbolicApplication,
 ) -> Result<(), ScaffoldError> {
     let root = source_parent(source_path);
+    archive_existing_contract_bundle(
+        root,
+        compiled.lock.contract_lineage(),
+        compiled.lock.contract_version().get(),
+    );
     for (path, bytes) in &compiled.outputs {
         atomic_write_workspace(root, path, bytes)?;
     }
@@ -1555,6 +1560,11 @@ fn publish_compiled_project_lock(
 ) -> Result<(), ScaffoldError> {
     let root = source_parent(source_path);
     require_selected_declared(compiled, selected)?;
+    archive_existing_contract_bundle(
+        root,
+        compiled.lock.contract_lineage(),
+        compiled.lock.contract_version().get(),
+    );
     for (path, bytes) in &compiled.outputs {
         let kind = compiled_output_kind(compiled, path);
         let present = match fs::symlink_metadata(root.join(path)) {
@@ -2400,6 +2410,7 @@ fn compile_symbolic_application_source_mode(
     };
     let mut migration_inputs = Vec::with_capacity(source.migrations().len());
     let mut migration_outputs = Vec::with_capacity(source.migrations().len());
+    let mut migration_parents = Vec::with_capacity(source.migrations().len());
     let mut discovered_ancestry = extra_ancestry.to_vec();
     for declared in source.migrations() {
         let parent_bytes = read_workspace_file(
@@ -2413,6 +2424,7 @@ fn compile_symbolic_application_source_mode(
                 riffdb_query_module::ApplicationLockErrorKind::IdentityMismatch,
             )
         })?;
+        migration_parents.push(parent.clone());
         if let Some(grandparent) = parent.parent() {
             discovered_ancestry.push(riffdb_query_module::LockedContractLineageAncestor::new(
                 grandparent.contract_version(),
@@ -2495,7 +2507,13 @@ fn compile_symbolic_application_source_mode(
             queries,
         )
         .map_err(|_| ScaffoldError::CompileQuery)?;
-        let module = QueryModule::compile(candidate, &contract).map_err(|error| {
+        let module = compile_query_module_with_workspace_lineage(
+            root,
+            candidate,
+            &contract,
+            &migration_parents,
+        )
+        .map_err(|error| {
             if error.query_name().is_none()
                 && error.kind() == riffdb_query_module::QueryModuleErrorKind::InvalidName
             {
@@ -2524,7 +2542,7 @@ fn compile_symbolic_application_source_mode(
     for declared in source.reactive_modules() {
         let reactive_source = read_workspace_text(root, declared.source(), 1_048_576)?;
         let module = compile_reactive_source(&reactive_source, &contract, &modules)
-            .map_err(|_| ScaffoldError::CompileReactive)?;
+            .map_err(|error| reactive_compile_error(declared.source(), &reactive_source, error))?;
         if module.name() != declared.name() || module.version() != declared.version() {
             return Err(ScaffoldError::IdentityMismatch);
         }
@@ -3097,6 +3115,151 @@ fn query_diagnostic(path: &str, error: &riffdb_query_module::QueryModuleError) -
         .ok()
         .and_then(|path| AuthoringDiagnostics::from_query_module(path, error).ok())
         .map_or(ScaffoldError::CompileQuery, ScaffoldError::Authoring)
+}
+
+fn lineage_cache_dir(root: &Path, lineage: &str) -> PathBuf {
+    root.join(".riffdb").join("lineage").join(lineage)
+}
+
+fn archive_existing_contract_bundle(root: &Path, lineage: &str, next_version: u64) {
+    if next_version <= 1 {
+        return;
+    }
+    let Ok(bytes) = read_workspace_file(
+        root,
+        CONTRACT_BUNDLE_ARTIFACT_PATH,
+        riffdb_contract_ir::MAX_BUNDLE_BYTES,
+    ) else {
+        return;
+    };
+    let Ok(existing) = ContractBundle::decode(&bytes) else {
+        return;
+    };
+    let existing_version = existing.contract_version().get();
+    if existing.lineage().as_str() != lineage || existing_version >= next_version {
+        return;
+    }
+    let dir = lineage_cache_dir(root, lineage);
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let dest = dir.join(format!("v{existing_version}.riffdb.contract.bundle"));
+    let _ = atomic_write_absolute(&dest, &bytes);
+}
+
+pub(crate) fn compile_query_module_with_workspace_lineage(
+    root: &Path,
+    candidate: QueryModuleCandidate,
+    contract: &ContractBundle,
+    extra_bundles: &[ContractBundle],
+) -> Result<QueryModule, riffdb_query_module::QueryModuleError> {
+    let target_version = contract.contract_version().get();
+    if target_version <= 1 {
+        return QueryModule::compile(candidate, contract);
+    }
+    let mut by_version = std::collections::BTreeMap::<u64, ContractBundle>::new();
+    let insert_bundle = |map: &mut std::collections::BTreeMap<u64, ContractBundle>,
+                         bundle: ContractBundle| {
+        let ver = bundle.contract_version().get();
+        if bundle.lineage() == contract.lineage() && ver >= 1 && ver < target_version {
+            map.entry(ver).or_insert(bundle);
+        }
+    };
+    for bundle in extra_bundles {
+        insert_bundle(&mut by_version, bundle.clone());
+    }
+    if let Ok(bytes) = read_workspace_file(
+        root,
+        CONTRACT_BUNDLE_ARTIFACT_PATH,
+        riffdb_contract_ir::MAX_BUNDLE_BYTES,
+    ) && let Ok(bundle) = ContractBundle::decode(&bytes)
+    {
+        insert_bundle(&mut by_version, bundle);
+    }
+    for dir in [
+        lineage_cache_dir(root, contract.lineage().as_str()),
+        root.join("riffdb").join("lineage"),
+    ] {
+        for version in 1..target_version {
+            if by_version.contains_key(&version) {
+                continue;
+            }
+            let path = dir.join(format!("v{version}.riffdb.contract.bundle"));
+            if let Ok(bytes) = read_bounded(&path, riffdb_contract_ir::MAX_BUNDLE_BYTES)
+                && let Ok(bundle) = ContractBundle::decode(&bytes)
+            {
+                insert_bundle(&mut by_version, bundle);
+            }
+        }
+    }
+    let complete = (1..target_version).all(|ver| by_version.contains_key(&ver));
+    if complete {
+        let mut lineage = Vec::with_capacity(usize::try_from(target_version).unwrap_or(0));
+        for ver in 1..target_version {
+            if let Some(bundle) = by_version.remove(&ver) {
+                lineage.push(bundle);
+            }
+        }
+        lineage.push(contract.clone());
+        return QueryModule::compile_with_lineage(candidate, &lineage);
+    }
+    QueryModule::compile(candidate, contract)
+}
+
+fn line_col_for_offset(source: &str, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(source.len());
+    let prefix = &source[..clamped];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let col = prefix
+        .rfind('\n')
+        .map_or(prefix.chars().count() + 1, |idx| {
+            prefix[idx + 1..].chars().count() + 1
+        });
+    (line, col)
+}
+
+fn reactive_compile_error(
+    path: &str,
+    source: &str,
+    error: riffdb_query_module::ReactiveModuleCompilationError,
+) -> ScaffoldError {
+    use riffdb_query_module::ReactiveModuleCompilationError;
+
+    let message = match error {
+        ReactiveModuleCompilationError::Syntax(diags) => {
+            if let Some(diag) = diags.first() {
+                let (line, col) = line_col_for_offset(source, diag.span().start());
+                format!(
+                    "reactive module syntax error at {path}:{line}:{col}: {}",
+                    diag.code().as_str()
+                )
+            } else {
+                format!("reactive module {path} failed syntax parsing")
+            }
+        }
+        ReactiveModuleCompilationError::Semantic(diags) => {
+            if let Some(first) = diags.first() {
+                let (line, col) = line_col_for_offset(source, first.span().start());
+                format!(
+                    "reactive module semantic error at {path}:{line}:{col} [{}]: {}",
+                    first.code().as_str(),
+                    first.code().summary()
+                )
+            } else {
+                format!("reactive module {path} failed semantic compilation")
+            }
+        }
+        ReactiveModuleCompilationError::InvalidQueryCatalog => {
+            format!("reactive module {path} references an invalid query catalog")
+        }
+        ReactiveModuleCompilationError::IdentityMismatch => {
+            format!("reactive module {path} identity does not match its source")
+        }
+        ReactiveModuleCompilationError::ArtifactLimit => {
+            format!("reactive module {path} exceeds the compiled reactive module size limit")
+        }
+    };
+    ScaffoldError::CompileReactive(message)
 }
 
 /// Reports a refused query module name at that name in the application

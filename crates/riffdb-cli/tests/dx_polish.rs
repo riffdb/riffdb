@@ -1391,3 +1391,251 @@ printf '{{"ok":true}}\n'
         String::from_utf8_lossy(&traversal.stderr)
     );
 }
+
+#[test]
+fn sorted_query_schema_evolution_and_reactive_diagnostics_work_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_dir = dir.path().join("order-evo");
+    fs::create_dir_all(app_dir.join("riffdb/queries")).expect("create app dirs");
+
+    let write_version = |root: &Path, version: u64, order: &str| {
+        let optional_field = if version >= 2 {
+            "    field due: optional<timestamp>\n"
+        } else {
+            ""
+        };
+        fs::write(
+            root.join("riffdb/contract.riff"),
+            format!(
+                r#"contract Taskboard version {version} {{
+  entity Todo {{
+    key (workspace_id: uuid, todo_id: uuid)
+    field priority: u64
+{optional_field}    index by_priority (workspace_id, priority, todo_id)
+  }}
+  aggregate Tasks {{
+    root Todo
+    partition_by workspace_id
+    conflict_key (workspace_id, todo_id)
+  }}
+  command AddTodo {{
+    input request_id: string<128>
+    input workspace_id: uuid
+    input todo_id: uuid
+    input priority: u64
+    idempotency_key request_id
+    create Todo(workspace_id, todo_id) as task else Exists {{}}
+    set task.priority = priority
+    return Created {{}}
+  }}
+}}
+"#
+            ),
+        )
+        .expect("write contract");
+        fs::write(
+            root.join("riffdb/queries/page.riffq"),
+            format!(
+                r#"query Page(
+    $workspace_id: Todo.workspace_id,
+    $minimum: Todo.priority?,
+    $limit: Limit<50> = 20,
+    $offset: u64 = 0
+) {{
+  many tasks from Todo where workspace_id == $workspace_id && when $minimum {{ priority >= $minimum }}
+    order by {order}
+    take $limit offset $offset
+  aggregate total from tasks {{ exact_count() as value }}
+  return Found {{ tasks: tasks {{ todo_id priority }} total: total {{ value }} }}
+  outcomes Found
+}}
+"#
+            ),
+        )
+        .expect("write query");
+        fs::write(
+            root.join("riffdb.application.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema": "riffdb.application-source/v7",
+                "application": "taskboard",
+                "contract": {
+                    "lineage": "Taskboard",
+                    "version": version,
+                    "source": "riffdb/contract.riff"
+                },
+                "query_modules": [{
+                    "name": "taskboard",
+                    "version": version,
+                    "queries": [{
+                        "name": "Page",
+                        "source": "riffdb/queries/page.riffq"
+                    }]
+                }],
+                "reactive_modules": [],
+                "roles": [{
+                    "name": "TaskboardApplication",
+                    "environment": "development",
+                    "tenant_scope": "global",
+                    "commands": ["AddTodo"],
+                    "queries": ["Page"],
+                    "event_streams": [],
+                    "watch_queries": [],
+                    "agent_subscriptions": [],
+                    "row_policies": []
+                }],
+                "generation": {
+                    "python": "src/taskboard/generated.py"
+                },
+                "migrations": [],
+                "seed_inputs": []
+            }))
+            .expect("serialize manifest"),
+        )
+        .expect("write manifest");
+    };
+
+    let server = spawn_loopback_server(dir.path());
+    let run_with_server = |cwd: &Path, args: &[&str]| {
+        Command::new(riffdb_bin())
+            .current_dir(cwd)
+            .args([
+                "--endpoint",
+                &server.endpoint,
+                "--tls-trust-root",
+                server.ca_pem.to_str().expect("utf8"),
+                "--tls-server-name",
+                "localhost",
+                "--database",
+                "default",
+                "--credential-file",
+                server.operator_cred.to_str().expect("utf8"),
+            ])
+            .args(args)
+            .output()
+            .expect("run riffdb against loopback server")
+    };
+
+    let deploy_dir = dir.path().join("deploy");
+    fs::create_dir_all(&deploy_dir).expect("create deploy dir");
+    fs::set_permissions(&deploy_dir, fs::Permissions::from_mode(0o700)).expect("chmod deploy dir");
+
+    // 1. Lock and deploy v1 with sorted exact-predicate query.
+    write_version(&app_dir, 1, "priority desc, todo_id asc");
+    let lock_v1 = run_with_server(&app_dir, &["application", "lock", "--write"]);
+    assert!(
+        lock_v1.status.success(),
+        "v1 lock failed: {}",
+        String::from_utf8_lossy(&lock_v1.stderr)
+    );
+    let deploy_v1 = run_with_server(
+        &app_dir,
+        &[
+            "application",
+            "deploy",
+            "riffdb.application.json",
+            "--deployment-dir",
+            deploy_dir.to_str().expect("utf8"),
+        ],
+    );
+    assert!(
+        deploy_v1.status.success(),
+        "v1 application deploy failed: {}",
+        String::from_utf8_lossy(&deploy_v1.stderr)
+    );
+
+    // 2. Evolve to v2 (additive optional field) while keeping unchanged query order.
+    write_version(&app_dir, 2, "priority desc, todo_id asc");
+    let lock_v2 = run_with_server(&app_dir, &["application", "lock", "--write"]);
+    assert!(
+        lock_v2.status.success(),
+        "v2 lock with preserved v1 lineage must succeed: {}",
+        String::from_utf8_lossy(&lock_v2.stderr)
+    );
+    let check_v2 = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["application", "check"])
+        .output()
+        .expect("check v2");
+    assert!(
+        check_v2.status.success(),
+        "v2 exact check after lock must succeed using archived v1 lineage: {}",
+        String::from_utf8_lossy(&check_v2.stderr)
+    );
+    let deploy_v2 = run_with_server(
+        &app_dir,
+        &[
+            "application",
+            "deploy",
+            "riffdb.application.json",
+            "--deployment-dir",
+            deploy_dir.to_str().expect("utf8"),
+        ],
+    );
+    assert!(
+        deploy_v2.status.success(),
+        "v2 application deploy with unchanged sorted order must succeed on live server: {}",
+        String::from_utf8_lossy(&deploy_v2.stderr)
+    );
+
+    // 3. Standalone v2 without lineage: omitted null placement gives ordering help (not text_key),
+    //    and adding `nulls last` on `priority` compiles cleanly (keeping `todo_id` present-only).
+    let fresh_v2 = dir.path().join("fresh-v2");
+    fs::create_dir_all(fresh_v2.join("riffdb/queries")).expect("create fresh v2 dirs");
+    write_version(&fresh_v2, 2, "priority desc, todo_id asc");
+    let fail_standalone = Command::new(riffdb_bin())
+        .current_dir(&fresh_v2)
+        .args(["application", "check", "--source-only"])
+        .output()
+        .expect("check fresh v2 without nulls last");
+    assert!(!fail_standalone.status.success());
+    let stderr = String::from_utf8_lossy(&fail_standalone.stderr);
+    assert!(
+        stderr.contains("RDB-QP009")
+            && stderr.contains("nulls last")
+            && !stderr.contains("text_key"),
+        "expected ordering help (not text_key) for RDB-QP009 ordering error, got: {stderr}"
+    );
+    write_version(&fresh_v2, 2, "priority desc nulls last, todo_id asc");
+    let ok_standalone = Command::new(riffdb_bin())
+        .current_dir(&fresh_v2)
+        .args(["application", "check", "--source-only"])
+        .output()
+        .expect("check fresh v2 with nulls last");
+    assert!(
+        ok_standalone.status.success(),
+        "fresh v2 with explicit nulls last on non-key order field must succeed: {}",
+        String::from_utf8_lossy(&ok_standalone.stderr)
+    );
+
+    // 4. Reactive compilation error reports file:line:col and diagnostic code/summary.
+    fs::write(
+        fresh_v2.join("riffdb/live.riffr"),
+        "reactive Live version 1 {\n  watch BadWatch($workspace_id: Todo.workspace_id) query MissingQuery updates reset;\n}\n",
+    )
+    .expect("write bad reactive");
+    let mut manifest: Value = serde_json::from_str(
+        &fs::read_to_string(fresh_v2.join("riffdb.application.json")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    manifest["reactive_modules"] = serde_json::json!([{
+        "name": "Live",
+        "version": 1,
+        "source": "riffdb/live.riffr"
+    }]);
+    fs::write(
+        fresh_v2.join("riffdb.application.json"),
+        serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest with reactive");
+    let bad_reactive = Command::new(riffdb_bin())
+        .current_dir(&fresh_v2)
+        .args(["application", "check", "--source-only"])
+        .output()
+        .expect("check bad reactive");
+    assert!(!bad_reactive.status.success());
+    let reactive_stderr = String::from_utf8_lossy(&bad_reactive.stderr);
+    assert!(
+        reactive_stderr.contains("riffdb/live.riffr:") && reactive_stderr.contains("RDB-RC001"),
+        "expected file:line:col and RDB-RC001 for bad reactive module, got: {reactive_stderr}"
+    );
+}

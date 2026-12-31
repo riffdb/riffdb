@@ -11,13 +11,15 @@ after independently owned entities have been declared. Before writing contract
 syntax, make this short worksheet:
 
 1. List every command and the complete set of records it must change atomically.
-2. Give each mutation set exactly one aggregate root and one route parameter.
+2. Give each atomic mutation set one shared `partition_by` route parameter —
+   either as a single aggregate (`root` + `child` entities) or as separate
+   aggregates whose `partition_by` expressions share the exact same route.
 3. List every page or dashboard and the exact route parameter it will receive.
 4. Only then define entity keys and indexes, with the route first.
 
 For example, if `ReserveInventory` must atomically change both a purchase order
-and stock, `PurchaseOrder` and `Inventory` cannot be independent roots. A safe,
-simple store-routed model is:
+and stock, both entities must share the same `store_id` partition route. You
+can start with a single store-routed aggregate:
 
 ```riff
 enum OrderStatus { Open, Reserved, Fulfilled, Cancelled }
@@ -58,11 +60,15 @@ aggregate StoreRoot {
 
 Now `ReserveInventory` may mutate the order and inventory in one safe command,
 and `InventoryDashboard($store_id)` has an exact route and bounded leading
-index. The tradeoff is intentionally visible: this first model serializes
-writes within one store. Refine ownership later only when every atomic mutation
-set still has one root. If records must remain independently rooted, use
-separate idempotent commands and treat the operation as a workflow rather than
-claiming one atomic transaction.
+index. The tradeoff is intentionally visible: a single `conflict_key (store_id)`
+serializes all writes within one store. To reduce write contention while keeping
+atomic cross-entity commands inside the same partition, split entities into
+separate aggregates with the same `partition_by store_id` route and finer
+`conflict_key`s (for example `conflict_key (store_id, order_id)` and
+`conflict_key (store_id, product_id)`): partition-local cross-aggregate
+commands remain atomic across both roots while non-overlapping entities commit
+concurrently. Only when records live in different partitions should you use
+separate idempotent commands or a saga workflow rather than one atomic command.
 
 ## Iterate without manufactured lock failures
 

@@ -109,6 +109,7 @@ pub struct CatalogServingWindowV1 {
     floor_version: ContractVersion,
     active_version: ContractVersion,
     members: Vec<ServingVersionMemberV1>,
+    lineage_bundles: Vec<ValidatedContractBundle>,
 }
 
 impl CatalogServingWindowV1 {
@@ -133,12 +134,28 @@ impl CatalogServingWindowV1 {
         }
         let floor_version = members[0].contract_version();
         let active_version = members[members.len() - 1].contract_version();
+        let lineage_bundles = members
+            .iter()
+            .map(|member| member.bundle().clone())
+            .collect();
         Ok(Self {
             lineage,
             floor_version,
             active_version,
             members,
+            lineage_bundles,
         })
+    }
+
+    /// Attaches the complete installed lineage bundles (genesis through active)
+    /// so query modules compiled with complete-lineage presence proofs decode
+    /// across schema evolution.
+    #[must_use]
+    pub fn with_lineage_bundles(mut self, lineage_bundles: Vec<ValidatedContractBundle>) -> Self {
+        if !lineage_bundles.is_empty() {
+            self.lineage_bundles = lineage_bundles;
+        }
+        self
     }
 
     /// Lineage shared by every serving-window member.
@@ -237,8 +254,12 @@ impl CatalogServingWindowV1 {
         else {
             return Ok(None);
         };
-        let validated = ValidatedQueryModule::from_stored(&stored, member.bundle())
-            .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidBundle))?;
+        let validated = ValidatedQueryModule::from_stored_with_lineage(
+            &stored,
+            member.bundle(),
+            &self.lineage_bundles,
+        )
+        .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidBundle))?;
         Ok(Some((member.bundle().clone(), validated)))
     }
 
@@ -279,8 +300,12 @@ impl CatalogServingWindowV1 {
                 .read_query_module(*dependency)?
                 .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidBundle))?;
             dependencies.push(
-                ValidatedQueryModule::from_stored(&stored_query, member.bundle())
-                    .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidBundle))?,
+                ValidatedQueryModule::from_stored_with_lineage(
+                    &stored_query,
+                    member.bundle(),
+                    &self.lineage_bundles,
+                )
+                .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidBundle))?,
             );
         }
         let validated =

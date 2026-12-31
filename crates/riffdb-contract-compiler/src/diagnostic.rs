@@ -178,6 +178,9 @@ pub enum CompilerDiagnosticCause {
     /// A successor changed an existing command's idempotency, routing, or
     /// plan in a way no migration step carries.
     MigrationCommandPlanChanged,
+    /// A successor added a required vector field to an existing entity, which
+    /// cannot be backfilled by a deterministic migration expression.
+    MigrationRequiredVectorFieldAdded,
     /// A tokenized text index declares no source fields.
     TextIndexEmptySources,
     /// A tokenized text-index source is not a bounded string field.
@@ -290,6 +293,9 @@ impl CompilerDiagnosticCause {
             }
             Self::MigrationCommandPlanChanged => {
                 "an existing command's idempotency, routing, or plan changed"
+            }
+            Self::MigrationRequiredVectorFieldAdded => {
+                "a required vector field added to an existing entity cannot be backfilled by a migration expression; make the vector field optional or store embeddings on a separate search entity backfilled by commands"
             }
             Self::TextIndexEmptySources => "the text index declares no source fields",
             Self::TextIndexSourceNotString => "a text-index source is not a bounded string field",

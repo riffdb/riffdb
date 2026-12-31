@@ -813,8 +813,9 @@ impl SymbolicCatalog {
                         .schema()
                         .vector_field_spec(entity.id(), field.id())
                         .map(riffdb_contract_ir::VectorFieldSpecV1::metric),
-                    present_and_non_null_across_lineage: !field.value_type().is_optional()
-                        && bundle.contract_version().get() == 1,
+                    present_and_non_null_across_lineage: key_ids.contains(&field.id())
+                        || (!field.value_type().is_optional()
+                            && bundle.contract_version().get() == 1),
                 };
                 if fields.insert(symbol.name.clone(), symbol).is_some() {
                     return Err(invariant("duplicate exact-contract field"));
@@ -1340,24 +1341,27 @@ impl SymbolicCatalog {
         let mut catalog = Self::from_bundle(current)?;
         for entity in catalog.entities.values_mut() {
             for field in entity.fields.values_mut() {
-                field.present_and_non_null_across_lineage = !field.value_type.is_optional()
-                    && bundles
-                        .iter()
-                        .filter_map(|bundle| {
-                            bundle
-                                .schema()
-                                .entities()
-                                .iter()
-                                .find(|candidate| candidate.name() == entity.name)
-                        })
-                        .all(|historical_entity| {
-                            historical_entity
-                                .record()
-                                .fields()
-                                .iter()
-                                .find(|candidate| candidate.name() == field.name)
-                                .is_some_and(|historical| !historical.value_type().is_optional())
-                        });
+                field.present_and_non_null_across_lineage = field.key
+                    || (!field.value_type.is_optional()
+                        && bundles
+                            .iter()
+                            .filter_map(|bundle| {
+                                bundle
+                                    .schema()
+                                    .entities()
+                                    .iter()
+                                    .find(|candidate| candidate.name() == entity.name)
+                            })
+                            .all(|historical_entity| {
+                                historical_entity
+                                    .record()
+                                    .fields()
+                                    .iter()
+                                    .find(|candidate| candidate.name() == field.name)
+                                    .is_some_and(|historical| {
+                                        !historical.value_type().is_optional()
+                                    })
+                            }));
             }
         }
         Ok(catalog)

@@ -1073,8 +1073,10 @@ fn resolve_query_module_on_pool<S: CatalogReadSource>(
     {
         return Ok(None);
     }
+    let lineage = load_contract_lineage_prefix_on_pool(storage, &contract)?;
     let module = Some(
-        ValidatedQueryModule::from_stored(&stored, &contract).map_err(map_query_module_catalog)?,
+        ValidatedQueryModule::from_stored_with_lineage(&stored, &contract, &lineage)
+            .map_err(map_query_module_catalog)?,
     );
     if let Some(module) = module.as_ref() {
         cache
@@ -1089,6 +1091,34 @@ fn resolve_query_module_on_pool<S: CatalogReadSource>(
         )?;
     }
     Ok(module)
+}
+
+fn load_contract_lineage_prefix_on_pool<S: CatalogReadSource>(
+    storage: &S,
+    contract: &ValidatedContractBundle,
+) -> Result<Vec<ValidatedContractBundle>, QueryModuleReadError> {
+    let target_version = contract.contract_version().get();
+    if target_version <= 1 {
+        return Ok(Vec::new());
+    }
+    let mut prefix = Vec::with_capacity(usize::try_from(target_version).unwrap_or(0));
+    for version_num in 1..target_version {
+        let Some(version) = riffdb_types::ContractVersion::new(version_num) else {
+            return Ok(Vec::new());
+        };
+        let Some(stored) =
+            CatalogRepository::read_contract_bundle(storage, contract.lineage(), version)
+                .map_err(map_query_module_storage)?
+        else {
+            return Ok(Vec::new());
+        };
+        let Ok(validated) = ValidatedContractBundle::from_stored(&stored) else {
+            return Ok(Vec::new());
+        };
+        prefix.push(validated);
+    }
+    prefix.push(contract.clone());
+    Ok(prefix)
 }
 
 fn resolve_reactive_module_on_pool<S: CatalogReadSource>(
@@ -1107,13 +1137,15 @@ fn resolve_reactive_module_on_pool<S: CatalogReadSource>(
     {
         return Ok(None);
     }
+    let lineage = load_contract_lineage_prefix_on_pool(storage, &contract)
+        .map_err(|_| ReactiveModuleReadError::Integrity)?;
     let mut query_modules = Vec::with_capacity(stored.query_module_hashes().len());
     for dependency in stored.query_module_hashes() {
         let query = QueryModuleRepository::read_query_module(storage, *dependency)
             .map_err(map_reactive_module_storage)?
             .ok_or(ReactiveModuleReadError::Integrity)?;
         query_modules.push(
-            ValidatedQueryModule::from_stored(&query, &contract)
+            ValidatedQueryModule::from_stored_with_lineage(&query, &contract, &lineage)
                 .map_err(|_| ReactiveModuleReadError::Integrity)?,
         );
     }

@@ -237,10 +237,30 @@ fn omitted_placement_requires_a_complete_installed_lineage_proof() {
     );
 
     let predecessor = compile_contract_source(CONTRACT).expect("predecessor contract");
-    let complete = SymbolicCatalog::from_lineage(&[predecessor, successor])
+    let complete = SymbolicCatalog::from_lineage(&[predecessor, successor.clone()])
         .expect("complete two-version lineage");
     compile_exact_predicate_query_v1(&parse_query(QUERY).expect("query"), &complete)
         .expect("lineage proves the required field existed and was non-null");
+
+    // Without lineage history, adding explicit `nulls last` on the non-key order field
+    // must compile cleanly: the primary key tie-breaker `user_id` is always present-only.
+    let explicit_nulls = QUERY.replace(
+        "order by created_at desc, user_id asc",
+        "order by created_at desc nulls last, user_id asc",
+    );
+    let compiled = compile_nullable_exact_predicate_query_v1(
+        &parse_query(&explicit_nulls).expect("explicit nullable order"),
+        &incomplete,
+    )
+    .expect("primary key tie-breaker must remain present-only on v2+ without lineage");
+    assert_eq!(
+        compiled.program().orders()[0].terms()[0].placement(),
+        ExactStatePlacementV1::NullsLastV1
+    );
+    assert_eq!(
+        compiled.program().orders()[0].terms()[1].placement(),
+        ExactStatePlacementV1::PresentOnlyV1
+    );
 }
 
 #[test]

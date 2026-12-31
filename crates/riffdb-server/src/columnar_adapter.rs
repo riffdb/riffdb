@@ -1978,9 +1978,30 @@ fn resolve_production_vector_projection(
     let ExpressionKind::SchemaField { entity_type, field } = partition.kind() else {
         return Err(ColumnarRegistrationError::definition(name));
     };
-    if *entity_type != entity.id() || entity.record().field(*field).is_none() {
-        return Err(ColumnarRegistrationError::definition(name));
-    }
+    let org_scope_field = if *entity_type == entity.id() {
+        entity
+            .record()
+            .field(*field)
+            .ok_or_else(|| ColumnarRegistrationError::definition(name))?
+            .id()
+    } else {
+        let partition_entity = bundle
+            .schema()
+            .entity(*entity_type)
+            .ok_or_else(|| ColumnarRegistrationError::definition(name))?;
+        let partition_field_name = partition_entity
+            .record()
+            .field(*field)
+            .ok_or_else(|| ColumnarRegistrationError::definition(name))?
+            .name();
+        entity
+            .record()
+            .fields()
+            .iter()
+            .find(|candidate| candidate.name() == partition_field_name)
+            .ok_or_else(|| ColumnarRegistrationError::definition(name))?
+            .id()
+    };
     let projected_fields = entity
         .record()
         .fields()
@@ -1994,7 +2015,7 @@ fn resolve_production_vector_projection(
             name: name.to_owned(),
             entity_name: entity.name().to_owned(),
             projected_fields,
-            org_scope_field: *field,
+            org_scope_field,
         },
         bundle,
     )
@@ -7815,5 +7836,56 @@ contract TraceObservability version 1 {
             FrontierPosition::AppliedThrough(CommitSequence::new(2).expect("second"))
         );
         assert!(crate::columnar_worker::run_one_test_pass(&runtime));
+    }
+
+    #[test]
+    fn child_entity_vector_field_resolves_partition_scope_by_field_name() {
+        let bundle = riffdb_contract_compiler::compile_contract_source(
+            r#"contract ChildVectorBoard version 1 {
+  entity Workspace {
+    key (workspace_id: uuid)
+    field name: string<30>
+  }
+  entity Todo {
+    key (workspace_id: uuid, todo_id: uuid)
+    field title: string<80>
+    vector_field embedding(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-11-30",
+      replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000)
+  }
+  aggregate Work {
+    root Workspace
+    child Todo
+    partition_by workspace_id
+    conflict_key (workspace_id)
+  }
+}
+"#,
+        )
+        .expect("child vector contract compiles");
+        let production = bundle
+            .schema()
+            .vector_production_specs()
+            .first()
+            .expect("vector production spec");
+        let todo = bundle
+            .schema()
+            .entity(production.entity())
+            .expect("Todo entity");
+        assert_eq!(todo.name(), "Todo");
+        let registration = resolve_vector_registration(&bundle, todo, "Todo.embedding")
+            .expect("child entity vector registration must resolve partition field on child");
+        let spec = ColumnarProjectionSpecV1::for_vector(&registration, production.field(), &bundle)
+            .expect("child entity vector projection spec");
+        assert_eq!(
+            registration.org_scope_field(),
+            todo.record()
+                .fields()
+                .iter()
+                .find(|f| f.name() == "workspace_id")
+                .expect("Todo.workspace_id")
+                .id()
+        );
+        assert!(!spec.descriptors().is_empty());
     }
 }

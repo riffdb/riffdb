@@ -1755,7 +1755,10 @@ impl PublicError {
             kind: PublicErrorKind::CommandExecutionFailed,
             details: PublicErrorDetails::CommandExecutionFailed { code },
             incident_id: None,
-            application_code_hint: None,
+            application_code_hint: match code {
+                ExecutionFailureCode::UniqueConflict => Some(ApplicationErrorCode::InputInvalid),
+                _ => None,
+            },
             authorization_diagnostic: None,
             operator_remedy: None,
             idempotency_diagnostic: None,
@@ -1872,6 +1875,13 @@ impl PublicError {
             }
             PublicErrorKind::CommandExecutionFailed => {
                 code == ApplicationErrorCode::CommandExecutionFailed
+                    || (code == ApplicationErrorCode::InputInvalid
+                        && matches!(
+                            self.details,
+                            PublicErrorDetails::CommandExecutionFailed {
+                                code: ExecutionFailureCode::UniqueConflict
+                            }
+                        ))
             }
             PublicErrorKind::HistoryIncarnationMismatch => {
                 code == ApplicationErrorCode::HistoryIncarnationMismatch
@@ -2770,6 +2780,44 @@ mod tests {
         assert_eq!(
             with_symbols.to_string(),
             "RDB-AUTH-0214: application operation is not authorized [ExecuteQuery] GetTodos (Todo.workspace_id) [diagnostic: scan_budget_exceeded]"
+        );
+    }
+
+    #[test]
+    fn unique_conflict_lifts_to_caller_correctable_input_invalid_not_contact_operator() {
+        let unique = PublicError::command_execution_failed(ExecutionFailureCode::UniqueConflict);
+        assert_eq!(unique.kind(), PublicErrorKind::CommandExecutionFailed);
+        assert_eq!(
+            unique.details(),
+            &PublicErrorDetails::CommandExecutionFailed {
+                code: ExecutionFailureCode::UniqueConflict,
+            }
+        );
+        let app = ApplicationError::from_public_error(
+            &unique,
+            ApplicationOperation::ExecuteCommand,
+            ApplicationErrorContext::default(),
+        );
+        assert_eq!(app.code(), ApplicationErrorCode::InputInvalid);
+        assert_eq!(
+            app.recovery_action(),
+            ApplicationRecoveryAction::CorrectRequest
+        );
+
+        let arithmetic =
+            PublicError::command_execution_failed(ExecutionFailureCode::ArithmeticFault);
+        let app_arith = ApplicationError::from_public_error(
+            &arithmetic,
+            ApplicationOperation::ExecuteCommand,
+            ApplicationErrorContext::default(),
+        );
+        assert_eq!(
+            app_arith.code(),
+            ApplicationErrorCode::CommandExecutionFailed
+        );
+        assert_eq!(
+            app_arith.recovery_action(),
+            ApplicationRecoveryAction::ContactOperator
         );
     }
 }

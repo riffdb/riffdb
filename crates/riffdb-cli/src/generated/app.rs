@@ -38,9 +38,8 @@ use riffdb_contract_ir::{RecordTypeRef, SchemaIr, ValueType, ValueTypeTag};
 use riffdb_diagnostics::{AuthoringDiagnostics, AuthoringSourcePath};
 use riffdb_query_module::{
     ApplicationManifest, ApplicationRoleOperationKind, CompiledApplicationRole,
-    GeneratedApplicationArtifactKind, ManifestTenantScope, NamedQuerySource, QueryModule,
-    QueryModuleCandidate, QueryModuleName, QueryModuleVersion, compile_application_role,
-    compile_application_role_v2, compile_reactive_source, explain_coverage_summary,
+    GeneratedApplicationArtifactKind, ManifestTenantScope, NamedQuerySource, QueryModuleCandidate,
+    QueryModuleName, QueryModuleVersion, compile_application_role, compile_application_role_v2, compile_reactive_source, explain_coverage_summary,
 };
 use riffdb_types::{
     ActorId, CanonicalBytes, CanonicalList, CanonicalRecord, CanonicalString, CanonicalValue,
@@ -12617,7 +12616,14 @@ fn compile_role_from_workspace(
             queries,
         )
         .map_err(|_| RoleWorkspaceError::Invalid)?;
-        modules.push(QueryModule::compile(candidate, &contract).map_err(|error| {
+        modules.push(
+            crate::scaffold::compile_query_module_with_workspace_lineage(
+                &workspace,
+                candidate,
+                &contract,
+                &[],
+            )
+            .map_err(|error| {
             let query_path = error.query_name().and_then(|name| {
                 module
                     .queries()
@@ -21189,7 +21195,7 @@ mod tests {
 
     #[test]
     fn protected_role_binding_lowers_exact_operator_facts_into_v4_authority() {
-        use riffdb_query_module::ApplicationSourceManifest;
+        use riffdb_query_module::{ApplicationSourceManifest, QueryModule};
 
         let contract = compile_contract_source(include_str!(
             "../../../../fixtures/compiler/row-policy/valid/document-access.riff"

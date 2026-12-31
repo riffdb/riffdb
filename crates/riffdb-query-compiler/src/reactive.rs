@@ -100,6 +100,32 @@ impl ReactiveCompileDiagnosticCode {
             Self::LimitExceeded => "RDB-RC009",
         }
     }
+
+    /// Stable, value-free human summary for diagnostics.
+    #[must_use]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::UnknownSymbol => {
+                "a referenced contract, query, stream, or command symbol is absent"
+            }
+            Self::TypeMismatch => "two static parameter or expression types disagree",
+            Self::CrossPartition => {
+                "event selections do not prove one identical complete partition"
+            }
+            Self::InvalidEventField => {
+                "an event field is absent, unselected, or inconsistent across variants"
+            }
+            Self::UnkeyedPatch => {
+                "patch update mode requires a single-entity query selecting the complete primary key"
+            }
+            Self::ExcessiveCost => "reactive query work exceeds the application ceiling",
+            Self::InvalidReaction => "a reaction command lacks supported direct idempotency",
+            Self::DefinitionMismatch => {
+                "watch or subscription parameters do not match the referenced query or stream definition"
+            }
+            Self::LimitExceeded => "a reactive module compiler bound was exceeded",
+        }
+    }
 }
 
 /// One value-free source-spanned semantic diagnostic.
@@ -453,12 +479,12 @@ impl<'a> Compiler<'a> {
     ) -> Result<CompiledReactiveOperationV1, ReactiveCompileDiagnostic> {
         let parameters = self.parameters(source.parameters())?;
         let query = self.query_dependency(source.query(), source.name(), &[], source.span())?;
-        if parameters
+        let mut sorted_parameters = parameters
             .iter()
             .map(|value| (value.name().to_owned(), value.type_name().to_owned()))
-            .collect::<Vec<_>>()
-            != self.queries[source.query()].parameters
-        {
+            .collect::<Vec<_>>();
+        sorted_parameters.sort();
+        if sorted_parameters != self.queries[source.query()].parameters {
             return Err(diagnostic(
                 ReactiveCompileDiagnosticCode::DefinitionMismatch,
                 source.span(),

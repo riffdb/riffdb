@@ -63,13 +63,45 @@ impl ValidatedQueryModule {
             .map_err(map_module_error)
     }
 
+    /// Compiles a source candidate using the complete installed contract lineage
+    /// through `contract` when contiguous from version 1, falling back to
+    /// single-bundle compilation otherwise.
+    pub fn compile_with_lineage(
+        candidate: QueryModuleCandidate,
+        contract: &ValidatedContractBundle,
+        lineage: &[ValidatedContractBundle],
+    ) -> Result<Self, QueryModuleCatalogError> {
+        if let Some(prefix) = contiguous_lineage_prefix(contract, lineage) {
+            QueryModule::compile_with_lineage(candidate, &prefix)
+                .map(Arc::new)
+                .map(Self)
+                .map_err(map_module_error)
+        } else {
+            Self::compile(candidate, contract)
+        }
+    }
+
     /// Recompiles opaque durable bytes and checks every repeated identity.
     pub fn from_stored(
         stored: &StoredQueryModuleV1,
         contract: &ValidatedContractBundle,
     ) -> Result<Self, QueryModuleCatalogError> {
-        let module = QueryModule::decode_and_validate(stored.canonical_bytes(), contract.bundle())
-            .map_err(map_module_error)?;
+        Self::from_stored_with_lineage(stored, contract, &[])
+    }
+
+    /// Recompiles opaque durable bytes using the complete installed contract
+    /// lineage through `contract` when contiguous from version 1.
+    pub fn from_stored_with_lineage(
+        stored: &StoredQueryModuleV1,
+        contract: &ValidatedContractBundle,
+        lineage: &[ValidatedContractBundle],
+    ) -> Result<Self, QueryModuleCatalogError> {
+        let module = if let Some(prefix) = contiguous_lineage_prefix(contract, lineage) {
+            QueryModule::decode_and_validate_with_lineage(stored.canonical_bytes(), &prefix)
+        } else {
+            QueryModule::decode_and_validate(stored.canonical_bytes(), contract.bundle())
+        }
+        .map_err(map_module_error)?;
         if module.name() != stored.module_name()
             || module.version() != stored.module_version()
             || module.identity() != stored.module_hash()
@@ -203,6 +235,30 @@ impl PreparedQueryModuleActivation {
             approval_id,
         ))
     }
+}
+
+fn contiguous_lineage_prefix(
+    contract: &ValidatedContractBundle,
+    lineage: &[ValidatedContractBundle],
+) -> Option<Vec<riffdb_contract_ir::ContractBundle>> {
+    if lineage.is_empty() || contract.contract_version().get() <= 1 {
+        return None;
+    }
+    let target_version = contract.contract_version().get();
+    let mut prefix = Vec::with_capacity(usize::try_from(target_version).ok()?);
+    for (index, member) in lineage.iter().enumerate() {
+        let expected_version = u64::try_from(index + 1).ok()?;
+        if member.lineage() != contract.lineage()
+            || member.contract_version().get() != expected_version
+        {
+            return None;
+        }
+        prefix.push(member.bundle().clone());
+        if expected_version == target_version {
+            return (member.bundle_hash() == contract.bundle_hash()).then_some(prefix);
+        }
+    }
+    None
 }
 
 fn map_module_error(error: riffdb_query_module::QueryModuleError) -> QueryModuleCatalogError {
