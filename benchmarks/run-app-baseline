@@ -711,7 +711,7 @@ start_postgres() {
         printf 'External PostgreSQL override (diagnostic only)\n' >&2
         return 0
     fi
-    local connections=100 version=18
+    local connections=100 version=19
     if ((load_concurrency_sweep)); then connections=200; fi
     if [[ ${RIFFDB_APP_BASELINE_WP674_RECEIPT:-0} == 1 ]]; then version=18.4; fi
     benchmark_pg_start "$postgres_database_root" riffdb riffdb_app_baseline "$connections" "$version"

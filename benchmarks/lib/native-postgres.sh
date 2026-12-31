@@ -29,7 +29,7 @@ benchmark_pg_stop() {
 }
 
 benchmark_pg_start() {
-    local root=$1 role=$2 database=$3 connections=$4 version=${5:-18} buffers=${6:-128MB}
+    local root=$1 role=$2 database=$3 connections=$4 version=${5:-19} buffers=${6:-128MB}
     local tool password observed
     [[ -z $benchmark_pg_data && $role =~ ^[a-z_]+$ && $database =~ ^[a-z_]+$ ]] || return 1
     [[ $connections =~ ^[0-9]+$ && $buffers =~ ^[0-9]+MB$ ]] || return 1

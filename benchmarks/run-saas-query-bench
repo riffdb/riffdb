@@ -79,7 +79,7 @@ mkdir -p "${RIFFDB_WORKDIR}"
 
 POSTGRES_URL="${POSTGRES_URL:-}"
 if [[ -z "${POSTGRES_URL}" ]]; then
-    benchmark_pg_start "$WORKDIR" postgres postgres 128 18 256MB
+    benchmark_pg_start "$WORKDIR" postgres postgres 128 19 256MB
     POSTGRES_URL=$benchmark_pg_url
     export RIFFDB_SAAS_POSTGRES_PATH=native_loopback
 else

@@ -45,15 +45,20 @@ and all($metadata[3:22][]; .value | length > 0 and length <= 4096)
 and (if $native then
        $metadata[12].value == "native"
        and ($metadata[13].value | test("^[0-9a-f]{64}$"))
+       and ($metadata[14].value == "180004"
+            or ($metadata[14].value | test("^19[0-9]{4}$")))
        and $metadata[21].value == "native TCP loopback"
      else
-       $metadata[12].value
-           == "postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818"
+       (($metadata[12].value
+            == "postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818"
+         and $metadata[14].value == "180004")
+        or ($metadata[12].value
+            == "postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8"
+            and $metadata[14].value == "190000"))
        and ($metadata[13].value | test("^sha256:[0-9a-f]{64}$"))
        and $metadata[21].value
            == "loopback-only ephemeral Docker publication"
      end)
-and $metadata[14].value == "180004"
 and $metadata[15].value == "on"
 and $metadata[16].value == "on"
 and $metadata[17].value == "on"

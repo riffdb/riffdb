@@ -98,7 +98,7 @@ rustc +1.99.1 \
 
 source benchmarks/lib/native-postgres.sh
 trap benchmark_pg_stop EXIT
-benchmark_pg_start "$postgres_database_root" riffdb riffdb_budget 100 18.4
+benchmark_pg_start "$postgres_database_root" riffdb riffdb_budget 100 19
 postgres_url=$benchmark_pg_url
 postgres_binary_sha256=$(sha256sum "$benchmark_pg_bin/postgres" | cut -d' ' -f1)
 riffdb_durability_mode=group
@@ -111,7 +111,7 @@ IFS=$'\t' read -r \
     postgres_synchronous_commit \
     postgres_fsync \
     postgres_full_page_writes <<<"$postgres_settings"
-if [[ "$postgres_version_num" != 180004 \
+if [[ ! "$postgres_version_num" =~ ^19[0-9]{4}$ \
    || "$postgres_synchronous_commit" != on \
    || "$postgres_fsync" != on \
    || "$postgres_full_page_writes" != on ]]; then

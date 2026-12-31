@@ -58,7 +58,7 @@ pub const fn postgres_guarantee_profile() -> GuaranteeProfile {
     GuaranteeProfile {
         adapter: "postgresql-explicit-sql-v1",
         isolation: "READ COMMITTED per explicit transaction",
-        durability: "PostgreSQL 18.4 with synchronous_commit=on, fsync=on, and full_page_writes=on; server-acknowledged commit only",
+        durability: "PostgreSQL 19 with synchronous_commit=on, fsync=on, and full_page_writes=on; server-acknowledged commit only",
         conflict_control: "SELECT ... FOR UPDATE on the annual budget row",
         command_invariants: GuaranteeLevel::Matched,
         idempotency: GuaranteeLevel::Unsupported,
@@ -70,7 +70,7 @@ pub const fn postgres_guarantee_profile() -> GuaranteeProfile {
         timestamp_observation: "transaction_timestamp() is required but normalized out",
         assumptions: &[
             "The adapter is the only writer to its dedicated comparison table.",
-            "Required-live evidence probes server_version_num=180004, synchronous_commit=on, fsync=on, and full_page_writes=on.",
+            "Required-live evidence probes PostgreSQL 19 (server_version_num 19xxxx), synchronous_commit=on, fsync=on, and full_page_writes=on.",
             "Commands bound lock waits to 5 seconds and statements/idle transactions to 10 seconds.",
             "Connection loss after COMMIT remains uncertain because this baseline has no idempotency ledger.",
             "The comparison table is reset only inside a dedicated test database.",

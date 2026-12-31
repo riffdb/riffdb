@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use riffdb_budget_comparison_core::{GuaranteeLevel, postgres_guarantee_profile};
-use riffdb_budget_comparison_postgres::{POSTGRES_IMAGE, SCHEMA_SQL};
+use riffdb_budget_comparison_postgres::{POSTGRES_IMAGE, SCHEMA_SQL, is_postgres_19_version_num};
 
 #[test]
 fn guarantee_profile_names_every_deliberate_gap() {
@@ -71,6 +71,12 @@ fn schema_and_ci_image_freeze_concurrency_assumptions() {
     assert!(SCHEMA_SQL.contains("CHECK (allocated_amount <= approved_amount)"));
     assert_eq!(
         POSTGRES_IMAGE,
-        "postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818"
+        "postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8"
     );
+    assert!(is_postgres_19_version_num("190000"));
+    assert!(is_postgres_19_version_num("190003"));
+    assert!(!is_postgres_19_version_num("180004"));
+    assert!(!is_postgres_19_version_num("19000"));
+    assert!(!is_postgres_19_version_num("1900000"));
+    assert!(!is_postgres_19_version_num("19000a"));
 }

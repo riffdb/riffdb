@@ -17,8 +17,9 @@ use riffdb_app_baseline_core::{
 };
 use sha2::{Digest, Sha256};
 
-/// Digest-pinned image used by historical container baselines.
-pub const POSTGRES_IMAGE: &str = "postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818";
+/// Digest-pinned PostgreSQL 19 image for container baselines.
+pub const POSTGRES_IMAGE: &str =
+    "postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8";
 
 /// Low-cardinality server resource counters sampled outside timed operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1727,7 +1728,7 @@ mod tests {
     fn durability_assert_requires_on_settings() {
         use super::PostgresDurabilitySettings;
         let ok = PostgresDurabilitySettings {
-            server_version_num: "180004".to_owned(),
+            server_version_num: "190000".to_owned(),
             synchronous_commit: "on".to_owned(),
             fsync: "on".to_owned(),
             full_page_writes: "on".to_owned(),

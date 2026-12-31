@@ -60,8 +60,8 @@ and deliberately does not run the substrate timing harness.
 
 `benchmarks/run-budget-comparison` is the dependency-free repeated-run wrapper
 around the frozen canonical PostgreSQL and public RiffDB adapters. It launches
-native PostgreSQL 18.4 on loopback with a fresh data directory beneath
-the benchmark root. Set `PG_BIN_DIR` to the absolute PostgreSQL 18.4 bin
+native PostgreSQL 19 on loopback with a fresh data directory beneath
+the benchmark root. Set `PG_BIN_DIR` to the absolute PostgreSQL 19 bin
 directory. The benchmark checks the live version and durability before
 timing. Both correctness preflights must pass. Only the canonical safe
 adapter participates. The process timer uses Rust `Instant`.

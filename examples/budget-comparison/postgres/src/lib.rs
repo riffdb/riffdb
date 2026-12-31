@@ -15,7 +15,15 @@ use std::thread;
 use std::time::Duration;
 
 /// Exact CI image accepted for the WP-045 live correctness preflight.
-pub const POSTGRES_IMAGE: &str = "postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818";
+pub const POSTGRES_IMAGE: &str =
+    "postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8";
+
+/// Returns whether `server_version_num` identifies PostgreSQL 19 (`190000`–`199999`).
+pub fn is_postgres_19_version_num(version_num: &str) -> bool {
+    version_num.len() == 6
+        && version_num.starts_with("19")
+        && version_num.bytes().all(|byte| byte.is_ascii_digit())
+}
 
 /// Dedicated comparison table schema.
 ///

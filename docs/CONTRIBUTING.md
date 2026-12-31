@@ -383,11 +383,12 @@ surface as a process defect rather than as diligence.
 
 Run PostgreSQL **natively on the benchmark host** for performance comparisons.
 Use the shared launcher in `benchmarks/lib/native-postgres.sh` for new
-comparators. It starts an isolated PostgreSQL 18 cluster over TCP loopback,
+comparators. It starts an isolated PostgreSQL 19 cluster over TCP loopback,
 checks durability and removes its own data directory at shutdown. Set
 `PG_BIN_DIR` to the absolute server bin directory if needed. A private build
-can supply `PG_LIB_DIR` for its runtime libraries. Budget publication and
-WP-674 unary qualification require PostgreSQL 18.4. Use an unprivileged
+can supply `PG_LIB_DIR` for its runtime libraries. Budget publication requires
+PostgreSQL 19, while historical WP-674 unary qualification preserves its
+PostgreSQL 18.4 pin. Use an unprivileged
 account and place both engines on the same persistent device.
 
 Keep Docker and external-server results separate from native baselines.

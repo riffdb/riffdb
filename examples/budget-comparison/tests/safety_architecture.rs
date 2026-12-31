@@ -9,7 +9,8 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const POSTGRES_IMAGE: &str = "postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818";
+const POSTGRES_IMAGE: &str =
+    "postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8";
 const PUBLIC_RUN_SUCCESS: &[u8] =
     b"{\"schema\":\"riffdb.budget.public-run/v1\",\"adapter\":\"riffdb-public-grpc-v1\",\"case\":\"sequential\",\"workload_version\":1,\"status\":\"passed\"}\n";
 
@@ -142,15 +143,15 @@ fn canonical_comparison_artifact_bytes_are_frozen() {
     for (bytes, expected) in [
         (
             include_bytes!("../postgres/src/lib.rs").as_slice(),
-            0xe4f1_1835_06a5_f4fb,
+            0x4d92_bd70_b26a_845d,
         ),
         (
             include_bytes!("../core/src/profile.rs").as_slice(),
-            0xc798_b88b_02e3_24e5,
+            0x6140_ecf6_4e6a_e171,
         ),
         (
             include_bytes!("../fixtures/postgres-guarantees-v1.json").as_slice(),
-            0x7ffb_3f10_1959_574b,
+            0xc3c0_ed01_f489_90e1,
         ),
         (
             include_bytes!("../riffdb-grpc/src/bin/riffdb-budget-public.rs").as_slice(),

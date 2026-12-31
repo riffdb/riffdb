@@ -107,8 +107,8 @@ RUSTDOCFLAGS='-D warnings' cargo doc \
 To regenerate reviewed fixtures, replace `--check` with `--write` and review the
 full diff.
 
-For performance runs, use `benchmarks/run-budget-comparison` with native
-PostgreSQL 18.4 or `benchmarks/run-budget-diagnostics` with PostgreSQL 18.
+For performance runs, use `benchmarks/run-budget-comparison` or
+`benchmarks/run-budget-diagnostics` with native PostgreSQL 19.
 Set `PG_BIN_DIR` to the absolute server bin directory.
 
 The following image is pinned for the live correctness preflight only.
@@ -118,7 +118,7 @@ Start a dedicated database for that check.
 docker run --rm --name riffdb-wp045-postgres \
   -e POSTGRES_USER=riffdb -e POSTGRES_PASSWORD=riffdb \
   -e POSTGRES_DB=riffdb_budget -p 55432:5432 \
-  postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818
+  postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
 ```
 
 Then run the exact acceptance command in fail-closed mode:
@@ -132,7 +132,7 @@ cargo test --manifest-path examples/budget-comparison/Cargo.toml \
 
 The live test drops and recreates `riffdb_wp045_budget_v1`; the configured
 database must be dedicated to this preflight. Required-live evidence checks
-`server_version_num=180004`, `synchronous_commit=on`, `fsync=on`, and
+PostgreSQL 19 (`server_version_num` `19xxxx`), `synchronous_commit=on`, `fsync=on`, and
 `full_page_writes=on` in addition to transaction isolation and wait bounds. CI
 always sets required mode and uses the digest-pinned service. A skipped local
 test is not WP-045 exit evidence.

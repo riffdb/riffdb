@@ -246,10 +246,10 @@ three-repetition, idle-host suite for retained milestone evidence.
 ### Native PostgreSQL and backend isolation
 
 The Rust, Go, Python and TypeScript launchers start fresh native PostgreSQL
-18 clusters on loopback. Use an unprivileged account. Set `PG_BIN_DIR` to
+19 clusters on loopback. Use an unprivileged account. Set `PG_BIN_DIR` to
 the server bin directory if it is outside PATH. The launchers stop with a
 diagnostic when native tools are missing. RiffDB-only runs skip PostgreSQL.
-WP-674 qualification preserves the exact PostgreSQL 18.4 pin.
+Historical WP-674 qualification preserves the exact PostgreSQL 18.4 pin.
 
 Rust dual-backend load runs stop PostgreSQL before handing the machine to
 RiffDB. Multiple repetitions counterbalance backend order. The harness checks

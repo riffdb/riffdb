@@ -410,8 +410,9 @@ impl PostgresSafetyNegativeControl {
             .canonical
             .probe_transaction_settings()
             .map_err(|_| PostgresNegativeControlError::CanonicalAdapter)?;
-        if settings.server_version_num != "180004"
-            || settings.isolation != "read committed"
+        if !riffdb_budget_comparison_postgres::is_postgres_19_version_num(
+            &settings.server_version_num,
+        ) || settings.isolation != "read committed"
             || settings.synchronous_commit != "on"
             || settings.fsync != "on"
             || settings.full_page_writes != "on"

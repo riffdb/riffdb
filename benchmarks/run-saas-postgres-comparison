@@ -10,7 +10,7 @@ if [[ $# != 3 || ! $1 =~ ^(native|docker)$ || ! $2 =~ ^(smoke|full)$ ]]; then
 fi
 mode=$1
 scale=$2
-: "${PG_BIN_DIR:?set PG_BIN_DIR to the absolute PostgreSQL 18 bin directory}"
+: "${PG_BIN_DIR:?set PG_BIN_DIR to the absolute PostgreSQL 19 bin directory}"
 [[ $PG_BIN_DIR == /* && -x $PG_BIN_DIR/postgres && $(id -u) != 0 ]]
 if [[ -n ${POSTGRES_URL:-} ]]; then
     echo "unset POSTGRES_URL to use a fresh database" >&2
@@ -29,7 +29,7 @@ native() {
     fi
 }
 native postgres --version > "$out/version"
-grep -q 'PostgreSQL) 18\.' "$out/version"
+grep -q 'PostgreSQL) 19\.' "$out/version"
 sha256sum "$PG_BIN_DIR/postgres" | cut -d' ' -f1 > "$out/server.sha256"
 root=${RIFFDB_BENCH_DB_ROOT:-$PWD/target/perf-db/saas-query-bench}
 mkdir -p -- "$root"
@@ -56,7 +56,7 @@ with socket.socket() as s:
     native pg_ctl -D "$cluster" -l "$out/server.log" -w start \
         -o "-p $port -c listen_addresses=127.0.0.1 -c unix_socket_directories='' ${settings[*]}"
 else
-    image=$(docker image inspect --format '{{.Id}}' "${PG_IMAGE:-postgres:18}")
+    image=$(docker image inspect --format '{{.Id}}' "${PG_IMAGE:-postgres:19}")
     printf '%s\n' "$image" > "$out/image"
     container=$(docker run --pull=never -d -p 127.0.0.1::5432 \
         -e POSTGRES_HOST_AUTH_METHOD=trust \

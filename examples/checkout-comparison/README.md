@@ -102,7 +102,7 @@ them.
 Each run prints three `BENCH` lines on stderr, one per concurrency.
 
 For the PostgreSQL control, use an unprivileged account with native
-PostgreSQL 18. The launcher creates a fresh cluster, loads
+PostgreSQL 19. The launcher creates a fresh cluster, loads
 `postgres/schema.sql`, runs the control and stops that cluster. Reusing
 rows from a previous run made the control 15–30% slower in earlier tests.
 The original container measurements are historical.

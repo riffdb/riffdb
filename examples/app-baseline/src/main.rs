@@ -517,7 +517,7 @@ fn run() -> Result<(), String> {
         backends.push(BackendReport {
             backend_id: args.postgres_comparator.backend_id(),
             description: format!(
-                "Live PostgreSQL 18 via SQL (profile={})",
+                "Live PostgreSQL 19 via SQL (profile={})",
                 args.postgres_comparator.backend_id()
             ),
             guarantee_notes: notes_pg,

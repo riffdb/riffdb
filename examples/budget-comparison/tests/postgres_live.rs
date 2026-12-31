@@ -6,7 +6,9 @@ use riffdb_budget_comparison_core::{
     canonical_workload, evaluate_sequential, expected_contention_observation, verify_contention,
     verify_sequential,
 };
-use riffdb_budget_comparison_postgres::{PostgresBudgetAdapter, live_database_url};
+use riffdb_budget_comparison_postgres::{
+    PostgresBudgetAdapter, is_postgres_19_version_num, live_database_url,
+};
 
 #[test]
 fn postgres_live_adapter_matches_sequential_and_contention_oracles() {
@@ -42,7 +44,11 @@ fn postgres_live_adapter_matches_sequential_and_contention_oracles() {
         .expect("transaction settings are readable");
     assert_eq!(settings.isolation, "read committed");
     assert_eq!(settings.synchronous_commit, "on");
-    assert_eq!(settings.server_version_num, "180004");
+    assert!(
+        is_postgres_19_version_num(&settings.server_version_num),
+        "expected PostgreSQL 19 server_version_num (19xxxx), got {}",
+        settings.server_version_num
+    );
     assert_eq!(settings.fsync, "on");
     assert_eq!(settings.full_page_writes, "on");
     assert_eq!(settings.lock_timeout, "5s");

@@ -26,7 +26,7 @@ scope for every path.
 ## Reproduce the comparison
 
 From a source checkout, use an unprivileged account with the pinned Rust
-toolchain, Python 3, and PostgreSQL 18 including the `pg_trgm` and
+toolchain, Python 3, and PostgreSQL 19 including the `pg_trgm` and
 `fuzzystrmatch` extensions. Run the following commands on an isolated host.
 The harness drops and recreates benchmark tables. **Keep
 `POSTGRES_URL` unset** so the launcher uses a disposable database.
@@ -39,14 +39,14 @@ export PATH="$(pg_config --bindir):$PATH"
 ```
 
 `benchmarks/run-saas-query-bench` provisions a fresh local native
-PostgreSQL 18 cluster on loopback (`postgres_connect_path: native_loopback`)
-and fails closed if native PostgreSQL 18 tools are missing rather than
+PostgreSQL 19 cluster on loopback (`postgres_connect_path: native_loopback`)
+and fails closed if native PostgreSQL 19 tools are missing rather than
 silently falling back to Docker.
 
 For a paired host-versus-container comparison, use
 `benchmarks/run-saas-postgres-comparison` with `native` or `docker`, then
 `smoke` or `full`, then a fresh output directory. Set `PG_BIN_DIR` to the
-absolute path of the PostgreSQL 18 tools. Docker mode checks that the server
+absolute path of the PostgreSQL 19 tools. Docker mode checks that the server
 executable matches the native one. Both modes use 4 MiB of work memory and
 the same UTF-8 locale. Compare the saved `settings` files and alternate which
 mode goes first. Use the native results when comparing two databases running
