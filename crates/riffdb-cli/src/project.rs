@@ -344,26 +344,29 @@ impl Drop for StandaloneDevGuard {
     }
 }
 
-const STANDALONE_DEV_BOOTSTRAP_REQUEST: &str = r#"{
-  "principal_id": "riffdb-dev-operator",
-  "actor_kind": "human",
-  "requested_lifetime_seconds": 86400,
-  "audiences": ["riffdb-grpc-loopback"],
-  "grant": {
-    "tenant_scope": {"type": "global"},
-    "partition_scope": {"type": "all"},
-    "permissions": [
-      {"type": "read_contract"},
-      {"type": "deploy_contract"},
-      {"type": "read_health"},
-      {"type": "administer_capabilities"}
-    ],
-    "field_visibility": [],
-    "max_scan_rows": 1,
-    "approval_required": []
-  }
+fn render_standalone_dev_bootstrap_request(contract_lineage: &str) -> String {
+    serde_json::json!({
+        "principal_id": "riffdb-dev-operator",
+        "actor_kind": "human",
+        "requested_lifetime_seconds": 86400,
+        "audiences": ["riffdb-grpc-loopback"],
+        "grant": {
+            "tenant_scope": {"type": "global"},
+            "partition_scope": {"type": "all"},
+            "permissions": [
+                {"type": "read_contract"},
+                {"type": "deploy_contract"},
+                {"type": "migrate_contract", "contract_lineage": contract_lineage},
+                {"type": "read_health"},
+                {"type": "administer_capabilities"}
+            ],
+            "field_visibility": [],
+            "max_scan_rows": 1,
+            "approval_required": []
+        }
+    })
+    .to_string()
 }
-"#;
 
 pub(crate) fn run_standalone_dev(
     application_root: &Path,
@@ -719,12 +722,8 @@ pub(crate) fn run_standalone_dev_with_binaries_and_driver(
     };
 
     let bootstrap_req_path = work_root.join("bootstrap-request.json");
-    if write_private_file(
-        &bootstrap_req_path,
-        STANDALONE_DEV_BOOTSTRAP_REQUEST.as_bytes(),
-    )
-    .is_err()
-    {
+    let bootstrap_req = render_standalone_dev_bootstrap_request(contract_lineage);
+    if write_private_file(&bootstrap_req_path, bootstrap_req.as_bytes()).is_err() {
         eprintln!("riffdb dev could not write bootstrap request");
         return ExitCode::FAILURE;
     }
@@ -1331,50 +1330,18 @@ fn bind_dev_role_credential(
     run_cli_json_step_output(riffdb_bin, application_root, &bind_args, tls_ca_path).is_some()
 }
 
-fn generate_dev_uuid_v7() -> String {
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let mut bytes = [0u8; 16];
-    bytes[0] = ((millis >> 40) & 0xff) as u8;
-    bytes[1] = ((millis >> 32) & 0xff) as u8;
-    bytes[2] = ((millis >> 24) & 0xff) as u8;
-    bytes[3] = ((millis >> 16) & 0xff) as u8;
-    bytes[4] = ((millis >> 8) & 0xff) as u8;
-    bytes[5] = (millis & 0xff) as u8;
-    let entropy_a = std::process::id();
-    let entropy_b = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0u32, |d| d.subsec_nanos());
-    bytes[6] = 0x70 | ((entropy_a & 0x0f) as u8);
-    bytes[7] = ((entropy_a >> 4) & 0xff) as u8;
-    bytes[8] = 0x80 | (((entropy_a >> 12) & 0x3f) as u8);
-    bytes[9] = ((entropy_a >> 18) & 0xff) as u8;
-    bytes[10] = ((entropy_b >> 24) & 0xff) as u8;
-    bytes[11] = ((entropy_b >> 16) & 0xff) as u8;
-    bytes[12] = ((entropy_b >> 8) & 0xff) as u8;
-    bytes[13] = (entropy_b & 0xff) as u8;
-    bytes[14] = 0xde;
-    bytes[15] = 0x01;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    )
+fn find_workspace_lineage_file(
+    application_root: &Path,
+    contract_lineage: &str,
+    filename: &str,
+) -> Option<PathBuf> {
+    for dir in crate::scaffold::workspace_lineage_search_dirs(application_root, contract_lineage) {
+        let candidate = dir.join(filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn find_workspace_lineage_contract_source(
@@ -1382,14 +1349,112 @@ fn find_workspace_lineage_contract_source(
     contract_lineage: &str,
     version: u64,
 ) -> Option<PathBuf> {
-    let filename = format!("v{version}.riff");
-    for dir in crate::scaffold::workspace_lineage_search_dirs(application_root, contract_lineage) {
-        let candidate = dir.join(&filename);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+    find_workspace_lineage_file(
+        application_root,
+        contract_lineage,
+        &format!("v{version}.riff"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_historical_dev_migration(
+    riffdb_bin: &Path,
+    application_root: &Path,
+    work_root: &Path,
+    endpoint: &str,
+    operator_cred_path: &Path,
+    tls_ca_path: Option<&Path>,
+    contract_lineage: &str,
+    from_ver: u64,
+    to_ver: u64,
+    ancestor_source: &Path,
+    migration_source: &Path,
+) -> bool {
+    let Some(parent_bundle) = find_workspace_lineage_file(
+        application_root,
+        contract_lineage,
+        &format!("v{from_ver}.riffdb.contract.bundle"),
+    ) else {
+        eprintln!(
+            "riffdb dev cannot replay historical migration v{from_ver}->v{to_ver}: missing `generated/lineage/v{from_ver}.riffdb.contract.bundle`"
+        );
+        return false;
+    };
+    let stage_dir = work_root.join(format!("lineage-mig-{from_ver}-to-{to_ver}"));
+    let _ = fs::remove_dir_all(&stage_dir);
+    if fs::create_dir_all(&stage_dir).is_err() {
+        eprintln!("riffdb dev could not create historical migration staging directory");
+        return false;
     }
-    None
+    if fs::copy(
+        &parent_bundle,
+        stage_dir.join("parent.riffdb.contract.bundle"),
+    )
+    .is_err()
+        || fs::copy(ancestor_source, stage_dir.join("contract.riff")).is_err()
+        || fs::copy(migration_source, stage_dir.join("migration.riffm")).is_err()
+    {
+        eprintln!(
+            "riffdb dev could not copy historical migration inputs for v{from_ver}->v{to_ver}"
+        );
+        return false;
+    }
+    let stage_manifest = serde_json::json!({
+        "schema": "riffdb.application-source/v7",
+        "application": "dev-lineage-replay",
+        "contract": {
+            "lineage": contract_lineage,
+            "version": to_ver,
+            "source": "contract.riff"
+        },
+        "generation": {
+            "mcp": "generated/mcp/tools.json"
+        },
+        "migrations": [{
+            "parent_bundle": "parent.riffdb.contract.bundle",
+            "source": "migration.riffm"
+        }],
+        "query_modules": [{
+            "name": "replay",
+            "version": 1,
+            "queries": []
+        }],
+        "reactive_modules": [],
+        "roles": [],
+        "seed_inputs": []
+    });
+    let stage_source = stage_dir.join("riffdb.application.json");
+    let Ok(manifest_bytes) = serde_json::to_vec_pretty(&stage_manifest) else {
+        return false;
+    };
+    if fs::write(&stage_source, manifest_bytes).is_err() {
+        return false;
+    }
+    if let Err(err) = crate::scaffold::write_application_lock_for_check(&stage_source, None) {
+        eprintln!(
+            "riffdb dev could not lock historical migration v{from_ver}->v{to_ver} for `{contract_lineage}`: {err:?}"
+        );
+        return false;
+    }
+    run_cli_json_step(
+        riffdb_bin,
+        &stage_dir,
+        &[
+            OsStr::new("--endpoint"),
+            OsStr::new(endpoint),
+            OsStr::new("--output"),
+            OsStr::new("json"),
+            OsStr::new("--credential-file"),
+            operator_cred_path.as_os_str(),
+            OsStr::new("migration"),
+            OsStr::new("up"),
+            OsStr::new("--application"),
+            OsStr::new("riffdb.application.json"),
+            OsStr::new("--lock"),
+            OsStr::new("riffdb.application.lock.json"),
+        ],
+        tls_ca_path,
+    )
 }
 
 fn locked_migration_hash_for_parent(
@@ -1468,10 +1533,38 @@ fn deploy_dev_application_artifacts(
                     find_workspace_lineage_contract_source(application_root, contract_lineage, ver)
                 else {
                     eprintln!(
-                        "riffdb dev cannot replay contract lineage `{contract_lineage}` v1..v{contract_version} into a fresh dev database: missing ancestor source `generated/lineage/v{ver}.riff` (or `riffdb/lineage/v{ver}.riff`)"
+                        "riffdb dev cannot replay contract lineage `{contract_lineage}` v1..v{contract_version} into a fresh dev database: missing ancestor source `generated/lineage/v{ver}.riff` (or `riffdb/lineage/v{ver}.riff`; restore it from git history if this repo predates automatic v1 source archiving)"
                     );
                     return None;
                 };
+                if ver > 1
+                    && let Some(migration_source) = find_workspace_lineage_file(
+                        application_root,
+                        contract_lineage,
+                        &format!("v{}-to-v{ver}.riffm", ver - 1),
+                    )
+                {
+                    if !apply_historical_dev_migration(
+                        riffdb_bin,
+                        application_root,
+                        work_root,
+                        endpoint,
+                        operator_cred_path,
+                        tls_ca_path,
+                        contract_lineage,
+                        ver - 1,
+                        ver,
+                        &ancestor_source,
+                        &migration_source,
+                    ) {
+                        eprintln!(
+                            "riffdb dev historical migration apply failed for `{contract_lineage}` v{}->v{ver}",
+                            ver - 1
+                        );
+                        return None;
+                    }
+                    continue;
+                }
                 let expected = (ver > 1).then_some(ver - 1);
                 if !deploy_contract_step(
                     riffdb_bin,
@@ -1488,10 +1581,7 @@ fn deploy_dev_application_artifacts(
                     return None;
                 }
             }
-            if let Some(migration_hash) =
-                locked_migration_hash_for_parent(application_root, contract_version - 1)
-            {
-                let op_id = generate_dev_uuid_v7();
+            if locked_migration_hash_for_parent(application_root, contract_version - 1).is_some() {
                 if !run_cli_json_step(
                     riffdb_bin,
                     application_root,
@@ -1503,17 +1593,16 @@ fn deploy_dev_application_artifacts(
                         OsStr::new("--credential-file"),
                         operator_cred_path.as_os_str(),
                         OsStr::new("migration"),
-                        OsStr::new("apply"),
-                        OsStr::new("--offline"),
-                        OsStr::new("--operation-id"),
-                        OsStr::new(&op_id),
-                        OsStr::new("--confirm-apply"),
-                        OsStr::new(&migration_hash),
+                        OsStr::new("up"),
+                        OsStr::new("--application"),
+                        OsStr::new("riffdb.application.json"),
+                        OsStr::new("--lock"),
+                        OsStr::new("riffdb.application.lock.json"),
                     ],
                     tls_ca_path,
                 ) {
                     eprintln!(
-                        "riffdb dev migration apply failed for `{contract_lineage}` v{contract_version}"
+                        "riffdb dev migration up failed for `{contract_lineage}` v{contract_version}"
                     );
                     return None;
                 }

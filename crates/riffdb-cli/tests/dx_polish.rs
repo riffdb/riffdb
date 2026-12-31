@@ -2559,3 +2559,322 @@ riffdb query run-named ListTodos --param workspace_id=018f0f8b-7c6d-7e31-8a4f-00
     // Fresh `riffdb dev` on the teammate checkout must also succeed with exact matching hashes.
     exercise_dev(&teammate_dir, "teammate-v2");
 }
+
+#[test]
+fn dev_replays_v1_clean_checkout_upgrade_v3_migration_and_v4_historical_migration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dev_a = dir.path().join("dev-a-v1");
+    fs::create_dir_all(&dev_a).expect("create dev-a");
+
+    let bin_dir = Path::new(riffdb_bin())
+        .parent()
+        .expect("riffdb bin parent")
+        .to_path_buf();
+    let path_env = match std::env::var_os("PATH") {
+        Some(existing) => {
+            let mut joined = std::ffi::OsString::from(&bin_dir);
+            joined.push(":");
+            joined.push(existing);
+            joined
+        }
+        None => bin_dir.as_os_str().to_os_string(),
+    };
+
+    fn copy_clean_checkout(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).expect("mkdir dst");
+        for entry in fs::read_dir(src).expect("read_dir") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name();
+            if name == ".riffdb"
+                || name == "session.json"
+                || name == "created.json"
+                || name == "read.json"
+            {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = dst.join(&name);
+            if src_path.is_dir() {
+                copy_clean_checkout(&src_path, &dst_path);
+            } else {
+                fs::copy(&src_path, &dst_path).expect("copy file");
+            }
+        }
+    }
+
+    let init = Command::new(riffdb_bin())
+        .current_dir(&dev_a)
+        .args(["init", "mig-board", "--generator", "python", "--starter"])
+        .output()
+        .expect("riffdb init");
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let _ = fs::remove_file(dev_a.join("riffdb/queries/item_page.riffq"));
+    let contract_v1 = r#"contract MigBoard version 1 {
+  entity Todo {
+    key (workspace_id: uuid, todo_id: uuid)
+    field title: string<120>
+    field priority: u64
+    index by_priority (workspace_id, priority, todo_id)
+    index by_title (workspace_id, title, todo_id) text_key(title, binary_utf8_v1)
+  }
+  aggregate Todos {
+    root Todo
+    partition_by workspace_id
+    conflict_key (workspace_id, todo_id)
+  }
+  command CreateTodo {
+    input request_id: string<128>
+    input workspace_id: uuid
+    input todo_id: uuid
+    input title: string<120>
+    input priority: u64
+    idempotency_key request_id
+    create Todo(workspace_id, todo_id) as todo else AlreadyExists {}
+    set todo.title = title
+    set todo.priority = priority
+    return Created {}
+  }
+}
+"#;
+    let query_src = r#"query ListTodos(
+  $workspace_id: Todo.workspace_id,
+  $search: Todo.title?,
+  $limit: Limit<50> = 20,
+  $offset: u64 = 0
+) {
+  many todos from Todo
+    where workspace_id == $workspace_id
+      && when $search { title contains $search }
+    order by priority desc, todo_id asc
+    take $limit offset $offset
+  aggregate total from todos { exact_count() as value }
+  return Found {
+    todos: todos { todo_id title priority }
+    total: total { value }
+  }
+  outcomes Found
+}
+"#;
+    let write_manifest = |root: &Path, version: u64, with_v2_to_v3_mig: bool| {
+        let migrations = if with_v2_to_v3_mig {
+            serde_json::json!([{
+                "parent_bundle": "migrations/v2.riffdb.contract.bundle",
+                "source": "migrations/v2-to-v3.riffm"
+            }])
+        } else {
+            serde_json::json!([])
+        };
+        let manifest = serde_json::json!({
+            "schema": "riffdb.application-source/v7",
+            "application": "mig-board",
+            "contract": {
+                "lineage": "MigBoard",
+                "version": version,
+                "source": "riffdb/contract.riff"
+            },
+            "generation": { "python": "generated/python/client.py" },
+            "migrations": migrations,
+            "query_modules": [{
+                "name": "mig_board",
+                "version": 1,
+                "queries": [{
+                    "name": "ListTodos",
+                    "source": "riffdb/queries/list_todos.riffq"
+                }]
+            }],
+            "reactive_modules": [],
+            "roles": [{
+                "name": "MigBoardApplication",
+                "environment": "development",
+                "tenant_scope": "global",
+                "commands": ["CreateTodo"],
+                "queries": ["ListTodos"],
+                "watch_queries": [],
+                "event_streams": [],
+                "agent_subscriptions": [],
+                "row_policies": []
+            }],
+            "seed_inputs": []
+        });
+        fs::write(
+            root.join("riffdb.application.json"),
+            serde_json::to_string_pretty(&manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+    };
+
+    // 1. Developer A creates and locks v1 (`generated/lineage/v1.riff` is persisted).
+    fs::write(dev_a.join("riffdb/contract.riff"), contract_v1).expect("write v1");
+    fs::write(dev_a.join("riffdb/queries/list_todos.riffq"), query_src).expect("write query");
+    write_manifest(&dev_a, 1, false);
+    let check_v1 = Command::new(riffdb_bin())
+        .current_dir(&dev_a)
+        .args(["check"])
+        .output()
+        .expect("check v1");
+    assert!(
+        check_v1.status.success(),
+        "v1 check failed: {}",
+        String::from_utf8_lossy(&check_v1.stderr)
+    );
+    assert!(
+        dev_a.join("generated/lineage/v1.riff").is_file(),
+        "v1 check must persist generated/lineage/v1.riff for clean-checkout upgrades"
+    );
+
+    // 2. Developer B checks out v1 cleanly (no `.riffdb/`), upgrades v1 -> v2, checks, and runs `riffdb dev`.
+    let dev_b = dir.path().join("dev-b-clean-v1");
+    copy_clean_checkout(&dev_a, &dev_b);
+    assert!(!dev_b.join(".riffdb").exists());
+
+    let contract_v2 = contract_v1.replace("version 1", "version 2").replace(
+        "field priority: u64\n",
+        "field priority: u64\n    field due: optional<timestamp>\n",
+    );
+    fs::write(dev_b.join("riffdb/contract.riff"), &contract_v2).expect("write v2");
+    write_manifest(&dev_b, 2, false);
+
+    let check_v2 = Command::new(riffdb_bin())
+        .current_dir(&dev_b)
+        .args(["check"])
+        .output()
+        .expect("check v2");
+    assert!(
+        check_v2.status.success(),
+        "clean-v1->v2 check failed: {}",
+        String::from_utf8_lossy(&check_v2.stderr)
+    );
+    let locked_v2 = Command::new(riffdb_bin())
+        .current_dir(&dev_b)
+        .args(["check", "--locked"])
+        .output()
+        .expect("check --locked v2");
+    assert!(
+        locked_v2.status.success(),
+        "clean-v1->v2 check --locked failed: {}",
+        String::from_utf8_lossy(&locked_v2.stderr)
+    );
+
+    let exercise_dev = |workspace: &Path, label: &str| {
+        let script = r#"
+set -eu
+riffdb dev inspect --output json > session.json
+riffdb command run CreateTodo --input '{"request_id":"req-1","workspace_id":"018f0f8b-7c6d-7e31-8a4f-000000000001","todo_id":"018f0f8b-7c6d-7e31-8a4f-000000000002","title":"Ship migration","priority":5}' --output json > created.json
+riffdb query run-named ListTodos --param workspace_id=018f0f8b-7c6d-7e31-8a4f-000000000001 --output json > read.json
+"#;
+        let out = Command::new(riffdb_bin())
+            .current_dir(workspace)
+            .env("PATH", &path_env)
+            .env("RIFFDB_FORCE_STANDALONE_DEV", "1")
+            .args(["dev", "--exec", script])
+            .output()
+            .expect("run riffdb dev --exec");
+        assert!(
+            out.status.success(),
+            "{label} `riffdb dev --exec` failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let session: Value =
+            serde_json::from_slice(&fs::read(workspace.join("session.json")).expect("session"))
+                .expect("session json");
+        let read: Value =
+            serde_json::from_slice(&fs::read(workspace.join("read.json")).expect("read"))
+                .expect("read json");
+        assert_eq!(
+            read["result"]["identity"]["contract_bundle_hash"], session["contract"]["bundle_hash"],
+            "{label}: deployed contract_bundle_hash must match locked hash"
+        );
+        assert_eq!(
+            read["result"]["identity"]["module_hash"], session["query_modules"][0]["module_hash"],
+            "{label}: deployed module_hash must match locked hash"
+        );
+    };
+
+    exercise_dev(&dev_b, "clean-v1-to-v2");
+
+    // 3. Upgrade v2 -> v3 with a required bool field, index, and `.riffm` migration.
+    fs::create_dir_all(dev_b.join("migrations")).expect("mkdir migrations");
+    fs::copy(
+        dev_b.join("generated/riffdb.contract.bundle"),
+        dev_b.join("migrations/v2.riffdb.contract.bundle"),
+    )
+    .expect("copy v2 bundle");
+    fs::write(
+        dev_b.join("migrations/v2-to-v3.riffm"),
+        "migration MigBoard from 2 to 3 {\n  transform Todo {\n    set archived = false\n  }\n}\n",
+    )
+    .expect("write v2-to-v3.riffm");
+    let contract_v3 = contract_v2
+        .replace("version 2", "version 3")
+        .replace(
+            "field due: optional<timestamp>\n",
+            "field due: optional<timestamp>\n    field archived: bool\n    index by_archived (workspace_id, archived, todo_id)\n",
+        )
+        .replace(
+            "set todo.priority = priority\n",
+            "set todo.priority = priority\n    set todo.archived = false\n",
+        );
+    fs::write(dev_b.join("riffdb/contract.riff"), &contract_v3).expect("write v3");
+    write_manifest(&dev_b, 3, true);
+
+    let check_v3 = Command::new(riffdb_bin())
+        .current_dir(&dev_b)
+        .args(["check"])
+        .output()
+        .expect("check v3");
+    assert!(
+        check_v3.status.success(),
+        "v3 migration check failed: {}",
+        String::from_utf8_lossy(&check_v3.stderr)
+    );
+    assert!(
+        dev_b.join("generated/lineage/v2-to-v3.riffm").is_file(),
+        "v3 check must archive historical migration under generated/lineage/"
+    );
+
+    // Fresh `riffdb dev` on v3 must replay v1 -> v2 -> v3 (migration!) with matching hashes.
+    exercise_dev(&dev_b, "v3-with-migration");
+
+    // 4. Upgrade v3 -> v4 (additive optional field, migrations cleared) and verify fresh `riffdb dev`
+    //    on a clean checkout replays historical migration v2->v3 automatically!
+    let contract_v4 = contract_v3.replace("version 3", "version 4").replace(
+        "field archived: bool\n",
+        "field archived: bool\n    field notes: optional<string<256>>\n",
+    );
+    fs::write(dev_b.join("riffdb/contract.riff"), &contract_v4).expect("write v4");
+    write_manifest(&dev_b, 4, false);
+
+    let check_v4 = Command::new(riffdb_bin())
+        .current_dir(&dev_b)
+        .args(["check"])
+        .output()
+        .expect("check v4");
+    assert!(
+        check_v4.status.success(),
+        "v4 check failed: {}",
+        String::from_utf8_lossy(&check_v4.stderr)
+    );
+
+    let dev_c = dir.path().join("dev-c-clean-v4");
+    copy_clean_checkout(&dev_b, &dev_c);
+    assert!(!dev_c.join(".riffdb").exists());
+
+    let locked_v4 = Command::new(riffdb_bin())
+        .current_dir(&dev_c)
+        .args(["check", "--locked"])
+        .output()
+        .expect("dev-c check --locked v4");
+    assert!(
+        locked_v4.status.success(),
+        "clean v4 checkout check --locked failed: {}",
+        String::from_utf8_lossy(&locked_v4.stderr)
+    );
+
+    exercise_dev(&dev_c, "clean-v4-with-historical-v2-to-v3-migration");
+}

@@ -1649,6 +1649,7 @@ fn publish_compiled_application_lock(
         atomic_write_workspace(root, path, bytes)?;
     }
     cache_current_contract_source(source_path, root, lineage, version);
+    archive_compiled_migrations(root, compiled, version);
     let lock_path = workspace_lock_path(root, lock_path)?;
     atomic_write_absolute(&lock_path, compiled.lock.canonical_bytes())?;
     Ok(())
@@ -1678,6 +1679,7 @@ fn publish_compiled_project_lock(
         }
     }
     cache_current_contract_source(source_path, root, lineage, version);
+    archive_compiled_migrations(root, compiled, version);
     let lock_path = workspace_lock_path(root, None)?;
     atomic_write_absolute(&lock_path, compiled.lock.canonical_bytes())
 }
@@ -3262,16 +3264,63 @@ fn cache_current_contract_source(source_path: &Path, root: &Path, lineage: &str,
             contract_source.as_bytes(),
         );
     }
-    // Once an application has evolved past v1, also persist the current version's
-    // source in version-controlled `generated/lineage/` so a fresh checkout
-    // without `.riffdb/` can continue evolving to v{N+1} and replay `riffdb dev`.
-    if version > 1 {
-        let gen_dir = generated_lineage_dir(root);
-        if fs::create_dir_all(&gen_dir).is_ok() {
+    // Persist the current contract source in version-controlled `generated/lineage/`
+    // starting at v1 so a teammate checking out v1 without `.riffdb/` who upgrades
+    // directly to v2 retains `v1.riff` for `riffdb dev` lineage replay.
+    let gen_dir = generated_lineage_dir(root);
+    if fs::create_dir_all(&gen_dir).is_ok() {
+        let _ = atomic_write_absolute(
+            &gen_dir.join(format!("v{version}.riff")),
+            contract_source.as_bytes(),
+        );
+    }
+}
+
+fn archive_compiled_migrations(
+    root: &Path,
+    compiled: &CompiledSymbolicApplication,
+    target_version: u64,
+) {
+    if compiled.lock.migrations().is_empty() {
+        return;
+    }
+    let gen_dir = generated_lineage_dir(root);
+    if fs::create_dir_all(&gen_dir).is_err() {
+        return;
+    }
+    for entry in compiled.lock.migrations() {
+        let from_ver = entry.parent_version().get();
+        if let Ok(source_bytes) = read_workspace_file(
+            root,
+            entry.source_path(),
+            riffdb_contract_ir::MAX_MIGRATION_SOURCE_BYTES_V1,
+        ) {
             let _ = atomic_write_absolute(
-                &gen_dir.join(format!("v{version}.riff")),
-                contract_source.as_bytes(),
+                &gen_dir.join(format!("v{from_ver}-to-v{target_version}.riffm")),
+                &source_bytes,
             );
+        }
+        if let Some((_, bundle_bytes)) = compiled
+            .outputs
+            .iter()
+            .find(|(path, _)| path == entry.migration_artifact_path())
+        {
+            let _ = atomic_write_absolute(
+                &gen_dir.join(format!(
+                    "v{from_ver}-to-v{target_version}.riffdb.migration.bundle"
+                )),
+                bundle_bytes,
+            );
+        }
+        let parent_dest = gen_dir.join(format!("v{from_ver}.riffdb.contract.bundle"));
+        if !parent_dest.is_file()
+            && let Ok(parent_bytes) = read_workspace_file(
+                root,
+                entry.parent_artifact_path(),
+                riffdb_contract_ir::MAX_BUNDLE_BYTES,
+            )
+        {
+            let _ = atomic_write_absolute(&parent_dest, &parent_bytes);
         }
     }
 }
