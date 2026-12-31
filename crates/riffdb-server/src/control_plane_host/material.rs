@@ -38,7 +38,7 @@ pub(crate) struct ApplicationTls {
 }
 
 fn algorithms() -> &'static [&'static dyn SignatureVerificationAlgorithm] {
-    tokio_rustls::rustls::crypto::ring::default_provider()
+    crate::ring_crypto_provider()
         .signature_verification_algorithms
         .all
 }

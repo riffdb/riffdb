@@ -7588,7 +7588,7 @@ fn load_tls_snapshot(
     let private_key = Zeroizing::new(private_key);
     let private_key = PrivateKeyDer::from_pem_reader(io::Cursor::new(private_key.as_slice()))
         .map_err(|_| DaemonError::TlsConfiguration)?;
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_crypto_provider());
     let builder = match alpn_profile {
         TlsAlpnProfile::Http2 => {
             tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))

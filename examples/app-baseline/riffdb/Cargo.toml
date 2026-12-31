@@ -21,7 +21,7 @@ riffdb-storage-redb = { path = "../../../crates/riffdb-storage-redb", version = 
 riffdb-ticketdesk = { path = "../../ticketdesk", version = "0.3.0", default-features = false }
 riffdb-types = { path = "../../../crates/riffdb-types", version = "0.3.0", default-features = false }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "time"] }
-tonic = { version = "=0.14.9", default-features = false, features = ["channel", "codegen"] }
+tonic = { version = "=0.14.11", default-features = false, features = ["channel", "codegen"] }
 
 [lints]
 workspace = true

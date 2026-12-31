@@ -22,12 +22,12 @@ tokio = { version = "=1.54.1", default-features = false, features = ["macros", "
 # language recorder on the load machine shares (ADR-0385 decision 12).
 rustix = { version = "=1.1.4", default-features = false, features = ["std", "time"] }
 serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.158", default-features = false, features = ["std"] }
 # Endurance evidence binds every document by SHA-256 (ADR-0385 decision 18).
-sha2 = { version = "=0.11.1", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
 # The committed check decodes base64 so a topology cannot hide in it
 # (ADR-0386 decision 6).
-base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }
+base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 riffdb-api-mcp = { path = "../riffdb-api-mcp", version = "0.3.0", default-features = false }
@@ -61,11 +61,11 @@ riffdb-query-compiler = { path = "../riffdb-query-compiler", version = "0.3.0", 
 riffdb-query-executor = { path = "../riffdb-query-executor", version = "0.3.0", default-features = false, features = ["test-fixtures"] }
 riffdb-riffql-syntax = { path = "../riffdb-riffql-syntax", version = "0.3.0", default-features = false }
 riffdb-server = { path = "../riffdb-server", version = "0.3.0", default-features = false, features = ["test-fixtures"] }
-prost = { version = "=0.14.4", default-features = false, features = ["std"] }
-proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+prost = { version = "=0.14.6", default-features = false, features = ["std"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
 toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde", "std"] }
-tonic = { version = "=0.14.9", default-features = false, features = ["channel", "tls-ring"] }
+tonic = { version = "=0.14.11", default-features = false, features = ["channel", "tls-ring"] }
 
 [[test]]
 name = "multi_node_endurance"

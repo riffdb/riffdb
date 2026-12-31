@@ -233,7 +233,7 @@ impl MemberTls {
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
         (!store.is_empty() && !chain.is_empty()).then(|| Self {
-            provider: Arc::new(tokio_rustls::rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::ring_crypto_provider()),
             roots: Arc::new(store),
             crls,
             parsed_crls,

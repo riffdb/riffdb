@@ -12,12 +12,12 @@ test-fixtures = []
 
 [dependencies]
 riffdb-errors = { version = "0.3.0", path = "../riffdb-errors", default-features = false }
-prost = { version = "0.14.4", default-features = false, features = ["std"] }
+prost = { version = "0.14.6", default-features = false, features = ["std"] }
 riffdb-contract-ir = { version = "0.3.0", path = "../riffdb-contract-ir" }
 riffdb-proto = { version = "0.3.0", path = "../riffdb-proto" }
 riffdb-query-ir = { version = "0.3.0", path = "../riffdb-query-ir", default-features = false }
 riffdb-types = { version = "0.3.0", path = "../riffdb-types" }
-sha2 = { version = "=0.11.1", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
 
 [dev-dependencies]
 riffdb-contract-compiler = { version = "0.3.0", path = "../riffdb-contract-compiler" }

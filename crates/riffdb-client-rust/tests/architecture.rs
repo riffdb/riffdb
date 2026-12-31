@@ -88,23 +88,25 @@ fn client_depends_only_on_proto_tonic_types_errors_and_config() {
 fn reviewed_transport_and_entropy_graph_remains_exact() {
     let manifest = include_str!("../Cargo.toml");
     assert!(manifest.contains("default = []"));
-    assert!(manifest.contains("getrandom = { version = \"=0.3.4\", default-features = false }"));
+    assert!(manifest.contains("getrandom = { version = \"=0.4.4\", default-features = false }"));
     assert!(manifest.contains(
-        "tonic = { version = \"=0.14.9\", default-features = false, features = [\"channel\", \"codegen\", \"tls-ring\"] }"
+        "tonic = { version = \"=0.14.11\", default-features = false, features = [\"channel\", \"codegen\", \"tls-ring\"] }"
     ));
-    assert!(manifest.contains("tonic-prost = { version = \"=0.14.9\", default-features = false }"));
+    assert!(
+        manifest.contains("tonic-prost = { version = \"=0.14.11\", default-features = false }")
+    );
     assert!(manifest.contains(
-        "zeroize = { version = \"=1.9.1\", default-features = false, features = [\"alloc\"] }"
+        "zeroize = { version = \"=1.9.2\", default-features = false, features = [\"alloc\"] }"
     ));
     assert!(manifest.contains("default-features = false, features = [\"client\"]"));
     assert!(manifest.contains(
         "riffdb-config = { version = \"0.3.0\", path = \"../riffdb-config\", default-features = false }"
     ));
     assert!(manifest.contains(
-        "rustls-pki-types = { version = \"=1.15.1\", default-features = false, features = [\"std\"] }"
+        "rustls-pki-types = { version = \"=1.16.0\", default-features = false, features = [\"std\"] }"
     ));
     assert!(manifest.contains(
-        "rustls-webpki = { version = \"=0.103.16\", default-features = false, features = [\"std\"] }"
+        "rustls-webpki = { version = \"=0.103.17\", default-features = false, features = [\"std\"] }"
     ));
     for forbidden in [
         "base64 =",

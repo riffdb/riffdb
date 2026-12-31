@@ -72,11 +72,11 @@ fn direct_dependency_slice_is_exact() {
         dependency_lines,
         [
             "riffdb-observability = { version = \"0.3.0\", path = \"../riffdb-observability\", default-features = false }",
-            "base64 = { version = \"=0.22.1\", default-features = false, features = [\"alloc\"] }",
-            "getrandom = { version = \"=0.3.4\", default-features = false }",
+            "base64 = { version = \"=0.23.1\", default-features = false, features = [\"alloc\"] }",
+            "getrandom = { version = \"=0.4.4\", default-features = false }",
             "riffdb-storage-api = { version = \"0.3.0\", path = \"../riffdb-storage-api\", default-features = false }",
             "riffdb-types = { version = \"0.3.0\", path = \"../riffdb-types\", default-features = false }",
-            "zeroize = { version = \"=1.9.1\", default-features = false, features = [\"alloc\"] }",
+            "zeroize = { version = \"=1.9.2\", default-features = false, features = [\"alloc\"] }",
         ]
     );
     for forbidden in [
@@ -100,7 +100,7 @@ fn reviewed_dependency_owners_and_lock_entries_are_frozen() {
     let registries = [
         (
             "base64",
-            "base64 = { version = \"=0.22.1\", default-features = false, features = [\"alloc\"] }",
+            "base64 = { version = \"=0.23.1\", default-features = false, features = [\"alloc\"] }",
             [
                 "riffdb-api-grpc",
                 "riffdb-api-mcp",
@@ -125,7 +125,7 @@ fn reviewed_dependency_owners_and_lock_entries_are_frozen() {
         ),
         (
             "zeroize",
-            "zeroize = { version = \"=1.9.1\", default-features = false, features = [\"alloc\"] }",
+            "zeroize = { version = \"=1.9.2\", default-features = false, features = [\"alloc\"] }",
             [
                 "riffdb-auth",
                 "riffdb-cli",
@@ -159,9 +159,9 @@ fn reviewed_dependency_owners_and_lock_entries_are_frozen() {
         "reviewed ADR-0018 getrandom owners changed"
     );
     for exact_entry in [
-        "name = \"base64\"\nversion = \"0.22.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6\"",
-        "name = \"getrandom\"\nversion = \"0.3.4\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd\"",
-        "name = \"zeroize\"\nversion = \"1.9.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879\"",
+        "name = \"base64\"\nversion = \"0.23.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5\"",
+        "name = \"getrandom\"\nversion = \"0.4.4\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f\"",
+        "name = \"zeroize\"\nversion = \"1.9.2\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa\"",
     ] {
         assert!(
             LOCKFILE.contains(exact_entry),
@@ -283,7 +283,7 @@ fn retained_opaque_credential_stays_auth_owned_and_non_exposing() {
     assert!(implementation.contains("pub fn new(bytes: &[u8])"));
     assert!(implementation.contains("pub fn borrow(&self) -> OpaqueCredential<'_>"));
     let zeroize_row =
-        "zeroize = { version = \"=1.9.1\", default-features = false, features = [\"alloc\"] }";
+        "zeroize = { version = \"=1.9.2\", default-features = false, features = [\"alloc\"] }";
     let allowed = [
         "riffdb-auth",
         "riffdb-cli",

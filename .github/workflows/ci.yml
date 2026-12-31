@@ -254,7 +254,7 @@ jobs:
         run: |
           source scripts/tool-versions
           npm ci --prefix clients/typescript/runtime --ignore-scripts
-          python3 -m pip install maturin==1.14.1 uv==0.12.14 mypy
+          python3 -m pip install maturin==1.17.3 uv==0.12.14 mypy
           cargo install --locked --version "$RIFFDB_CARGO_NEXTEST_VERSION" cargo-nextest
       - name: Check generated artifacts and SDK runtimes
         run: |

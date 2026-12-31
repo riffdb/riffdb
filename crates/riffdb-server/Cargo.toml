@@ -48,10 +48,10 @@ required-features = ["test-fixtures"]
 [dependencies]
 # Existing HTTP stack: direct pins expose already-enabled client/http1/tokio
 # capabilities; these add no transport feature or crypto provider.
-hyper = { version = "=1.12.0", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }
+hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "=0.1.23", default-features = false, features = ["tokio"] }
 http-body-util = { version = "=0.1.5", default-features = false }
-httpdate = { version = "=1.0.3", default-features = false }
+httpdate = { version = "=1.0.4", default-features = false }
 # ADR-0342: official signal encoders/bridges; transport and bounded workers stay here.
 opentelemetry = { version = "=0.33.1", default-features = false, features = ["logs", "trace"] }
 opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["logs", "trace"] }
@@ -61,13 +61,13 @@ tracing-opentelemetry = { version = "=0.34.0", default-features = false }
 # The exporter transport trait has no concrete HTTP/TLS backend enabled.
 opentelemetry-http = { version = "=0.33.1", default-features = false }
 # ADR-0341: server-owned subscriber and bounded off-thread operator output.
-tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["std", "registry", "fmt", "json"] }
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["std", "registry", "fmt", "json"] }
 # Reuse the directory-custody dependency admitted by ADR-0265/0266.
 cap-std = { version = "=4.0.3", default-features = false }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["async-await", "std"] }
-getrandom = { version = "=0.3.4", default-features = false }
+getrandom = { version = "=0.4.4", default-features = false }
 riffdb-auth = { version = "0.3.0", path = "../riffdb-auth", default-features = false }
 riffdb-api-mcp = { version = "0.3.0", path = "../riffdb-api-mcp", default-features = false, features = ["streamable-http"] }
 riffdb-api-grpc = { version = "0.3.0", path = "../riffdb-api-grpc", default-features = false, features = ["server", "client"] }
@@ -93,18 +93,18 @@ riffdb-service = { version = "0.3.0", path = "../riffdb-service", default-featur
 riffdb-storage-api = { version = "0.3.0", path = "../riffdb-storage-api", default-features = false }
 riffdb-storage-redb = { version = "0.3.0", path = "../riffdb-storage-redb", default-features = false, features = ["projection-source-driver"] }
 riffdb-types = { version = "0.3.0", path = "../riffdb-types", default-features = false }
-rustls-pki-types = { version = "=1.15.1", default-features = false, features = ["std"] }
-rustls-webpki = { version = "=0.103.16", default-features = false, features = ["std"] }
+rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["std"] }
+rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
 serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.158", default-features = false, features = ["std"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = { version = "=0.1.19", default-features = false, features = ["net"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["logging", "ring", "tls12"] }
 toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde", "std"] }
-tonic = { version = "=0.14.9", default-features = false, features = ["router", "server", "tls-ring"] }
+tonic = { version = "=0.14.11", default-features = false, features = ["router", "server", "tls-ring"] }
 tower-service = { version = "=0.3.3", default-features = false }
-zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
-tikv-jemallocator = "=0.7.0"
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+tikv-jemallocator = "=0.8.0"
 
 [dev-dependencies]
 riffdb-config = { version = "0.3.0", path = "../riffdb-config", default-features = false, features = ["test-fixtures"] }
@@ -122,18 +122,18 @@ riffdb-storage-redb = { version = "0.3.0", path = "../riffdb-storage-redb", defa
 riffdb-testkit = { version = "0.3.0", path = "../riffdb-testkit", default-features = false }
 riffdb-testkit-server = { version = "0.3.0", path = "../riffdb-testkit-server", default-features = false }
 # Test-only: speaks the control-plane protocol as an unauthorised caller.
-tonic-prost = { version = "=0.14.9", default-features = false }
+tonic-prost = { version = "=0.14.11", default-features = false }
 # Test-only: sends a control request past its deadline over plain HTTP/2, which
 # a tonic client would time out locally before sending.
-hyper = { version = "=1.12.0", default-features = false, features = ["client", "http2"] }
+hyper = { version = "=1.13.1", default-features = false, features = ["client", "http2"] }
 # Test-only: classifies a crashed store and builds its engine-repaired oracle.
 redb = { version = "=5.0.0", default-features = false, features = ["std"] }
 # Test-only: re-seals a relabelled peer frame's footer checksum.
-sha2 = { version = "=0.11.1", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
 tempfile = { workspace = true }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
 # Test-only: explores cutover hold gate schedules, as riffdb-conflict does.
-shuttle = { version = "0.9.1", default-features = false }
+shuttle = { version = "0.9.12", default-features = false }
 
 [[test]]
 name = "p1_riffdbd_restart"

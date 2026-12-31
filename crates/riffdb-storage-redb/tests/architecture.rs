@@ -330,7 +330,7 @@ fn dependency_surface_keeps_redb_private_and_excludes_infrastructure_assemblies(
     assert!(manifest.contains(
         "redb = { version = \"=5.0.0\", default-features = false, features = [\"std\"] }"
     ));
-    assert!(manifest.contains("sha2 = { version = \"=0.11.1\", default-features = false }"));
+    assert!(manifest.contains("sha2 = { version = \"=0.11.3\", default-features = false }"));
     assert!(manifest.contains(
         "riffdb-catalog = { version = \"0.3.0\", path = \"../riffdb-catalog\", default-features = false }"
     ));

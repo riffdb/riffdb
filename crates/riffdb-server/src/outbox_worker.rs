@@ -2486,14 +2486,13 @@ mod webhook_keep_alive_tests {
             .expect("chain");
         let key = PrivateKeyDer::from_pem_slice(bundle.server().private_key_pem().as_bytes())
             .expect("key");
-        let server = TlsServerConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .expect("server config");
+        let server =
+            TlsServerConfig::builder_with_provider(Arc::new(crate::ring_crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .expect("server config");
         TlsDestination {
             temp,
             ca,

@@ -14,7 +14,7 @@ test-fixtures = []
 riffdb-types = { version = "0.3.0", path = "../riffdb-types" }
 
 [dev-dependencies]
-proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

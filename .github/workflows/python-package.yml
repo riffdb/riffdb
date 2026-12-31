@@ -84,7 +84,7 @@ jobs:
         shell: bash
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
-          "${{ steps.py313.outputs.python-path }}" -m pip install maturin==1.14.1
+          "${{ steps.py313.outputs.python-path }}" -m pip install maturin==1.17.3
           ./scripts/build-python-sdist dist
       - name: Validate exact platform claims
         run: ./scripts/test-python-platform-matrix
@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: |
           source scripts/tool-versions
-          python3 -m pip install maturin==1.14.1 uv==0.12.14 mypy
+          python3 -m pip install maturin==1.17.3 uv==0.12.14 mypy
           cargo +1.99.1 install --locked --version "$RIFFDB_CARGO_DENY_VERSION" cargo-deny
           ./scripts/check-python-package
       - name: Write artifact receipt

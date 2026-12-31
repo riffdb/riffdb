@@ -17,6 +17,14 @@
 /// configuration.
 pub(crate) use riffdb_storage_redb::PRODUCTION_THREAD_STACK_BYTES;
 
+#[expect(
+    deprecated,
+    reason = "RiffDB selects the ring TLS provider without aws-lc-rs"
+)]
+pub(crate) fn ring_crypto_provider() -> tokio_rustls::rustls::crypto::CryptoProvider {
+    tokio_rustls::rustls::crypto::ring::default_provider()
+}
+
 mod activating_completion;
 mod application_export_adapter;
 mod application_reimport_adapter;

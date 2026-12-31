@@ -150,13 +150,16 @@ impl S3HttpClient {
         for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
             let _ = root_store.add(cert.clone());
         }
-        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|err| PortError::Permanent(format!("rustls protocol config failed: {err}")))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+        #[expect(
+            deprecated,
+            reason = "RiffDB selects the ring TLS provider without aws-lc-rs"
+        )]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| PortError::Permanent(format!("rustls protocol config failed: {err}")))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
         let https = HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)
             .https_or_http()

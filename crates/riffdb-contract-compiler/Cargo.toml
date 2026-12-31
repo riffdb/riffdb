@@ -15,7 +15,7 @@ riffdb-contract-syntax = { path = "../riffdb-contract-syntax", version = "0.3.0"
 riffdb-types = { path = "../riffdb-types", version = "0.3.0" }
 
 [dev-dependencies]
-proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

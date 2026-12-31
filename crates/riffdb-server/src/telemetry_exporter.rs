@@ -955,7 +955,7 @@ pub(crate) fn build_tls_client_config(
             store
         }
     };
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_crypto_provider());
     let mut client_config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| ())?

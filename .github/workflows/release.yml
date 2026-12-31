@@ -635,7 +635,7 @@ jobs:
             --expected-tag "${{ needs.version-gate.outputs.release_tag }}"
           install -m 0644 "$key_dir/release-allowed-signers" "$publication/riffdb-release-allowed-signers"
           install -m 0644 "$key_dir/driver-allowed-signers" "$publication/riffdb-driver-allowed-signers"
-          python3 -m pip install --quiet maturin==1.14.1 twine
+          python3 -m pip install --quiet maturin==1.17.3 twine
           ./scripts/build-python-sdist "$publication"
           ./scripts/publish-release-artifacts publish-registries \
             --publication "$publication" \

@@ -19,7 +19,7 @@ riffdb-client-rust = { path = "../../crates/riffdb-client-rust", version = "0.3.
 riffdb-auth = { path = "../../crates/riffdb-auth", version = "0.3.0", default-features = false }
 riffdb-types = { path = "../../crates/riffdb-types", version = "0.3.0", default-features = false }
 riffdb-proto = { path = "../../crates/riffdb-proto", version = "0.3.0", default-features = false }
-tonic = { version = "=0.14.9", default-features = false, features = ["channel", "codegen"] }
+tonic = { version = "=0.14.11", default-features = false, features = ["channel", "codegen"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time"] }
 
 [lints.rust]

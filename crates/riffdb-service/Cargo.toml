@@ -12,7 +12,7 @@ test-fixtures = ["riffdb-policy/test-fixtures"]
 
 [dependencies]
 riffdb-observability = { version = "0.3.0", path = "../riffdb-observability", default-features = false }
-base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }
+base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
 riffdb-auth = { version = "0.3.0", path = "../riffdb-auth", default-features = false }
 riffdb-application = { version = "0.3.0", path = "../riffdb-application", default-features = false }
 riffdb-catalog = { version = "0.3.0", path = "../riffdb-catalog", default-features = false }
@@ -31,7 +31,7 @@ riffdb-query-module = { version = "0.3.0", path = "../riffdb-query-module", defa
 riffdb-riffql-syntax = { version = "0.3.0", path = "../riffdb-riffql-syntax", default-features = false }
 riffdb-types = { version = "0.3.0", path = "../riffdb-types", default-features = false }
 serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.158", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 riffdb-commit = { version = "0.3.0", path = "../riffdb-commit", default-features = false, features = ["simulation"] }

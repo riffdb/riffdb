@@ -1167,7 +1167,7 @@ mod tests {
                 .add(cert.expect("parse ca cert"))
                 .expect("add ca cert");
         }
-        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::ring_crypto_provider());
         let client_config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("protocol versions")
