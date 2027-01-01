@@ -3506,7 +3506,18 @@ fn command_binding_write_graph_bytes(
             .ok_or(IrValidationError::InvalidReference {
                 kind: "command write graph entity",
             })?;
-    let unaggregated_single = capped_record_value_bytes(entity.record(), schema)?;
+    let (expressions_by_field, unconditional_expressions_by_field) =
+        binding_field_expression_maps(entity, binding, active_instructions, true);
+    let empty_aggregate = BTreeMap::new();
+    let (unaggregated_with_constants, _) = charge_record_fields_with_constants(
+        entity.record(),
+        expressions,
+        &empty_aggregate,
+        &unconditional_expressions_by_field,
+        schema,
+    )?;
+    let unaggregated_single =
+        unaggregated_with_constants.min(capped_record_value_bytes(entity.record(), schema)?);
     let unaggregated = checked_index_derivation_mul(
         2,
         checked_index_derivation_mul(unaggregated_single, copies)?,
@@ -3521,8 +3532,6 @@ fn command_binding_write_graph_bytes(
     }) else {
         return Ok(unaggregated);
     };
-    let (expressions_by_field, unconditional_expressions_by_field) =
-        binding_field_expression_maps(entity, binding, active_instructions, true);
     let (per_record_fixed, sources) = charge_record_fields_with_constants(
         entity.record(),
         expressions,
@@ -3559,10 +3568,23 @@ fn command_event_write_graph_bytes(
         (Some(exp), true) => exp.maximum_elements(),
         _ => 1,
     };
-    let unaggregated_payload = checked_index_derivation_mul(
-        capped_record_value_bytes(declared.payload(), schema)?,
-        copies,
+    let mappings = event
+        .payload()
+        .fields()
+        .iter()
+        .map(|mapping| (mapping.field_id(), mapping.expression()))
+        .collect::<BTreeMap<_, _>>();
+    let empty_aggregate = BTreeMap::new();
+    let (unaggregated_with_constants, _) = charge_record_fields_with_constants(
+        declared.payload(),
+        expressions,
+        &empty_aggregate,
+        &mappings,
+        schema,
     )?;
+    let unaggregated_single =
+        unaggregated_with_constants.min(capped_record_value_bytes(declared.payload(), schema)?);
+    let unaggregated_payload = checked_index_derivation_mul(unaggregated_single, copies)?;
     let outbox_refs = checked_index_derivation_mul(OUTBOX_EVENT_REFERENCE_BYTES, copies)?;
     let Some((_, aggregate_bytes)) = expansion.and_then(|exp| {
         repeated
@@ -3574,12 +3596,6 @@ fn command_event_write_graph_bytes(
     }) else {
         return checked_index_derivation_add(unaggregated_payload, outbox_refs);
     };
-    let mappings = event
-        .payload()
-        .fields()
-        .iter()
-        .map(|mapping| (mapping.field_id(), mapping.expression()))
-        .collect::<BTreeMap<_, _>>();
     let (per_event_fixed, sources) = charge_record_fields_with_constants(
         declared.payload(),
         expressions,

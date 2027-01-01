@@ -235,11 +235,7 @@ pub(super) async fn execute_tokenized_named_query(
     {
         Ok(observed) => observed,
         Err(error) => {
-            let Some(code) = exact_projection_application_code(error) else {
-                let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
-                return Err(finish_failure(&service, &context, &begun, failure).await);
-            };
-            let failure = application_validation_failure(ValidationCode::InvalidValue, code);
+            let failure = super::exact_projection_service_failure(&service, OPERATION, error);
             return Err(finish_failure(&service, &context, &begun, failure).await);
         }
     };

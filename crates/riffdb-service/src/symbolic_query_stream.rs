@@ -884,13 +884,8 @@ async fn execute_one_stream_page(
                         }
                         Err(LongPatternPreparationError::Query(error)) => Err(error),
                         Err(LongPatternPreparationError::Provider(error)) => {
-                            let Some(code) = exact_projection_application_code(error) else {
-                                return Err(Err(service
-                                    .internal_failure(OPERATION, InternalDefect::ProofMismatch)));
-                            };
-                            return Err(Err(application_validation_failure(
-                                ValidationCode::InvalidValue,
-                                code,
+                            return Err(Err(super::exact_projection_service_failure(
+                                service, OPERATION, error,
                             )));
                         }
                     }

@@ -95,6 +95,7 @@
 - [Control-Plane Configuration](operations/CONTROL-PLANE-CONFIGURATION.md)
 - [Cluster Administration](operations/CLUSTER-ADMINISTRATION.md)
 - [Multiple Databases](operations/MULTIPLE-DATABASES.md)
+- [Operating Envelope](operations/OPERATING-ENVELOPE.md)
 - [Startup Integrity and Clean Restarts](operations/STARTUP-INTEGRITY.md)
 - [Backup and Restore](backup-restore.md)
 - [Symbolic Application Export](operations/APPLICATION-EXPORT.md)

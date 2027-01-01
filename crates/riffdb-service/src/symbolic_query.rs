@@ -5331,11 +5331,7 @@ async fn execute_exact_predicate_named_query(
     {
         Ok(observed) => observed,
         Err(error) => {
-            let Some(code) = exact_projection_application_code(error) else {
-                let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
-                return Err(finish_failure(&service, &context, &begun, failure).await);
-            };
-            let failure = application_validation_failure(ValidationCode::InvalidValue, code);
+            let failure = exact_projection_service_failure(&service, OPERATION, error);
             return Err(finish_failure(&service, &context, &begun, failure).await);
         }
     };
@@ -5815,11 +5811,7 @@ async fn execute_exact_named_query(
     {
         Ok(observed) => observed,
         Err(error) => {
-            let Some(code) = exact_projection_application_code(error) else {
-                let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
-                return Err(finish_failure(&service, &context, &begun, failure).await);
-            };
-            let failure = application_validation_failure(ValidationCode::InvalidValue, code);
+            let failure = exact_projection_service_failure(&service, OPERATION, error);
             return Err(finish_failure(&service, &context, &begun, failure).await);
         }
     };
@@ -5983,6 +5975,18 @@ async fn execute_exact_provider_with_readiness<T>(
         },
     )
     .await
+}
+
+pub(crate) fn exact_projection_service_failure(
+    service: &RiffDbServiceInner,
+    operation: ServiceOperationV1,
+    error: ExactTextProjectionPortError,
+) -> ServiceFailure {
+    match exact_projection_application_code(error) {
+        Some(ApplicationErrorCode::ResponseTooLarge) => ServiceFailure::ResponseTooLarge,
+        Some(code) => application_validation_failure(ValidationCode::InvalidValue, code),
+        None => service.internal_failure(operation, InternalDefect::ProofMismatch),
+    }
 }
 
 /// Maps an exact-provider refusal that survived the bounded readiness wait.
@@ -7361,13 +7365,8 @@ async fn execute_compiled_query(
                         }
                         Err(LongPatternPreparationError::Query(error)) => Err(error),
                         Err(LongPatternPreparationError::Provider(error)) => {
-                            let Some(code) = exact_projection_application_code(error) else {
-                                return Err(Err(service
-                                    .internal_failure(OPERATION, InternalDefect::ProofMismatch)));
-                            };
-                            return Err(Err(application_validation_failure(
-                                ValidationCode::InvalidValue,
-                                code,
+                            return Err(Err(exact_projection_service_failure(
+                                service, OPERATION, error,
                             )));
                         }
                     }
@@ -8414,6 +8413,9 @@ fn cached_query_target_template(
                 let maximum = match step.access() {
                     QueryAccessKind::PartitionSetIndex { scan_ceiling, .. } => {
                         u64::from(*scan_ceiling)
+                    }
+                    QueryAccessKind::LongPatternCandidate { pattern, .. } => {
+                        u64::from(pattern.bounds().rows())
                     }
                     _ => step.maximum_rows(),
                 };
@@ -9615,10 +9617,27 @@ query SearchUsers(
                 ExactTextProjectionPortError::Diverged,
                 Some(ApplicationErrorCode::ProjectionDiverged),
             ),
+            (
+                ExactTextProjectionPortError::ResponseTooLarge,
+                Some(ApplicationErrorCode::ResponseTooLarge),
+            ),
             (ExactTextProjectionPortError::Integrity, None),
         ];
         for (error, expected) in mappings {
             assert_eq!(exact_projection_application_code(error), expected);
+            if matches!(error, ExactTextProjectionPortError::ResponseTooLarge) {
+                // `PublicErrorKind::Validation` rejects `ResponseTooLarge` hints, so
+                // `exact_projection_service_failure` must route it to `ServiceFailure::ResponseTooLarge`
+                // rather than falling back to `InputInvalid`.
+                assert!(
+                    PublicError::validation(ValidationIssues::one(ValidationIssue::new(
+                        ValidationCode::InvalidValue,
+                        ValidationPath::root(),
+                    )))
+                    .with_application_code_hint(ApplicationErrorCode::ResponseTooLarge)
+                    .is_err()
+                );
+            }
         }
     }
 

@@ -1284,7 +1284,12 @@ fn minimum_scan_budget_for_candidate_program(
     program
         .steps()
         .iter()
-        .map(riffdb_query_ir::QueryAccessStep::maximum_rows)
+        .map(|step| match step.access() {
+            riffdb_query_ir::QueryAccessKind::LongPatternCandidate { pattern, .. } => {
+                u64::from(pattern.bounds().rows())
+            }
+            _ => step.maximum_rows(),
+        })
         .max()
         .unwrap_or(1)
         .max(1)
@@ -1481,6 +1486,9 @@ fn verify_program_against_grant(
             match step.access() {
                 riffdb_query_ir::QueryAccessKind::PartitionSetIndex { scan_ceiling, .. } => {
                     u64::from(*scan_ceiling)
+                }
+                riffdb_query_ir::QueryAccessKind::LongPatternCandidate { pattern, .. } => {
+                    u64::from(pattern.bounds().rows())
                 }
                 _ => step.maximum_rows(),
             }
