@@ -2895,3 +2895,344 @@ riffdb query run-named ListTodos --param workspace_id=018f0f8b-7c6d-7e31-8a4f-00
 
     exercise_dev(&dev_c, "clean-v4-with-historical-v2-to-v3-migration");
 }
+
+#[test]
+fn starterless_init_manifest_sync_and_generated_ts_nonstrict_compile() {
+    let dir = tempfile::TempDir::with_prefix("riffdb-starterless-sync-").expect("tempdir");
+    let app_dir = dir.path().join("todos");
+    fs::create_dir_all(&app_dir).expect("mkdir todos");
+
+    // 1. Starter-less init (`roles: []`).
+    let init = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["init", "todos", "--generator", "typescript"])
+        .output()
+        .expect("riffdb init todos");
+    assert!(
+        init.status.success(),
+        "riffdb init failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&init.stdout),
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let manifest_path = app_dir.join("riffdb.application.json");
+
+    // 2. Bare `--sync-manifest` on a zero-role manifest MUST fail closed with RDB-AR013
+    //    (not RDB-AR012 "declares multiple roles ()") and preserve `roles: []`.
+    let zero_sync = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check", "--sync-manifest"])
+        .output()
+        .expect("riffdb check --sync-manifest on zero-role manifest");
+    assert!(
+        !zero_sync.status.success(),
+        "zero-role --sync-manifest without --sync-role must fail closed"
+    );
+    let zero_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&zero_sync.stdout),
+        String::from_utf8_lossy(&zero_sync.stderr)
+    );
+    assert!(
+        zero_out.contains("RDB-AR013"),
+        "expected RDB-AR013 for zero declared roles, got:\n{zero_out}"
+    );
+    assert!(
+        !zero_out.contains("multiple roles"),
+        "zero-role diagnostic must not claim multiple roles:\n{zero_out}"
+    );
+    assert!(
+        zero_out.contains("--sync-role TodosApplication"),
+        "zero-role diagnostic must advise creating initial role with --sync-role:\n{zero_out}"
+    );
+    let unchanged_manifest: Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
+            .expect("parse manifest");
+    assert_eq!(
+        unchanged_manifest["roles"]
+            .as_array()
+            .expect("roles array")
+            .len(),
+        0,
+        "failed zero-role --sync-manifest must not silently invent a role"
+    );
+
+    // 3. Author a contract command and query, confirm bare `--sync-manifest` STILL fails closed,
+    //    then explicitly create the initial role via `--sync-manifest --sync-role TodosApplication`.
+    let contract_source = r#"contract Todos version 1 {
+  entity Todo {
+    key (org_id: uuid, todo_id: string<64>)
+    field title: string<128>
+    field completed: bool
+    index by_org (org_id, todo_id) cover (title, completed)
+  }
+
+  aggregate Todos {
+    root Todo
+    partition_by org_id
+    conflict_key (org_id, todo_id)
+  }
+
+  command CreateTodo {
+    input idempotency_key: string<128>
+    input org_id: uuid
+    input todo_id: string<64>
+    input title: string<128>
+    idempotency_key idempotency_key
+    create Todo(org_id, todo_id) as todo else TodoExists { todo_id: todo_id }
+    set todo.title = title
+    set todo.completed = false
+    return Created { todo_id: todo_id }
+  }
+}
+"#;
+    fs::write(app_dir.join("riffdb/contract.riff"), contract_source).expect("write contract");
+    fs::create_dir_all(app_dir.join("riffdb/queries")).expect("mkdir queries");
+    fs::write(
+        app_dir.join("riffdb/queries/list_todos.riffq"),
+        r#"query ListTodos($org_id: Todo.org_id) {
+  many todos from Todo
+    where org_id == $org_id
+    order by todo_id asc
+    take 20
+  return Found {
+    todos: todos { todo_id title completed }
+  }
+  outcomes Found
+}
+"#,
+    )
+    .expect("write query");
+
+    let explicit_initial = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args([
+            "check",
+            "--sync-manifest",
+            "--sync-role",
+            "TodosApplication",
+        ])
+        .output()
+        .expect("riffdb check --sync-manifest --sync-role TodosApplication");
+    assert!(
+        explicit_initial.status.success(),
+        "explicit initial --sync-role must create role and pass check:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&explicit_initial.stdout),
+        String::from_utf8_lossy(&explicit_initial.stderr)
+    );
+    let synced_manifest: Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read synced manifest"))
+            .expect("parse synced manifest");
+    let roles = synced_manifest["roles"].as_array().expect("roles array");
+    assert_eq!(roles.len(), 1);
+    assert_eq!(roles[0]["name"], "TodosApplication");
+    assert_eq!(roles[0]["commands"], serde_json::json!(["CreateTodo"]));
+    assert_eq!(roles[0]["queries"], serde_json::json!(["ListTodos"]));
+
+    // 4. Generated TypeScript bindings MUST compile cleanly under BOTH strict: true and strict: false.
+    let generated_ts = app_dir.join("generated/typescript/client.ts");
+    assert!(
+        generated_ts.is_file(),
+        "expected generated TypeScript client at {}",
+        generated_ts.display()
+    );
+    let tsc = workspace_root().join("clients/typescript/runtime/node_modules/.bin/tsc");
+    assert!(
+        tsc.is_file(),
+        "expected checked-in tsc at {}",
+        tsc.display()
+    );
+    for strict_mode in [true, false] {
+        let tsconfig_name = if strict_mode {
+            "tsconfig.strict.json"
+        } else {
+            "tsconfig.nonstrict.json"
+        };
+        fs::write(
+            app_dir.join(tsconfig_name),
+            serde_json::json!({
+                "compilerOptions": {
+                    "target": "ES2022",
+                    "module": "NodeNext",
+                    "moduleResolution": "NodeNext",
+                    "strict": strict_mode,
+                    "noEmit": true,
+                    "skipLibCheck": true
+                },
+                "include": ["generated/typescript/client.ts"]
+            })
+            .to_string(),
+        )
+        .expect("write tsconfig");
+        let tsc_out = Command::new(&tsc)
+            .current_dir(&app_dir)
+            .args(["--project", tsconfig_name])
+            .output()
+            .expect("run tsc");
+        assert!(
+            tsc_out.status.success(),
+            "generated TypeScript client failed tsc (strict={strict_mode}):\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&tsc_out.stdout),
+            String::from_utf8_lossy(&tsc_out.stderr)
+        );
+    }
+
+    // 5. With one role already declared, an unknown `--sync-role` MUST fail closed with RDB-AR001
+    //    (never silently create an extra role), while bare `--sync-manifest` targets the sole role.
+    let unknown_role = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check", "--sync-manifest", "--sync-role", "TypoRole"])
+        .output()
+        .expect("unknown --sync-role");
+    assert!(!unknown_role.status.success());
+    let unknown_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&unknown_role.stdout),
+        String::from_utf8_lossy(&unknown_role.stderr)
+    );
+    assert!(
+        unknown_out.contains("RDB-AR001"),
+        "expected RDB-AR001 for unknown --sync-role on non-empty roles:\n{unknown_out}"
+    );
+    let after_unknown: Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
+            .expect("parse manifest");
+    assert_eq!(after_unknown["roles"].as_array().expect("roles").len(), 1);
+
+    // Add a second role -> bare `--sync-manifest` fails closed with RDB-AR012 naming both roles.
+    let mut multi_manifest = after_unknown;
+    let mut second_role = multi_manifest["roles"][0].clone();
+    second_role["name"] = serde_json::json!("TodosAuditor");
+    second_role["commands"] = serde_json::json!([]);
+    multi_manifest["roles"]
+        .as_array_mut()
+        .expect("roles")
+        .push(second_role);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&multi_manifest).expect("encode multi manifest"),
+    )
+    .expect("write multi manifest");
+    let multi_sync = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check", "--sync-manifest"])
+        .output()
+        .expect("multi-role --sync-manifest");
+    assert!(!multi_sync.status.success());
+    let multi_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&multi_sync.stdout),
+        String::from_utf8_lossy(&multi_sync.stderr)
+    );
+    assert!(
+        multi_out.contains("RDB-AR012")
+            && multi_out.contains("TodosApplication")
+            && multi_out.contains("TodosAuditor"),
+        "expected RDB-AR012 naming both declared roles:\n{multi_out}"
+    );
+
+    // 6. RDB-AS011 for empty `query_modules` MUST include an actionable example of a query module.
+    let mut empty_modules = multi_manifest;
+    empty_modules["query_modules"] = serde_json::json!([]);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&empty_modules).expect("encode empty query_modules"),
+    )
+    .expect("write empty query_modules");
+    let missing_mod = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check"])
+        .output()
+        .expect("check empty query_modules");
+    assert!(!missing_mod.status.success());
+    let missing_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&missing_mod.stdout),
+        String::from_utf8_lossy(&missing_mod.stderr)
+    );
+    assert!(
+        missing_out.contains("RDB-AS011")
+            && missing_out.contains("at member `query_modules`")
+            && missing_out.contains("\"queries\": []")
+            && missing_out.contains("\"version\": 1"),
+        "RDB-AS011 must include a concrete query_modules example:\n{missing_out}"
+    );
+}
+
+#[test]
+fn missing_index_diagnostic_emits_concrete_contract_index_suggestion() {
+    let dir = tempfile::TempDir::with_prefix("riffdb-qp003-suggestion-").expect("tempdir");
+    let app_dir = dir.path().join("categories");
+    fs::create_dir_all(&app_dir).expect("mkdir categories");
+
+    let init = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["init", "categories", "--generator", "typescript"])
+        .output()
+        .expect("riffdb init categories");
+    assert!(init.status.success());
+
+    fs::write(
+        app_dir.join("riffdb/contract.riff"),
+        r#"contract Categories version 1 {
+  entity Category {
+    key (owner_id: uuid, category_id: uuid)
+    field name: string<64>
+  }
+
+  aggregate Categories {
+    root Category
+    partition_by owner_id
+    conflict_key (owner_id, category_id)
+  }
+}
+"#,
+    )
+    .expect("write contract");
+    fs::create_dir_all(app_dir.join("riffdb/queries")).expect("mkdir queries");
+    fs::write(
+        app_dir.join("riffdb/queries/list_categories.riffq"),
+        r#"query ListCategories($owner_id: Category.owner_id) {
+  many categories from Category
+    where owner_id == $owner_id
+    order by name asc
+    take 50
+  return Found {
+    categories: categories { category_id name }
+  }
+  outcomes Found
+}
+"#,
+    )
+    .expect("write query");
+
+    let mut manifest: Value = serde_json::from_slice(
+        &fs::read(app_dir.join("riffdb.application.json")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    manifest["query_modules"][0]["queries"] = serde_json::json!([
+        { "name": "ListCategories", "source": "riffdb/queries/list_categories.riffq" }
+    ]);
+    fs::write(
+        app_dir.join("riffdb.application.json"),
+        serde_json::to_vec_pretty(&manifest).expect("encode manifest"),
+    )
+    .expect("write manifest");
+
+    let check = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check", "--source-only"])
+        .output()
+        .expect("riffdb check --source-only");
+    assert!(!check.status.success(), "unindexed query must fail closed");
+    let out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(out.contains("RDB-QP003"), "expected RDB-QP003:\n{out}");
+    assert!(
+        out.contains("index by_owner_name (owner_id, name)"),
+        "RDB-QP003 help must include a concrete pasteable index declaration:\n{out}"
+    );
+}

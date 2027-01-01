@@ -906,6 +906,19 @@ test("driver transport handshakes with minimal contract identity and serializes 
                 created_at: "2024-03-31T12:00:00.000Z",
             },
         });
+        const envelopeJson = JSON.parse(JSON.stringify(result));
+        assert.equal(envelopeJson.applicationHead, "12");
+        assert.equal(envelopeJson.disposition, "page");
+        assert.deepEqual(envelopeJson.value, {
+            outcome: "Found",
+            todo: {
+                todo_id: "018f0f79-7b5e-7c03-9b12-b16f57a4c999",
+                revision: "4",
+                priority: 2,
+                created_at: "2024-03-31T12:00:00.000Z",
+            },
+        });
+        assert.throws(() => JSON.stringify({ ...value.todo }), TypeError);
         await driver.shutdown();
         delete process.env.RIFFDB_DRIVER_SOCKET;
         delete process.env.RIFFDB_ROLE;

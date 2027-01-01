@@ -128,7 +128,11 @@ locked role hashes in JSON when both are known.
 `RDB-AR011` reports a compiled command or named query that is not granted to any
 role in a non-empty `riffdb.application.json` manifest, together with a fix hint
 showing how to add the operation to `roles[].commands` or `roles[].queries` so
-generated SDK role clients and MCP roles can call it.
+generated SDK role clients and MCP roles can call it. `RDB-AR012` refuses
+`--sync-manifest` without `--sync-role <ROLE>` when a manifest declares multiple
+roles, and `RDB-AR013` refuses `--sync-manifest` without `--sync-role <ROLE>`
+when a starter-less manifest declares zero roles (`roles: []`), advising how to
+create the initial application role explicitly.
 
 Use JSON when an agent or editor needs deterministic fields:
 

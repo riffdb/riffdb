@@ -7,9 +7,12 @@ execution does not receive source text or perform access-path discovery.
 The v1 planner accepts only:
 
 - one exact partition parameter shared by every binding;
-- complete primary-key point reads for `one` and `maybe`;
+- complete primary-key point reads for `one` and `maybe` (the primary key
+  satisfies only complete-key equality lookups and dependent primary-key
+  batches; it is never scanned to satisfy `many` ordering);
 - bounded `many` reads whose equality/membership prefix and complete ordering
-  match one declared index;
+  match one explicitly declared secondary `index` (even when that index's
+  columns match or prefix the entity's primary key);
 - a bounded dependent primary-key batch where one earlier `many` field supplies
   exactly one complete-key component through `in`, the target bound does not
   exceed the source bound, and a missing-target outcome is declared;

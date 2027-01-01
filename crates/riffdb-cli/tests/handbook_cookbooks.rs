@@ -442,3 +442,37 @@ fn evolution_walkthrough_additive_v2_and_v3_migration_work_end_to_end() {
         String::from_utf8_lossy(&plan.stderr)
     );
 }
+
+#[test]
+fn command_invariant_cookbook_atomic_nullable_update_compiles() {
+    let cookbook = include_str!("../../../docs/contracts/COMMAND-INVARIANT-COOKBOOK.md");
+    let contract_block = extract_fenced_blocks(cookbook, "riff")
+        .into_iter()
+        .find(|block| block.contains("contract TodoWorkbench"))
+        .expect("COMMAND-INVARIANT-COOKBOOK.md must include contract TodoWorkbench");
+
+    let temp = tempfile::TempDir::with_prefix("riffdb-cookbook-nullable-").expect("tempdir");
+    let app_dir = temp.path().join("todo-workbench");
+    fs::create_dir_all(&app_dir).expect("mkdir todo-workbench");
+
+    let init = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["init", "todo-workbench", "--generator", "typescript"])
+        .output()
+        .expect("init todo-workbench");
+    assert!(init.status.success());
+
+    fs::write(app_dir.join("riffdb/contract.riff"), contract_block)
+        .expect("write cookbook contract");
+    let check = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check", "--source-only"])
+        .output()
+        .expect("run riffdb check --source-only on TodoWorkbench cookbook");
+    assert!(
+        check.status.success(),
+        "COMMAND-INVARIANT-COOKBOOK.md TodoWorkbench contract failed `riffdb check --source-only`:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+}

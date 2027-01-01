@@ -211,7 +211,14 @@ export function toJsonValue(value, key) {
         return value;
     }
     if (typeof value === "bigint") {
-        if (key !== undefined && (key === "revision" || key.endsWith("_revision") || key.endsWith("Revision"))) {
+        if (key !== undefined
+            && (key === "revision"
+                || key.endsWith("_revision")
+                || key.endsWith("Revision")
+                || key === "applicationHead"
+                || key === "commitSequence"
+                || key === "historyIncarnation"
+                || key === "lastApplicationHead")) {
             return value.toString();
         }
         if (value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER)) {
@@ -372,9 +379,9 @@ export class CliApplicationTransport {
             throw new Error("RiffDB application identity mismatch");
         }
         if (result.next_cursor !== null && result.next_cursor !== undefined) {
-            return { ...typed, nextCursor: expectBoundedString(result.next_cursor, 4096) };
+            return attachRecordToJson({ ...typed, nextCursor: expectBoundedString(result.next_cursor, 4096) });
         }
-        return typed;
+        return attachRecordToJson(typed);
     }
     async executeCommand(request, attemptBudget) {
         validateIdentity(request);
@@ -403,13 +410,13 @@ export class CliApplicationTransport {
             throw new Error("RiffDB vector inspection failed");
         const value = decodePlainVectorInspection(exactObject(envelope.result));
         const raw = exactObject(envelope.result);
-        return {
+        return attachRecordToJson({
             value,
             ...(raw.observed_frontier === null || raw.observed_frontier === undefined
                 ? {} : { applicationHead: positiveBigInt(raw.observed_frontier) }),
             ...(raw.next_cursor === null || raw.next_cursor === undefined
                 ? {} : { nextCursor: expectBoundedString(raw.next_cursor, 32) }),
-        };
+        });
     }
     async *consumeEventStream(request, options = {}) {
         validateReactiveRequest(request);
@@ -792,7 +799,7 @@ export class DriverGeneratedApplicationTransport {
                 ],
             });
         }
-        return {
+        return attachRecordToJson({
             identity: {
                 contractLineage: request.contractLineage,
                 contractVersion: request.contractVersion,
@@ -805,7 +812,7 @@ export class DriverGeneratedApplicationTransport {
             applicationHead: result.applicationHead,
             disposition: result.disposition ?? "page",
             ...(result.cursor === undefined ? {} : { nextCursor: result.cursor }),
-        };
+        });
     }
     async executeCommand(request, attemptBudget) {
         validateIdentity(request);
@@ -821,11 +828,11 @@ export class DriverGeneratedApplicationTransport {
             limit: { type: "u64", value: BigInt(boundedInteger(request.limit, 1, 500)).toString() },
         }, { ...(options.cursor === undefined ? {} : { cursor: options.cursor }) });
         const value = decodeDriverVectorInspection(requireDriverValue(result));
-        return {
+        return attachRecordToJson({
             value,
             ...(result.applicationHead === undefined ? {} : { applicationHead: result.applicationHead }),
             ...(result.cursor === undefined ? {} : { nextCursor: result.cursor }),
-        };
+        });
     }
     async executeCommandBatch(request, inputs, concurrency, checkpoint, attemptBudget) {
         validateIdentity(request);
@@ -1555,7 +1562,7 @@ function decodeDriverCommandResult(request, value, commitSequence, outcomeUri, r
     const schema = request.outcomeSchemas[outcome];
     if (schema === undefined)
         throw new Error("RiffDB driver returned an unknown command outcome");
-    return {
+    return attachRecordToJson({
         outcome: decodeDriverValue(value, {
             kind: "record",
             fields: [{ name: "outcome", schema: { kind: "enum" } }, ...recordFields(schema)],
@@ -1565,7 +1572,7 @@ function decodeDriverCommandResult(request, value, commitSequence, outcomeUri, r
         replayed,
         ...(commitSequence === undefined ? {} : { commitSequence }),
         ...(outcomeUri === undefined ? {} : { outcomeUri }),
-    };
+    });
 }
 function decodeDriverValue(value, schema) {
     if (schema.kind === "optional")
@@ -1691,14 +1698,14 @@ function decodeTypedCommandResult(result, request) {
         replayed: result.status === "replayed",
     };
     if (result.commit_sequence === undefined)
-        return typed;
-    return {
+        return attachRecordToJson(typed);
+    return attachRecordToJson({
         ...typed,
         commitSequence: positiveBigInt(result.commit_sequence),
         ...(result.outcome_uri === undefined
             ? {}
             : { outcomeUri: expectBoundedString(result.outcome_uri, 4096) }),
-    };
+    });
 }
 function decodeContextualItem(value) {
     const item = exactObject(value);

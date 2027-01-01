@@ -73,13 +73,17 @@ reject tenant-scoped capabilities fail-closed with `tenant_scope_mismatch`
 until a future grammar revision introduces static tenant-to-partition lowering.
 
 When authoring new contract commands or adding `.riffq` files under
-`riffdb/queries/`, pass `--sync-manifest` to `riffdb application check`,
-`riffdb application lock`, `riffdb generate`, or `riffdb dev` to discover
-unregistered `riffdb/queries/*.riffq` files and grant newly compiled commands
-and queries to the sole application role in canonical sorted order before
-refreshing the lock and generated clients. Multi-role manifests require
-`--sync-role <ROLE>` alongside `--sync-manifest` and fail closed with
-`RDB-AR012` when `--sync-role` is omitted.
+`riffdb/queries/`, pass `--sync-manifest` to `riffdb check`,
+`riffdb application check`, `riffdb application lock`, `riffdb generate`, or
+`riffdb dev` to discover unregistered `riffdb/queries/*.riffq` files and grant
+newly compiled commands and queries to the sole application role in canonical
+sorted order before refreshing the lock and generated clients. Starter-less
+manifests (`roles: []`) fail closed with `RDB-AR013` when `--sync-role` is
+omitted so operations are never silently granted without an explicit role; pass
+`--sync-manifest --sync-role <ROLE>` to create the initial application role
+explicitly. Multi-role manifests require `--sync-role <ROLE>` alongside
+`--sync-manifest` and fail closed with `RDB-AR012` when `--sync-role` is
+omitted.
 
 Use `--role ticketdesk-agent` for the separately named agent allowlist. It
 still receives no ad-hoc query or kernel authority. Use

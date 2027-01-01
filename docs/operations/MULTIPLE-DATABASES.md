@@ -270,12 +270,12 @@ When running in Docker Compose with a published host port (for example
 
 ## Complete Multi-Database Container Recipe (Five Isolated Databases + `riffdb-driverd`)
 
-> [!WARNING]
-> **Candidate container image requirement (`riffdb-driverd`):**
-> The published `ghcr.io/riffdb/riffdb:0.2.5` image predates `/usr/local/bin/riffdb-driverd`
-> in the server image. Until `ghcr.io/riffdb/riffdb:0.2.6` is published, build
-> the candidate base image from `release/container/Dockerfile` (`riffdb-candidate:local`),
-> as verified end-to-end by `./scripts/check-container-startup`.
+> [!NOTE]
+> **Published container image includes `riffdb-driverd`:**
+> The published `ghcr.io/riffdb/riffdb:0.3.1` image includes `/usr/local/bin/riffdb`,
+> `/usr/local/bin/riffdbd`, `/usr/local/bin/riffdb-driverd`, and `/usr/local/bin/copy-protected`
+> (built from `release/container/Dockerfile` and verified end-to-end by
+> `./scripts/check-container-startup`). No separate candidate image build is required.
 
 This consolidated recipe runs one `riffdbd` server hosting five isolated
 application databases (`todos`, `billing`, `inventory`, `scheduling`, and
@@ -285,14 +285,13 @@ reruns, and retained-state container restarts.
 
 ### 1. Container image contents and locked application trees
 
-- **Candidate RiffDB container (`release/container/Dockerfile`, upcoming `ghcr.io/riffdb/riffdb:0.2.6`):**
+- **Published RiffDB container (`ghcr.io/riffdb/riffdb:0.3.1`, built from `release/container/Dockerfile`):**
   Runs as UID/GID `65532:65532` and installs `/usr/local/bin/riffdb`,
   `/usr/local/bin/riffdbd`, `/usr/local/bin/riffdb-driverd`, and
   `/usr/local/bin/copy-protected` alongside POSIX `/bin/sh` and coreutils
   (`od`, `sha256sum`, `chmod`, `chown`). It intentionally omits `openssl` and
   `curl`. Generate 32-byte hex keys with `od -An -tx1 -N32 /dev/urandom | tr -d ' \n'`
   and issue TLS certificates with `riffdb tls issue`.
-  *(Note: the earlier published `ghcr.io/riffdb/riffdb:0.2.5` image omitted `riffdb-driverd`.)*
 - **Packaging locked application trees into a tools image:**
   Each application deployment requires its complete locked application tree:
   `riffdb.application.json`, `riffdb.application.lock.json`, `riffdb/`
@@ -303,7 +302,7 @@ reruns, and retained-state container restarts.
 
 ```dockerfile
 # syntax=docker/dockerfile:1
-ARG RIFFDB_BASE_IMAGE=ghcr.io/riffdb/riffdb:0.2.6
+ARG RIFFDB_BASE_IMAGE=ghcr.io/riffdb/riffdb:0.3.1
 
 FROM ${RIFFDB_BASE_IMAGE}
 USER 0:0
@@ -421,7 +420,7 @@ namespace and endpoint required by RiffDB's security model:
 3. `riffdbd` (`user: "65532:65532"`): runs the server with an unauthenticated liveness healthcheck against `https://127.0.0.1:7443` (omitting `--database` and `--tls-server-name`).
 4. `riffdb-bootstrap` (`network_mode: "service:riffdbd"`): runs inside `riffdbd`'s network namespace so `https://127.0.0.1:7443` is local loopback. Checks existing operator credentials first via `server health` so reruns and restarts are idempotent and never pass `--force` over a valid credential.
 5. `riffdb-deploy` (bridge network): runs `riffdb application deploy` against `https://riffdbd:7443 --tls-server-name riffdbd` — the **exact endpoint that `riffdb-driverd` and direct-TLS application services use** — so `driverd.toml` and `RIFFDB_REMOTE_HASH` in `*.env` match without overrides.
-6. `riffdb-driverd` (`user: "65532:65532"`): runs `/usr/local/bin/riffdb-driverd /var/lib/riffdb/runtime/driver/driverd.toml` (installed in the candidate image built from `release/container/Dockerfile` / upcoming `ghcr.io/riffdb/riffdb:0.2.6` and inherited by `*riffdb-tools` alongside `/opt/riffdb-apps/*/riffdb.application.lock.json`), serving `/run/riffdb/driver.sock` to client containers that also run as `65532:65532` (`SO_PEERCRED`).
+6. `riffdb-driverd` (`user: "65532:65532"`): runs `/usr/local/bin/riffdb-driverd /var/lib/riffdb/runtime/driver/driverd.toml` (included in the published `ghcr.io/riffdb/riffdb:0.3.1` image built from `release/container/Dockerfile` and inherited by `*riffdb-tools` alongside `/opt/riffdb-apps/*/riffdb.application.lock.json`), serving `/run/riffdb/driver.sock` to client containers whose UID matches `65532` or is explicitly listed in `[driver].allowed_peer_uids` (`SO_PEERCRED`).
 
 ```yaml
 x-riffdb-tools: &riffdb-tools
@@ -452,7 +451,7 @@ services:
       - riffdb-public:/var/lib/riffdb/public
 
   riffdbd:
-    image: ${RIFFDB_BASE_IMAGE:-ghcr.io/riffdb/riffdb:0.2.6}
+    image: ${RIFFDB_BASE_IMAGE:-ghcr.io/riffdb/riffdb:0.3.1}
     user: "65532:65532"
     command: ["riffdbd", "--config", "/var/lib/riffdb/secrets/riffdbd.toml"]
     restart: unless-stopped
@@ -525,6 +524,10 @@ for d in /var/lib/riffdb/secrets /var/lib/riffdb/data /var/lib/riffdb/runtime \
 done
 chmod 0700 /run/riffdb /var/lib/riffdb/secrets /var/lib/riffdb/runtime \
            /var/lib/riffdb/creds/analytics /var/lib/riffdb/creds/scheduling
+# If application containers connect from a distinct non-root UID (for example
+# node:22-slim at UID 1000) via `[driver].allowed_peer_uids = [1000]` in
+# driverd.toml, use `chmod 0755 /run/riffdb` instead of `0700` so the peer can
+# traverse the directory while SO_PEERCRED enforces the exact UID allowlist.
 chmod 0755 /var/lib/riffdb/public
 
 # /usr/local/bin/setup.sh (runs as 65532:65532)
@@ -649,8 +652,8 @@ chmod 0644 "$ENV_OUT"/*.env
    riffdb --database scheduling application deploy /path/to/apps/scheduling/riffdb.application.json --environment staging --deployment-dir /run/user/1000/riffdb/deployments --driver-config-output /run/user/1000/riffdb/driverd.toml --driver-socket /run/user/1000/riffdb/driver.sock
    export RIFFDB_DRIVER_SOCKET=/run/user/1000/riffdb/driver.sock
    ```
-3. **Container UID (`SO_PEERCRED`) and remote identity hash when sharing a socket across containers:**
-   - `riffdb-driverd` enforces Linux `SO_PEERCRED` on every accepted Unix socket connection: the client process must run as the **same effective UID** as the owner of the socket directory (`65532:65532` in the Compose recipe above). If a container image defaults to `nonroot` (`65532`) while `riffdb-driverd` runs as your mapped host UID (`1000` with `userns_mode: "keep-id"`), set `user: "1000:100"` and `userns_mode: "keep-id"` on the client container as well.
+3. **Container UID (`SO_PEERCRED`), `allowed_peer_uids`, and remote identity hash when sharing a socket across containers:**
+   - Application containers do **not** have to run as UID `65532`. `riffdb-driverd` enforces Linux `SO_PEERCRED` on every accepted Unix socket connection and admits either the socket directory's owner UID (`65532` in the Compose recipe above) **or** up to 16 explicit non-zero UIDs listed under `[driver].allowed_peer_uids` in `driverd.toml` (for example `allowed_peer_uids = [1000]` for a `node:22-slim` container running as `user: "1000:1000"`, with `/run/riffdb` mode `0755`). See [Driver Host: Container deployment architecture and peer UIDs](../sdks/DRIVER-HOST.md#container-deployment-architecture-and-peer-uids) for a complete distinct-UID Compose example and Rootless Podman troubleshooting.
    - `RIFFDB_REMOTE_HASH` in the generated `driver.env` is `sha256("<endpoint>|<tls_server_name>")` for the endpoint used during `riffdb application deploy`. Because `riffdb-deploy` in the Compose recipe above runs on the bridge network against `https://riffdbd:7443 --tls-server-name riffdbd`, the emitted `driver.env` already matches `driverd.toml`. If you ever run `riffdb application deploy` on the host against `https://127.0.0.1:17443` while `driverd.toml` inside a container network connects to `https://riffdbd:7443`, either **omit `RIFFDB_REMOTE_HASH`** so `riffdb-driverd` resolves and returns its verified remote identity hash on handshake, or compute `printf 'https://riffdbd:7443|riffdbd' | sha256sum`.
 4. **Resetting a database after a failed bootstrap attempt:**
    Bootstrap is strictly one-shot per database. Each `<db>.redb` file has

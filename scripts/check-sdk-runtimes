@@ -64,6 +64,13 @@ clients/typescript/runtime/node_modules/.bin/tsc \
     --module NodeNext \
     --moduleResolution NodeNext \
     fixtures/driver/conformance-app/generated/typescript/client.ts
+clients/typescript/runtime/node_modules/.bin/tsc \
+    --noEmit \
+    --strict false \
+    --target ES2022 \
+    --module NodeNext \
+    --moduleResolution NodeNext \
+    fixtures/driver/conformance-app/generated/typescript/client.ts
 
 echo "==> Go runtime and operator unit suites"
 go -C clients/go/runtime test -count=1 ./...

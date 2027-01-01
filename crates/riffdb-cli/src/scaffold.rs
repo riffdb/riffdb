@@ -961,24 +961,38 @@ pub(crate) fn sync_application_manifest(
     let manifest_diag_path = diagnostic_path(source_path).unwrap_or_else(|| {
         AuthoringSourcePath::new("riffdb.application.json").expect("static manifest path")
     });
-    let target_role = if let Some(requested_role) = sync_role {
-        if !declared_roles.iter().any(|name| name == requested_role) {
-            let diagnostics = AuthoringDiagnostics::unknown_manifest_sync_role(
+    let (target_role, create_initial_role) = match (declared_roles.as_slice(), sync_role) {
+        ([], None) => {
+            let suggested_role = format!("{}Application", parsed.contract().lineage());
+            let diagnostics = AuthoringDiagnostics::no_manifest_sync_role(
                 manifest_diag_path,
-                requested_role,
+                Some(suggested_role.as_str()),
+            )
+            .map_err(|_| ScaffoldError::ApplicationSource)?;
+            return Err(ScaffoldError::Authoring(diagnostics));
+        }
+        ([], Some(requested_role)) => (requested_role.to_owned(), true),
+        ([sole_role], None) => (sole_role.clone(), false),
+        (_, Some(requested_role)) => {
+            if !declared_roles.iter().any(|name| name == requested_role) {
+                let diagnostics = AuthoringDiagnostics::unknown_manifest_sync_role(
+                    manifest_diag_path,
+                    requested_role,
+                    &declared_roles,
+                )
+                .map_err(|_| ScaffoldError::ApplicationSource)?;
+                return Err(ScaffoldError::Authoring(diagnostics));
+            }
+            (requested_role.to_owned(), false)
+        }
+        (_, None) => {
+            let diagnostics = AuthoringDiagnostics::ambiguous_manifest_sync_role(
+                manifest_diag_path,
                 &declared_roles,
             )
             .map_err(|_| ScaffoldError::ApplicationSource)?;
             return Err(ScaffoldError::Authoring(diagnostics));
         }
-        requested_role.to_owned()
-    } else if declared_roles.len() == 1 {
-        declared_roles[0].clone()
-    } else {
-        let diagnostics =
-            AuthoringDiagnostics::ambiguous_manifest_sync_role(manifest_diag_path, &declared_roles)
-                .map_err(|_| ScaffoldError::ApplicationSource)?;
-        return Err(ScaffoldError::Authoring(diagnostics));
     };
 
     let root = source_parent(source_path);
@@ -1111,45 +1125,77 @@ pub(crate) fn sync_application_manifest(
         .cloned()
         .collect::<Vec<_>>();
 
+    let schema_version = value
+        .get("schema")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("riffdb.application-source/v7")
+        .to_owned();
     if let Some(roles_array) = value
         .get_mut("roles")
         .and_then(serde_json::Value::as_array_mut)
     {
-        for role_obj in roles_array {
-            if role_obj.get("name").and_then(serde_json::Value::as_str)
-                == Some(target_role.as_str())
-                && let Some(obj) = role_obj.as_object_mut()
-            {
-                let mut commands = obj
-                    .get("commands")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .chain(added_commands.iter().cloned())
-                    .collect::<std::collections::BTreeSet<_>>();
-                let mut queries = obj
-                    .get("queries")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .chain(added_queries.iter().cloned())
-                    .collect::<std::collections::BTreeSet<_>>();
-                obj.insert(
-                    "commands".to_owned(),
-                    json!(
-                        std::mem::take(&mut commands)
-                            .into_iter()
-                            .collect::<Vec<_>>()
-                    ),
-                );
-                obj.insert(
-                    "queries".to_owned(),
-                    json!(std::mem::take(&mut queries).into_iter().collect::<Vec<_>>()),
-                );
+        if create_initial_role {
+            let mut role_obj = serde_json::Map::new();
+            role_obj.insert("commands".to_owned(), json!(added_commands));
+            role_obj.insert("environment".to_owned(), json!("development"));
+            role_obj.insert("name".to_owned(), json!(target_role));
+            role_obj.insert("queries".to_owned(), json!(added_queries));
+            role_obj.insert("tenant_scope".to_owned(), json!("global"));
+            if matches!(
+                schema_version.as_str(),
+                "riffdb.application-source/v4"
+                    | "riffdb.application-source/v5"
+                    | "riffdb.application-source/v6"
+                    | "riffdb.application-source/v7"
+            ) {
+                role_obj.insert("agent_subscriptions".to_owned(), json!([]));
+                role_obj.insert("event_streams".to_owned(), json!([]));
+                role_obj.insert("watch_queries".to_owned(), json!([]));
+            }
+            if matches!(
+                schema_version.as_str(),
+                "riffdb.application-source/v6" | "riffdb.application-source/v7"
+            ) {
+                role_obj.insert("row_policies".to_owned(), json!([]));
+            }
+            roles_array.push(serde_json::Value::Object(role_obj));
+        } else {
+            for role_obj in roles_array {
+                if role_obj.get("name").and_then(serde_json::Value::as_str)
+                    == Some(target_role.as_str())
+                    && let Some(obj) = role_obj.as_object_mut()
+                {
+                    let mut commands = obj
+                        .get("commands")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .chain(added_commands.iter().cloned())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let mut queries = obj
+                        .get("queries")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .chain(added_queries.iter().cloned())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    obj.insert(
+                        "commands".to_owned(),
+                        json!(
+                            std::mem::take(&mut commands)
+                                .into_iter()
+                                .collect::<Vec<_>>()
+                        ),
+                    );
+                    obj.insert(
+                        "queries".to_owned(),
+                        json!(std::mem::take(&mut queries).into_iter().collect::<Vec<_>>()),
+                    );
+                }
             }
         }
     }

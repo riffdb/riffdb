@@ -121,8 +121,9 @@ export function decodeApplicationError(value: unknown): RiffDbApplicationError {
   const code = input.code;
   if (typeof code !== "string" || !(code in APPLICATION_ERROR_REGISTRY)) throw new Error("invalid RiffDB application error");
   const rule = APPLICATION_ERROR_REGISTRY[code as ApplicationErrorCode];
-  const resource = input.resource;
-  if (resource !== undefined && (code !== "RDB-COMMAND-0102" || resource !== "hidden work ceiling")) throw new Error("invalid RiffDB application error");
+  const rawResource = input.resource;
+  if (rawResource !== undefined && (code !== "RDB-COMMAND-0102" || rawResource !== "hidden work ceiling")) throw new Error("invalid RiffDB application error");
+  const resource: ExecutionLimitResource | undefined = rawResource === undefined ? undefined : "hidden work ceiling";
   const message = resource === undefined ? rule[0] : "hidden work ceiling reached";
   if (input.type !== "application" || input.message !== message || input.category !== rule[1]
       || input.recoveryAction !== rule[2] || typeof input.operation !== "string"

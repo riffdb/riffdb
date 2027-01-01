@@ -119,6 +119,43 @@ negative-acknowledgement delay bounds are transmitted exactly rather than
 being advisory client values. Async iterators retain cursors and stop on typed
 terminal results. Call `shutdown()` during server drain.
 
+## JSON serialization and web framework responses
+
+Both decoded payloads (`result.value`, `result.outcome`, and individual decoded
+rows) and complete result envelopes (`result` returned by `executeNamedQuery`
+and `executeCommand`) carry non-enumerable `toJSON()` methods attached by
+`@riffdb/application`:
+
+| Expression | Behavior |
+|---|---|
+| `JSON.stringify(result.value)` | Works directly (timestamps -> ISO-8601, `revision` -> decimal string, exact decimals -> decimal string, safe `i64`/`u64` -> number) |
+| `JSON.stringify(result.outcome)` | Works directly for command outcomes |
+| `JSON.stringify(result.value.todo)` | Works directly for individual decoded records |
+| `JSON.stringify(result)` | Works directly; envelope `applicationHead` and `commitSequence` (`bigint`) serialize as decimal strings |
+| `JSON.stringify({ ...result.value.todo })` | **Throws `TypeError`** if the record contains any `bigint` field (`revision`, `i64`, `u64`) |
+
+> [!IMPORTANT]
+> **Why object spreading breaks `JSON.stringify`:**
+> JavaScript object spread (`{ ...todo }`) copies only **own enumerable
+> properties** and drops the non-enumerable `toJSON()` method. If you need to
+> merge extra fields into a decoded record before serializing, convert it first
+> with `toJsonValue` from `@riffdb/application` rather than spreading raw
+> `bigint` fields directly.
+
+```ts
+import { toJsonValue } from "@riffdb/application";
+
+// Next.js App Router (NextResponse.json) or Express (res.json):
+// 1. Pass decoded payloads or complete envelopes directly:
+//    return NextResponse.json(page.value);           // or res.json(page.value)
+//    return NextResponse.json(page);                 // includes applicationHead as decimal string
+//
+// 2. When adding extra fields to a decoded record, normalize via toJsonValue
+//    instead of spreading raw bigint fields:
+//    const payload = { ...(toJsonValue(todo) as Record<string, unknown>), source: "api" };
+//    return NextResponse.json(payload);              // or res.json(payload)
+```
+
 ## Generated offline web repository
 
 `riffdb new my-app --language typescript` emits a complete server-side HTTP

@@ -637,7 +637,7 @@ impl AuthoringDiagnostics {
                     )
                     .map(|value| {
                         value
-                            .with_help(Some(query_plan_help_for(diagnostic)))
+                            .with_help_owned(Some(query_plan_help_for(diagnostic)))
                             .with_refusal_class(diagnostic.refusal_class())
                     })
                 })
@@ -704,20 +704,36 @@ impl AuthoringDiagnostics {
         kind: ApplicationSourceErrorKind,
         member: Option<&str>,
     ) -> Result<Self, AuthoringDiagnosticBoundsError> {
+        let manifest_path = path.as_str().to_owned();
         let summary = member.map_or_else(
             || application_source_summary(kind).to_owned(),
             |member| format!("{} at member `{member}`", application_source_summary(kind)),
         );
-        Self::new(vec![diagnostic_value(
-            AuthoringStage::ApplicationSource,
-            application_source_code(kind),
-            path,
-            None,
-            Vec::new(),
-            &summary,
-            application_source_cause(kind),
-            vec![application_source_fix(kind)],
-        )?])
+        let help = match (kind, member) {
+            (ApplicationSourceErrorKind::MissingRequiredEntry, Some("query_modules")) => Some(
+                "add at least one module entry to `query_modules` (an empty `queries` array is allowed when no `.riffq` files exist yet), for example: `\"query_modules\": [{\"name\": \"app\", \"queries\": [], \"version\": 1}]`".to_owned(),
+            ),
+            (ApplicationSourceErrorKind::MissingRequiredEntry, Some(member)) => Some(format!(
+                "add at least one valid entry to `{member}` in `{manifest_path}`"
+            )),
+            (ApplicationSourceErrorKind::MissingRequiredEntry, None) => Some(
+                "add at least one entry to the required member (for example, `\"query_modules\": [{\"name\": \"app\", \"queries\": [], \"version\": 1}]`)".to_owned(),
+            ),
+            _ => None,
+        };
+        Self::new(vec![
+            diagnostic_value(
+                AuthoringStage::ApplicationSource,
+                application_source_code(kind),
+                path,
+                None,
+                Vec::new(),
+                &summary,
+                application_source_cause(kind),
+                vec![application_source_fix(kind)],
+            )?
+            .with_help_owned(help),
+        ])
     }
 
     /// Converts a compiler-owned lock failure.
@@ -897,12 +913,47 @@ impl AuthoringDiagnostics {
         Self::new(diagnostics)
     }
 
+    /// Reports a starter-less (zero-role) manifest where `--sync-manifest` was
+    /// requested without an explicit `--sync-role <ROLE>` target.
+    pub fn no_manifest_sync_role(
+        path: AuthoringSourcePath,
+        suggested_role: Option<&str>,
+    ) -> Result<Self, AuthoringDiagnosticBoundsError> {
+        let manifest_path = path.as_str().to_owned();
+        let help = match suggested_role {
+            Some(role) if !role.is_empty() => format!(
+                "pass `--sync-role {role}` (for example, `riffdb check --sync-manifest --sync-role {role}`) to create the initial application role and grant compiled operations to it, or declare a role explicitly under `roles` in `{manifest_path}`"
+            ),
+            _ => format!(
+                "pass `--sync-role <ROLE>` to create the initial application role and grant compiled operations to it, or declare a role explicitly under `roles` in `{manifest_path}`"
+            ),
+        };
+        Self::new(vec![
+            diagnostic_value(
+                AuthoringStage::Role,
+                AuthoringDiagnosticCode("RDB-AR013"),
+                path,
+                None,
+                Vec::new(),
+                format!(
+                    "manifest `{manifest_path}` declares no roles; `--sync-manifest` requires an explicit role to grant operations"
+                ),
+                AuthoringCause::UnsafeRole,
+                vec![AuthoringFix::SupplyRequiredEntry],
+            )?
+            .with_help_owned(Some(help)),
+        ])
+    }
+
     /// Reports a multi-role manifest where `--sync-manifest` was requested
     /// without an explicit `--sync-role <ROLE>` target.
     pub fn ambiguous_manifest_sync_role(
         path: AuthoringSourcePath,
         declared_roles: &[String],
     ) -> Result<Self, AuthoringDiagnosticBoundsError> {
+        if declared_roles.is_empty() {
+            return Self::no_manifest_sync_role(path, None);
+        }
         let manifest_path = path.as_str().to_owned();
         let roles_list = declared_roles.join(", ");
         Self::new(vec![
@@ -931,7 +982,16 @@ impl AuthoringDiagnostics {
         declared_roles: &[String],
     ) -> Result<Self, AuthoringDiagnosticBoundsError> {
         let manifest_path = path.as_str().to_owned();
-        let roles_list = declared_roles.join(", ");
+        let help = if declared_roles.is_empty() {
+            format!(
+                "declare an initial role under `roles` in `{manifest_path}` before targeting it"
+            )
+        } else {
+            let roles_list = declared_roles.join(", ");
+            format!(
+                "pass `--sync-role <ROLE>` naming one of the declared roles in `{manifest_path}`: {roles_list}"
+            )
+        };
         Self::new(vec![
             diagnostic_value(
                 AuthoringStage::Role,
@@ -943,9 +1003,7 @@ impl AuthoringDiagnostics {
                 AuthoringCause::UnknownSymbol,
                 vec![AuthoringFix::CorrectSymbol],
             )?
-            .with_help_owned(Some(format!(
-                "pass `--sync-role <ROLE>` naming one of the declared roles in `{manifest_path}`: {roles_list}"
-            ))),
+            .with_help_owned(Some(help)),
         ])
     }
 
@@ -1440,14 +1498,84 @@ fn query_plan_summary(diagnostic: &riffdb_query_compiler::PlannerDiagnostic) -> 
 /// Static repair text for every query-planner code an application author can
 /// encounter. Keeping this match exhaustive makes a newly added code fail to
 /// compile until its authoring repair is defined.
-fn query_plan_help_for(diagnostic: &riffdb_query_compiler::PlannerDiagnostic) -> &'static str {
-    if diagnostic.code() == riffdb_query_compiler::PlannerDiagnosticCode::ExactTextProvider {
-        let summary = diagnostic.summary();
-        if summary.contains("order") || summary.contains("exact predicate") {
-            return "add `nulls first` or `nulls last` on non-key order fields that may be optional or absent in earlier contract versions, keep primary-key tie-breakers ascending without null placement, or provide the complete contract lineage from version 1; see docs/riffql/PLANNING.md";
+fn format_suggested_contract_index(raw: &str) -> Option<(&str, String)> {
+    let after_prefix = raw.strip_prefix("index by_query on ")?;
+    let (entity, rest) = after_prefix.split_once(" (")?;
+    if entity.is_empty()
+        || !entity
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return None;
+    }
+    let (fields_raw, modifiers) = rest.split_once(')')?;
+    let mut name_parts = Vec::new();
+    for field in fields_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+    {
+        if !field
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return None;
+        }
+        if name_parts.len() < 3 {
+            let stem = field
+                .strip_suffix("_id")
+                .filter(|stem| !stem.is_empty())
+                .unwrap_or(field);
+            name_parts.push(stem);
         }
     }
-    query_plan_help(diagnostic.code())
+    if name_parts.is_empty() {
+        return None;
+    }
+    let candidate_name = format!("by_{}", name_parts.join("_"));
+    let index_name = if candidate_name.len() <= 64 {
+        candidate_name
+    } else {
+        "by_query".to_owned()
+    };
+    Some((
+        entity,
+        format!("index {index_name} ({fields_raw}){modifiers}"),
+    ))
+}
+
+fn query_plan_help_for(diagnostic: &riffdb_query_compiler::PlannerDiagnostic) -> String {
+    use riffdb_query_compiler::PlannerDiagnosticCode as Code;
+    match diagnostic.code() {
+        Code::ExactTextProvider => {
+            let summary = diagnostic.summary();
+            if summary.contains("order") || summary.contains("exact predicate") {
+                return "add `nulls first` or `nulls last` on non-key order fields that may be optional or absent in earlier contract versions, keep primary-key tie-breakers ascending without null placement, or provide the complete contract lineage from version 1; see docs/riffql/PLANNING.md".to_owned();
+            }
+        }
+        Code::Unindexed => {
+            if let Some((entity, decl)) = diagnostic
+                .suggested_index()
+                .and_then(format_suggested_contract_index)
+            {
+                return format!(
+                    "declare the suggested bounded index on `{entity}` (for example, `{decl}`), then make the predicate prefix and order match it; see docs/contracts/AUTHORING.md#operational-query-indexes"
+                );
+            }
+        }
+        Code::Unordered => {
+            if let Some((entity, decl)) = diagnostic
+                .suggested_index()
+                .and_then(format_suggested_contract_index)
+            {
+                return format!(
+                    "order by one complete forward or reverse suffix of a declared index on `{entity}` (for example, `{decl}`); see docs/riffql/PLANNING.md"
+                );
+            }
+        }
+        _ => {}
+    }
+    query_plan_help(diagnostic.code()).to_owned()
 }
 
 const fn query_plan_help(code: riffdb_query_compiler::PlannerDiagnosticCode) -> &'static str {

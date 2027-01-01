@@ -166,6 +166,97 @@ set item.title = title ?? item.title
 set item.notes = coalesce(notes, item.notes)
 ```
 
+### Preserve, replace, and clear nullable fields in one atomic command
+
+Because `optional<T>` carries two states (`null` or a present value), `due_at ??
+todo.due_at` distinguishes **preserve** (`null`) from **replace** (present),
+which cannot by itself express **clear to `null`** without branching. Avoid
+splitting clearing a nullable field into a second command—that introduces a
+partial-update window between the two commits. Instead, create rows starting at
+`revision = 1`, pair the optional value input with an explicit boolean clear
+flag, and use `observe_or_initialize` + `decide` so missing rows, conflicting
+inputs, and stale revisions reject with zero mutations while **preserve**,
+**replace**, and **clear** all execute atomically under one `idempotency_key`:
+
+```riff
+contract TodoWorkbench version 1 {
+  entity Todo {
+    key (org_id: uuid, todo_id: uuid)
+    field title: string<128>
+    field due_at: optional<timestamp>
+    field revision: u64
+  }
+
+  aggregate Todos {
+    root Todo
+    partition_by org_id
+    conflict_key (org_id, todo_id)
+  }
+
+  command CreateTodo {
+    input idempotency_key: string<128>
+    input org_id: uuid
+    input todo_id: uuid
+    input title: string<128>
+    input due_at: optional<timestamp>
+    idempotency_key idempotency_key
+    create Todo(org_id, todo_id) as todo
+      else TodoExists { todo_id: todo_id }
+    set todo.title = title
+    set todo.due_at = due_at
+    set todo.revision = 1
+    return Created { todo_id: todo_id, revision: todo.revision }
+  }
+
+  command UpdateTodo {
+    input idempotency_key: string<128>
+    input org_id: uuid
+    input todo_id: uuid
+    input expected_revision: u64
+    input title: optional<string<128>>
+    input due_at: optional<timestamp>
+    input clear_due_at: bool
+    idempotency_key idempotency_key
+    observe_or_initialize Todo(org_id, todo_id) as todo initialize {
+      title: "",
+      due_at: null,
+      revision: 0,
+    }
+    decide todo {
+      when todo.revision == 0 => reject TodoMissing { todo_id: todo_id }
+      when clear_due_at && due_at != null => reject ConflictingDueDatePatch {
+        todo_id: todo_id
+      }
+      when todo.revision != expected_revision => reject StaleRevision {
+        current_revision: todo.revision
+      }
+      when clear_due_at => apply {
+        set todo.revision = todo.revision + 1
+        overwrite todo.title = title ?? todo.title
+        overwrite todo.due_at = null
+      }
+      else => apply {
+        set todo.revision = todo.revision + 1
+        overwrite todo.title = title ?? todo.title
+        overwrite todo.due_at = due_at ?? todo.due_at
+      }
+    }
+    return Updated {
+      todo_id: todo_id,
+      revision: todo.revision,
+      due_at: todo.due_at
+    }
+  }
+}
+```
+
+| Desired update to `due_at` | `clear_due_at` | `due_at` | Atomic result |
+|---|---|---|---|
+| **Preserve** existing value | `false` | `null` (or omitted) | Keeps `todo.due_at` unchanged while updating `title` and `revision` |
+| **Replace** with a new timestamp | `false` | `<timestamp>` | Sets `todo.due_at = due_at` |
+| **Clear** to `null` | `true` | `null` (or omitted) | Sets `todo.due_at = null` atomically with `title` and `revision + 1` |
+| **Invalid** conflicting request | `true` | `<timestamp>` | Rejected fail-closed before mutation with `ConflictingDueDatePatch` |
+
 A deliberate replacement without these proofs uses `overwrite`. It can coexist
 with a revision increment or an independent business check. Creation uses
 `set`; initialized bindings are checked for their existing-row case. An

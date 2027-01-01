@@ -101,7 +101,7 @@ export declare function formatExactDecimal(value: {
     readonly scale: number;
 }): string;
 export declare function toJsonValue(value: unknown, key?: string): unknown;
-export declare function attachRecordToJson<T extends Record<string, unknown>>(record: T): T;
+export declare function attachRecordToJson<T extends object>(record: T): T;
 /**
  * Constructs an exact fixed-point value from decimal text without using a
  * JavaScript floating-point number.

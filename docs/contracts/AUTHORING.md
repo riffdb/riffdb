@@ -273,6 +273,23 @@ whole shape rather than the part that failed. The conditions most often missed:
 
 ## Operational query indexes
 
+### Primary key vs. explicit secondary indexes
+
+An entity's `key (...)` (primary key) satisfies **only** complete-key equality
+point lookups (`one` / `maybe` where every primary-key field is constrained by
+`==`) and bounded dependent primary-key batches (`in`).
+
+Ordered `many` reads **never** scan the primary-key entity table directly: every
+`many` query requires an explicit `index ... (...)` on the entity whose leading
+components satisfy all `where` predicates and whose remaining suffix matches the
+complete `order by` clause (in wholly forward or wholly reverse direction,
+including deterministic tie-breaker fields). Even when a `many` query filters by
+the partition key and orders by the remaining primary-key column (for example,
+`where owner_id == $owner_id order by category_id asc`), declare an explicit
+secondary index such as `index by_owner (owner_id, category_id)`. When no
+declared index matches, compilation fails closed with `RDB-QP003` and suggests a
+concrete index declaration you can paste into the entity block.
+
 Indexes used by null/existence and text-prefix RiffQL predicates declare their
 physical semantics in the contract:
 

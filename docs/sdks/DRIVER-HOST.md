@@ -169,6 +169,122 @@ When a configured `credential_file` is rotated atomically on disk
 reloads the bearer token live without restarting the driver host or dropping
 established local Unix socket sessions.
 
+### Container deployment architecture and peer UIDs
+
+```mermaid
+flowchart LR
+  App["App Container (TypeScript / Go)<br/>e.g. node:22-slim, UID 1000"]
+  Sock[("Shared Socket Volume<br/>/run/riffdb/driver.sock<br/>SO_PEERCRED check:<br/>owner UID 65532 OR allowed_peer_uids")]
+  Driver["riffdb-driverd Container<br/>UID 65532<br/>0600 role credential + exact lock"]
+  Server["riffdbd Container<br/>https://riffdbd:7443<br/>Verified TLS / HTTP/2"]
+
+  App -->|"Local JSON over Unix socket"| Sock
+  Sock -->|"Peer UID admitted"| Driver
+  Driver -->|"HTTPS + Bearer capability"| Server
+```
+
+Application containers do **not** need to run as UID `65532`. Choose whichever
+pattern matches your container images:
+
+1. **Same UID (default, strictest socket mode):** Run both `riffdb-driverd` and
+   application containers as `user: "65532:65532"`, set `/run/riffdb` to mode
+   `0700` owned by `65532:65532`, and omit `allowed_peer_uids`. `riffdb-driverd`
+   creates the socket with mode `0600` and admits only UID `65532`.
+2. **Distinct application UID (`allowed_peer_uids`):** Keep `riffdb-driverd` on
+   its default UID `65532` while running an official runtime image under its own
+   non-root UID (for example `node:22-slim` at `user: "1000:1000"`). List the
+   application UID in `[driver].allowed_peer_uids` (up to 16 explicit non-zero
+   UIDs) and set `/run/riffdb` to mode `0755` (owned by `65532:65532`, never
+   group- or world-writable). `riffdb-driverd` sets socket mode `0666` so the
+   kernel permits `connect()`, then checks `SO_PEERCRED` before reading any byte
+   and admits **only** UID `65532` or a UID listed in `allowed_peer_uids`.
+
+#### Working Compose example with distinct driver (`65532`) and application (`1000`) UIDs
+
+`driverd.toml` (owned by `65532:65532`, mode `0600`):
+
+```toml
+[driver]
+socket = "/run/riffdb/driver.sock"
+allowed_peer_uids = [1000]
+
+[[applications]]
+lock_file = "/opt/riffdb-apps/todos/riffdb.application.lock.json"
+manifest_file = "/opt/riffdb-apps/todos/riffdb.application.json"
+operation_catalog_file = "/opt/riffdb-apps/todos/generated/mcp/tools.json"
+database = "todos"
+role = "TodosApplication"
+credential_file = "/var/lib/riffdb/runtime/roles/todos.credential"
+
+[remote]
+endpoint = "https://riffdbd:7443"
+tls_trust_root = "/var/lib/riffdb/public/ca.pem"
+tls_server_name = "riffdbd"
+pool_connections = 4
+streams_per_connection = 64
+```
+
+`compose.yaml` excerpt:
+
+```yaml
+services:
+  riffdb-volumes:
+    image: ghcr.io/riffdb/riffdb:0.3.1
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        mkdir -p /run/riffdb && chown 65532:65532 /run/riffdb && chmod 0755 /run/riffdb
+    volumes:
+      - riffdb-socket:/run/riffdb
+
+  riffdb-driverd:
+    image: my-org/riffdb-tools:latest
+    user: "65532:65532"
+    command: ["riffdb-driverd", "/var/lib/riffdb/runtime/driver/driverd.toml"]
+    depends_on:
+      riffdb-volumes: { condition: service_completed_successfully }
+    volumes:
+      - riffdb-runtime:/var/lib/riffdb/runtime:ro
+      - riffdb-public:/var/lib/riffdb/public:ro
+      - riffdb-socket:/run/riffdb
+
+  web-api:
+    image: node:22-slim
+    user: "1000:1000"
+    depends_on:
+      riffdb-driverd: { condition: service_healthy }
+    environment:
+      RIFFDB_DRIVER_SOCKET: /run/riffdb/driver.sock
+      RIFFDB_DATABASE: todos
+      RIFFDB_ROLE: TodosApplication
+    volumes:
+      - riffdb-socket:/run/riffdb
+```
+
+#### Troubleshooting Rootless Podman
+
+- **Peer UID rejected (`rejected local socket connection: peer uid X does not match socket owner uid Y or allowed_peer_uids [...]`):**
+  Check `riffdb-driverd` stderr for the exact numeric `peer uid` seen inside the
+  container user namespace. Either add that non-zero UID to
+  `[driver].allowed_peer_uids` (with `/run/riffdb` mode `0755`) or run both
+  containers with matching `user:` and `userns_mode: "keep-id"`.
+- **Bind-mounted host secrets owned by host UID `1000` appear as `root` or `nobody` inside `65532` containers:**
+  For host bind mounts under Rootless Podman, add
+  `userns_mode: "keep-id:uid=65532,gid=65532"` on services that read `0600`
+  secrets or keys, or prefer named Podman volumes initialized by a one-shot
+  `user: "0:0"` init service (`chown 65532:65532`).
+- **Socket directory rejected at startup (`UnsafeDirectory`):**
+  When `allowed_peer_uids` is omitted, the parent directory must have mode `0700`
+  (`mode & 0o077 == 0`). When `allowed_peer_uids` is non-empty, the parent
+  directory may allow traverse/read (`0755` or `0750`), but must never be group-
+  or world-writable (`mode & 0o022 == 0`).
+- **SELinux `EACCES` on bind-mounted socket or secret directories (Fedora/RHEL):**
+  Append `:z` to shared socket volumes mounted by multiple containers (or `:Z`
+  for single-container private volumes) when using host bind mounts.
+
 ### Serving several contract versions
 
 One `riffdb-driverd` can serve two contract versions of the same database and

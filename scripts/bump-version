@@ -77,6 +77,7 @@ HANDBOOK_VERSION_FILES = [
     "release/distribution/README.md",
     "docs/getting-started/PACKAGE-INSTALLATION.md",
     "docs/installation.md",
+    "docs/operations/MULTIPLE-DATABASES.md",
     "docs/operations/PRODUCTION-DEPLOYMENT.md",
     "docs/python-driver.md",
     "docs/getting-started/FIRST-APPLICATION.md",
@@ -276,6 +277,7 @@ def check_root(root: Path) -> list[str]:
         ("docs/README.md", f"RiffDB `{series}` supports"),
         ("docs/getting-started/PACKAGE-INSTALLATION.md", f"@riffdb/client@{version}"),
         ("docs/installation.md", f"ghcr.io/riffdb/riffdb:{version}"),
+        ("docs/operations/MULTIPLE-DATABASES.md", f"ghcr.io/riffdb/riffdb:{version}"),
         ("docs/operations/PRODUCTION-DEPLOYMENT.md", f"riffdb-{version}-<target>.tar.gz"),
         ("docs/python-driver.md", f"riffdb_application-{version}.tar.gz"),
         ("docs/getting-started/FIRST-APPLICATION.md", f"Ship RiffDB {version} onboarding guide"),
@@ -290,6 +292,19 @@ def check_root(root: Path) -> list[str]:
         target = root / rel_path
         if target.is_file() and expected_snippet not in target.read_text(encoding="utf-8"):
             errors.append(f"{rel_path} lacks expected version snippet {expected_snippet!r}")
+
+    docs_dir = root / "docs"
+    if docs_dir.is_dir():
+        image_ref_re = re.compile(r"ghcr\.io/riffdb/(riffdb(?:-operator)?):([0-9]+\.[0-9]+\.[0-9]+)")
+        for doc_path in sorted(docs_dir.rglob("*.md")):
+            if not doc_path.is_file():
+                continue
+            rel_doc = doc_path.relative_to(root).as_posix()
+            for image_name, found_tag in image_ref_re.findall(doc_path.read_text(encoding="utf-8")):
+                if found_tag != version:
+                    errors.append(
+                        f"{rel_doc} references outdated container image ghcr.io/riffdb/{image_name}:{found_tag} != {version}"
+                    )
 
     return errors
 
@@ -564,6 +579,24 @@ def run_self_test() -> int:
         )
         if not any("fuzz/Cargo.toml" in err for err in check_root(stage)):
             print("self-test failed to detect fuzz/Cargo.toml dependency version drift", file=sys.stderr)
+            return 1
+        bump_root(stage, "0.1.1")
+        # Negative check 3: inject an outdated handbook container image tag and confirm check_root rejects it.
+        multi_db_doc = stage / "docs/operations/MULTIPLE-DATABASES.md"
+        multi_db_doc.write_text(
+            multi_db_doc.read_text(encoding="utf-8").replace(
+                "ghcr.io/riffdb/riffdb:0.1.1", "ghcr.io/riffdb/riffdb:0.0.9", 1
+            ),
+            encoding="utf-8",
+        )
+        if not any(
+            "docs/operations/MULTIPLE-DATABASES.md" in err and "outdated container image" in err
+            for err in check_root(stage)
+        ):
+            print(
+                "self-test failed to detect outdated container image reference in MULTIPLE-DATABASES.md",
+                file=sys.stderr,
+            )
             return 1
     print("bump-version self-test passed.")
     return 0
