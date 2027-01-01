@@ -1,19 +1,124 @@
 //! Closed native read resources charged to the actual originating Source ledger.
 //! Numerical custody grants no Original, catalog, Source or publication evidence.
+//! Implemented as first-party bounded wrappers over unmodified upstream `redb`
+//! (ADR-0451).
 #![cfg_attr(not(test), allow(dead_code))]
 use super::RedbReadAccess;
 use super::source_original_retention::{OriginalCapturedRead, OriginalPrefixRetentionLease};
 use crate::error::{
     database_error, precommit_storage_error, storage_error, table_error, transaction_error,
 };
-use redb::{
-    PlannedByteRange, PlannedBytesTable, PlannedKeyValue, PlannedReadOnlyDatabase,
-    PlannedReadTransaction, PlannedStrTable, PlannedValue, ReadOnlyReopenError,
-    ReadOnlyReopenHandoff,
-};
+use crate::native_file_custody::LegacyFileCustody;
+use redb::{ReadableDatabase, ReadableTable};
 use riffdb_storage_api::{StorageError, StorageErrorKind};
 use riffdb_types::ProjectionSourceWorkReservationV1;
+use std::fs::File;
+use std::marker::PhantomData;
 use std::sync::Arc;
+
+/// Conservative per-read-context working envelope charged when opening a
+/// bounded read transaction against the authoritative engine or a read-only
+/// reopen handle (ADR-0451).
+const SOURCE_READ_CONTEXT_ENVELOPE_BYTES: u64 = 64 * 1024;
+const DEFAULT_REOPEN_CACHE_BYTES: usize = 64 * 1024;
+const DEFAULT_REOPEN_MAX_KEY_BYTES: usize = 4096;
+const DEFAULT_REOPEN_MAX_VALUE_BYTES: usize = 64 * 1024;
+
+/// Closed first-party error classification for native read operations over
+/// upstream `redb` (ADR-0451). Native diagnostics are stripped at the boundary
+/// in `native_read_error`.
+pub(crate) enum NativeReadError {
+    Native(redb::DatabaseError),
+    Table(redb::TableError),
+    Transaction(redb::TransactionError),
+    Storage(redb::StorageError),
+    Capacity,
+    Stale,
+    Unsupported,
+    Overflow,
+}
+
+#[derive(Clone, Copy)]
+struct SourceNativeReadLimits {
+    max_key_bytes: usize,
+    max_value_bytes: usize,
+}
+
+impl SourceNativeReadLimits {
+    const fn bounded(max_key_bytes: usize, max_value_bytes: usize) -> Self {
+        Self {
+            max_key_bytes,
+            max_value_bytes,
+        }
+    }
+
+    const fn unbounded() -> Self {
+        Self {
+            max_key_bytes: usize::MAX,
+            max_value_bytes: usize::MAX,
+        }
+    }
+
+    fn check_key(self, len: usize) -> Result<(), StorageError> {
+        if len > self.max_key_bytes {
+            Err(native_read_error(NativeReadError::Capacity))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_value(self, len: usize) -> Result<(), StorageError> {
+        if len > self.max_value_bytes {
+            Err(native_read_error(NativeReadError::Capacity))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// First-party file-custody handoff for bounded read-only reopen over upstream
+/// `redb::ReadOnlyDatabase` (ADR-0451). Retains exclusive whole-file custody
+/// across planning, admission refusal, and read-only reopen.
+pub(crate) struct SourceReadOnlyHandoff {
+    custody: LegacyFileCustody,
+    cache_bytes: usize,
+    limits: SourceNativeReadLimits,
+    peak_bytes: u64,
+}
+
+impl SourceReadOnlyHandoff {
+    pub(crate) fn from_file(file: File) -> Result<Self, StorageError> {
+        Self::from_file_with_limits(
+            file,
+            DEFAULT_REOPEN_CACHE_BYTES,
+            DEFAULT_REOPEN_MAX_KEY_BYTES,
+            DEFAULT_REOPEN_MAX_VALUE_BYTES,
+        )
+    }
+
+    pub(crate) fn from_file_with_limits(
+        file: File,
+        cache_bytes: usize,
+        max_key_bytes: usize,
+        max_value_bytes: usize,
+    ) -> Result<Self, StorageError> {
+        let custody = LegacyFileCustody::acquire(file).map_err(|_| unavailable())?;
+        let peak_bytes = u64::try_from(cache_bytes)
+            .map_err(|_| unavailable())?
+            .checked_add(SOURCE_READ_CONTEXT_ENVELOPE_BYTES)
+            .ok_or_else(unavailable)?;
+        Ok(Self {
+            custody,
+            cache_bytes,
+            limits: SourceNativeReadLimits::bounded(max_key_bytes, max_value_bytes),
+            peak_bytes,
+        })
+    }
+
+    pub(crate) fn peak_bytes(&self) -> u64 {
+        self.peak_bytes
+    }
+}
 
 // Data-only ownership: no EngineOwner, Source lease, callback or authority.
 struct NumericAdmission {
@@ -47,6 +152,12 @@ impl Drop for NumericOwner {
     }
 }
 
+struct OwnedReadOnlyHandle {
+    // Database drops first, then whole-file custody releases range lock + flock.
+    database: redb::ReadOnlyDatabase,
+    _custody: LegacyFileCustody,
+}
+
 // Physical data owner is deliberately separate from reservation-only NumericOwner.
 #[allow(clippy::large_enum_variant)]
 enum ActualBaseAccess {
@@ -57,19 +168,30 @@ enum ActualBaseAccess {
         _engine:
             riffdb_types::OwnedCapacitySharedV1<crate::engine_owner::EngineOwner<redb::Database>>,
     },
+    Reopen {
+        _handle: Arc<OwnedReadOnlyHandle>,
+    },
 }
 struct ActualBaseReadData {
     _access: ActualBaseAccess,
 
-    // Acts as the root token, preserving the same read/table/range fanout counts.
-    _numeric: NumericOwner,
+    // Acts as the root token for checkpoint/current reads, preserving the same
+    // read/table/range fanout counts. For Reopen reads, SourceOwnedNativeRead
+    // already owns the root NumericOwner, so this slot is None.
+    _numeric: Option<NumericOwner>,
 }
 struct ActualBaseReadCustody(Option<Arc<ActualBaseReadData>>);
 impl ActualBaseReadCustody {
     fn new(access: RedbReadAccess, numeric: NumericOwner) -> Self {
         Self(Some(Arc::new(ActualBaseReadData {
             _access: ActualBaseAccess::Existing { _access: access },
-            _numeric: numeric,
+            _numeric: Some(numeric),
+        })))
+    }
+    fn reopen(handle: Arc<OwnedReadOnlyHandle>) -> Self {
+        Self(Some(Arc::new(ActualBaseReadData {
+            _access: ActualBaseAccess::Reopen { _handle: handle },
+            _numeric: None,
         })))
     }
     fn share(&self) -> Result<Self, StorageError> {
@@ -91,10 +213,25 @@ fn share_base(
     base.as_ref().map(ActualBaseReadCustody::share).transpose()
 }
 
+enum NativeReadTxn<'owner> {
+    Owned(redb::ReadTransaction),
+    Borrowed(&'owner redb::ReadTransaction),
+}
+
+impl NativeReadTxn<'_> {
+    fn as_ref(&self) -> &redb::ReadTransaction {
+        match self {
+            Self::Owned(txn) => txn,
+            Self::Borrowed(txn) => txn,
+        }
+    }
+}
+
 pub(crate) struct SourceOwnedNativeRead<'source> {
     // Every native table/value/range exclusively borrows this facade. Native
-    // data, cache, final-page counter and file custody disappear before refund.
-    database: PlannedReadOnlyDatabase,
+    // data, cache, and file custody disappear before numeric refund.
+    handle: Arc<OwnedReadOnlyHandle>,
+    limits: SourceNativeReadLimits,
     // Keeps the actual one-worker claim, original engine and Source ledger live.
     _source: &'source OriginalPrefixRetentionLease,
     _numeric: NumericOwner,
@@ -102,15 +239,19 @@ pub(crate) struct SourceOwnedNativeRead<'source> {
 
 struct PendingSourceRead<'source> {
     // Refused admission/open destroys the remaining handoff before its allowance.
-    handoff: Option<ReadOnlyReopenHandoff>,
+    handoff: Option<SourceReadOnlyHandoff>,
     source: &'source OriginalPrefixRetentionLease,
     numeric: Option<NumericOwner>,
 }
 
 impl<'source> SourceOwnedNativeRead<'source> {
+    pub(crate) fn handoff_from_file(file: File) -> Result<SourceReadOnlyHandoff, StorageError> {
+        SourceReadOnlyHandoff::from_file(file)
+    }
+
     pub(crate) fn open(
         source: &'source OriginalPrefixRetentionLease,
-        handoff: ReadOnlyReopenHandoff,
+        handoff: SourceReadOnlyHandoff,
     ) -> Result<Self, StorageError> {
         let mut pending = PendingSourceRead {
             handoff: Some(handoff),
@@ -118,18 +259,18 @@ impl<'source> SourceOwnedNativeRead<'source> {
             numeric: None,
         };
         let peak = pending.handoff.as_ref().ok_or_else(invariant)?.peak_bytes();
-        // Actual inline controls coexist during construction. The native quote
-        // covers its concrete file-only custody and all native allocations.
-        // One of every closed first-party inline wrapper is a conservative
-        // envelope even though exclusive borrows prohibit several overlaps.
-        // Native quote already owns its own inline/native graphs; charging these
-        // whole wrappers again preserves a finite bound without subtracting
-        // representations or relying on coincidental layout equivalence.
+        // Actual inline controls and shared handles coexist during construction.
+        // Charge the full handoff envelope plus every closed first-party wrapper
+        // and Arc allocation before opening the read-only redb handle.
         let control = source_control_bytes()?;
-        let numeric = shared_owner_bound::<NumericAdmission>()?;
+        let numeric_bound = shared_owner_bound::<NumericAdmission>()?;
+        let handle_bound = shared_owner_bound::<OwnedReadOnlyHandle>()?;
+        let base_bound = shared_owner_bound::<ActualBaseReadData>()?;
         let required = peak
             .checked_add(control)
-            .and_then(|bytes| bytes.checked_add(numeric))
+            .and_then(|bytes| bytes.checked_add(numeric_bound))
+            .and_then(|bytes| bytes.checked_add(handle_bound))
+            .and_then(|bytes| bytes.checked_add(base_bound))
             .ok_or_else(unavailable)?;
         let reservation = pending
             .source
@@ -138,14 +279,26 @@ impl<'source> SourceOwnedNativeRead<'source> {
             .map_err(|_| unavailable())?;
         pending.numeric = Some(NumericOwner::new(reservation));
         let handoff = pending.handoff.take().ok_or_else(invariant)?;
-        // The handoff has already joined the maintenance engine/cache/read pins.
-        // It retains the same actual file exclusion, never a pathname-only reopen.
+        let cloned_file = handoff
+            .custody
+            .file()
+            .try_clone()
+            .map_err(|_| unavailable())?;
+        let backend = redb::backends::FileBackend::new(cloned_file);
+        // Open directly on the custody-owned file descriptor so the same
+        // open-file description retains exclusion through reopen and teardown.
         let database = redb::Database::builder()
-            .open_read_only_planned_handoff(handoff)
-            .map_err(native_read_error)?;
+            .set_cache_size(handoff.cache_bytes)
+            .open_read_only_with_backend(backend)
+            .map_err(|error| native_read_error(NativeReadError::Native(error)))?;
+        let handle = Arc::new(OwnedReadOnlyHandle {
+            database,
+            _custody: handoff.custody,
+        });
         let numeric = pending.numeric.take().ok_or_else(invariant)?;
         Ok(Self {
-            database,
+            handle,
+            limits: handoff.limits,
             _source: source,
             _numeric: numeric,
         })
@@ -154,15 +307,18 @@ impl<'source> SourceOwnedNativeRead<'source> {
     pub(crate) fn begin_read(&mut self) -> Result<SourceNativeReadTransaction<'_>, StorageError> {
         require_aliases(&self._numeric, 1)?;
         let numeric = self._numeric.share()?;
-        self.database
+        let base = ActualBaseReadCustody::reopen(Arc::clone(&self.handle));
+        self.handle
+            .database
             .begin_read()
-            .map(|inner| SourceNativeReadTransaction {
-                inner,
+            .map(|txn| SourceNativeReadTransaction {
+                inner: NativeReadTxn::Owned(txn),
+                limits: self.limits,
                 _source: None,
-                _base: None,
+                _base: Some(base),
                 _numeric: numeric,
             })
-            .map_err(native_read_error)
+            .map_err(|error| native_read_error(NativeReadError::Transaction(error)))
     }
 }
 
@@ -177,52 +333,72 @@ impl Drop for SourceOwnedNativeRead<'_> {
 /// Native errors are destroyed inside every first-party call while the actual
 /// Source owner/allowance is borrowed. Only source-free StorageError escapes.
 pub(crate) struct SourceNativeReadTransaction<'owner> {
-    inner: PlannedReadTransaction<'owner>,
+    inner: NativeReadTxn<'owner>,
+    limits: SourceNativeReadLimits,
     _source: Option<&'owner OriginalPrefixRetentionLease>,
     _base: Option<ActualBaseReadCustody>,
     _numeric: NumericOwner,
 }
 pub(crate) struct SourceNativeBytesTable<'owner> {
-    inner: PlannedBytesTable<'owner>,
+    inner: redb::ReadOnlyTable<&'static [u8], &'static [u8]>,
+    limits: SourceNativeReadLimits,
+    _owner: PhantomData<&'owner ()>,
     _base: Option<ActualBaseReadCustody>,
     _numeric: NumericOwner,
 }
 pub(crate) struct SourceNativeStrTable<'owner> {
-    inner: PlannedStrTable<'owner>,
+    inner: redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    limits: SourceNativeReadLimits,
+    _owner: PhantomData<&'owner ()>,
     _base: Option<ActualBaseReadCustody>,
     _numeric: NumericOwner,
 }
 pub(crate) struct SourceNativeByteRange<'owner> {
-    inner: PlannedByteRange<'owner>,
+    inner: redb::Range<'owner, &'static [u8], &'static [u8]>,
+    limits: SourceNativeReadLimits,
     _base: Option<ActualBaseReadCustody>,
     _numeric: NumericOwner,
 }
 pub(crate) struct SourceNativeKeyValue<'owner> {
-    inner: PlannedKeyValue<'owner>,
+    key: redb::AccessGuard<'owner, &'static [u8]>,
+    value: redb::AccessGuard<'owner, &'static [u8]>,
     _base: Option<ActualBaseReadCustody>,
     _numeric: NumericOwner,
 }
 pub(crate) struct SourceNativeValue<'owner> {
-    inner: PlannedValue<'owner>,
+    inner: redb::AccessGuard<'owner, &'static [u8]>,
     _base: Option<ActualBaseReadCustody>,
     _numeric: NumericOwner,
 }
+
+fn non_empty_table_definition<'a, K: redb::Key + 'static, V: redb::Value + 'static>(
+    name: &'a str,
+) -> Result<redb::TableDefinition<'a, K, V>, StorageError> {
+    if name.is_empty() {
+        return Err(native_read_error(NativeReadError::Unsupported));
+    }
+    Ok(redb::TableDefinition::new(name))
+}
+
 impl SourceNativeReadTransaction<'_> {
     pub(crate) fn optional_bytes_table(
         &mut self,
         name: &str,
     ) -> Result<Option<SourceNativeBytesTable<'_>>, StorageError> {
         require_aliases(&self._numeric, 2)?;
+        let definition = non_empty_table_definition::<&'static [u8], &'static [u8]>(name)?;
         let numeric = self._numeric.share()?;
         let base = share_base(&self._base)?;
-        match self.inner.open_bytes_table(name) {
+        match self.inner.as_ref().open_table(definition) {
             Ok(inner) => Ok(Some(SourceNativeBytesTable {
                 inner,
+                limits: self.limits,
+                _owner: PhantomData,
                 _base: base,
                 _numeric: numeric,
             })),
-            Err(ReadOnlyReopenError::Table(redb::TableError::TableDoesNotExist(_))) => Ok(None),
-            Err(error) => Err(native_read_error(error)),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(error) => Err(native_read_error(NativeReadError::Table(error))),
         }
     }
 
@@ -231,32 +407,40 @@ impl SourceNativeReadTransaction<'_> {
         name: &str,
     ) -> Result<SourceNativeBytesTable<'_>, StorageError> {
         require_aliases(&self._numeric, 2)?;
+        let definition = non_empty_table_definition::<&'static [u8], &'static [u8]>(name)?;
         let numeric = self._numeric.share()?;
         let base = share_base(&self._base)?;
         self.inner
-            .open_bytes_table(name)
+            .as_ref()
+            .open_table(definition)
             .map(|inner| SourceNativeBytesTable {
                 inner,
+                limits: self.limits,
+                _owner: PhantomData,
                 _base: base,
                 _numeric: numeric,
             })
-            .map_err(native_read_error)
+            .map_err(|error| native_read_error(NativeReadError::Table(error)))
     }
     pub(crate) fn open_str_table(
         &mut self,
         name: &str,
     ) -> Result<SourceNativeStrTable<'_>, StorageError> {
         require_aliases(&self._numeric, 2)?;
+        let definition = non_empty_table_definition::<&'static str, &'static [u8]>(name)?;
         let numeric = self._numeric.share()?;
         let base = share_base(&self._base)?;
         self.inner
-            .open_str_table(name)
+            .as_ref()
+            .open_table(definition)
             .map(|inner| SourceNativeStrTable {
                 inner,
+                limits: self.limits,
+                _owner: PhantomData,
                 _base: base,
                 _numeric: numeric,
             })
-            .map_err(native_read_error)
+            .map_err(|error| native_read_error(NativeReadError::Table(error)))
     }
 }
 impl SourceNativeBytesTable<'_> {
@@ -265,51 +449,69 @@ impl SourceNativeBytesTable<'_> {
         key: &[u8],
     ) -> Result<Option<SourceNativeValue<'_>>, StorageError> {
         require_aliases(&self._numeric, 3)?;
+        self.limits.check_key(key.len())?;
         let numeric = self._numeric.share()?;
         let base = share_base(&self._base)?;
-        self.inner
+        let value = self
+            .inner
             .get(key)
-            .map(|value| {
-                value.map(|inner| SourceNativeValue {
+            .map_err(|error| native_read_error(NativeReadError::Storage(error)))?;
+        match value {
+            Some(inner) => {
+                self.limits.check_value(inner.value().len())?;
+                Ok(Some(SourceNativeValue {
                     inner,
                     _base: base,
                     _numeric: numeric,
-                })
-            })
-            .map_err(native_read_error)
+                }))
+            }
+            None => Ok(None),
+        }
     }
     pub(crate) fn range_from(
         &mut self,
         start: Option<&[u8]>,
     ) -> Result<SourceNativeByteRange<'_>, StorageError> {
         require_aliases(&self._numeric, 3)?;
+        if let Some(start_key) = start {
+            self.limits.check_key(start_key.len())?;
+        }
         let numeric = self._numeric.share()?;
         let base = share_base(&self._base)?;
-        self.inner
-            .range_from(start)
-            .map(|inner| SourceNativeByteRange {
-                inner,
-                _base: base,
-                _numeric: numeric,
-            })
-            .map_err(native_read_error)
+        let inner = match start {
+            Some(start_key) => self.inner.range(start_key..),
+            None => self.inner.range(..),
+        }
+        .map_err(|error| native_read_error(NativeReadError::Storage(error)))?;
+        Ok(SourceNativeByteRange {
+            inner,
+            limits: self.limits,
+            _base: base,
+            _numeric: numeric,
+        })
     }
 }
 impl SourceNativeStrTable<'_> {
     pub(crate) fn get(&mut self, key: &str) -> Result<Option<SourceNativeValue<'_>>, StorageError> {
         require_aliases(&self._numeric, 3)?;
+        self.limits.check_key(key.len())?;
         let numeric = self._numeric.share()?;
         let base = share_base(&self._base)?;
-        self.inner
+        let value = self
+            .inner
             .get(key)
-            .map(|value| {
-                value.map(|inner| SourceNativeValue {
+            .map_err(|error| native_read_error(NativeReadError::Storage(error)))?;
+        match value {
+            Some(inner) => {
+                self.limits.check_value(inner.value().len())?;
+                Ok(Some(SourceNativeValue {
                     inner,
                     _base: base,
                     _numeric: numeric,
-                })
-            })
-            .map_err(native_read_error)
+                }))
+            }
+            None => Ok(None),
+        }
     }
 }
 impl SourceNativeByteRange<'_> {
@@ -317,24 +519,27 @@ impl SourceNativeByteRange<'_> {
         require_aliases(&self._numeric, 4)?;
         let numeric = self._numeric.share()?;
         let base = share_base(&self._base)?;
-        self.inner
-            .next()
-            .map(|row| {
-                row.map(|inner| SourceNativeKeyValue {
-                    inner,
-                    _base: base,
-                    _numeric: numeric,
-                })
-            })
-            .map_err(native_read_error)
+        let Some(row) = self.inner.next() else {
+            return Ok(None);
+        };
+        let (key, value) =
+            row.map_err(|error| native_read_error(NativeReadError::Storage(error)))?;
+        self.limits.check_key(key.value().len())?;
+        self.limits.check_value(value.value().len())?;
+        Ok(Some(SourceNativeKeyValue {
+            key,
+            value,
+            _base: base,
+            _numeric: numeric,
+        }))
     }
 }
 impl SourceNativeKeyValue<'_> {
     pub(crate) fn key(&self) -> &[u8] {
-        self.inner.key()
+        self.key.value()
     }
     pub(crate) fn value(&self) -> &[u8] {
-        self.inner.value()
+        self.value.value()
     }
 }
 impl SourceNativeValue<'_> {
@@ -366,17 +571,17 @@ impl Drop for PendingSourceRead<'_> {
     fn drop(&mut self) {}
 }
 
-pub(crate) fn native_read_error(error: ReadOnlyReopenError) -> StorageError {
+pub(crate) fn native_read_error(error: NativeReadError) -> StorageError {
     match error {
-        ReadOnlyReopenError::Native(error) => database_error(error),
-        ReadOnlyReopenError::Table(error) => table_error(error),
-        ReadOnlyReopenError::Transaction(error) => transaction_error(error),
-        ReadOnlyReopenError::Storage(error) => precommit_storage_error(error),
+        NativeReadError::Native(error) => database_error(error),
+        NativeReadError::Table(error) => table_error(error),
+        NativeReadError::Transaction(error) => transaction_error(error),
+        NativeReadError::Storage(error) => precommit_storage_error(error),
         // Capacity/profile/staleness are typed refusal, never successful absence.
-        ReadOnlyReopenError::Capacity
-        | ReadOnlyReopenError::Stale
-        | ReadOnlyReopenError::Unsupported
-        | ReadOnlyReopenError::Overflow => unavailable(),
+        NativeReadError::Capacity
+        | NativeReadError::Stale
+        | NativeReadError::Unsupported
+        | NativeReadError::Overflow => unavailable(),
     }
 }
 // Exclusive Rust borrows bound normal live children. Safe forget can terminate
@@ -423,43 +628,24 @@ impl OriginalCapturedRead<'_, '_> {
             RedbReadAccess::Current(root) | RedbReadAccess::Durable(root) => root.transaction(),
             RedbReadAccess::Composite(view) => view.checkpoint_root().transaction(),
         };
-        // Native-owned pure layout calculation: no root capture, I/O, Arc or
-        // transaction registration exists before this actual Source admission.
-        let capture =
-            redb::ReadTransaction::read_context_plan_capture_bytes().map_err(native_read_error)?;
         let fixed = source_control_bytes()?
             .checked_add(shared_owner_bound::<NumericAdmission>()?)
             .and_then(|bytes| bytes.checked_add(shared_owner_bound::<ActualBaseReadData>().ok()?))
             .ok_or_else(unavailable)?;
-        let initial = fixed.checked_add(capture).ok_or_else(unavailable)?;
-        let mut reservation = prefix
+        let required = fixed
+            .checked_add(SOURCE_READ_CONTEXT_ENVELOPE_BYTES)
+            .ok_or_else(unavailable)?;
+        let reservation = prefix
             .originating_budget()
-            .reserve(initial)
+            .reserve(required)
             .map_err(|_| unavailable())?;
-        // A failed plan's native error is mapped and destroyed while its capture
-        // allowance lives. Never use the unrelated metadata scratch as credit.
-        let plan = checkpoint.plan_read_context().map_err(native_read_error)?;
-        let additional = plan
-            .peak_bytes()
-            .max(capture)
-            .checked_sub(capture)
-            .ok_or_else(invariant)?;
-        if additional != 0 {
-            let extra = prefix
-                .originating_budget()
-                .reserve(additional)
-                .map_err(|_| unavailable())?;
-            reservation.absorb(extra).map_err(|_| unavailable())?;
-        }
         let numeric = NumericOwner::new(reservation);
         // Derived Clone for RedbReadAccess clones only its actual Arc variant.
         // The SAME actual composite/base/root/engine survives forgotten children.
         let base = ActualBaseReadCustody::new(access.clone(), numeric.share()?);
-        let inner = checkpoint
-            .open_planned_read_context(plan)
-            .map_err(native_read_error)?;
         Ok(SourceNativeReadTransaction {
-            inner,
+            inner: NativeReadTxn::Borrowed(checkpoint),
+            limits: SourceNativeReadLimits::unbounded(),
             _source: Some(prefix),
             _base: Some(base),
             _numeric: numeric,

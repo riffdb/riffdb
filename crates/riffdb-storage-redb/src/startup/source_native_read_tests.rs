@@ -42,34 +42,39 @@ fn descriptor(path: &Path) -> File {
         .open(path)
         .unwrap()
 }
-fn handoff(path: &Path, visit_rows: bool) -> redb::ReadOnlyReopenHandoff {
+fn visit_artifact_rows(path: &Path) {
     let database = redb::Database::builder()
-        .open_read_only_maintenance_file(descriptor(path))
+        .open_read_only_with_backend(redb::backends::FileBackend::new(descriptor(path)))
         .unwrap();
-    if visit_rows {
-        let read = database.begin_read().unwrap();
-        let rows = read.open_table(RESOURCE_ROWS).unwrap();
-        for i in 0..300_u32 {
-            assert_eq!(
-                rows.get(i.to_be_bytes().as_slice())
-                    .unwrap()
-                    .unwrap()
-                    .value(),
-                [7; 300]
-            );
-        }
+    let read = database.begin_read().unwrap();
+    let rows = read.open_table(RESOURCE_ROWS).unwrap();
+    for i in 0..300_u32 {
         assert_eq!(
-            read.open_table(RESOURCE_META)
-                .unwrap()
-                .get("identity")
+            rows.get(i.to_be_bytes().as_slice())
                 .unwrap()
                 .unwrap()
                 .value(),
-            b"resource-only"
+            [7; 300]
         );
     }
-    let plan = database.plan_read_only_reopen().unwrap();
-    database.into_read_only_reopen_handoff(plan).unwrap()
+    assert_eq!(
+        read.open_table(RESOURCE_META)
+            .unwrap()
+            .get("identity")
+            .unwrap()
+            .unwrap()
+            .value(),
+        b"resource-only"
+    );
+}
+macro_rules! handoff {
+    ($path:expr, $visit_rows:expr) => {{
+        let path: &Path = $path;
+        if $visit_rows {
+            visit_artifact_rows(path);
+        }
+        SourceOwnedNativeRead::handoff_from_file(descriptor(path)).unwrap()
+    }};
 }
 fn assert_file_released(path: &Path) {
     let file = descriptor(path);
@@ -83,7 +88,7 @@ fn assert_file_released(path: &Path) {
 fn source_native_read_preadmits_peak_on_actual_prefix_ledger_and_keeps_all_children_charged() {
     let (root, ports, _) = fixture();
     let path = artifact(&root, false);
-    let handoff = handoff(&path, true);
+    let handoff = handoff!(&path, true);
     let peak = handoff.peak_bytes();
     // Native maintenance engine/cache aliases are gone before the Source lease
     // and admitted planned owner begin their resource-only phase.
@@ -155,7 +160,7 @@ fn source_native_read_preadmits_peak_on_actual_prefix_ledger_and_keeps_all_child
 fn source_native_read_refusal_releases_handoff_and_preserves_originating_ledger() {
     let (root, ports, _) = fixture();
     let path = artifact(&root, false);
-    let handoff = handoff(&path, true);
+    let handoff = handoff!(&path, true);
     let prefix = ports.capture_original_prefix_retention().unwrap();
     let budget = prefix.originating_budget();
     let before = budget.observation().unwrap();
@@ -179,26 +184,23 @@ fn source_native_read_refusal_releases_handoff_and_preserves_originating_ledger(
 #[cfg(unix)]
 #[test]
 fn source_native_read_early_return_destroys_native_custody_before_refund() {
-    fn cancelled(
-        prefix: &crate::store::OriginalPrefixRetentionLease,
-        handoff: redb::ReadOnlyReopenHandoff,
-    ) -> Result<(), StorageError> {
-        let mut owner = SourceOwnedNativeRead::open(prefix, handoff)?;
+    let (root, ports, _) = fixture();
+    let path = artifact(&root, false);
+    let handoff = handoff!(&path, true);
+    let prefix = ports.capture_original_prefix_retention().unwrap();
+    let budget = prefix.originating_budget();
+    let before = budget.observation().unwrap();
+    let cancelled = || -> Result<(), StorageError> {
+        let mut owner = SourceOwnedNativeRead::open(&prefix, handoff)?;
         let mut read = owner.begin_read()?;
         let mut rows = read.open_bytes_table("source-resource-rows")?;
         let _value = rows.get(&0_u32.to_be_bytes())?.unwrap();
         // Closed cancellation outcome; every resource owner is local and drops
         // on this return. No callback, native error graph or read handle escapes.
         Err(crate::error::storage_error(StorageErrorKind::Unavailable))
-    }
-    let (root, ports, _) = fixture();
-    let path = artifact(&root, false);
-    let handoff = handoff(&path, true);
-    let prefix = ports.capture_original_prefix_retention().unwrap();
-    let budget = prefix.originating_budget();
-    let before = budget.observation().unwrap();
+    };
     assert_eq!(
-        cancelled(&prefix, handoff).unwrap_err().kind(),
+        cancelled().unwrap_err().kind(),
         StorageErrorKind::Unavailable
     );
     assert_live_gauges_equal(budget.observation().unwrap(), before);
@@ -212,7 +214,7 @@ fn source_native_read_early_return_destroys_native_custody_before_refund() {
 fn source_native_read_keeps_ordinary_compiled_writes_independent_of_its_full_ledger() {
     let (root, ports, _) = fixture();
     let path = artifact(&root, false);
-    let handoff = handoff(&path, true);
+    let handoff = handoff!(&path, true);
     let prefix = ports.capture_original_prefix_retention().unwrap();
     let captured = prefix.captured_history();
     let budget = prefix.originating_budget();
@@ -249,7 +251,7 @@ fn source_native_read_maps_native_capacity_without_absence_or_escaped_diagnostic
     let path = artifact(&root, true);
     // Do not observe the oversized application leaf during normal maintenance
     // planning. This fixture exercises numerical refusal, not full Source input.
-    let handoff = handoff(&path, false);
+    let handoff = handoff!(&path, false);
     let prefix = ports.capture_original_prefix_retention().unwrap();
     let mut owner = SourceOwnedNativeRead::open(&prefix, handoff).unwrap();
     let budget = prefix.originating_budget();
@@ -279,7 +281,7 @@ fn source_native_read_maps_native_capacity_without_absence_or_escaped_diagnostic
 fn source_native_read_forgotten_value_retains_the_actual_numeric_charge_after_parent_drop() {
     let (root, ports, _) = fixture();
     let path = artifact(&root, false);
-    let handoff = handoff(&path, true);
+    let handoff = handoff!(&path, true);
     let budget = ports.shared.database.source_working_budget();
     let prefix = ports.capture_original_prefix_retention().unwrap();
     let before = budget.observation().unwrap();
@@ -328,7 +330,7 @@ fn source_native_read_forgotten_value_retains_the_actual_numeric_charge_after_pa
 fn source_native_read_forgotten_read_retains_file_custody_and_numeric_charge_after_parent_drop() {
     let (root, ports, _) = fixture();
     let path = artifact(&root, false);
-    let handoff = handoff(&path, true);
+    let handoff = handoff!(&path, true);
     let budget = ports.shared.database.source_working_budget();
     let prefix = ports.capture_original_prefix_retention().unwrap();
     let before = budget.observation().unwrap();
@@ -371,7 +373,7 @@ fn source_native_read_forgotten_read_retains_file_custody_and_numeric_charge_aft
 fn source_native_read_forgotten_range_retains_actual_numeric_charge_after_parent_drop() {
     let (root, ports, _) = fixture();
     let path = artifact(&root, false);
-    let handoff = handoff(&path, true);
+    let handoff = handoff!(&path, true);
     let budget = ports.shared.database.source_working_budget();
     let prefix = ports.capture_original_prefix_retention().unwrap();
     let before = budget.observation().unwrap();
@@ -422,7 +424,7 @@ fn source_native_read_forgotten_range_retains_actual_numeric_charge_after_parent
 fn source_native_read_forgotten_row_blocks_next_and_retains_actual_numeric_charge() {
     let (root, ports, _) = fixture();
     let path = artifact(&root, false);
-    let handoff = handoff(&path, true);
+    let handoff = handoff!(&path, true);
     let budget = ports.shared.database.source_working_budget();
     let prefix = ports.capture_original_prefix_retention().unwrap();
     let before = budget.observation().unwrap();

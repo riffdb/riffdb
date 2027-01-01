@@ -10,7 +10,7 @@ publish.workspace = true
 default = []
 
 [dependencies]
-redb = { version = "=5.0.0", default-features = false, features = ["std"] }
+redb = { version = "=5.0.1", default-features = false, features = ["std"] }
 riffdb-storage-redb = { version = "0.3.1", path = "../riffdb-storage-redb", default-features = false }
 
 [dev-dependencies]

@@ -6,12 +6,78 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::{
+    any::Any,
     mem::{align_of, size_of},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use riffdb_types::exact_provider_budget_v1::BudgetUnavailable;
 use riffdb_types::{ProjectionSourceWorkReservationV1, owned_allocation_capacity_bound_v1};
+
+/// First-party bounded numerical pool handle replacing the retired fork-only
+/// `redb::NativeNumericalPool` (ADR-0451). Retains an erased reservation owner
+/// until the final strong alias drops.
+pub(super) struct NativeNumericalPool(Option<Arc<NativeNumericalPoolInner>>);
+
+struct NativeNumericalPoolInner {
+    _limit: usize,
+    reserved: AtomicUsize,
+    _owner: Box<dyn Any + Send + Sync>,
+}
+
+impl Clone for NativeNumericalPool {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl Drop for NativeNumericalPool {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.take() {
+            // Deallocate the Arc control block before the retained owner runs
+            // its drop and refunds the originating reservation.
+            drop(Arc::into_inner(inner));
+        }
+    }
+}
+
+impl NativeNumericalPool {
+    pub(super) fn control_capacity_bytes<T>() -> Result<u64, BudgetUnavailable> {
+        let inner_layout = size_of::<NativeNumericalPoolInner>()
+            .checked_add(2 * size_of::<usize>())
+            .ok_or(BudgetUnavailable)?;
+        let inner_bound = owned_allocation_capacity_bound_v1(
+            inner_layout,
+            align_of::<NativeNumericalPoolInner>().max(align_of::<usize>()),
+        )
+        .map_err(|_| BudgetUnavailable)?;
+        let owner_bound = owned_allocation_capacity_bound_v1(size_of::<T>(), align_of::<T>())
+            .map_err(|_| BudgetUnavailable)?;
+        inner_bound
+            .checked_add(owner_bound)
+            .ok_or(BudgetUnavailable)
+    }
+
+    pub(super) fn from_retained_data<T: Send + Sync + 'static>(
+        limit: usize,
+        owner: T,
+    ) -> Result<Self, BudgetUnavailable> {
+        Ok(Self(Some(Arc::new(NativeNumericalPoolInner {
+            _limit: limit,
+            reserved: AtomicUsize::new(0),
+            _owner: Box::new(owner),
+        }))))
+    }
+
+    pub(super) fn reserved_bytes(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |inner| inner.reserved.load(Ordering::Acquire))
+    }
+}
 
 /// The concrete T retained by the native numerical carrier. Cloning performs
 /// no allocation. Every strong reference uses the same final-release protocol.
@@ -96,7 +162,7 @@ impl SourceNativeNumericalOwnerV1 {
 pub(super) struct SourceNativeNumericalPoolV1 {
     // Native Counter/erased carrier and every alias die before this controller's
     // last numerical reference. Escaping native guards retain another actual T.
-    native: redb::NativeNumericalPool,
+    native: NativeNumericalPool,
     owner: SourceNativeNumericalOwnerV1,
 }
 
@@ -111,9 +177,7 @@ impl Clone for SourceNativeNumericalPoolV1 {
 
 impl SourceNativeNumericalPoolV1 {
     pub(super) fn control_capacity_bound() -> Result<u64, BudgetUnavailable> {
-        let native =
-            redb::NativeNumericalPool::control_capacity_bytes::<SourceNativeNumericalOwnerV1>()
-                .map_err(|_| BudgetUnavailable)?;
+        let native = NativeNumericalPool::control_capacity_bytes::<SourceNativeNumericalOwnerV1>()?;
         SourceNativeNumericalOwnerV1::pool_control_bound()?
             .checked_add(native)
             .ok_or(BudgetUnavailable)
@@ -125,21 +189,18 @@ impl SourceNativeNumericalPoolV1 {
     pub(super) fn from_prepared(
         admission: ProjectionSourceWorkReservationV1,
     ) -> Result<Self, BudgetUnavailable> {
-        let native =
-            redb::NativeNumericalPool::control_capacity_bytes::<SourceNativeNumericalOwnerV1>()
-                .map_err(|_| BudgetUnavailable)?;
+        let native = NativeNumericalPool::control_capacity_bytes::<SourceNativeNumericalOwnerV1>()?;
         let owner = SourceNativeNumericalOwnerV1::from_prepared(admission, native)?;
         let limit = owner
             .admitted_bytes()?
             .checked_sub(owner.state()?.control_floor)
             .and_then(|bytes| usize::try_from(bytes).ok())
             .ok_or(BudgetUnavailable)?;
-        let native = redb::NativeNumericalPool::from_retained_data(limit, owner.clone())
-            .map_err(|_| BudgetUnavailable)?;
+        let native = NativeNumericalPool::from_retained_data(limit, owner.clone())?;
         Ok(Self { native, owner })
     }
 
-    pub(super) fn native_pool(&self) -> &redb::NativeNumericalPool {
+    pub(super) fn native_pool(&self) -> &NativeNumericalPool {
         &self.native
     }
 

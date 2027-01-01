@@ -1035,8 +1035,9 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "redb"
-version = "5.0.0"
-source = "git+https://github.com/koshea/redb?rev=d4a20fb608f76541c244b3317b0203b5856b359d#d4a20fb608f76541c244b3317b0203b5856b359d"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
 dependencies = [
  "libc",
 ]

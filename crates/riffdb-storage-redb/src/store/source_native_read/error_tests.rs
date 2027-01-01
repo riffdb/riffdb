@@ -4,7 +4,7 @@ use riffdb_storage_api::StorageErrorKind;
 // req: STO-020, REC-001
 #[test]
 fn source_native_read_errors_are_closed_classes_without_retained_native_payloads() {
-    use redb::ReadOnlyReopenError as E;
+    use super::NativeReadError as E;
     let cases = [
         (E::Unsupported, StorageErrorKind::Unavailable),
         (E::Stale, StorageErrorKind::Unavailable),

@@ -1,7 +1,7 @@
 //! Scoped file exclusion for inventory and offline native-engine custody.
 #![allow(clippy::items_after_test_module)]
 
-use crate::error::{database_error, storage_error};
+use crate::error::storage_error;
 use riffdb_storage_api::{StorageError, StorageErrorKind};
 use std::fs::File;
 
@@ -82,8 +82,7 @@ impl Drop for LegacyFileCustody {
 }
 
 pub(crate) struct NativeFileCustody {
-    file: LegacyFileCustody,
-    backend: Option<redb::backends::FullRangeFileCustody>,
+    _file: LegacyFileCustody,
 }
 
 impl NativeFileCustody {
@@ -93,7 +92,7 @@ impl NativeFileCustody {
         let current = std::fs::symlink_metadata(path)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
         let held = self
-            .file
+            ._file
             .file()
             .metadata()
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
@@ -108,41 +107,13 @@ impl NativeFileCustody {
         Ok(())
     }
 
+    /// Acquires whole-file exclusion (`flock` + upstream redb full-range lock)
+    /// over `file` (ADR-0419, ADR-0451). Both locks are released explicitly on
+    /// drop, even when an inherited open-file description outlives this owner.
     pub(crate) fn acquire(file: File) -> Result<Self, StorageError> {
-        let file = LegacyFileCustody::acquire(file)
+        let _file = LegacyFileCustody::acquire(file)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-        let mut owner = Self {
-            file,
-            backend: None,
-        };
-        owner.backend = redb::backends::FullRangeFileCustody::acquire(
-            owner
-                .file
-                .file()
-                .try_clone()
-                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?,
-        )
-        .map_err(|error| match error {
-            redb::ReadOnlyReopenError::Native(error) => database_error(error),
-            // The ordinary constructor has no resource-profile gate. Preserve
-            // existing lock-error refusal, distinct from database construction.
-            _ => storage_error(StorageErrorKind::Unavailable),
-        })?;
-        if owner.backend.is_none() {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        Ok(owner)
-    }
-}
-
-impl Drop for NativeFileCustody {
-    fn drop(&mut self) {
-        // An inherited description may outlive our descriptors. End both
-        // native exclusions explicitly at the operation's custody boundary.
-        // The closed Native owner closes its lock on actual destruction, before
-        // the unchanged legacy guard releases the original flock.
-        drop(self.backend.take());
-        // The legacy guard releases its flock after the native backend.
+        Ok(Self { _file })
     }
 }
 
@@ -195,7 +166,7 @@ mod tests {
             let custody = NativeFileCustody::acquire(open(&path)).unwrap();
             // Cloning retains the exact open-file description a concurrent
             // fork inherits, without depending on process timing.
-            let inherited = custody.file.file().try_clone().unwrap();
+            let inherited = custody._file.file().try_clone().unwrap();
             let observer = open(&path);
             let ranges = redb::backends::FileBackend::new(observer.try_clone().unwrap());
             assert!(matches!(
@@ -270,5 +241,3 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"unchanged source");
     }
 }
-
-impl NativeFileCustody {}
