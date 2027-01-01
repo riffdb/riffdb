@@ -50043,3 +50043,55 @@ work_packages:
     - Added default-Ok(None) SnapshotFenceReader::stream_snapshot_index_range_raw and default-delegating OwnedSnapshotReader::open_authoritative_query_snapshot (crates/riffdb-storage-api/src/owned_snapshot.rs, composite_view.rs, proto_codec/application.rs) with direct borrowed redb range streaming, zero-copy Composite overlay 2-way merge, and authoritative-only query snapshots on RedbOperationalPorts and RedbSharedPorts (crates/riffdb-storage-redb/src/owned_snapshot.rs).
     - Wired streaming borrowed scans into read_covered_rows and read_covered_scan_page and added direct streaming covered-index operational aggregate evaluation with bounded non-blocking (try_read/try_write) partition-epoch-fenced caching in crates/riffdb-query-executor/src/streaming_covered_aggregate.rs.
     - Verified via unit differential and fail-closed corruption tests (crates/riffdb-proto, crates/riffdb-types, crates/riffdb-storage-redb/src/streaming_covered_tests.rs), live gRPC public-boundary proof OBL-0450-1 (streaming_covered_aggregates_preserve_exact_results_continuations_and_partition_invalidation in tests/grpc/p1_riffdbd_restart/streaming_covered_aggregates.rs), and isolated 8 vCPU AMD EPYC --full benchmarking (cold uncached SlaQuantilesWindow 555 -> 225 us / 2.47x faster, BillingKpiWindow 561 -> 188 us / 2.98x faster; warm SlaQuantilesWindow 116 -> 91 us, BillingKpiWindow 82 -> 69 us).
+- id: WP-1073
+  name: Retire koshea/redb fork and adopt upstream redb 5.0.1
+  tier: guarantee
+  depends_on: [WP-1014]
+  objective: Implement ADR-0451 by replacing all fork-only redb APIs (FullRangeFileCustody, Planned* read types, NativeNumericalPool) with first-party bounded wrappers over unmodified upstream crates.io redb = "=5.0.1", removing koshea/redb from all Cargo manifests and deny.toml.
+  requirements: []
+  required_adrs: [ADR-0451, ADR-0419]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/0451-retire-redb-fork-and-adopt-upstream-redb-5-0-1.md
+  - adr/README.md
+  - Cargo.toml
+  - Cargo.lock
+  - deny.toml
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-outbox/Cargo.toml
+  - crates/riffdb-server/Cargo.toml
+  - crates/riffdb-sim/Cargo.toml
+  - examples/budget-comparison/Cargo.toml
+  - examples/budget-comparison/Cargo.lock
+  - examples/app-baseline/Cargo.toml
+  - examples/app-baseline/Cargo.lock
+  - benchmarks/command-growth/Cargo.toml
+  - benchmarks/command-growth/Cargo.lock
+  - fuzz/Cargo.toml
+  - fuzz/Cargo.lock
+  - fuzz/deny.toml
+  deliverables:
+  - "Accepted ADR-0451 retiring ADR-0419 decision 4's fork surface."
+  - "First-party NativeFileCustody, SourceOwnedNativeRead/SourceNativeReadTransaction, and SourceNativeNumericalPoolV1 in crates/riffdb-storage-redb over upstream redb = \"=5.0.1\"."
+  - "Workspace, example, benchmark, fuzz manifests, lockfiles, and deny.toml updated to unmodified crates.io redb = \"=5.0.1\"."
+  acceptance_commands:
+  - ./scripts/check-adr-form
+  - ./scripts/check-adr-obligations
+  - cargo deny check
+  - cargo test --locked -p riffdb-storage-redb --features benchmark-support --test redb4_engine_store
+  - cargo test --locked -p riffdb-storage-redb --lib
+  - cargo test --locked -p riffdb-server --test offline_maintenance_recovery --test operating_envelope --test kitchen_sink_evolution
+  exit_gate: OBL-0451-1 and OBL-0451-2 pass on unmodified crates.io redb = "=5.0.1" with zero koshea/redb references remaining in Cargo manifests or deny.toml.
+  standing_design_tests:
+    interface_safety: NativeFileCustody retains both flock and upstream redb full-range OFD locking; SourceOwnedNativeRead and OriginalNativeBase pre-admit bounded memory envelopes before any redb open/read and map all native errors to closed StorageError.
+    scale: Every read-only reopen sets an explicit bounded set_cache_size pre-admitted on ProjectionSourceWorkingBudgetV1 and eliminates the 40k-line fork and rustc layout pin.
+  human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2027-01-01'
+    decisions_taken:
+    - Authored ADR-0451 amending ADR-0419 decision 4 to retire the koshea/redb fork and pin unmodified upstream crates.io redb = "=5.0.1" (default-features = false, features = ["std"]) across workspace, examples, benchmarks, and fuzz manifests, lockfiles, and deny.toml.
+    - Collapsed NativeFileCustody in crates/riffdb-storage-redb/src/native_file_custody.rs onto LegacyFileCustody (flock + upstream redb::backends::FileBackend full-range OFD locking with explicit close-before-unlock drop).
+    - Replaced fork-only Planned* read handles in crates/riffdb-storage-redb/src/store/source_native_read.rs and first_entry.rs with first-party bounded wrappers over upstream redb::ReadOnlyDatabase, redb::ReadTransaction, redb::ReadOnlyTable, redb::Range, and redb::AccessGuard (retaining shared Arc<OwnedReadOnlyHandle> custody and pre-admitted budget accounting across forgotten children, without modifying reviewed store.rs hash pins).
+    - Replaced fork-only redb::NativeNumericalPool in crates/riffdb-storage-redb/src/store/source_native_numerical_pool.rs with a first-party Arc::into_inner-backed NativeNumericalPool retaining concrete reservation ownership until final strong alias drop.
+    - Verified via OBL-0451-1 (redb4_engine_store), OBL-0451-2 (offline_maintenance_recovery), full riffdb-storage-redb --lib (1,636 tests), riffdb-outbox, operating_envelope, kitchen_sink_evolution, clippy --all-targets --all-features -D warnings, cargo deny check (workspace and fuzz), and locked cargo checks on examples/budget-comparison, examples/app-baseline, benchmarks/command-growth, and fuzz.

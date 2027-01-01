@@ -483,6 +483,7 @@ record with no front matter.
 | [0448](0448-decision-selected-mutation-coverage-and-constant-write-graph-charging.md) | Decision-selected mutation coverage and constant write-graph charging | Accepted | guarantee |
 | [0449](0449-per-partition-mutation-watermark-isolation-and-decimal-covering-indexes.md) | Per-Partition Mutation Watermark Isolation and Decimal Covering Indexes | Accepted | guarantee |
 | [0450](0450-zero-copy-streaming-covered-index-scans-and-direct-operational-aggregates.md) | Zero-Copy Streaming Covered Index Scans and Direct Operational Aggregates | Accepted | surface |
+| [0451](0451-retire-redb-fork-and-adopt-upstream-redb-5-0-1.md) | Retire the redb Fork and Adopt Upstream redb 5.0.1 | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
