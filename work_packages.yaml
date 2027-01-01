@@ -50004,3 +50004,36 @@ work_packages:
     - Added bounded fail-closed EntityMutationTracker (1,024 entity types, 8,192 partition pairs) in crates/riffdb-storage-redb/src/entity_mutation_tracker.rs and default-false SnapshotFenceReader::partition_unchanged_in_range in crates/riffdb-storage-api/src/owned_snapshot.rs, preserving tracker continuity across already-published journal drains via SourceContinuationFootprint::with_already_published_entities() while failing closed on any direct entity commit.
     - Scoped covered-scan row caches and vector evidence / unprotected admission caches to partition epochs and live frontiers, and wired partition_unchanged_in_range into exact_text_adapter.rs (TokenizedText + LongPattern) and StorageQueryExecutor::execute_vector_join (checking every join step and policy relationship dependency while preserving ADR-0339 unified snapshot epochs).
     - Verified via public-boundary proof OBL-0449-2 (cross_tenant_durable_writes_preserve_fts_regex_vector_and_covered_reads_while_same_tenant_invalidates in tests/grpc/p1_riffdbd_restart/cross_tenant_watermark_isolation.rs), unit/architecture checks, and an isolated 8 vCPU AMD EPYC C4D --full run adding uncached unique-window analytics and concurrent cross-tenant durable-write measurements to benchmarks/saas-query-bench/src/fair_bench.rs.
+- id: WP-1072
+  name: Zero-copy streaming covered index scans and direct operational aggregates
+  tier: surface
+  depends_on: [WP-1070, WP-1071]
+  objective: Implement ADR-0450 by adding zero-alloc fail-closed compact V2 index inspection, borrowed canonical record and selective index key visitors, O(1) DecimalSpec coefficient limits, zero-copy borrowed index streaming with Composite overlay 2-way merge, authoritative-only query snapshots, and direct streaming covered-index operational aggregates with bounded partition-epoch caching.
+  requirements: []
+  required_adrs: [ADR-0450, ADR-0307, ADR-0419, ADR-0449]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/0450-zero-copy-streaming-covered-index-scans-and-direct-operational-aggregates.md
+  - adr/README.md
+  - crates/riffdb-types/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-contract-ir/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-query-executor/**
+  - tests/**
+  deliverables:
+  - "Zero-alloc compact V2 index entry inspection (crates/riffdb-proto/src/durable.rs, envelope.rs), borrowed canonical record visitor and POW10_I128 DecimalSpec limits (crates/riffdb-types/src/codec_decode_capacity.rs, decimal.rs), and selective index key visitor (crates/riffdb-contract-ir/src/key_schema.rs)."
+  - "Borrowed index range streaming with Composite overlay 2-way merge and authoritative-only query snapshots (crates/riffdb-storage-api/src/owned_snapshot.rs, composite_view.rs, proto_codec/application.rs; crates/riffdb-storage-redb/src/owned_snapshot.rs)."
+  - "Direct streaming covered-index operational aggregates and streaming read_covered_rows / read_covered_scan_page (crates/riffdb-query-executor/src/streaming_covered_aggregate.rs, storage_executor.rs, lib.rs)."
+  - "Differential/corruption tests and live gRPC public-boundary proof OBL-0450-1 (tests/grpc/p1_riffdbd_restart/streaming_covered_aggregates.rs)."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1072
+  - cargo test -p riffdb-server --test p1_riffdbd_restart streaming_covered_aggregates_preserve_exact_results_continuations_and_partition_invalidation
+  exit_gate: OBL-0450-1 passes against live riffdbd alongside all unit differential, corruption, and governance checks.
+  standing_design_tests:
+    interface_safety: Every zero-copy scan and aggregate validates CRC-32C, canonical Protobuf framing, canonical record ordering/types, index/entity keys, bounds/fuel, and partition epochs fail-closed, with transparent fallback on legacy V1 rows.
+    scale: O(groups + quantile samples) streaming memory bounded by maximum_groups and AggregateExecutionFuel; hard-capped non-blocking (try_read/try_write) caches prevent cold-miss lock contention.
+  human_review_triggers: *id001
+  closure:
+    status: planned
