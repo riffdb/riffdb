@@ -49938,3 +49938,56 @@ work_packages:
     - Extracted crates/riffdb-contract-ir/src/plan/write_graph.rs (keeping plan.rs below the 10,000-line file-size ceiling) and added direct_constant_bytes using riffdb_types::canonical_value_encoded_len for ExpressionKind::Constant(value) across command_binding_write_graph_bytes, command_event_write_graph_bytes, aggregate_binding_graph_charge, aggregate_event_graph_charge, and validate_collection_command_graph_bytes.
     - Charged constant encoded bytes only for unconditionally assigned fields (primary_key_fields, Create initializers, or unconditional SetField) while retaining maximum_typed_value_bytes for unoverwritten Mutate/InitOrMutate fields and keeping MAX_COMMAND_WRITE_GRAPH_BYTES_V1 at 4 MiB.
     - Verified RED-then-GREEN via OBL-0448-2 (bulk_command_constant_literal_assignment_charges_encoded_constant_bytes in crates/riffdb-contract-compiler/tests/bulk_adapters.rs) proving 1000-item bulk empty-string assignments compile while oversized literal assignments still fail closed with RDB-C020.
+- id: WP-1070
+  name: Decimal and Money covered-scan layouts in query compilation
+  tier: surface
+  depends_on: []
+  objective: Implement ADR-0449 decision 1 by admitting ValueTypeTag::Decimal and ValueTypeTag::Money in compact_result_type_supported so covered indexes carrying Decimal/Money fields execute as zero-point-read Index-Only Scans without changing compact wire codegen.
+  requirements: []
+  required_adrs: [ADR-0449, ADR-0307]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0449-per-partition-mutation-watermark-isolation-and-decimal-covering-indexes.md
+  - crates/riffdb-query-compiler/**
+  - benchmarks/saas-query-bench/**
+  deliverables:
+  - "Decimal and Money support in compact_result_type_supported in crates/riffdb-query-compiler/src/lib.rs."
+  - "Public-boundary RED-then-GREEN proof OBL-0449-1 in crates/riffdb-query-compiler/tests/operational_families.rs."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1070
+  - cargo test -p riffdb-query-compiler --test operational_families
+  exit_gate: OBL-0449-1 passes RED-then-GREEN and BillingKpiWindow attaches CoveredResultLayoutV1 with zero point reads.
+  standing_design_tests:
+    interface_safety: Compact wire codegen eligibility (compact_wire_type_supported) stays unchanged and no query semantics or bounds are weakened.
+    scale: Zero point reads per covered index row regardless of window size.
+  human_review_triggers: *id001
+- id: WP-1071
+  name: Bounded per-partition mutation watermark isolation across FTS, regex, vector join, and caches
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0449 decisions 2 and 3 by adding bounded fail-closed EntityMutationTracker, exposing SnapshotFenceReader::partition_unchanged_in_range, scoping covered-scan and vector evidence caches to partition epochs/revisions, and isolating FTS, trigram regex, and HNSW vector-join freshness from unrelated cross-tenant durable writes and checkpoint drains.
+  requirements: []
+  required_adrs: [ADR-0449, ADR-0307, ADR-0339, ADR-0412]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0449-per-partition-mutation-watermark-isolation-and-decimal-covering-indexes.md
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-query-executor/**
+  - crates/riffdb-server/**
+  - tests/**
+  - benchmarks/saas-query-bench/**
+  deliverables:
+  - "Bounded fail-closed EntityMutationTracker in crates/riffdb-storage-redb/src/entity_mutation_tracker.rs and SnapshotFenceReader::partition_unchanged_in_range in crates/riffdb-storage-api/src/owned_snapshot.rs."
+  - "Per-partition cache and freshness isolation in crates/riffdb-query-executor/src/storage_executor.rs, crates/riffdb-server/src/columnar_vector_view.rs, and crates/riffdb-server/src/exact_text_adapter.rs."
+  - "Public-boundary proof OBL-0449-2 in tests/grpc/p1_riffdbd_restart/cross_tenant_watermark_isolation.rs and transparent uncached/cross-tenant benchmark harness in benchmarks/saas-query-bench/src/fair_bench.rs."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1071
+  - cargo test -p riffdb-server --test p1_riffdbd_restart cross_tenant_durable_writes_preserve_fts_regex_vector_and_covered_reads_while_same_tenant_invalidates
+  exit_gate: OBL-0449-2 passes against live riffdbd with zero freshness errors under cross-tenant durable writes and immediate same-tenant invalidation.
+  standing_design_tests:
+    interface_safety: SnapshotFenceReader::partition_unchanged_in_range defaults to false and fails closed on gaps, overflow, missing attribution, dependency mutations, or direct entity commits.
+    scale: EntityMutationTracker is bounded to 1,024 entity types and 8,192 partition pairs with O(1) lookup and update.
+  human_review_triggers: *id001
