@@ -50095,3 +50095,92 @@ work_packages:
     - Replaced fork-only Planned* read handles in crates/riffdb-storage-redb/src/store/source_native_read.rs and first_entry.rs with first-party bounded wrappers over upstream redb::ReadOnlyDatabase, redb::ReadTransaction, redb::ReadOnlyTable, redb::Range, and redb::AccessGuard (retaining shared Arc<OwnedReadOnlyHandle> custody and pre-admitted budget accounting across forgotten children, without modifying reviewed store.rs hash pins).
     - Replaced fork-only redb::NativeNumericalPool in crates/riffdb-storage-redb/src/store/source_native_numerical_pool.rs with a first-party Arc::into_inner-backed NativeNumericalPool retaining concrete reservation ownership until final strong alias drop.
     - Verified via OBL-0451-1 (redb4_engine_store), OBL-0451-2 (offline_maintenance_recovery), full riffdb-storage-redb --lib (1,636 tests), riffdb-outbox, operating_envelope, kitchen_sink_evolution, clippy --all-targets --all-features -D warnings, cargo deny check (workspace and fuzz), and locked cargo checks on examples/budget-comparison, examples/app-baseline, benchmarks/command-growth, and fuzz.
+- id: WP-1074
+  name: Primary-key-prefix ordered range scans
+  tier: surface
+  depends_on: [WP-1072]
+  objective: Implement ADR-0452 by adding QUERY_IR_VERSION_PRIMARY_KEY_RANGE_V1 (19) and QueryAccessKind::PrimaryKeyRange, planner selection for byte-order-preserving fixed-width primary-key suffixes when no declared secondary index matches, direct ENTITIES range scanning on SnapshotFenceReader/RedbOwnedSnapshot, application-frontier cursor fencing, role authorization, and handbook updates.
+  requirements: []
+  required_adrs: [ADR-0452, ADR-0051, ADR-0053, ADR-0174]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/0452-primary-key-prefix-ordered-range-scans.md
+  - adr/README.md
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-query-ir/**
+  - crates/riffdb-query-compiler/**
+  - crates/riffdb-query-executor/**
+  - crates/riffdb-query-module/**
+  - crates/riffdb-service/**
+  - crates/riffdb-server/**
+  - release/version-topology-v1.json
+  - docs/**
+  - tests/**
+  deliverables:
+  - "QUERY_IR_VERSION_PRIMARY_KEY_RANGE_V1 = 19 and QueryAccessKind::PrimaryKeyRange in crates/riffdb-query-ir and release/version-topology-v1.json."
+  - "Planner PrimaryKeyRange fallback and byte-order scalar safety in crates/riffdb-query-compiler."
+  - "SnapshotFenceReader::scan_snapshot_entity_range on crates/riffdb-storage-api and RedbOwnedSnapshot, plus direct ENTITIES range execution, row-policy checks, and application_frontier cursor fencing in crates/riffdb-query-executor, crates/riffdb-query-module, and crates/riffdb-service."
+  - "Public-boundary proof OBL-0452-1 and handbook updates in docs/riffql/PLANNING.md and docs/contracts/AUTHORING.md."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1074
+  - cargo test -p riffdb-server --test p1_riffdbd_restart primary_key_prefix_range_scans_order_paginate_filter_and_fence_cursors_without_secondary_index
+  exit_gate: OBL-0452-1 passes against live riffdbd with zero plan-hash drift for existing indexed queries and all governance checks green.
+  standing_design_tests:
+    interface_safety: No public option bypasses partition scoping, bounded scan ceilings, row-policy noninterference, or fail-closed cursor validation; length-prefixed string/bytes primary-key components are rejected for ordering/range predicates with RDB-QP003.
+    scale: Direct ENTITIES range scans operate within one entity-type partition prefix bounded by MAX_QUERY_SCANNED_ROWS and MAX_SCAN_PAGE_BYTES with zero secondary-index lookups and zero follow-up point reads.
+  human_review_triggers: *id001
+  closure:
+    status: in_progress
+    decisions_taken: []
+- id: WP-1075
+  name: First-class three-state patch command inputs
+  tier: guarantee
+  depends_on: [WP-1074]
+  objective: Implement ADR-0453 by adding patch<T> command-input syntax, ValueTypeTag::Patch (0x10), BinaryOperator::ApplyPatch (0x0e), GRAMMAR/EXECUTABLE_IR/BUNDLE_FORMAT_VERSION_V28, closed wire materialization and canonical validation, O(1) deterministic ApplyPatch evaluation, MCP JSON Schema oneOf unions, first-party Patch<T> SDK facades in Rust/TypeScript/Go/Python, and handbook updates.
+  requirements: []
+  required_adrs: [ADR-0453, ADR-0002, ADR-0011, ADR-0031, ADR-0262]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/0453-first-class-three-state-patch-command-inputs.md
+  - adr/README.md
+  - crates/riffdb-types/**
+  - crates/riffdb-contract-syntax/**
+  - crates/riffdb-contract-ir/**
+  - crates/riffdb-contract-compiler/**
+  - crates/riffdb-invariant/**
+  - crates/riffdb-runtime/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-query-ir/**
+  - crates/riffdb-query-module/**
+  - crates/riffdb-service/**
+  - crates/riffdb-server/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-driver-host/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-cli/**
+  - clients/**
+  - templates/**
+  - fixtures/**
+  - release/**
+  - docs/**
+  - tests/**
+  deliverables:
+  - "patch<T> syntax, ValueTypeTag::Patch, BinaryOperator::ApplyPatch, and V28 least-sufficient bundle versioning in contract-syntax, contract-ir, contract-compiler, catalog, commit, and release/version-topology-v1.json."
+  - "Closed wire materialization (keep/clear/set), deterministic ApplyPatch evaluation, MCP JSON Schema generation, and preserved write-evidence/write-graph guarantees."
+  - "First-party Patch<T> runtime and generated facade support in Rust, TypeScript, Go, and Python plus regenerated editor grammars and handbook documentation."
+  - "Public-boundary proofs OBL-0453-1 and OBL-0453-2 (./scripts/check-sdk-runtimes)."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1075
+  - cargo test -p riffdb-server --test p1_riffdbd_restart patch_command_preserves_replaces_clears_atomically_with_revision_fence_and_idempotency
+  - ./scripts/check-sdk-runtimes
+  exit_gate: OBL-0453-1 and OBL-0453-2 pass with all V1..V27 compatibility, generated artifacts, handbook, and governance checks green.
+  standing_design_tests:
+    interface_safety: patch<T> command inputs are strictly required and closed over keep/clear/set(T), restricted to command inputs only, and preserve CallerVersionFence/checked_by/overwrite proofs, idempotency hashing, and static write-graph limits.
+    scale: ApplyPatch evaluates deterministically in O(1) over a 1-2 field canonical record subject to all existing nesting and byte ceilings.
+  human_review_triggers: *id001
+  closure:
+    status: in_progress
+    decisions_taken: []

@@ -484,6 +484,8 @@ record with no front matter.
 | [0449](0449-per-partition-mutation-watermark-isolation-and-decimal-covering-indexes.md) | Per-Partition Mutation Watermark Isolation and Decimal Covering Indexes | Accepted | guarantee |
 | [0450](0450-zero-copy-streaming-covered-index-scans-and-direct-operational-aggregates.md) | Zero-Copy Streaming Covered Index Scans and Direct Operational Aggregates | Accepted | surface |
 | [0451](0451-retire-redb-fork-and-adopt-upstream-redb-5-0-1.md) | Retire the redb Fork and Adopt Upstream redb 5.0.1 | Accepted | guarantee |
+| [0452](0452-primary-key-prefix-ordered-range-scans.md) | Primary-Key-Prefix Ordered Range Scans | Accepted | surface |
+| [0453](0453-first-class-three-state-patch-command-inputs.md) | First-Class Three-State Patch Command Inputs | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
