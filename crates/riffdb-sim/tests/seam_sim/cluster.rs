@@ -191,6 +191,23 @@ pub(crate) fn run_seed(seed: u64, options: RunOptions) -> Result<RunSummary, Inv
             duplicate_per_mille: 0,
         },
     );
+    // Guarantee every executor task, node scope, and network table entry is
+    // cleared on both normal and early-error exits so no `Arc` cycles leak
+    // across large nightly seed sweeps.
+    struct SeedCleanupGuard {
+        exec: SimExecutor,
+        net: SimControlNetwork,
+    }
+    impl Drop for SeedCleanupGuard {
+        fn drop(&mut self) {
+            self.net.clear();
+            self.exec.shutdown();
+        }
+    }
+    let _cleanup_guard = SeedCleanupGuard {
+        exec: exec.clone(),
+        net: net.clone(),
+    };
 
     let cluster_id = sim_cluster_id();
     let database_id = sim_database_id();

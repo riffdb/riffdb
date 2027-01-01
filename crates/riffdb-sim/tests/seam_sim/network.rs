@@ -200,6 +200,13 @@ impl SimControlNetwork {
         inner.by_node.remove(&node_id);
     }
 
+    pub(crate) fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.by_endpoint.clear();
+        inner.by_node.clear();
+        inner.blocked.clear();
+    }
+
     pub(crate) fn set_faults(&self, faults: NetworkFaultConfig) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.faults = faults;

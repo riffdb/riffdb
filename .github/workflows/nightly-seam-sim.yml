@@ -57,6 +57,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # scripts/seam-sim-teeth verifies the four cited WP-984 commits exist in git history.
+          fetch-depth: 0
       - name: Install pinned Rust toolchain
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
       - name: Cache Cargo registry

@@ -434,6 +434,30 @@ impl SimExecutor {
         count
     }
 
+    /// Aborts and drops all remaining tasks, pending timers, and registered
+    /// node scopes so no reference cycles between [`SimExecutor`] and per-node
+    /// `SeamPorts` survive after a simulation run completes. Preserves
+    /// [`Self::trace_digest`], [`Self::steps`], and [`Self::global_nanos`].
+    pub fn shutdown(&self) {
+        let (dropped_tasks, dropped_scopes, dropped_timers) = {
+            let mut inner = ExecutorInner::lock_state(&self.inner);
+            inner.ready.clear();
+            let tasks = std::mem::take(&mut inner.tasks);
+            for entry in tasks.values() {
+                entry.aborted.store(true, Ordering::SeqCst);
+                entry.finished.store(true, Ordering::SeqCst);
+            }
+            let scopes = std::mem::take(&mut inner.node_scopes);
+            let timers = std::mem::take(&mut inner.timers);
+            inner.node_clocks.clear();
+            inner.node_sync_latency.clear();
+            (tasks, scopes, timers)
+        };
+        drop(dropped_tasks);
+        drop(dropped_timers);
+        drop(dropped_scopes);
+    }
+
     /// Advances global simulated time directly by `delta` and fires all timers
     /// due at or before the new global time.
     pub fn advance_global(&self, delta: Duration) -> usize {
@@ -596,4 +620,40 @@ fn drain_due_timers(inner: &mut ExecutorInner, now_global: u64) -> Vec<Waker> {
         }
     }
     wakers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Weak;
+
+    // req: SIM-001
+    #[test]
+    fn shutdown_breaks_node_scope_arc_cycles_and_preserves_summary_state() {
+        let exec = SimExecutor::new(42);
+        let sentinel = Arc::new(0xDEAD_BEEF_u64);
+        let weak: Weak<u64> = Arc::downgrade(&sentinel);
+        let exec_in_scope = exec.clone();
+        let scope: NodeScopeEnter = Arc::new(move || {
+            let _keep_exec = exec_in_scope.clone();
+            let _keep_sentinel = Arc::clone(&sentinel);
+            Box::new(())
+        });
+        exec.register_node(1, SimClockSkew::default(), Duration::ZERO, scope);
+        let _timer = exec.sleep_for(1, Duration::from_millis(10));
+        let digest_before = exec.trace_digest();
+        let steps_before = exec.steps();
+        let nanos_before = exec.global_nanos();
+
+        exec.shutdown();
+        assert_eq!(exec.trace_digest(), digest_before);
+        assert_eq!(exec.steps(), steps_before);
+        assert_eq!(exec.global_nanos(), nanos_before);
+        drop(exec);
+
+        assert!(
+            weak.upgrade().is_none(),
+            "shutdown() must release node scopes and break SimExecutor Arc cycles"
+        );
+    }
 }
