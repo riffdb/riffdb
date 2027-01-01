@@ -195,6 +195,10 @@ def smoke_typescript(distribution: Path, platform_os: str, arch: str, scratch: P
     cli = select_one(npm, f"riffdb-cli-{VERSION}.tgz")
     platform_cli = select_one(npm, f"riffdb-cli-{platform_os}-{arch}-{VERSION}.tgz")
     runtime = select_one(npm, f"riffdb-client-{VERSION}.tgz")
+    platform_runtime = npm / f"riffdb-client-{platform_os}-{arch}-{VERSION}.tgz"
+    npm_install_archives = [str(cli), str(platform_cli), str(runtime)]
+    if platform_runtime.is_file() and not platform_runtime.is_symlink():
+        npm_install_archives.append(str(platform_runtime))
     project = scratch / "typescript"
     project.mkdir()
     write(project / "package.json", '{"name":"riffdb-arrival","private":true,"type":"module"}\n')
@@ -215,9 +219,7 @@ def smoke_typescript(distribution: Path, platform_os: str, arch: str, scratch: P
             "--no-audit",
             "--no-fund",
             "--package-lock=false",
-            str(cli),
-            str(platform_cli),
-            str(runtime),
+            *npm_install_archives,
         ],
         cwd=project,
         environment=environment,

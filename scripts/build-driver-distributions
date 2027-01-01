@@ -113,7 +113,13 @@ def npm_archive(path: Path, files: dict[str, tuple[bytes, int]], epoch: int) -> 
 
 
 def npm_packages(
-    output: Path, binary: Path, driverd: Path, server: Path, platform: dict[str, str], epoch: int
+    output: Path,
+    binary: Path,
+    driverd: Path,
+    server: Path,
+    platform: dict[str, str],
+    epoch: int,
+    node_native: Path | None = None,
 ) -> None:
     platform_os = platform["os"]
     arch = platform["arch"]
@@ -121,6 +127,8 @@ def npm_packages(
     platform_leaf = f"riffdb-cli-{platform_os}-{arch}-{VERSION}.tgz"
     root_leaf = f"riffdb-cli-{VERSION}.tgz"
     runtime_leaf = f"riffdb-client-{VERSION}.tgz"
+    client_platform_name = f"@riffdb/client-{platform_os}-{arch}"
+    client_platform_leaf = f"riffdb-client-{platform_os}-{arch}-{VERSION}.tgz"
     binary_bytes = binary.read_bytes()
     driverd_bytes = driverd.read_bytes()
     server_bytes = server.read_bytes()
@@ -214,7 +222,7 @@ child.on("exit", (code, signal) => {{
             "@riffdb/cli-linux-arm64": VERSION,
             "@riffdb/cli-linux-x64": VERSION,
         },
-        "engines": {"node": ">=22"},
+        "engines": {"node": ">=24"},
     }
     npm_archive(
         output / "npm" / root_leaf,
@@ -230,6 +238,35 @@ child.on("exit", (code, signal) => {{
         },
         epoch,
     )
+    if node_native is not None:
+        if node_native.is_symlink() or not node_native.is_file():
+            fail("Node N-API native addon is absent or unsafe")
+        native_bytes = node_native.read_bytes()
+        if len(native_bytes) > MAX_ARTIFACT_BYTES:
+            fail("Node N-API native addon exceeds size limit")
+        client_platform_package = {
+            "name": client_platform_name,
+            "version": VERSION,
+            "description": "Platform N-API Rust transport addon for @riffdb/client",
+            "license": "MIT OR Apache-2.0",
+            "repository": platform_repository,
+            "os": [platform_os],
+            "cpu": [arch],
+            "main": "riffdb.node",
+            "files": ["riffdb.node", "README.md"],
+            "engines": {"node": ">=24"},
+        }
+        npm_archive(
+            output / "npm" / client_platform_leaf,
+            {
+                "package.json": (canonical_json(client_platform_package), 0o644),
+                "riffdb.node": (native_bytes, 0o755),
+                "README.md": ((ROOT / "clients/typescript/runtime/README.md").read_bytes(), 0o644),
+                "LICENSE-MIT": ((ROOT / "LICENSE-MIT").read_bytes(), 0o644),
+                "LICENSE-APACHE": ((ROOT / "LICENSE-APACHE").read_bytes(), 0o644),
+            },
+            epoch,
+        )
     runtime_package = {
         "name": "@riffdb/client",
         "version": VERSION,
@@ -240,7 +277,12 @@ child.on("exit", (code, signal) => {{
         "exports": {".": "./dist/index.js", "./operator": "./dist/operator.js"},
         "types": "./dist/index.d.ts",
         "files": ["dist", "README.md", "conformance-manifest-v1.json"],
-        "engines": {"node": ">=22"},
+        "optionalDependencies": {
+            "@riffdb/client-darwin-arm64": VERSION,
+            "@riffdb/client-linux-arm64": VERSION,
+            "@riffdb/client-linux-x64": VERSION,
+        },
+        "engines": {"node": ">=24"},
     }
     runtime_files: dict[str, tuple[bytes, int]] = {
         "package.json": (canonical_json(runtime_package), 0o644),
@@ -712,6 +754,7 @@ def main() -> int:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--binary-dir", required=True, type=Path)
     parser.add_argument("--python-wheel", type=Path)
+    parser.add_argument("--node-native", type=Path)
     parser.add_argument("--target", required=True)
     parser.add_argument("--allow-dirty", action="store_true")
     parser.add_argument("--refresh-binaries", action="store_true")
@@ -732,6 +775,16 @@ def main() -> int:
     server = arguments.binary_dir / "riffdbd"
     if not server.is_file() or server.is_symlink() or not os.access(server, os.X_OK):
         fail("riffdbd release binary is absent or unsafe")
+    node_native: Path | None = arguments.node_native
+    if node_native is None:
+        lib_name = (
+            "libriffdb_client_node_native.dylib"
+            if platform["os"] == "darwin"
+            else "libriffdb_client_node_native.so"
+        )
+        candidate = arguments.binary_dir / lib_name
+        if candidate.is_file() and not candidate.is_symlink():
+            node_native = candidate
     epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "1735689600"))
     if arguments.refresh_binaries:
         return refresh_binaries(arguments.output, binary, driverd, server, arguments.target, platform, epoch)
@@ -773,7 +826,7 @@ def main() -> int:
         write(staged / f"bin/{arguments.target}/riffdbd", server.read_bytes(), 0o755)
         for relative, (content, mode) in editor_asset_files("share/riffdb/editor").items():
             write(staged / relative, content, mode)
-        npm_packages(staged, binary, driverd, server, platform, epoch)
+        npm_packages(staged, binary, driverd, server, platform, epoch, node_native=node_native)
         python_packages(staged, binary, driverd, server, arguments.python_wheel, platform)
         go_proxy(staged, epoch)
         rust_packages(staged, temporary)

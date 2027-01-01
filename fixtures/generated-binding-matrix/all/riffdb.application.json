@@ -60,7 +60,8 @@
         "ArchiveNote",
         "ArchiveNoteSaga",
         "CreateLabels",
-        "CreateNote"
+        "CreateNote",
+        "UpdateNoteDueDate"
       ],
       "event_streams": [
         "NoteEvents"

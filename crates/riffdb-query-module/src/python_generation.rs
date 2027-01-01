@@ -638,15 +638,24 @@ pub(crate) fn python_generation_model(module: &QueryModule, contract: &ContractB
                     "entity": format!("{:?}", secret.entity),
                     "source_field": format!("{:?}", secret.source_field),
                 })).collect::<Vec<_>>(),
-                "inputs": command.input().record().fields().iter().map(|field| with_optional_wire_name(
-                    json!({
-                        "name": python_identifier(field.name()),
-                        "type": python_contract_type(field.value_type(), contract),
-                        "is_idempotency": idempotency_field == Some(field.name()) && field.value_type().tag() == ValueTypeTag::String,
-                        "is_optional": field.value_type().is_optional(),
-                    }),
-                    field.name(),
-                )).collect::<Vec<_>>(),
+                "inputs": command.input().record().fields().iter().map(|field| {
+                    let mut entry = with_optional_wire_name(
+                        json!({
+                            "name": python_identifier(field.name()),
+                            "type": python_contract_type(field.value_type(), contract),
+                            "is_idempotency": idempotency_field == Some(field.name()) && field.value_type().tag() == ValueTypeTag::String,
+                            "is_optional": field.value_type().is_optional(),
+                        }),
+                        field.name(),
+                    );
+                    if field.value_type().tag() == ValueTypeTag::Patch {
+                        entry
+                            .as_object_mut()
+                            .expect("input entry object")
+                            .insert("is_patch".to_owned(), Value::Bool(true));
+                    }
+                    entry
+                }).collect::<Vec<_>>(),
                 "facades": facades,
                 "outcomes": command.outcomes().iter().map(|outcome| json!({
                     "name": format!("{name}{}", pascal(outcome.name())),

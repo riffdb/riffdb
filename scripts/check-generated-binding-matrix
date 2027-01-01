@@ -186,12 +186,13 @@ def build_go(rows: list[str], rows_root: Path, work: Path, env: dict[str, str]) 
 
 def build_typescript(rows: list[str], rows_root: Path, work: Path, env: dict[str, str]) -> None:
     files = [str(rows_root / row / LANGUAGE_FILES["typescript"]) for row in rows]
-    run(
-        [*typescript_compiler(), "--noEmit", "--strict", "--target", "ES2022",
-         "--module", "NodeNext", "--moduleResolution", "NodeNext", *files],
-        cwd=work,
-        env=env,
-    )
+    for strict_flags in (["--strict"], ["--strict", "false"]):
+        run(
+            [*typescript_compiler(), "--noEmit", *strict_flags, "--target", "ES2022",
+             "--module", "NodeNext", "--moduleResolution", "NodeNext", *files],
+            cwd=work,
+            env=env,
+        )
 
 
 def build_python(rows: list[str], rows_root: Path, work: Path, env: dict[str, str]) -> None:

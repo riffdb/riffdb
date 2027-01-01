@@ -468,6 +468,81 @@ func (patch Patch[T]) Value() (T, bool) {
 	return zero, false
 }
 
+// MarshalJSON encodes Patch[T] using the closed ADR-0453 / ADR-0455 JSON shape:
+// {"op":"keep"}, {"op":"clear"}, or {"op":"set","value":<T>}.
+func (patch Patch[T]) MarshalJSON() ([]byte, error) {
+	switch patch.op {
+	case "", "keep":
+		return []byte(`{"op":"keep"}`), nil
+	case "clear":
+		return []byte(`{"op":"clear"}`), nil
+	case "set":
+		return json.Marshal(struct {
+			Op    string `json:"op"`
+			Value T      `json:"value"`
+		}{
+			Op:    "set",
+			Value: patch.value,
+		})
+	default:
+		return nil, fmt.Errorf("invalid RiffDB patch op %q", patch.op)
+	}
+}
+
+// UnmarshalJSON decodes Patch[T] from the closed ADR-0453 / ADR-0455 JSON shape,
+// rejecting unknown fields, extra "value" on keep/clear, and missing or null "value" on set.
+func (patch *Patch[T]) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("invalid RiffDB patch JSON: expected object")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return fmt.Errorf("invalid RiffDB patch JSON: %w", err)
+	}
+	rawOp, ok := fields["op"]
+	if !ok {
+		return errors.New("invalid RiffDB patch JSON: missing \"op\"")
+	}
+	var op string
+	if err := json.Unmarshal(rawOp, &op); err != nil {
+		return errors.New("invalid RiffDB patch JSON: \"op\" must be a string")
+	}
+	switch op {
+	case "keep":
+		if len(fields) != 1 {
+			return errors.New("invalid RiffDB patch JSON: \"keep\" must not include additional fields")
+		}
+		*patch = PatchKeep[T]()
+		return nil
+	case "clear":
+		if len(fields) != 1 {
+			return errors.New("invalid RiffDB patch JSON: \"clear\" must not include additional fields")
+		}
+		*patch = PatchClear[T]()
+		return nil
+	case "set":
+		if len(fields) != 2 {
+			return errors.New("invalid RiffDB patch JSON: \"set\" must contain only \"op\" and \"value\"")
+		}
+		rawValue, hasValue := fields["value"]
+		if !hasValue {
+			return errors.New("invalid RiffDB patch JSON: \"set\" requires \"value\"")
+		}
+		if bytes.Equal(bytes.TrimSpace(rawValue), []byte("null")) {
+			return errors.New("invalid RiffDB patch JSON: \"set\" value must not be null")
+		}
+		var value T
+		if err := json.Unmarshal(rawValue, &value); err != nil {
+			return fmt.Errorf("invalid RiffDB patch JSON value: %w", err)
+		}
+		*patch = PatchSet(value)
+		return nil
+	default:
+		return fmt.Errorf("invalid RiffDB patch JSON: unknown op %q", op)
+	}
+}
+
 func EncodePatch[T any](patch Patch[T], encode func(T) Value) Value {
 	switch patch.op {
 	case "", "keep":

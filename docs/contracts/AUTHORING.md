@@ -304,7 +304,14 @@ byte-order-preserving primary-key suffixes (`bool`, `i64`, `u64`, `timestamp`,
   (`cover (...)`), or uses `presence(...)`. When no declared index or
   primary-key-prefix scan matches, compilation fails closed with `RDB-QP003`
   and suggests a concrete index declaration you can paste into the entity
-  block.
+  block — including a specific explanation and `text_key(<field>, binary_utf8_v1)`
+  suggestion whenever ordering is declined solely because a primary-key suffix
+  component is a length-prefixed `string`/`bytes` field (`ADR-0455`).
+- `riffdb check` emits a non-blocking warning (exit status `0`, also reported
+  under `index_warnings` in `--output json` mode) when an entity declares an
+  ordinary non-covering, non-unique secondary index whose columns duplicate a
+  fixed-width primary-key prefix already served directly by `PrimaryKeyRange`,
+  so authors can safely remove redundant indexes during migration (`ADR-0455`).
 
 Indexes used by null/existence and text-prefix RiffQL predicates declare their
 physical semantics in the contract:

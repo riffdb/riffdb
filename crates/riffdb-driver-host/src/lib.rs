@@ -50,8 +50,9 @@ pub use socket::{
 };
 
 /// Transport-free in-process types retained for the self-contained Python
-/// wheel. Bindings consume them through this protocol-core module rather than
-/// depending on the lower client crate directly.
+/// wheel and Node.js N-API native addon (`ADR-0454`). Bindings consume them
+/// through this protocol-core module rather than depending on the lower client
+/// crate directly.
 #[doc(hidden)]
 pub mod in_process {
     pub use riffdb_client_rust::{
@@ -63,11 +64,22 @@ pub mod in_process {
         ApplicationEventConsumerStatus, ApplicationEventId, ApplicationEventLeaseEvidence,
         ApplicationEventMutationResult, ApplicationEventProgressCursor,
         ApplicationEventPullDisposition, ApplicationLiveQueryStream, ApplicationLiveQueryUpdate,
-        ApplicationReactiveOperation, ApplicationRecord, ApplicationValue, BearerCredential,
-        CallMetadata, ClientError, DatabaseAlias, DetailsFreeStatus, EventConsumerOptions,
-        LiveQueryCursor, LiveQueryPatchOperation, NamedQueryResult, PublicError,
-        StableApplicationClient, TraceParent, VectorStateInspection, VectorStateInspectionKind,
-        VectorStateInspectionResult, app_v1, load_protected_bearer_credential, raise_query_result,
-        raise_value,
+        ApplicationReactiveOperation, ApplicationRecord, ApplicationValue, AttemptBudget,
+        BearerCredential, CallMetadata, ClientError, DatabaseAlias, DetailsFreeStatus,
+        EventConsumerOptions, LiveQueryCursor, LiveQueryPatchOperation, NamedQuery,
+        NamedQueryResult, PublicError, QueryOptions, StableApplicationClient, TraceParent,
+        VectorStateInspection, VectorStateInspectionKind, VectorStateInspectionResult, app_v1,
+        load_protected_bearer_credential, raise_query_result, raise_value,
+    };
+
+    pub use crate::host::{
+        acknowledgements as raise_event_acknowledgements,
+        application_error_response as application_error_to_driver_response,
+        command_result_to_driver_response, local_error as local_driver_error,
+        mutation_result as raise_event_mutation_result, parse_checkpoint as parse_event_checkpoint,
+        query_dispatch_to_driver_response, raise_consumer_public_status, raise_contextual_batch,
+        raise_event_batch, raise_live_update, take_lease as parse_event_lease,
+        take_leases as parse_event_leases,
+        vector_inspection_response as vector_inspection_to_driver_response,
     };
 }

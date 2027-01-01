@@ -75,9 +75,10 @@ Generated synchronous and asynchronous command batch methods accept
 `CommandBatchOptions(concurrency=...)` from 1 through 384 and at most 4,096
 inputs. Each item remains an ordinary independently authorized and idempotent
 command; the collection is not one transaction. For commands declaring
-three-state `patch<T>` inputs (`ADR-0453`), `riffdb_application` exports
-`Patch[T]` with `Patch.keep()`, `Patch.clear()`, and `Patch.set(value)`
-constructors.
+three-state `patch<T>` inputs (`ADR-0453`, `ADR-0455`), `riffdb_application`
+exports `Patch[T]` with `Patch.keep()`, `Patch.clear()`, `Patch.set(value)`,
+`Patch.from_nullable(...)`, and `Patch.from_json(...)` constructors, and
+generated `*Input` dataclasses default `Patch[...]` fields to `Patch.keep()`.
 
 ## Create an application
 

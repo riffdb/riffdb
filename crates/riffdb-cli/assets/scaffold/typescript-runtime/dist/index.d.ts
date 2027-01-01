@@ -1,4 +1,5 @@
 import { DriverApplicationTransport, DriverApplicationError, type DriverApplicationTransportOptions, type DriverBatchResult, type DriverConnectFromEnvOptions, type DriverCompactQueryResult, type DriverInvokeOptions, type DriverPackedQueryResult, type DriverOperation, type DriverResult, type DriverValue, type ResolvedDriverApplicationIdentity } from "./driver.js";
+import { type DriverDirectConnectOptions } from "./native.js";
 export type ApplicationValueSchema = {
     readonly kind: "bool" | "i64" | "u64" | "string" | "uuid" | "bytes" | "date" | "timestamp" | "cursor";
     readonly maximumBytes?: number;
@@ -55,6 +56,12 @@ export type Patch<T> = {
 export declare function patchKeep<T = never>(): Patch<T>;
 export declare function patchClear<T = never>(): Patch<T>;
 export declare function patchSet<T>(value: T): Patch<T>;
+/**
+ * Maps an HTTP/JSON merge-patch nullable input into a closed three-state `Patch<T>` (ADR-0455):
+ * `undefined` preserves the stored field (`keep`), `null` clears it (`clear`),
+ * and any present value replaces it (`set`).
+ */
+export declare function patchFromNullableInput<T>(value: T | null | undefined): Patch<T>;
 export type InputBudgetCause = "collection_count" | "individual_value_bytes" | "aggregate_canonical_element_bytes";
 export interface InputBudgetPath {
     readonly collection: string;
@@ -130,6 +137,7 @@ export interface QueryOptions {
     readonly readAfterCommit?: bigint;
     readonly consistency?: QueryConsistency;
     readonly maximumAttempts?: number;
+    readonly signal?: AbortSignal;
 }
 interface NamedQueryRequest<P, R> {
     readonly driverOperation?: DriverOperation;
@@ -377,6 +385,7 @@ export declare class DriverGeneratedApplicationTransport {
     private readonly driver;
     constructor(driver: DriverApplicationTransport);
     static connect(options: DriverApplicationTransportOptions): Promise<DriverGeneratedApplicationTransport>;
+    static connectDirect(options: DriverDirectConnectOptions): Promise<DriverGeneratedApplicationTransport>;
     static connectFromEnv(options?: DriverConnectFromEnvOptions): Promise<DriverGeneratedApplicationTransport>;
     /** Returns the bound tenant identifier when this session is tenant-scoped. */
     get tenant(): string | undefined;
@@ -386,7 +395,10 @@ export declare class DriverGeneratedApplicationTransport {
     batch(operation: DriverOperation, items: ReadonlyArray<Readonly<Record<string, DriverValue>>>, concurrency: number, checkpoint: number, options?: DriverInvokeOptions): Promise<DriverBatchResult>;
     shutdown(): Promise<void>;
     executeNamedQuery<P, R>(request: NamedQueryRequest<P, R>, options?: QueryOptions): Promise<TypedQueryResult<R>>;
-    executeCommand<I, R>(request: CommandRequest<I, R>, attemptBudget: number): Promise<TypedCommandResult<R>>;
+    executeCommand<I, R>(request: CommandRequest<I, R>, attemptBudget: number, options?: {
+        readonly signal?: AbortSignal;
+        readonly deadlineMillis?: number;
+    }): Promise<TypedCommandResult<R>>;
     executeVectorInspection<P, R>(request: VectorInspectionRequest<P, R>, options?: VectorInspectionOptions): Promise<TypedVectorInspectionResult<R>>;
     executeCommandBatch<I, R>(request: CommandRequest<I, R>, inputs: ReadonlyArray<I>, concurrency: number, checkpoint: number, attemptBudget: number): Promise<{
         readonly items: ReadonlyArray<{
@@ -425,9 +437,15 @@ export declare class DriverGeneratedApplicationTransport {
     private mutateDriverLease;
 }
 declare module "./driver.js" {
+    namespace DriverApplicationTransport {
+        function connectDirect(options: DriverDirectConnectOptions): Promise<DriverApplicationTransport>;
+    }
     interface DriverApplicationTransport {
         executeNamedQuery<P, R>(request: NamedQueryRequest<P, R>, options?: QueryOptions): Promise<TypedQueryResult<R>>;
-        executeCommand<I, R>(request: CommandRequest<I, R>, attemptBudget: number): Promise<TypedCommandResult<R>>;
+        executeCommand<I, R>(request: CommandRequest<I, R>, attemptBudget: number, options?: {
+            readonly signal?: AbortSignal;
+            readonly deadlineMillis?: number;
+        }): Promise<TypedCommandResult<R>>;
         executeVectorInspection<P, R>(request: VectorInspectionRequest<P, R>, options?: VectorInspectionOptions): Promise<TypedVectorInspectionResult<R>>;
         executeCommandBatch<I, R>(request: CommandRequest<I, R>, inputs: ReadonlyArray<I>, concurrency: number, checkpoint: number, attemptBudget: number): Promise<{
             readonly items: ReadonlyArray<{
@@ -459,5 +477,6 @@ declare module "./driver.js" {
         }): AsyncIterable<LiveQueryUpdate<T>>;
     }
 }
+export { BearerCredential, type DriverDirectConnectOptions, } from "./native.js";
 export { DRIVER_ERROR_REGISTRY_HASH, DRIVER_PROTOCOL_VERSION, DRIVER_VALUE_REGISTRY_HASH, DriverApplicationError, DriverApplicationError as RiffDbApplicationError, DriverApplicationTransport, resolveTransportOptionsFromEnv, } from "./driver.js";
 export type { DriverApplicationIdentity, DriverApplicationTransportOptions, DriverConnectFromEnvOptions, DriverBatchItem, DriverBatchResult, DriverBatchSuccess, DriverDecimal, DriverErrorDetails, ExecutionLimitResource, DriverInvokeOptions, DriverMoney, DriverOperation, DriverPackedColumn, DriverPackedQueryResult, DriverResult, DriverTimestamp, DriverValue, ResolvedDriverApplicationIdentity, } from "./driver.js";

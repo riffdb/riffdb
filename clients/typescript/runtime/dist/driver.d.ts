@@ -90,6 +90,12 @@ export interface DriverApplicationTransportOptions {
 }
 export interface DriverConnectFromEnvOptions {
     readonly socketPath?: string;
+    readonly endpoint?: string;
+    readonly credentialFile?: string;
+    readonly tlsTrustRoot?: string;
+    readonly tlsServerName?: string;
+    readonly poolConnections?: number;
+    readonly streamsPerConnection?: number;
     readonly identity?: Partial<DriverApplicationIdentity>;
     readonly role?: string;
     readonly database?: string;
@@ -181,11 +187,87 @@ export declare class DriverApplicationError extends Error {
     static [Symbol.hasInstance](value: unknown): value is DriverApplicationError;
     constructor(details: DriverErrorDetails);
 }
+export interface NativeDriverBackend {
+    readonly tenant: string | undefined;
+    readonly identity: ResolvedDriverApplicationIdentity;
+    executeCommand(request: {
+        readonly contractLineage: string;
+        readonly contractVersion: bigint;
+        readonly commandName: string;
+        readonly planHash: string;
+        readonly input: Readonly<Record<string, DriverValue>>;
+        readonly maximumAttempts: number;
+        readonly deadlineMillis?: number;
+        readonly signal?: AbortSignal;
+    }): Promise<DriverResult>;
+    executeCommandBatch(request: {
+        readonly contractLineage: string;
+        readonly contractVersion: bigint;
+        readonly commandName: string;
+        readonly planHash: string;
+        readonly items: ReadonlyArray<Readonly<Record<string, DriverValue>>>;
+        readonly concurrency: number;
+        readonly checkpoint: number;
+        readonly maximumAttempts: number;
+        readonly deadlineMillis?: number;
+        readonly signal?: AbortSignal;
+    }): Promise<DriverBatchResult>;
+    executeNamedQuery(request: {
+        readonly contractLineage: string;
+        readonly contractVersion: bigint;
+        readonly contractBundleHash: string;
+        readonly moduleHash: string;
+        readonly queryName: string;
+        readonly planHash: string;
+        readonly parameters: Readonly<Record<string, DriverValue>>;
+        readonly cursor?: string;
+        readonly readAfterCommit?: bigint;
+        readonly queryConsistency?: "admissionHead";
+        readonly maximumAttempts: number;
+        readonly deadlineMillis?: number;
+        readonly acceptCompactResult?: boolean;
+        readonly acceptPackedResult?: boolean;
+        readonly signal?: AbortSignal;
+    }): Promise<DriverResult>;
+    executeVectorInspection(request: {
+        readonly contractLineage: string;
+        readonly contractVersion: bigint;
+        readonly contractBundleHash: string;
+        readonly entityName: string;
+        readonly fieldName: string;
+        readonly kind: string;
+        readonly partition: DriverValue;
+        readonly limit: number;
+        readonly cursor?: string;
+        readonly deadlineMillis?: number;
+        readonly signal?: AbortSignal;
+    }): Promise<DriverResult>;
+    executeReactive(request: {
+        readonly action: string;
+        readonly reactiveModuleHash: string;
+        readonly operationName: string;
+        readonly consumerName?: string;
+        readonly input: Readonly<Record<string, DriverValue>>;
+        readonly cursor?: string;
+        readonly deadlineMillis?: number;
+        readonly contractVersion?: bigint;
+        readonly reactionName?: string;
+        readonly reactionCommandName?: string;
+        readonly reactionCommandId?: number;
+        readonly causationToken?: string;
+        readonly signal?: AbortSignal;
+    }): Promise<DriverResult>;
+    shutdown(): Promise<void>;
+}
+export declare function getNativeBackend(transport: DriverApplicationTransport): NativeDriverBackend | undefined;
+export declare function createNativeDriverTransport(backend: NativeDriverBackend): DriverApplicationTransport;
+export declare function decodeDriverResponseJson(raw: string): DriverResult;
+export declare function decodeDriverBatchResponseJson(raw: string, expectedTotal: number, requestedCheckpoint: number): DriverBatchResult;
+export declare function encodeDriverJsonBody(value: unknown): string;
+export declare function validateDriverRecordInput(value: Readonly<Record<string, DriverValue>>): void;
+export declare function makeOutcomeUnknownError(operation: string): DriverApplicationError;
 /**
- * One retained, bounded local session to `riffdb-driverd`.
- *
- * This class has no remote endpoint, credential, TLS, gRPC, or retry-status
- * surface. Those semantics remain owned by the Rust host.
+ * One retained, bounded local session to `riffdb-driverd` or an in-process Rust N-API backend.
  */
 export declare class DriverApplicationTransport {
     #private;

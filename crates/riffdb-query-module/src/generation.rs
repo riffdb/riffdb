@@ -3248,9 +3248,18 @@ pub(crate) fn rust_encode_wire_expr(
     contract: &ContractBundle,
 ) -> String {
     if let Some(inner) = value_type.optional_inner() {
+        let inner_access = if access.starts_with('&')
+            && matches!(
+                inner.tag(),
+                ValueTypeTag::Bool | ValueTypeTag::I64 | ValueTypeTag::U64 | ValueTypeTag::Date
+            ) {
+            "*value"
+        } else {
+            "value"
+        };
         return format!(
             "match {access}.as_ref() {{ Some(value) => {}, None => wire_null() }}",
-            rust_encode_wire_expr(inner, "value", contract)
+            rust_encode_wire_expr(inner, inner_access, contract)
         );
     }
     if let Some(inner) = value_type.patch_inner() {

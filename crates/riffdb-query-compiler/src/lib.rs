@@ -5834,7 +5834,7 @@ fn choose_access(
         ));
     }
 
-    if let Some(candidate) = primary_key_range_access_candidate(
+    match primary_key_range_access_candidate(
         entity,
         comparisons,
         binding,
@@ -5843,7 +5843,36 @@ fn choose_access(
         mixed_order,
         context.finite_partition_route,
     ) {
-        return Ok((candidate, None));
+        PrimaryKeyRangeMatch::Matched(candidate) => return Ok((*candidate, None)),
+        PrimaryKeyRangeMatch::LengthPrefixedSuffix { non_ordered_fields } => {
+            let suggestion = suggested_index_with_extra_text_keys(
+                entity,
+                comparisons,
+                binding,
+                &non_ordered_fields,
+            );
+            let field_list = non_ordered_fields
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let has_string = non_ordered_fields
+                .iter()
+                .any(|(_, tag)| *tag == ValueTypeTag::String);
+            let summary = if has_string {
+                "primary-key suffix uses length-prefixed string/bytes encoding, which is not lexicographically ordered; declare a secondary index with text_key(..., binary_utf8_v1)"
+            } else {
+                "primary-key suffix uses length-prefixed bytes encoding, which is not lexicographically ordered; declare an explicit secondary index"
+            };
+            return Err(one(
+                PlannerDiagnosticCode::Unindexed,
+                binding.predicate.span,
+                vec![entity.name().to_owned(), field_list],
+                summary,
+                suggestion,
+            ));
+        }
+        PrimaryKeyRangeMatch::NotApplicable => {}
     }
 
     if !context.finite_partition_route && mixed_order {
@@ -5948,10 +5977,20 @@ fn is_primary_key_membership_access(
     true
 }
 
-/// Returns `QueryAccessKind::PrimaryKeyRange` when no declared secondary index
-/// matches and the entity primary key directly proves the requested bounded
-/// order over byte-order-preserving fixed-width canonical key scalars
-/// (`ADR-0452`).
+enum PrimaryKeyRangeMatch {
+    Matched(Box<QueryAccessKind>),
+    LengthPrefixedSuffix {
+        non_ordered_fields: Vec<(String, ValueTypeTag)>,
+    },
+    NotApplicable,
+}
+
+/// Returns `PrimaryKeyRangeMatch::Matched(QueryAccessKind::PrimaryKeyRange)` when
+/// no declared secondary index matches and the entity primary key directly proves
+/// the requested bounded order over byte-order-preserving fixed-width canonical
+/// key scalars (`ADR-0452`), or `LengthPrefixedSuffix` when the only reason
+/// automatic PK ordering was declined is a length-prefixed `string`/`bytes`
+/// primary-key suffix component (`ADR-0455`).
 fn primary_key_range_access_candidate(
     entity: &EntitySymbol,
     comparisons: &[Comparison<'_>],
@@ -5960,13 +5999,13 @@ fn primary_key_range_access_candidate(
     first_direction: Direction,
     mixed_order: bool,
     finite_partition_route: bool,
-) -> Option<QueryAccessKind> {
+) -> PrimaryKeyRangeMatch {
     if finite_partition_route || binding.expansion.is_some() || mixed_order {
-        return None;
+        return PrimaryKeyRangeMatch::NotApplicable;
     }
     let pk = entity.primary_key();
     if pk.is_empty() || order_fields.is_empty() {
-        return None;
+        return PrimaryKeyRangeMatch::NotApplicable;
     }
     let mut consumed = vec![false; comparisons.len()];
     let mut order_start = 0usize;
@@ -5989,7 +6028,7 @@ fn primary_key_range_access_candidate(
             .iter()
             .any(|field| field == entity.partition_field())
     {
-        return None;
+        return PrimaryKeyRangeMatch::NotApplicable;
     }
     let suffix = &pk[order_start..];
     if suffix.len() != order_fields.len()
@@ -5998,27 +6037,7 @@ fn primary_key_range_access_candidate(
             .map(String::as_str)
             .eq(order_fields.iter().copied())
     {
-        return None;
-    }
-    // Every ordered/range-compared primary-key suffix component must use a
-    // byte-order-preserving fixed-width canonical codec in `EntityKeyBuilder`.
-    // Length-prefixed `string`/`bytes` components are explicitly excluded.
-    let suffix_is_byte_ordered = suffix.iter().all(|field_name| {
-        entity.field(field_name).is_some_and(|field| {
-            matches!(
-                field.value_type().tag(),
-                ValueTypeTag::Bool
-                    | ValueTypeTag::I64
-                    | ValueTypeTag::U64
-                    | ValueTypeTag::Timestamp
-                    | ValueTypeTag::Date
-                    | ValueTypeTag::Uuid
-                    | ValueTypeTag::Enum
-            )
-        })
-    });
-    if !suffix_is_byte_ordered {
-        return None;
+        return PrimaryKeyRangeMatch::NotApplicable;
     }
     // Validate optional terminal range/complement bounds on `pk[order_start]`.
     let range_field = pk[order_start].as_str();
@@ -6042,7 +6061,7 @@ fn primary_key_range_access_candidate(
                 SourcePredicateOperator::Binary(BinaryOperator::NotEqual) => {
                     has_complement = true;
                 }
-                _ => return None,
+                _ => return PrimaryKeyRangeMatch::NotApplicable,
             }
             consumed[index] = true;
         }
@@ -6052,22 +6071,48 @@ fn primary_key_range_access_candidate(
             range_comparisons.len() <= 2 && lower_count <= 1 && upper_count <= 1
         };
         if !comparison_shape_is_finite {
-            return None;
+            return PrimaryKeyRangeMatch::NotApplicable;
         }
     }
     // Every predicate in the `where` clause must be proved by the primary-key
     // prefix or terminal range so `PrimaryKeyRange` never defers unindexed
     // filters until after `take` (zero hidden scan amplification).
     if consumed.iter().any(|c| !c) {
-        return None;
+        return PrimaryKeyRangeMatch::NotApplicable;
     }
-    Some(QueryAccessKind::PrimaryKeyRange {
+    // Every ordered/range-compared primary-key suffix component must use a
+    // byte-order-preserving fixed-width canonical codec in `EntityKeyBuilder`.
+    // Length-prefixed `string`/`bytes` components are explicitly excluded and
+    // surfaced with an actionable `RDB-QP003` explanation (`ADR-0455`).
+    let mut non_ordered_fields = Vec::new();
+    for field_name in suffix {
+        let Some(field) = entity.field(field_name) else {
+            return PrimaryKeyRangeMatch::NotApplicable;
+        };
+        match field.value_type().tag() {
+            ValueTypeTag::Bool
+            | ValueTypeTag::I64
+            | ValueTypeTag::U64
+            | ValueTypeTag::Timestamp
+            | ValueTypeTag::Date
+            | ValueTypeTag::Uuid
+            | ValueTypeTag::Enum => {}
+            tag @ (ValueTypeTag::String | ValueTypeTag::Bytes) => {
+                non_ordered_fields.push((field_name.clone(), tag));
+            }
+            _ => return PrimaryKeyRangeMatch::NotApplicable,
+        }
+    }
+    if !non_ordered_fields.is_empty() {
+        return PrimaryKeyRangeMatch::LengthPrefixedSuffix { non_ordered_fields };
+    }
+    PrimaryKeyRangeMatch::Matched(Box::new(QueryAccessKind::PrimaryKeyRange {
         key_fields: pk.to_vec(),
         direction: match first_direction {
             Direction::Ascending => AccessDirection::Forward,
             Direction::Descending => AccessDirection::Reverse,
         },
-    })
+    }))
 }
 
 fn index_covers_fields(
@@ -6098,6 +6143,15 @@ fn suggested_index(
     comparisons: &[Comparison<'_>],
     binding: &riffdb_riffql_syntax::Binding,
 ) -> Option<String> {
+    suggested_index_with_extra_text_keys(entity, comparisons, binding, &[])
+}
+
+fn suggested_index_with_extra_text_keys(
+    entity: &EntitySymbol,
+    comparisons: &[Comparison<'_>],
+    binding: &riffdb_riffql_syntax::Binding,
+    extra_non_ordered: &[(String, ValueTypeTag)],
+) -> Option<String> {
     let mut fields = Vec::new();
     for comparison in comparisons {
         if (comparison.operator.is_binary(BinaryOperator::Equal)
@@ -6122,6 +6176,11 @@ fn suggested_index(
             fields.join(", ")
         );
         let mut text_key_fields = BTreeSet::new();
+        for (field_name, tag) in extra_non_ordered {
+            if *tag == ValueTypeTag::String {
+                text_key_fields.insert(field_name.as_str());
+            }
+        }
         for comparison in comparisons {
             match comparison.operator {
                 SourcePredicateOperator::Unary(_) => {

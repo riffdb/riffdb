@@ -1015,3 +1015,33 @@ class PatchInputTests(unittest.TestCase):
             Patch.set(None)  # type: ignore[arg-type]
         with self.assertRaises(InvalidInput):
             encode_value("not-a-patch", Patch[str])
+
+    def test_patch_from_nullable_and_from_json(self) -> None:
+        from riffdb_application import PATCH_MISSING
+
+        self.assertEqual(Patch.from_nullable(PATCH_MISSING), Patch.keep())
+        self.assertEqual(Patch.from_nullable(None), Patch.clear())
+        self.assertEqual(Patch.from_nullable(""), Patch.set(""))
+        self.assertEqual(Patch.from_nullable(0), Patch.set(0))
+        sentinel = object()
+        self.assertEqual(Patch.from_nullable(sentinel, missing=sentinel), Patch.keep())
+
+        self.assertEqual(Patch.from_json({"op": "keep"}), Patch.keep())
+        self.assertEqual(Patch.from_json({"op": "clear"}), Patch.clear())
+        self.assertEqual(
+            Patch.from_json({"op": "set", "value": 20909}, lambda raw: RiffDate(int(raw))),  # type: ignore[arg-type]
+            Patch.set(RiffDate(20909)),
+        )
+        for bad in (
+            None,
+            "keep",
+            {},
+            {"op": "keep", "value": 1},
+            {"op": "clear", "extra": True},
+            {"op": "set"},
+            {"op": "set", "value": None},
+            {"op": "set", "value": "x", "extra": 1},
+            {"op": "bogus"},
+        ):
+            with self.assertRaises(InvalidInput):
+                Patch.from_json(bad)

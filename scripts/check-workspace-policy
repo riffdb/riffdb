@@ -9,11 +9,14 @@ require "set"
 ROOT = Pathname.new(File.expand_path("..", __dir__)).realpath
 
 
-# ADR-0238: exactly one package and one compilation unit may sit below the
-# workspace `forbid(unsafe_code)`, and only to select a global allocator.
-# Widening either constant is a guarantee-tier decision, not a fix.
+# ADR-0238 / ADR-0454: only two packages and compilation units may sit below
+# workspace `forbid(unsafe_code)`: `riffdb-server` (global allocator only) and
+# `riffdb-client-node-native` (#[napi] macro-generated FFI glue only, zero
+# hand-written unsafe). Widening either set is a guarantee-tier decision.
 ALLOCATOR_PACKAGE = "riffdb-server"
 ALLOCATOR_BINARY_ROOT = "crates/riffdb-server/src/main.rs"
+NODE_NATIVE_PACKAGE = "riffdb-client-node-native"
+NODE_NATIVE_LIB_ROOT = "crates/riffdb-client-node-native/src/lib.rs"
 BATCH_ARCHITECTURE_CHECKER = ROOT.join("scripts", "check-columnar-batch-architecture")
 MCP_PROJECTION_OWNER_CHECKER = ROOT.join("scripts", "check-generated-mcp-projection-owner")
 DEAD_CODE_ALLOWANCE_CHECKER = ROOT.join("scripts", "check-dead-code-allowances")
@@ -53,6 +56,7 @@ EXPECTED_PACKAGES = %w[
   riffdb-catalog
   riffdb-columnar
   riffdb-cli
+  riffdb-client-node-native
   riffdb-client-python-native
   riffdb-client-rust
   riffdb-commit
@@ -185,12 +189,11 @@ packages.each do |package|
   errors << "#{name} default features must remain empty" unless package.fetch("features").fetch("default", []) == []
 
   manifest = File.read(manifest_path, encoding: "UTF-8")
-  if name == ALLOCATOR_PACKAGE
-    # ADR-0238: this package selects the global allocator, which is an unsafe
-    # item. A `forbid` cannot be relaxed by an `#[allow]` on that item, so this
-    # one package restates the workspace lints with `unsafe_code = "deny"`.
-    # The substitute is checked here rather than merely tolerated, and "allow"
-    # is rejected: the exception lowers the lint one step, never further.
+  if name == ALLOCATOR_PACKAGE || name == NODE_NATIVE_PACKAGE
+    # ADR-0238 / ADR-0454: this package carries a narrow guarantee-tier
+    # exception below `forbid(unsafe_code)`. A `forbid` cannot be relaxed by an
+    # `#[allow]` on individual items, so it restates the workspace lints with
+    # `unsafe_code = "deny"`. Lowering to "allow" is rejected.
     unless manifest.include?('unsafe_code = "deny"')
       errors << "#{name} must restate the lints with unsafe_code = \"deny\""
     end
@@ -220,13 +223,13 @@ packages.each do |package|
         }
       end
     end
-    next unless (target.fetch("kind") & %w[lib bin]).any?
+    next unless (target.fetch("kind") & %w[lib rlib bin]).any?
 
     source = Pathname.new(target.fetch("src_path"))
     relative = source.relative_path_from(ROOT).to_s
     contents = File.read(source, encoding: "UTF-8")
     if relative == ALLOCATOR_BINARY_ROOT
-      # The one compilation unit below `forbid`, and only for the allocator.
+      # The allocator compilation unit below `forbid`, only for #[global_allocator].
       errors << "#{relative} must carry #![deny(unsafe_code)]" \
         unless contents.include?("#![deny(unsafe_code)]")
       errors << "#{relative} must declare the global allocator" \
@@ -234,6 +237,14 @@ packages.each do |package|
       allowances = contents.scan("#[allow(unsafe_code)]").length
       errors << "#{relative} must relax the lint for exactly one item, found #{allowances}" \
         unless allowances == 1
+    elsif relative == NODE_NATIVE_LIB_ROOT
+      # ADR-0454: N-API macro expansion emits C-ABI FFI glue; hand-written
+      # unsafe blocks/fns/impls/traits are strictly prohibited.
+      errors << "#{relative} must carry #![deny(unsafe_code)]" \
+        unless contents.include?("#![deny(unsafe_code)]")
+      if contents.match?(/\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)/)
+        errors << "#{relative} must not contain hand-written unsafe Rust"
+      end
     else
       errors << "#{relative} lacks #![forbid(unsafe_code)]" \
         unless contents.include?("#![forbid(unsafe_code)]")

@@ -42,6 +42,8 @@ SOURCES = {
     "typescript-runtime/dist/index.d.ts": ROOT / "clients/typescript/runtime/dist/index.d.ts",
     "typescript-runtime/dist/driver.js": ROOT / "clients/typescript/runtime/dist/driver.js",
     "typescript-runtime/dist/driver.d.ts": ROOT / "clients/typescript/runtime/dist/driver.d.ts",
+    "typescript-runtime/dist/native.js": ROOT / "clients/typescript/runtime/dist/native.js",
+    "typescript-runtime/dist/native.d.ts": ROOT / "clients/typescript/runtime/dist/native.d.ts",
 }
 
 

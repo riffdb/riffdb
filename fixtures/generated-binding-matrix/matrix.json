@@ -3,11 +3,12 @@
   "flag_source": {
     "model": "fixtures/query-modules/ticketdesk.generation-model.json",
     "features_key": "features",
-    "conditional_keys": ["sagas"]
+    "conditional_keys": ["patch_inputs", "sagas"]
   },
   "flags": [
     "aggregate_collection_budget",
     "compact_result",
+    "patch_inputs",
     "query_secret_outputs",
     "reactive",
     "sagas",
@@ -20,6 +21,7 @@
   "markers": {
     "aggregate_collection_budget": { "binding": "go", "text": "type InputBudgetCause string" },
     "compact_result": { "binding": "rust", "text": "use riffdb_client_rust::app_v1;" },
+    "patch_inputs": { "binding": "rust", "text": "riffdb_client_rust::Patch<" },
     "query_secret_outputs": { "binding": "go", "text": "type QuerySecretOutput struct" },
     "reactive": { "binding": "go", "text": "type ConsumerOptions struct" },
     "sagas": { "binding": "go", "text": "SagaPlanHash = " },
@@ -30,6 +32,7 @@
     { "name": "none", "features": [] },
     { "name": "aggregate_collection_budget", "features": ["aggregate_collection_budget"] },
     { "name": "compact_result", "features": ["compact_result"] },
+    { "name": "patch_inputs", "features": ["patch_inputs"] },
     { "name": "query_secret_outputs", "features": ["query_secret_outputs"] },
     { "name": "reactive", "features": ["reactive"] },
     { "name": "sagas", "features": ["sagas"] },
@@ -40,6 +43,7 @@
       "features": [
         "aggregate_collection_budget",
         "compact_result",
+        "patch_inputs",
         "query_secret_outputs",
         "reactive",
         "sagas",

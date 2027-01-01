@@ -13,6 +13,7 @@ members = [
     "crates/riffdb-columnar",
     "crates/riffdb-cli",
     "crates/riffdb-client-rust",
+    "crates/riffdb-client-node-native",
     "crates/riffdb-client-python-native",
     "crates/riffdb-commit",
     "crates/riffdb-conflict",
@@ -69,6 +70,7 @@ default-members = [
     "crates/riffdb-columnar",
     "crates/riffdb-cli",
     "crates/riffdb-client-rust",
+    "crates/riffdb-client-node-native",
     "crates/riffdb-client-python-native",
     "crates/riffdb-commit",
     "crates/riffdb-conflict",
@@ -131,6 +133,10 @@ await_holding_lock = "deny"
 chunks_exact_to_as_chunks = "allow"
 
 [workspace.dependencies]
+# ADR-0454: N-API v3 bindings for crates/riffdb-client-node-native only.
+napi = { version = "=3.18.0", default-features = false, features = ["napi8", "async", "tokio_rt"] }
+napi-derive = { version = "=3.9.0", default-features = false }
+napi-build = { version = "=2.8.0", default-features = false }
 pyo3 = { version = "=0.30.1", default-features = false, features = ["extension-module", "abi3-py311"] }
 pyo3-async-runtimes = { version = "=0.30.0", default-features = false, features = ["tokio-runtime"] }
 # Test-only temp-directory lifecycle guard (dev-dependency everywhere).

@@ -3,7 +3,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { DriverApplicationTransport, DriverApplicationError, invokeReactiveNext, } from "./driver.js";
+import { DriverApplicationTransport, DriverApplicationError, getNativeBackend, invokeReactiveNext, } from "./driver.js";
+import { connectDirectNativeTransport, resolveDirectOptionsFromEnv, } from "./native.js";
 const executeFile = promisify(execFile);
 const MAX_OUTPUT_BYTES = 4_194_304;
 const HASH = /^[0-9a-f]{64}$/;
@@ -18,6 +19,20 @@ export function patchClear() {
 }
 export function patchSet(value) {
     return { op: "set", value };
+}
+/**
+ * Maps an HTTP/JSON merge-patch nullable input into a closed three-state `Patch<T>` (ADR-0455):
+ * `undefined` preserves the stored field (`keep`), `null` clears it (`clear`),
+ * and any present value replaces it (`set`).
+ */
+export function patchFromNullableInput(value) {
+    if (value === undefined) {
+        return patchKeep();
+    }
+    if (value === null) {
+        return patchClear();
+    }
+    return patchSet(value);
 }
 export class InputBudgetError extends Error {
     cause;
@@ -750,6 +765,9 @@ export class DriverGeneratedApplicationTransport {
     static async connect(options) {
         return new DriverGeneratedApplicationTransport(await DriverApplicationTransport.connect(options));
     }
+    static async connectDirect(options) {
+        return new DriverGeneratedApplicationTransport(await DriverApplicationTransport.connectDirect(options));
+    }
     static async connectFromEnv(options = {}) {
         return new DriverGeneratedApplicationTransport(await DriverApplicationTransport.connectFromEnv(options));
     }
@@ -772,15 +790,34 @@ export class DriverGeneratedApplicationTransport {
     }
     async executeNamedQuery(request, options = {}) {
         validateIdentity(request);
-        const operation = requireDriverOperation(request.driverOperation);
-        const result = await this.driver.invoke(operation, encodeDriverRecord(request.parameters, request.parameterSchema), {
-            ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
-            ...(options.readAfterCommit === undefined ? {} : { readAfterCommit: options.readAfterCommit }),
-            ...(options.consistency === undefined ? {} : { queryConsistency: options.consistency }),
-            ...(options.maximumAttempts === undefined ? {} : { maximumAttempts: boundedInteger(options.maximumAttempts, 1, 10) }),
-            ...(request.compactDecoder === undefined ? {} : { acceptCompactResult: true }),
-            ...(request.packedDecoder === undefined ? {} : { acceptPackedResult: true }),
-        });
+        const native = getNativeBackend(this.driver);
+        const encodedParams = encodeDriverRecord(request.parameters, request.parameterSchema);
+        const result = native !== undefined
+            ? await native.executeNamedQuery({
+                contractLineage: request.contractLineage,
+                contractVersion: BigInt(request.contractVersion),
+                contractBundleHash: request.contractBundleHash,
+                moduleHash: request.moduleHash,
+                queryName: request.queryName,
+                planHash: request.planHash,
+                parameters: encodedParams,
+                ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+                ...(options.readAfterCommit === undefined ? {} : { readAfterCommit: options.readAfterCommit }),
+                ...(options.consistency === undefined ? {} : { queryConsistency: options.consistency }),
+                maximumAttempts: options.maximumAttempts === undefined ? 3 : boundedInteger(options.maximumAttempts, 1, 10),
+                ...(request.compactDecoder === undefined ? {} : { acceptCompactResult: true }),
+                ...(request.packedDecoder === undefined ? {} : { acceptPackedResult: true }),
+                ...(options.signal === undefined ? {} : { signal: options.signal }),
+            })
+            : await this.driver.invoke(requireDriverOperation(request.driverOperation), encodedParams, {
+                ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+                ...(options.readAfterCommit === undefined ? {} : { readAfterCommit: options.readAfterCommit }),
+                ...(options.consistency === undefined ? {} : { queryConsistency: options.consistency }),
+                ...(options.maximumAttempts === undefined ? {} : { maximumAttempts: boundedInteger(options.maximumAttempts, 1, 10) }),
+                ...(request.compactDecoder === undefined ? {} : { acceptCompactResult: true }),
+                ...(request.packedDecoder === undefined ? {} : { acceptPackedResult: true }),
+                ...(options.signal === undefined ? {} : { signal: options.signal }),
+            });
         if (result.applicationHead === undefined)
             throw new Error("RiffDB driver omitted the query frontier");
         let value;
@@ -823,19 +860,50 @@ export class DriverGeneratedApplicationTransport {
             ...(result.cursor === undefined ? {} : { nextCursor: result.cursor }),
         });
     }
-    async executeCommand(request, attemptBudget) {
+    async executeCommand(request, attemptBudget, options) {
         validateIdentity(request);
-        const operation = requireDriverOperation(request.driverOperation);
-        const result = await this.driver.invoke(operation, encodeDriverRecord(request.input, request.inputSchema), { maximumAttempts: boundedInteger(attemptBudget, 1, 10) });
+        const native = getNativeBackend(this.driver);
+        const encodedInput = encodeDriverRecord(request.input, request.inputSchema);
+        const attempts = boundedInteger(attemptBudget, 1, 10);
+        const result = native !== undefined
+            ? await native.executeCommand({
+                contractLineage: request.contractLineage,
+                contractVersion: BigInt(request.contractVersion),
+                commandName: request.commandName,
+                planHash: request.planHash,
+                input: encodedInput,
+                maximumAttempts: attempts,
+                ...(options?.deadlineMillis === undefined ? {} : { deadlineMillis: options.deadlineMillis }),
+                ...(options?.signal === undefined ? {} : { signal: options.signal }),
+            })
+            : await this.driver.invoke(requireDriverOperation(request.driverOperation), encodedInput, {
+                maximumAttempts: attempts,
+                ...(options?.deadlineMillis === undefined ? {} : { deadlineMillis: options.deadlineMillis }),
+                ...(options?.signal === undefined ? {} : { signal: options.signal }),
+            });
         return decodeDriverCommandResult(request, requireDriverValue(result), result.applicationHead, result.cursor, result.replayed);
     }
     async executeVectorInspection(request, options = {}) {
         validateIdentity(request);
-        const operation = requireDriverOperation(request.driverOperation);
-        const result = await this.driver.invoke(operation, {
-            partition: encodeDriverValue(request.partition, request.partitionSchema),
-            limit: { type: "u64", value: BigInt(boundedInteger(request.limit, 1, 500)).toString() },
-        }, { ...(options.cursor === undefined ? {} : { cursor: options.cursor }) });
+        const native = getNativeBackend(this.driver);
+        const partition = encodeDriverValue(request.partition, request.partitionSchema);
+        const limit = boundedInteger(request.limit, 1, 500);
+        const result = native !== undefined
+            ? await native.executeVectorInspection({
+                contractLineage: request.contractLineage,
+                contractVersion: BigInt(request.contractVersion),
+                contractBundleHash: request.contractBundleHash,
+                entityName: request.entity,
+                fieldName: request.field,
+                kind: request.inspectionKind,
+                partition,
+                limit,
+                ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+            })
+            : await this.driver.invoke(requireDriverOperation(request.driverOperation), {
+                partition,
+                limit: { type: "u64", value: BigInt(limit).toString() },
+            }, { ...(options.cursor === undefined ? {} : { cursor: options.cursor }) });
         const value = decodeDriverVectorInspection(requireDriverValue(result));
         return attachRecordToJson({
             value,
@@ -845,8 +913,21 @@ export class DriverGeneratedApplicationTransport {
     }
     async executeCommandBatch(request, inputs, concurrency, checkpoint, attemptBudget) {
         validateIdentity(request);
-        const operation = requireDriverOperation(request.driverOperation);
-        const result = await this.driver.batch(operation, inputs.map((input) => encodeDriverRecord(input, request.inputSchema)), concurrency, checkpoint, { maximumAttempts: boundedInteger(attemptBudget, 1, 10) });
+        const native = getNativeBackend(this.driver);
+        const encodedItems = inputs.map((input) => encodeDriverRecord(input, request.inputSchema));
+        const attempts = boundedInteger(attemptBudget, 1, 10);
+        const result = native !== undefined
+            ? await native.executeCommandBatch({
+                contractLineage: request.contractLineage,
+                contractVersion: BigInt(request.contractVersion),
+                commandName: request.commandName,
+                planHash: request.planHash,
+                items: encodedItems,
+                concurrency,
+                checkpoint,
+                maximumAttempts: attempts,
+            })
+            : await this.driver.batch(requireDriverOperation(request.driverOperation), encodedItems, concurrency, checkpoint, { maximumAttempts: attempts });
         return {
             checkpoint: result.checkpoint,
             items: result.items.map((item) => item.result === undefined
@@ -863,12 +944,23 @@ export class DriverGeneratedApplicationTransport {
         const inFlightLimit = boundedInteger(options.inFlightLimit ?? 16, 1, 64);
         const leaseSeconds = boundedInteger(options.leaseSeconds ?? 60, 5, 900);
         const maximumWaitMs = boundedInteger(options.maximumWaitMs ?? 30_000, 0, 30_000);
+        const native = getNativeBackend(this.driver);
         while (options.signal?.aborted !== true) {
             const input = reactiveDriverInput(request);
             input.batch_limit = driverU64(BigInt(batchLimit));
             input.in_flight_limit = driverU64(BigInt(inFlightLimit));
             input.lease_seconds = driverU64(BigInt(leaseSeconds));
-            const result = await this.driver[invokeReactiveNext](requireReactiveDriverOperation(request, "next"), input, { deadlineMillis: Math.max(1, maximumWaitMs), ...(options.signal === undefined ? {} : { signal: options.signal }) });
+            const result = native !== undefined
+                ? await native.executeReactive({
+                    action: "stream_next",
+                    reactiveModuleHash: request.reactiveModuleHash,
+                    operationName: request.operationName,
+                    consumerName: request.consumerName,
+                    input,
+                    deadlineMillis: Math.max(1, maximumWaitMs),
+                    ...(options.signal === undefined ? {} : { signal: options.signal }),
+                })
+                : await this.driver[invokeReactiveNext](requireReactiveDriverOperation(request, "next"), input, { deadlineMillis: Math.max(1, maximumWaitMs), ...(options.signal === undefined ? {} : { signal: options.signal }) });
             yield decodeDriverEventBatch(requireDriverValue(result));
         }
     }
@@ -895,7 +987,16 @@ export class DriverGeneratedApplicationTransport {
             })),
         };
         input.history_incarnation = driverU64(batch.historyIncarnation);
-        const result = await this.driver.invoke(requireReactiveDriverOperation(request, "ack"), input);
+        const native = getNativeBackend(this.driver);
+        const result = native !== undefined
+            ? await native.executeReactive({
+                action: "stream_ack",
+                reactiveModuleHash: request.reactiveModuleHash,
+                operationName: request.operationName,
+                consumerName: request.consumerName,
+                input,
+            })
+            : await this.driver.invoke(requireReactiveDriverOperation(request, "ack"), input);
         const answers = driverRecord(requireDriverValue(result));
         const list = requiredDriverField(answers, "acknowledgements");
         if (list.type !== "list" || Object.keys(answers).length !== 1) {
@@ -917,27 +1018,70 @@ export class DriverGeneratedApplicationTransport {
     async seekEventConsumer(request, checkpoint) {
         const input = reactiveDriverInput(request);
         input.checkpoint = { type: "string", value: expectBoundedString(checkpoint, 256) };
-        const result = await this.driver.invoke(requireReactiveDriverOperation(request, "seek"), input);
+        const native = getNativeBackend(this.driver);
+        const result = native !== undefined
+            ? await native.executeReactive({
+                action: "stream_seek",
+                reactiveModuleHash: request.reactiveModuleHash,
+                operationName: request.operationName,
+                consumerName: request.consumerName,
+                input,
+            })
+            : await this.driver.invoke(requireReactiveDriverOperation(request, "seek"), input);
         return decodeDriverMutationResult(requireDriverValue(result));
     }
     async eventConsumerStatus(request) {
-        const result = await this.driver.invoke(requireReactiveDriverOperation(request, "status"), reactiveDriverInput(request));
+        const input = reactiveDriverInput(request);
+        const native = getNativeBackend(this.driver);
+        const result = native !== undefined
+            ? await native.executeReactive({
+                action: "stream_status",
+                reactiveModuleHash: request.reactiveModuleHash,
+                operationName: request.operationName,
+                consumerName: request.consumerName,
+                input,
+            })
+            : await this.driver.invoke(requireReactiveDriverOperation(request, "status"), input);
         const value = requireDriverValue(result);
         return value.type === "null" ? undefined : decodeDriverConsumerStatus(value);
     }
     async consumeContextualSubscription(request, maximumWaitMs = 30_000, signal) {
         const wait = boundedInteger(maximumWaitMs, 0, 30_000);
-        const result = await this.driver[invokeReactiveNext](requireReactiveDriverOperation(request, "next"), reactiveDriverInput(request), { deadlineMillis: Math.max(1, wait), ...(signal === undefined ? {} : { signal }) });
+        const input = reactiveDriverInput(request);
+        const native = getNativeBackend(this.driver);
+        const result = native !== undefined
+            ? await native.executeReactive({
+                action: "subscription_next",
+                reactiveModuleHash: request.reactiveModuleHash,
+                operationName: request.operationName,
+                consumerName: request.consumerName,
+                input,
+                deadlineMillis: Math.max(1, wait),
+                ...(signal === undefined ? {} : { signal }),
+            })
+            : await this.driver[invokeReactiveNext](requireReactiveDriverOperation(request, "next"), input, { deadlineMillis: Math.max(1, wait), ...(signal === undefined ? {} : { signal }) });
         return decodeDriverContextualBatch(requireDriverValue(result));
     }
     async acknowledgeContextualItem(request, item) {
-        return this.mutateDriverLease("ack", request, item.delivery);
+        return this.mutateDriverLease("ack", request, item.delivery, undefined, true);
     }
     async negativeAcknowledgeContextualItem(request, item, retryDelayMs = 0) {
         const delay = boundedInteger(retryDelayMs, 0, 300_000);
-        return this.mutateDriverLease("nack", request, item.delivery, BigInt(delay) * 1000000n);
+        return this.mutateDriverLease("nack", request, item.delivery, BigInt(delay) * 1000000n, true);
     }
     async contextualSubscriptionStatus(request) {
+        const native = getNativeBackend(this.driver);
+        if (native !== undefined) {
+            const result = await native.executeReactive({
+                action: "subscription_status",
+                reactiveModuleHash: request.reactiveModuleHash,
+                operationName: request.operationName,
+                consumerName: request.consumerName,
+                input: reactiveDriverInput(request),
+            });
+            const value = requireDriverValue(result);
+            return value.type === "null" ? undefined : decodeDriverConsumerStatus(value);
+        }
         return this.eventConsumerStatus(request);
     }
     async executeContextualReaction(request, reaction, command) {
@@ -949,17 +1093,41 @@ export class DriverGeneratedApplicationTransport {
         const input = reactiveDriverInput(request);
         input.causation_token = { type: "string", value: expectBoundedString(reaction.causationToken, 16_384) };
         input.input = encodeDriverValue(command.input, command.inputSchema);
-        const result = await this.driver.invoke(requireReactiveDriverOperation(request, action), input);
+        const native = getNativeBackend(this.driver);
+        const result = native !== undefined
+            ? await native.executeReactive({
+                action: "subscription_react",
+                reactiveModuleHash: request.reactiveModuleHash,
+                operationName: request.operationName,
+                consumerName: request.consumerName,
+                input,
+                contractVersion: BigInt(command.contractVersion),
+                reactionName: reaction.name,
+                reactionCommandName: reaction.commandName,
+                reactionCommandId: reaction.commandId,
+                causationToken: reaction.causationToken,
+            })
+            : await this.driver.invoke(requireReactiveDriverOperation(request, action), input);
         return decodeDriverCommandResult(command, requireDriverValue(result), result.applicationHead, result.cursor, result.replayed);
     }
     async *watchNamedQuery(request) {
         validateDriverReactiveRequest(request);
+        const native = getNativeBackend(this.driver);
         let cursor = request.cursor;
         while (request.signal?.aborted !== true) {
             const input = reactiveDriverInput(request);
             if (cursor !== undefined)
                 input.cursor = { type: "string", value: expectBoundedString(cursor, 16_384) };
-            const result = await this.driver.invoke(requireReactiveDriverOperation(request, "watch"), input, { ...(cursor === undefined ? {} : { cursor }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
+            const result = native !== undefined
+                ? await native.executeReactive({
+                    action: "watch_next",
+                    reactiveModuleHash: request.reactiveModuleHash,
+                    operationName: request.operationName,
+                    input,
+                    ...(cursor === undefined ? {} : { cursor }),
+                    ...(request.signal === undefined ? {} : { signal: request.signal }),
+                })
+                : await this.driver.invoke(requireReactiveDriverOperation(request, "watch"), input, { ...(cursor === undefined ? {} : { cursor }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
             const update = decodeDriverLiveUpdate(requireDriverValue(result), result.applicationHead, result.cursor);
             yield update;
             if (update.type === "terminal")
@@ -969,14 +1137,23 @@ export class DriverGeneratedApplicationTransport {
     }
     // Stream `ack` carries a batch (`acknowledgeEvents`); contextual `ack`
     // and every `nack` carry one lease.
-    async mutateDriverLease(action, request, delivery, retryDelayNanos) {
+    async mutateDriverLease(action, request, delivery, retryDelayNanos, contextual = false) {
         const input = reactiveDriverInput(request);
         input.event_id = { type: "string", value: expectBoundedString(delivery.eventId, 256) };
         input.lease_token = { type: "string", value: expectBoundedString(delivery.leaseToken, 16_384) };
         input.history_incarnation = driverU64(delivery.historyIncarnation);
         if (action === "nack")
             input.retry_delay_nanos = driverU64(retryDelayNanos ?? 0n);
-        const result = await this.driver.invoke(requireReactiveDriverOperation(request, action), input);
+        const native = getNativeBackend(this.driver);
+        const result = native !== undefined
+            ? await native.executeReactive({
+                action: `${contextual ? "subscription" : "stream"}_${action}`,
+                reactiveModuleHash: request.reactiveModuleHash,
+                operationName: request.operationName,
+                consumerName: request.consumerName,
+                input,
+            })
+            : await this.driver.invoke(requireReactiveDriverOperation(request, action), input);
         return decodeDriverMutationResult(requireDriverValue(result));
     }
 }
@@ -1008,6 +1185,27 @@ for (const methodName of [
         },
     });
 }
+// ADR-0454: attach direct in-process Rust N-API transport support while keeping
+// `driver.ts` free of remote/credential surfaces.
+Object.defineProperty(DriverApplicationTransport, "connectDirect", {
+    configurable: true,
+    writable: true,
+    value(options) {
+        return connectDirectNativeTransport(options);
+    },
+});
+const originalConnectFromEnv = DriverApplicationTransport.connectFromEnv;
+Object.defineProperty(DriverApplicationTransport, "connectFromEnv", {
+    configurable: true,
+    writable: true,
+    value(options = {}) {
+        const direct = resolveDirectOptionsFromEnv(options);
+        if (direct !== undefined) {
+            return connectDirectNativeTransport(direct);
+        }
+        return originalConnectFromEnv.call(DriverApplicationTransport, options);
+    },
+});
 function validateDriverReactiveRequest(value) {
     if (!HASH.test(value.reactiveModuleHash) || !SYMBOL.test(value.operationName)) {
         throw new Error("invalid generated reactive operation identity");
@@ -2786,4 +2984,5 @@ function positiveBigInt(value) {
 function fail() {
     throw new Error("invalid RiffDB application response");
 }
+export { BearerCredential, } from "./native.js";
 export { DRIVER_ERROR_REGISTRY_HASH, DRIVER_PROTOCOL_VERSION, DRIVER_VALUE_REGISTRY_HASH, DriverApplicationError, DriverApplicationError as RiffDbApplicationError, DriverApplicationTransport, resolveTransportOptionsFromEnv, } from "./driver.js";

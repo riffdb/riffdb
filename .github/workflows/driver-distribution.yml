@@ -51,9 +51,10 @@ jobs:
         run: |
           go version
           [[ "$(go env GOVERSION)" =~ ^go1\.(2[4-9]|[3-9][0-9])([.].*)?$ ]]
-      - name: Build native CLI, server, and driver host
+      - name: Build native CLI, server, driver host, and Node N-API addon
         run: |
           cargo +1.99.1 build --release --locked -p riffdb-cli -p riffdb-driver-host -p riffdb-server --bin riffdb --bin riffdb-driverd --bin riffdbd
+          cargo +1.99.1 build --release --locked -p riffdb-client-node-native --lib
           cargo +1.99.1 fetch --locked --manifest-path fuzz/Cargo.toml
       - name: Check current and stale Go package protocol admission
         run: python3 scripts/tests/test_go_package_arrival.py

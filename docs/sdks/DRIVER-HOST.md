@@ -171,9 +171,19 @@ established local Unix socket sessions.
 
 ### Container deployment architecture and peer UIDs
 
+> [!TIP]
+> **Single-container TypeScript option (`ADR-0454`):** TypeScript applications on
+> **Node.js 24+** can skip the `riffdb-driverd` sidecar, shared socket volume,
+> and `allowed_peer_uids` entirely by setting `RIFFDB_ENDPOINT`,
+> `RIFFDB_CREDENTIAL_FILE`, and `RIFFDB_TLS_TRUST_ROOT`. `@riffdb/client` loads
+> the prebuilt platform Rust N-API addon in-process with identical TLS,
+> credential-redaction, retry, and error semantics. Keep the sidecar pattern
+> below for Go applications or when you want strict OS-process isolation between
+> the application and its role credential.
+
 ```mermaid
 flowchart LR
-  App["App Container (TypeScript / Go)<br/>e.g. node:22-slim, UID 1000"]
+  App["App Container (TypeScript / Go)<br/>e.g. node:24-slim, UID 1000"]
   Sock[("Shared Socket Volume<br/>/run/riffdb/driver.sock<br/>SO_PEERCRED check:<br/>owner UID 65532 OR allowed_peer_uids")]
   Driver["riffdb-driverd Container<br/>UID 65532<br/>0600 role credential + exact lock"]
   Server["riffdbd Container<br/>https://riffdbd:7443<br/>Verified TLS / HTTP/2"]
@@ -192,7 +202,7 @@ pattern matches your container images:
    creates the socket with mode `0600` and admits only UID `65532`.
 2. **Distinct application UID (`allowed_peer_uids`):** Keep `riffdb-driverd` on
    its default UID `65532` while running an official runtime image under its own
-   non-root UID (for example `node:22-slim` at `user: "1000:1000"`). List the
+   non-root UID (for example `node:24-slim` at `user: "1000:1000"`). List the
    application UID in `[driver].allowed_peer_uids` (up to 16 explicit non-zero
    UIDs) and set `/run/riffdb` to mode `0755` (owned by `65532:65532`, never
    group- or world-writable). `riffdb-driverd` sets socket mode `0666` so the
@@ -252,7 +262,7 @@ services:
       - riffdb-socket:/run/riffdb
 
   web-api:
-    image: node:22-slim
+    image: node:24-slim
     user: "1000:1000"
     depends_on:
       riffdb-driverd: { condition: service_healthy }

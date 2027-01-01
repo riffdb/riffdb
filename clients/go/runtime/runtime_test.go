@@ -1025,4 +1025,56 @@ func TestPatchEncoding(t *testing.T) {
 			t.Fatalf("%s: value = %#v, want date %q", tc.name, value, tc.val)
 		}
 	}
+
+	// ADR-0455 OBL-0455-2: JSON round-trip and fail-closed validation for Patch[T].
+	for _, tc := range []struct {
+		name     string
+		patch    Patch[int32]
+		wantJSON string
+		wantOp   string
+		wantVal  int32
+		wantHasV bool
+	}{
+		{name: "zero", patch: zero, wantJSON: `{"op":"keep"}`, wantOp: "keep"},
+		{name: "keep", patch: PatchKeep[int32](), wantJSON: `{"op":"keep"}`, wantOp: "keep"},
+		{name: "clear", patch: PatchClear[int32](), wantJSON: `{"op":"clear"}`, wantOp: "clear"},
+		{name: "set", patch: PatchSet[int32](20909), wantJSON: `{"op":"set","value":20909}`, wantOp: "set", wantVal: 20909, wantHasV: true},
+	} {
+		encodedJSON, err := json.Marshal(tc.patch)
+		if err != nil {
+			t.Fatalf("%s: MarshalJSON failed: %v", tc.name, err)
+		}
+		if string(encodedJSON) != tc.wantJSON {
+			t.Fatalf("%s: MarshalJSON = %s, want %s", tc.name, string(encodedJSON), tc.wantJSON)
+		}
+		var decoded Patch[int32]
+		if err := json.Unmarshal(encodedJSON, &decoded); err != nil {
+			t.Fatalf("%s: UnmarshalJSON failed: %v", tc.name, err)
+		}
+		if decoded.Op() != tc.wantOp {
+			t.Fatalf("%s: decoded op = %q, want %q", tc.name, decoded.Op(), tc.wantOp)
+		}
+		gotVal, gotHasV := decoded.Value()
+		if gotHasV != tc.wantHasV || gotVal != tc.wantVal {
+			t.Fatalf("%s: decoded value = (%d, %v), want (%d, %v)", tc.name, gotVal, gotHasV, tc.wantVal, tc.wantHasV)
+		}
+	}
+
+	for _, bad := range []string{
+		`null`,
+		`"keep"`,
+		`{}`,
+		`{"op":"keep","value":1}`,
+		`{"op":"clear","value":null}`,
+		`{"op":"set"}`,
+		`{"op":"set","value":null}`,
+		`{"op":"set","value":1,"extra":true}`,
+		`{"op":"bogus"}`,
+		`{"op":"set","value":"not-an-int"}`,
+	} {
+		var decoded Patch[int32]
+		if err := json.Unmarshal([]byte(bad), &decoded); err == nil {
+			t.Fatalf("expected UnmarshalJSON to reject %s, got %#v", bad, decoded)
+		}
+	}
 }

@@ -10,17 +10,18 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use riffdb_client_rust::{
-    ApplicationCardinality, ApplicationClientError, ApplicationCommand, ApplicationContextualBatch,
-    ApplicationContextualReaction, ApplicationContract, ApplicationEventAcknowledgement,
-    ApplicationEventBatch, ApplicationEventCheckpoint, ApplicationEventConsumer,
-    ApplicationEventConsumerPublicStatus, ApplicationEventConsumerStatus, ApplicationEventId,
-    ApplicationEventLeaseEvidence, ApplicationEventMutationResult, ApplicationEventPullDisposition,
-    ApplicationLiveQueryUpdate, ApplicationReactiveOperation, ApplicationRecord, ApplicationValue,
-    AttemptBudget, CallMetadata, DatabaseAlias, EventConsumerOptions, LiveQueryCursor,
-    LiveQueryPatchOperation, NamedQuery, QueryOptions, StableApplicationClient,
-    VectorModelVersionItem, VectorStalenessItem, VectorStateInspection, VectorStateInspectionKind,
-    VectorStateInspectionResult, app_v1, load_protected_bearer_credential,
-    raise_query_result as raise_wire_query_result, raise_value as raise_wire_value,
+    ApplicationCardinality, ApplicationClientError, ApplicationCommand, ApplicationCommandResult,
+    ApplicationContextualBatch, ApplicationContextualReaction, ApplicationContract,
+    ApplicationEventAcknowledgement, ApplicationEventBatch, ApplicationEventCheckpoint,
+    ApplicationEventConsumer, ApplicationEventConsumerPublicStatus, ApplicationEventConsumerStatus,
+    ApplicationEventId, ApplicationEventLeaseEvidence, ApplicationEventMutationResult,
+    ApplicationEventPullDisposition, ApplicationLiveQueryUpdate, ApplicationReactiveOperation,
+    ApplicationRecord, ApplicationValue, AttemptBudget, CallMetadata, DatabaseAlias,
+    EventConsumerOptions, LiveQueryCursor, LiveQueryPatchOperation, NamedQuery, QueryOptions,
+    StableApplicationClient, VectorModelVersionItem, VectorStalenessItem, VectorStateInspection,
+    VectorStateInspectionKind, VectorStateInspectionResult, app_v1,
+    load_protected_bearer_credential, raise_query_result as raise_wire_query_result,
+    raise_value as raise_wire_value,
 };
 use riffdb_config::TlsClientConfig;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -191,8 +192,10 @@ impl DriverPool {
         Ok(self)
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_clients(
+    /// Builds a bounded pool from already-connected loopback/direct application
+    /// clients for in-process native bindings (`ADR-0454`).
+    #[doc(hidden)]
+    pub fn from_in_process_clients(
         clients: Vec<StableApplicationClient>,
         capacity: usize,
     ) -> Result<Self, DriverHostError> {
@@ -209,6 +212,24 @@ impl DriverPool {
             admission: Arc::new(Semaphore::new(capacity)),
             startup_contract_wait: riffdb_client_rust::DEFAULT_STARTUP_CONTRACT_WAIT,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_clients(
+        clients: Vec<StableApplicationClient>,
+        capacity: usize,
+    ) -> Result<Self, DriverHostError> {
+        Self::from_in_process_clients(clients, capacity)
+    }
+
+    /// Admits one in-process operation against the bounded pool semaphore and
+    /// returns the next round-robin client (`ADR-0454`).
+    #[doc(hidden)]
+    pub fn try_admit_in_process(
+        &self,
+    ) -> Result<(StableApplicationClient, OwnedSemaphorePermit), DriverHostError> {
+        let permit = self.try_admit()?;
+        Ok((self.select(), permit))
     }
 
     fn try_admit(&self) -> Result<OwnedSemaphorePermit, DriverHostError> {
@@ -1748,7 +1769,166 @@ impl DriverHost {
     }
 }
 
-fn vector_inspection_response(
+#[doc(hidden)]
+pub fn command_result_to_driver_response(
+    request_id: String,
+    operation: &str,
+    result: ApplicationCommandResult,
+) -> DriverResponse {
+    let mut fields = match result.outcome_value.map(raise_value) {
+        Some(DriverValue::Record(fields)) => fields,
+        Some(value) => BTreeMap::from([("value".to_owned(), value)]),
+        None => BTreeMap::new(),
+    };
+    if let Some(outcome) = result.outcome {
+        if fields.contains_key("outcome") {
+            return application_error_response(
+                request_id,
+                operation,
+                ApplicationClientError::InvalidResponse,
+                true,
+            );
+        }
+        fields.insert("outcome".to_owned(), DriverValue::Enum(outcome));
+    }
+    DriverResponse::Result {
+        request_id,
+        value: DriverValue::Record(fields),
+        application_head: result.commit_sequence,
+        cursor: result.outcome_uri,
+        disposition: None,
+        replayed: result.replayed,
+    }
+}
+
+#[doc(hidden)]
+pub fn query_dispatch_to_driver_response(
+    request_id: String,
+    operation: &str,
+    result: Result<crate::QueryDispatchResult, ApplicationClientError>,
+    accept_compact_or_packed: bool,
+    accept_packed_result: bool,
+) -> DriverResponse {
+    if accept_compact_or_packed {
+        match result {
+            Ok(crate::QueryDispatchResult::Wire(response))
+                if response.selected_result_encoding
+                    == app_v1::NamedResultEncoding::PackedV1 as i32
+                    && accept_packed_result =>
+            {
+                let packed = match response.packed_result {
+                    Some(packed)
+                        if response.fields.is_empty() && response.compact_result.is_none() =>
+                    {
+                        packed
+                    }
+                    _ => {
+                        return application_error_response(
+                            request_id,
+                            operation,
+                            ApplicationClientError::InvalidResponse,
+                            false,
+                        );
+                    }
+                };
+                DriverResponse::PackedQueryResult {
+                    request_id,
+                    outcome: response.outcome,
+                    result_name: packed.name,
+                    entity: packed.entity,
+                    fields: packed.fields,
+                    row_count: packed.row_count,
+                    columns: packed
+                        .columns
+                        .into_iter()
+                        .map(|column| DriverPackedColumn {
+                            data: BASE64.encode(column.data),
+                            offsets: column.offsets,
+                        })
+                        .collect(),
+                    application_head: response.application_head,
+                    cursor: response.next_cursor,
+                }
+            }
+            Ok(crate::QueryDispatchResult::Wire(response))
+                if response.selected_result_encoding
+                    == app_v1::NamedResultEncoding::CompactV1 as i32 =>
+            {
+                let compact = match response.compact_result {
+                    Some(compact) if response.fields.is_empty() => compact,
+                    _ => {
+                        return application_error_response(
+                            request_id,
+                            operation,
+                            ApplicationClientError::InvalidResponse,
+                            false,
+                        );
+                    }
+                };
+                let rows = compact
+                    .rows
+                    .into_iter()
+                    .map(|row| {
+                        row.values
+                            .into_iter()
+                            .map(|value| raise_wire_value(value).map(raise_value).map_err(|_| ()))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>();
+                let rows = match rows {
+                    Ok(rows) => rows,
+                    Err(()) => {
+                        return application_error_response(
+                            request_id,
+                            operation,
+                            ApplicationClientError::InvalidResponse,
+                            false,
+                        );
+                    }
+                };
+                DriverResponse::CompactQueryResult {
+                    request_id,
+                    outcome: response.outcome,
+                    result_name: compact.name,
+                    entity: compact.entity,
+                    fields: compact.fields,
+                    rows,
+                    application_head: response.application_head,
+                    cursor: response.next_cursor,
+                }
+            }
+            Ok(crate::QueryDispatchResult::Wire(response)) => {
+                match raise_wire_query_result(response) {
+                    Ok(result) => legacy_query_response(request_id, result),
+                    Err(error) => application_error_response(request_id, operation, error, false),
+                }
+            }
+            Ok(crate::QueryDispatchResult::Records(_)) => application_error_response(
+                request_id,
+                operation,
+                ApplicationClientError::InvalidResponse,
+                false,
+            ),
+            Err(error) => application_error_response(request_id, operation, error, false),
+        }
+    } else {
+        match result {
+            Ok(crate::QueryDispatchResult::Records(result)) => {
+                legacy_query_response(request_id, result)
+            }
+            Ok(crate::QueryDispatchResult::Wire(_)) => application_error_response(
+                request_id,
+                operation,
+                ApplicationClientError::InvalidResponse,
+                false,
+            ),
+            Err(error) => application_error_response(request_id, operation, error, false),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn vector_inspection_response(
     request_id: String,
     result: VectorStateInspectionResult,
 ) -> DriverResponse {
@@ -1958,6 +2138,16 @@ fn application_error(
     error: ApplicationClientError,
     command: bool,
 ) -> DriverResponse {
+    application_error_response(request_id, spec.public_name(), error, command)
+}
+
+#[doc(hidden)]
+pub fn application_error_response(
+    request_id: String,
+    operation: &str,
+    error: ApplicationClientError,
+    command: bool,
+) -> DriverResponse {
     if let Some(semantic) = error.semantic_error() {
         let code = semantic.code();
         let context = semantic.context();
@@ -1973,7 +2163,7 @@ fn application_error(
             operation: context
                 .operation_symbol()
                 .map(str::to_owned)
-                .or_else(|| Some(spec.public_name().to_owned())),
+                .or_else(|| Some(operation.to_owned())),
             symbol_path: context.symbol_path().to_vec(),
             authorization_diagnostic: context
                 .authorization_diagnostic()
@@ -2121,7 +2311,7 @@ fn application_error(
                 request_id: Some(request_id),
                 code: code.as_str().to_owned(),
                 category: code.category().as_str().to_owned(),
-                operation: Some(spec.public_name().to_owned()),
+                operation: Some(operation.to_owned()),
                 symbol_path: Vec::new(),
                 authorization_diagnostic,
                 idempotency_diagnostic,
@@ -2181,7 +2371,7 @@ fn application_error(
     };
     local_error(
         Some(request_id),
-        Some(spec.public_name().to_owned()),
+        Some(operation.to_owned()),
         code,
         category,
         message,
@@ -2397,7 +2587,8 @@ impl HandshakeRefusal {
     }
 }
 
-fn local_error(
+#[doc(hidden)]
+pub fn local_error(
     request_id: Option<String>,
     operation: Option<String>,
     code: &str,
@@ -2512,7 +2703,8 @@ fn parse_event_id(value: &str) -> Result<ApplicationEventId, ApplicationClientEr
         event_ordinal,
     })
 }
-fn take_lease(
+#[doc(hidden)]
+pub fn take_lease(
     input: &mut BTreeMap<String, ApplicationValue>,
 ) -> Result<ApplicationEventLeaseEvidence, ApplicationClientError> {
     let event_id = parse_event_id(&take_string(input, "event_id")?)?;
@@ -2525,7 +2717,8 @@ fn take_lease(
 /// The leases of one stream acknowledgement (`ADR-0421`): 1 to 64 entries
 /// of `event_id` and base64 `lease_token` under one `history_incarnation`.
 /// Order and the bound are checked again by the client and the service.
-fn take_leases(
+#[doc(hidden)]
+pub fn take_leases(
     input: &mut BTreeMap<String, ApplicationValue>,
 ) -> Result<Vec<ApplicationEventLeaseEvidence>, ApplicationClientError> {
     let Some(ApplicationValue::List(entries)) = input.remove("leases") else {
@@ -2553,7 +2746,8 @@ fn take_leases(
         .collect()
 }
 /// One answer per acknowledged lease, in request order (`ADR-0421`).
-fn acknowledgements(answers: Vec<ApplicationEventAcknowledgement>) -> DriverValue {
+#[doc(hidden)]
+pub fn acknowledgements(answers: Vec<ApplicationEventAcknowledgement>) -> DriverValue {
     DriverValue::Record(BTreeMap::from([(
         "acknowledgements".to_owned(),
         DriverValue::List(
@@ -2569,7 +2763,8 @@ fn acknowledgements(answers: Vec<ApplicationEventAcknowledgement>) -> DriverValu
         ),
     )]))
 }
-fn parse_checkpoint(value: &str) -> Result<ApplicationEventCheckpoint, ApplicationClientError> {
+#[doc(hidden)]
+pub fn parse_checkpoint(value: &str) -> Result<ApplicationEventCheckpoint, ApplicationClientError> {
     if value == "before-first" {
         Ok(ApplicationEventCheckpoint::BeforeFirst)
     } else {
@@ -2580,7 +2775,8 @@ fn parse_checkpoint(value: &str) -> Result<ApplicationEventCheckpoint, Applicati
 fn event_id(value: ApplicationEventId) -> DriverValue {
     DriverValue::String(format!("{}:{}", value.commit_sequence, value.event_ordinal))
 }
-fn mutation_result(value: ApplicationEventMutationResult) -> DriverValue {
+#[doc(hidden)]
+pub fn mutation_result(value: ApplicationEventMutationResult) -> DriverValue {
     DriverValue::Enum(
         match value {
             ApplicationEventMutationResult::Applied => "applied",
@@ -2626,7 +2822,8 @@ fn raise_consumer_status(value: ApplicationEventConsumerStatus) -> DriverValue {
     ]))
 }
 
-fn raise_consumer_public_status(value: ApplicationEventConsumerPublicStatus) -> DriverValue {
+#[doc(hidden)]
+pub fn raise_consumer_public_status(value: ApplicationEventConsumerPublicStatus) -> DriverValue {
     match value {
         ApplicationEventConsumerPublicStatus::Exact(status) => raise_consumer_status(status),
         ApplicationEventConsumerPublicStatus::Protected(status) => {
@@ -2704,7 +2901,8 @@ fn raise_delivery(value: riffdb_client_rust::ApplicationEventDelivery) -> Driver
         ),
     ]))
 }
-fn raise_event_batch(value: ApplicationEventBatch) -> DriverValue {
+#[doc(hidden)]
+pub fn raise_event_batch(value: ApplicationEventBatch) -> DriverValue {
     DriverValue::Record(BTreeMap::from([
         (
             "events".to_owned(),
@@ -2724,7 +2922,8 @@ fn raise_event_batch(value: ApplicationEventBatch) -> DriverValue {
         ),
     ]))
 }
-fn raise_contextual_batch(value: ApplicationContextualBatch) -> DriverValue {
+#[doc(hidden)]
+pub fn raise_contextual_batch(value: ApplicationContextualBatch) -> DriverValue {
     let items = value
         .items
         .into_iter()
@@ -2840,7 +3039,8 @@ fn checkpoint_record(history: u64, head: u64, cursor: &LiveQueryCursor) -> Drive
         ),
     ]))
 }
-fn raise_live_update(
+#[doc(hidden)]
+pub fn raise_live_update(
     value: ApplicationLiveQueryUpdate,
 ) -> (DriverValue, Option<u64>, Option<String>) {
     match value {

@@ -12,9 +12,9 @@ for command in node npm jq timeout; do
 done
 
 node -e '
-const [major, minor, patch] = process.versions.node.split(".").map(Number);
-if (major < 22 || (major === 22 && (minor < 7 || (minor === 7 && patch < 5)))) {
-  console.error("Node >=22.7.5 is required");
+const [major] = process.versions.node.split(".").map(Number);
+if (major < 24) {
+  console.error("Node >=24 is required");
   process.exit(1);
 }
 '

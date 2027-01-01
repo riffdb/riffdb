@@ -131,6 +131,12 @@ export interface DriverApplicationTransportOptions {
 
 export interface DriverConnectFromEnvOptions {
   readonly socketPath?: string;
+  readonly endpoint?: string;
+  readonly credentialFile?: string;
+  readonly tlsTrustRoot?: string;
+  readonly tlsServerName?: string;
+  readonly poolConnections?: number;
+  readonly streamsPerConnection?: number;
   readonly identity?: Partial<DriverApplicationIdentity>;
   readonly role?: string;
   readonly database?: string;
@@ -260,11 +266,121 @@ interface PendingRequest {
   readonly reject: (error: Error, uncertain: boolean) => void;
 }
 
+export interface NativeDriverBackend {
+  readonly tenant: string | undefined;
+  readonly identity: ResolvedDriverApplicationIdentity;
+  executeCommand(request: {
+    readonly contractLineage: string;
+    readonly contractVersion: bigint;
+    readonly commandName: string;
+    readonly planHash: string;
+    readonly input: Readonly<Record<string, DriverValue>>;
+    readonly maximumAttempts: number;
+    readonly deadlineMillis?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<DriverResult>;
+  executeCommandBatch(request: {
+    readonly contractLineage: string;
+    readonly contractVersion: bigint;
+    readonly commandName: string;
+    readonly planHash: string;
+    readonly items: ReadonlyArray<Readonly<Record<string, DriverValue>>>;
+    readonly concurrency: number;
+    readonly checkpoint: number;
+    readonly maximumAttempts: number;
+    readonly deadlineMillis?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<DriverBatchResult>;
+  executeNamedQuery(request: {
+    readonly contractLineage: string;
+    readonly contractVersion: bigint;
+    readonly contractBundleHash: string;
+    readonly moduleHash: string;
+    readonly queryName: string;
+    readonly planHash: string;
+    readonly parameters: Readonly<Record<string, DriverValue>>;
+    readonly cursor?: string;
+    readonly readAfterCommit?: bigint;
+    readonly queryConsistency?: "admissionHead";
+    readonly maximumAttempts: number;
+    readonly deadlineMillis?: number;
+    readonly acceptCompactResult?: boolean;
+    readonly acceptPackedResult?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<DriverResult>;
+  executeVectorInspection(request: {
+    readonly contractLineage: string;
+    readonly contractVersion: bigint;
+    readonly contractBundleHash: string;
+    readonly entityName: string;
+    readonly fieldName: string;
+    readonly kind: string;
+    readonly partition: DriverValue;
+    readonly limit: number;
+    readonly cursor?: string;
+    readonly deadlineMillis?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<DriverResult>;
+  executeReactive(request: {
+    readonly action: string;
+    readonly reactiveModuleHash: string;
+    readonly operationName: string;
+    readonly consumerName?: string;
+    readonly input: Readonly<Record<string, DriverValue>>;
+    readonly cursor?: string;
+    readonly deadlineMillis?: number;
+    readonly contractVersion?: bigint;
+    readonly reactionName?: string;
+    readonly reactionCommandName?: string;
+    readonly reactionCommandId?: number;
+    readonly causationToken?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<DriverResult>;
+  shutdown(): Promise<void>;
+}
+
+const NATIVE_BACKEND = Symbol("riffdb.nativeBackend");
+
+export function getNativeBackend(transport: DriverApplicationTransport): NativeDriverBackend | undefined {
+  return (transport as unknown as Record<PropertyKey, unknown>)[NATIVE_BACKEND] as NativeDriverBackend | undefined;
+}
+
+export function createNativeDriverTransport(backend: NativeDriverBackend): DriverApplicationTransport {
+  const transport = Object.create(DriverApplicationTransport.prototype) as DriverApplicationTransport;
+  Object.defineProperty(transport, NATIVE_BACKEND, { value: backend, enumerable: false });
+  return transport;
+}
+
+export function decodeDriverResponseJson(raw: string): DriverResult {
+  const response = exactObject(decodeJson(raw));
+  if (response.type === "error") throw decodeError(response);
+  return decodeResult(response);
+}
+
+export function decodeDriverBatchResponseJson(
+  raw: string,
+  expectedTotal: number,
+  requestedCheckpoint: number,
+): DriverBatchResult {
+  const response = exactObject(decodeJson(raw));
+  if (response.type === "error") throw decodeError(response);
+  return decodeBatchResult(response, expectedTotal, requestedCheckpoint);
+}
+
+export function encodeDriverJsonBody(value: unknown): string {
+  return encodeFrameBody(value);
+}
+
+export function validateDriverRecordInput(value: Readonly<Record<string, DriverValue>>): void {
+  validateDriverRecord(value);
+}
+
+export function makeOutcomeUnknownError(operation: string): DriverApplicationError {
+  return outcomeUnknown(operation);
+}
+
 /**
- * One retained, bounded local session to `riffdb-driverd`.
- *
- * This class has no remote endpoint, credential, TLS, gRPC, or retry-status
- * surface. Those semantics remain owned by the Rust host.
+ * One retained, bounded local session to `riffdb-driverd` or an in-process Rust N-API backend.
  */
 export class DriverApplicationTransport {
   readonly #socketPath: string;
@@ -319,11 +435,15 @@ export class DriverApplicationTransport {
 
   /** Returns the bound tenant identifier when this session is tenant-scoped. */
   public get tenant(): string | undefined {
+    const native = getNativeBackend(this);
+    if (native !== undefined) return native.tenant;
     return this.#tenant;
   }
 
   /** Returns the resolved application identity verified during driver handshake. */
   public get identity(): ResolvedDriverApplicationIdentity {
+    const native = getNativeBackend(this);
+    if (native !== undefined) return native.identity;
     if (this.#resolvedIdentity === undefined) {
       throw new Error("RiffDB driver session has not completed handshake");
     }
@@ -431,6 +551,11 @@ export class DriverApplicationTransport {
 
   /** Stops new work, sends a clean local EOF, and rejects unfinished waits. */
   public async shutdown(): Promise<void> {
+    const native = getNativeBackend(this);
+    if (native !== undefined) {
+      await native.shutdown();
+      return;
+    }
     if (this.#closed) return;
     this.#closed = true;
     this.#disconnected = true;

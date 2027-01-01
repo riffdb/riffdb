@@ -419,6 +419,7 @@ fn emit_check_success(
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
+            "index_warnings": status.index_warnings(),
             "role_coverage_warnings": status
                 .role_coverage()
                 .diagnostics()
@@ -433,6 +434,9 @@ fn emit_check_success(
     }
     let mut stderr = io::stderr().lock();
     for warning in status.policy_warnings() {
+        let _ = writeln!(stderr, "{warning}");
+    }
+    for warning in status.index_warnings() {
         let _ = writeln!(stderr, "{warning}");
     }
     if let Err(code) = writeln_stdout_checked(message)
@@ -1178,6 +1182,9 @@ pub async fn run() -> ExitCode {
             if let Ok(status) = &result {
                 let mut stderr = io::stderr().lock();
                 for warning in status.policy_warnings() {
+                    let _ = writeln!(stderr, "{warning}");
+                }
+                for warning in status.index_warnings() {
                     let _ = writeln!(stderr, "{warning}");
                 }
             }

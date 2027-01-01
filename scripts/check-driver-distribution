@@ -107,8 +107,10 @@ def main() -> int:
         (ROOT / "clients/typescript/runtime/package.json").read_text(encoding="utf-8")
     )
     require(
-        typescript.get("name") == "@riffdb/application" and typescript.get("private") is True,
-        "sealed TypeScript compatibility package",
+        typescript.get("name") == "@riffdb/application"
+        and typescript.get("private") is True
+        and typescript.get("engines") == {"node": ">=24"},
+        "sealed TypeScript compatibility package with Node >=24 engine floor",
     )
     python = (ROOT / "clients/python/runtime/pyproject.toml").read_text(encoding="utf-8")
     require('name = "riffdb-application"' in python, "normative Python implementation name")

@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CliApplicationTransport, DriverApplicationError, InputBudgetError, exactDecimal, exactMoney, patchClear, patchKeep, patchSet } from "./index.js";
+import { CliApplicationTransport, DriverApplicationError, InputBudgetError, exactDecimal, exactMoney, patchClear, patchFromNullableInput, patchKeep, patchSet } from "./index.js";
 test("generated collection schemas reject counts before transport", async () => {
     const transport = new CliApplicationTransport({
         riffdbPath: "/does-not-exist/riffdb",
@@ -754,9 +754,9 @@ process.stdout.write(JSON.stringify({
             commandName: "UpdateTodo",
             planHash: "a".repeat(64),
             input: {
-                keep_field: patchKeep(),
-                clear_field: patchClear(),
-                set_field: patchSet(20_909),
+                keep_field: patchFromNullableInput(undefined),
+                clear_field: patchFromNullableInput(null),
+                set_field: patchFromNullableInput(20_909),
             },
             idempotencyKey: "patch-ts-1",
             inputSchema: schema,
@@ -765,6 +765,11 @@ process.stdout.write(JSON.stringify({
             },
             decodeError: () => new Error("unexpected"),
         }, 1);
+        assert.deepEqual(patchFromNullableInput(undefined), patchKeep());
+        assert.deepEqual(patchFromNullableInput(null), patchClear());
+        assert.deepEqual(patchFromNullableInput(0), patchSet(0));
+        assert.deepEqual(patchFromNullableInput(""), patchSet(""));
+        assert.deepEqual(patchFromNullableInput(false), patchSet(false));
         const echo = JSON.parse(result.outcome.echo);
         assert.deepEqual(echo, {
             keep_field: { op: "keep" },

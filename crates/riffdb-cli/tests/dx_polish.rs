@@ -3236,3 +3236,243 @@ fn missing_index_diagnostic_emits_concrete_contract_index_suggestion() {
         "RDB-QP003 help must include a concrete pasteable index declaration:\n{out}"
     );
 }
+
+#[test]
+fn pk_ordering_diagnostics_and_redundant_index_lint_guide_authors_precisely() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Part 1: Length-prefixed `string` primary-key suffix ordering must fail closed with
+    // RDB-QP003, explain length-prefixed primary-key ordering, and suggest `text_key(..., binary_utf8_v1)`.
+    let string_pk_dir = dir.path().join("string_pk");
+    fs::create_dir_all(&string_pk_dir).expect("mkdir string_pk");
+    let init_a = Command::new(riffdb_bin())
+        .current_dir(&string_pk_dir)
+        .args(["init", "string-pk", "--generator", "rust"])
+        .output()
+        .expect("riffdb init string_pk");
+    assert!(
+        init_a.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_a.stderr)
+    );
+    fs::write(
+        string_pk_dir.join("riffdb/contract.riff"),
+        r#"contract StringPkApp version 1 {
+  entity Label {
+    key (org_id: string<64>, slug: string<64>)
+    field title: string<128>
+  }
+
+  aggregate LabelRoot {
+    root Label
+    partition_by org_id
+    conflict_key (org_id, slug)
+  }
+
+  command CreateLabel {
+    input idempotency_key: string<128>
+    input org_id: string<64>
+    input slug: string<64>
+    input title: string<128>
+    idempotency_key idempotency_key
+    create Label(org_id, slug) as label
+      else Exists { slug: slug }
+    set label.title = title
+    return Created { label: label }
+  }
+}
+"#,
+    )
+    .expect("write string pk contract");
+    fs::create_dir_all(string_pk_dir.join("riffdb/queries")).expect("mkdir queries");
+    fs::write(
+        string_pk_dir.join("riffdb/queries/list_labels.riffq"),
+        r#"query ListLabels($org_id: Label.org_id) {
+  many labels from Label
+    where org_id == $org_id
+    order by slug asc
+    take 25
+  return Found {
+    labels: labels { slug title }
+  }
+  outcomes Found
+}
+"#,
+    )
+    .expect("write list_labels query");
+    let mut manifest_a: Value = serde_json::from_slice(
+        &fs::read(string_pk_dir.join("riffdb.application.json")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    manifest_a["contract"]["lineage"] = serde_json::json!("StringPkApp");
+    manifest_a["query_modules"][0]["queries"] = serde_json::json!([
+        { "name": "ListLabels", "source": "riffdb/queries/list_labels.riffq" }
+    ]);
+    fs::write(
+        string_pk_dir.join("riffdb.application.json"),
+        serde_json::to_vec_pretty(&manifest_a).expect("encode manifest"),
+    )
+    .expect("write manifest");
+
+    let check_a = Command::new(riffdb_bin())
+        .current_dir(&string_pk_dir)
+        .args(["check", "--source-only"])
+        .output()
+        .expect("riffdb check --source-only string_pk");
+    assert!(
+        !check_a.status.success(),
+        "string PK ordering without text_key index must fail closed"
+    );
+    let out_a = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&check_a.stdout),
+        String::from_utf8_lossy(&check_a.stderr)
+    );
+    assert!(out_a.contains("RDB-QP003"), "expected RDB-QP003:\n{out_a}");
+    assert!(
+        out_a.contains("length-prefixed"),
+        "expected length-prefixed PK explanation in RDB-QP003:\n{out_a}"
+    );
+    assert!(
+        out_a.contains("text_key(slug, binary_utf8_v1)"),
+        "expected concrete text_key(slug, binary_utf8_v1) suggestion in RDB-QP003:\n{out_a}"
+    );
+
+    // Part 2: Redundant non-covering fixed-width PK-prefix secondary index triggers a
+    // non-blocking warning in `riffdb check` (exit 0), while covering, text_key, and
+    // string-suffix indexes do NOT trigger false positives.
+    let lint_dir = dir.path().join("pk_lint");
+    fs::create_dir_all(&lint_dir).expect("mkdir pk_lint");
+    let init_b = Command::new(riffdb_bin())
+        .current_dir(&lint_dir)
+        .args(["init", "pk-lint", "--generator", "rust"])
+        .output()
+        .expect("riffdb init pk_lint");
+    assert!(
+        init_b.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_b.stderr)
+    );
+    fs::write(
+        lint_dir.join("riffdb/contract.riff"),
+        r#"contract PkLintApp version 1 {
+  entity Event {
+    key (org_id: string<64>, seq: u64)
+    field payload: string<128>
+    index by_redundant_pk (org_id, seq)
+    index by_covering_pk (org_id, seq) cover (payload)
+  }
+
+  entity Tag {
+    key (org_id: string<64>, slug: string<64>)
+    field title: string<128>
+    index by_slug_text (org_id, slug) text_key(slug, binary_utf8_v1)
+  }
+
+  aggregate EventRoot {
+    root Event
+    partition_by org_id
+    conflict_key (org_id, seq)
+  }
+
+  aggregate TagRoot {
+    root Tag
+    partition_by org_id
+    conflict_key (org_id, slug)
+  }
+
+  command PutEvent {
+    input idempotency_key: string<128>
+    input org_id: string<64>
+    input seq: u64
+    input payload: string<128>
+    idempotency_key idempotency_key
+    create Event(org_id, seq) as rec
+      else Exists { seq: seq }
+    set rec.payload = payload
+    return Created { rec: rec }
+  }
+}
+"#,
+    )
+    .expect("write lint contract");
+    fs::create_dir_all(lint_dir.join("riffdb/queries")).expect("mkdir queries");
+    fs::write(
+        lint_dir.join("riffdb/queries/list_events.riffq"),
+        r#"query ListEvents($org_id: Event.org_id) {
+  many events from Event
+    where org_id == $org_id
+    order by seq asc
+    take 25
+  return Found {
+    events: events { seq payload }
+  }
+  outcomes Found
+}
+"#,
+    )
+    .expect("write list_events query");
+    let mut manifest_b: Value = serde_json::from_slice(
+        &fs::read(lint_dir.join("riffdb.application.json")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    manifest_b["contract"]["lineage"] = serde_json::json!("PkLintApp");
+    manifest_b["query_modules"][0]["queries"] = serde_json::json!([
+        { "name": "ListEvents", "source": "riffdb/queries/list_events.riffq" }
+    ]);
+    fs::write(
+        lint_dir.join("riffdb.application.json"),
+        serde_json::to_vec_pretty(&manifest_b).expect("encode manifest"),
+    )
+    .expect("write manifest");
+
+    let check_b = Command::new(riffdb_bin())
+        .current_dir(&lint_dir)
+        .args(["check", "--source-only"])
+        .output()
+        .expect("riffdb check --source-only pk_lint");
+    assert!(
+        check_b.status.success(),
+        "redundant PK-prefix index lint must remain non-blocking (exit 0):\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_b.stdout),
+        String::from_utf8_lossy(&check_b.stderr)
+    );
+    let stderr_b = String::from_utf8_lossy(&check_b.stderr);
+    assert!(
+        stderr_b.contains("by_redundant_pk") && stderr_b.contains("PrimaryKeyRange"),
+        "expected non-blocking warning naming by_redundant_pk and PrimaryKeyRange on stderr:\n{stderr_b}"
+    );
+    assert!(
+        !stderr_b.contains("by_covering_pk"),
+        "covering index must not trigger redundant PK-prefix warning:\n{stderr_b}"
+    );
+    assert!(
+        !stderr_b.contains("by_slug_text"),
+        "text_key string index must not trigger redundant PK-prefix warning:\n{stderr_b}"
+    );
+
+    // JSON output must also expose `index_warnings` cleanly with exit 0.
+    let check_json = Command::new(riffdb_bin())
+        .current_dir(&lint_dir)
+        .args(["--output", "json", "check", "--source-only"])
+        .output()
+        .expect("riffdb --output json check --source-only pk_lint");
+    assert!(
+        check_json.status.success(),
+        "json check must succeed: {}",
+        String::from_utf8_lossy(&check_json.stderr)
+    );
+    let parsed: Value =
+        serde_json::from_slice(&check_json.stdout).expect("parse json check output");
+    let index_warnings = parsed["index_warnings"]
+        .as_array()
+        .expect("index_warnings array in json output");
+    assert_eq!(index_warnings.len(), 1, "expected 1 warning: {parsed}");
+    assert!(
+        index_warnings[0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("by_redundant_pk"),
+        "expected by_redundant_pk in json index_warnings: {parsed}"
+    );
+}

@@ -108,7 +108,7 @@ class {{ result.name }}:
 
 {% endif %}@dataclass(frozen=True, slots=True, kw_only=True)
 class {{ command.name }}Input:
-{% if command.inputs %}{% for input in command.inputs %}    {{ input.name }}: {{ input.type }}{% if input.is_idempotency and input.wire_name is defined %} = field(default_factory=lambda: str(__import__("uuid").uuid4()), metadata={"wire": {{ input.wire_name }}}){% elif input.is_idempotency %} = field(default_factory=lambda: str(__import__("uuid").uuid4())){% elif input.is_optional and input.wire_name is defined %} = field(default=None, metadata={"wire": {{ input.wire_name }}}){% elif input.is_optional %} = None{% elif input.wire_name is defined %} = field(metadata={"wire": {{ input.wire_name }}}){% endif %}
+{% if command.inputs %}{% for input in command.inputs %}    {{ input.name }}: {{ input.type }}{% if input.is_idempotency and input.wire_name is defined %} = field(default_factory=lambda: str(__import__("uuid").uuid4()), metadata={"wire": {{ input.wire_name }}}){% elif input.is_idempotency %} = field(default_factory=lambda: str(__import__("uuid").uuid4())){% elif input.is_patch is defined and input.wire_name is defined %} = field(default_factory=Patch.keep, metadata={"wire": {{ input.wire_name }}}){% elif input.is_patch is defined %} = field(default_factory=Patch.keep){% elif input.is_optional and input.wire_name is defined %} = field(default=None, metadata={"wire": {{ input.wire_name }}}){% elif input.is_optional %} = None{% elif input.wire_name is defined %} = field(metadata={"wire": {{ input.wire_name }}}){% endif %}
 {% endfor %}{% else %}    pass
 {% endif %}
 {% for facade in command.facades %}{{ facade.identity_constant }}: Final[str] = {{ facade.model_identity }}

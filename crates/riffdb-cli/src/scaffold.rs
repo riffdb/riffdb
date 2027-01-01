@@ -62,6 +62,10 @@ const TYPESCRIPT_DRIVER_JS: &str =
     include_str!("../assets/scaffold/typescript-runtime/dist/driver.js");
 const TYPESCRIPT_DRIVER_TYPES: &str =
     include_str!("../assets/scaffold/typescript-runtime/dist/driver.d.ts");
+const TYPESCRIPT_NATIVE_JS: &str =
+    include_str!("../assets/scaffold/typescript-runtime/dist/native.js");
+const TYPESCRIPT_NATIVE_TYPES: &str =
+    include_str!("../assets/scaffold/typescript-runtime/dist/native.d.ts");
 const MAX_APPLICATION_NAME_BYTES: usize = 64;
 const MAX_SCAFFOLD_TOP_LEVEL_ENTRIES: usize = 16;
 const MAX_TYPESCRIPT_TOOLCHAIN_FILES: usize = 16_384;
@@ -378,6 +382,7 @@ struct CompiledSymbolicApplication {
     queries: Vec<QueryCostReport>,
     role_coverage: RoleCoverageReport,
     policy_warnings: Vec<LocatedPolicyWarning>,
+    index_warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1228,12 +1233,14 @@ pub(crate) enum ApplicationCheckStatus {
         queries: Vec<QueryCostReport>,
         role_coverage: RoleCoverageReport,
         policy_warnings: Vec<LocatedPolicyWarning>,
+        index_warnings: Vec<String>,
     },
     ExactLock {
         seed_input_count: usize,
         queries: Vec<QueryCostReport>,
         role_coverage: RoleCoverageReport,
         policy_warnings: Vec<LocatedPolicyWarning>,
+        index_warnings: Vec<String>,
     },
 }
 
@@ -1266,6 +1273,14 @@ impl ApplicationCheckStatus {
         }
     }
 
+    pub(crate) fn index_warnings(&self) -> &[String] {
+        match self {
+            Self::SourceOnly { index_warnings, .. } | Self::ExactLock { index_warnings, .. } => {
+                index_warnings
+            }
+        }
+    }
+
     pub(crate) fn role_coverage(&self) -> &RoleCoverageReport {
         match self {
             Self::SourceOnly { role_coverage, .. } | Self::ExactLock { role_coverage, .. } => {
@@ -1295,6 +1310,7 @@ pub(crate) fn check_application(
             queries: compiled.queries,
             role_coverage: compiled.role_coverage,
             policy_warnings: compiled.policy_warnings,
+            index_warnings: compiled.index_warnings,
         })
     } else {
         let compiled = compile_symbolic_application(source_path)?;
@@ -1303,6 +1319,7 @@ pub(crate) fn check_application(
             queries: compiled.queries,
             role_coverage: compiled.role_coverage,
             policy_warnings: compiled.policy_warnings,
+            index_warnings: compiled.index_warnings,
         })
     }
 }
@@ -1320,6 +1337,7 @@ pub(crate) fn check_application_sources(
         queries: compiled.queries,
         role_coverage: compiled.role_coverage,
         policy_warnings: compiled.policy_warnings,
+        index_warnings: compiled.index_warnings,
     })
 }
 
@@ -2624,6 +2642,8 @@ fn compile_symbolic_application_source_mode(
             ));
         }
     }
+    let index_warnings =
+        redundant_primary_key_index_warnings(source.contract().source(), &contract);
     let mut policy_warnings = selector_warnings(&contract_source, &contract)
         .into_iter()
         .map(|(span, warning)| LocatedPolicyWarning {
@@ -2901,7 +2921,123 @@ fn compile_symbolic_application_source_mode(
         queries: query_report,
         role_coverage,
         policy_warnings,
+        index_warnings,
     })
+}
+
+fn redundant_primary_key_index_warnings(
+    contract_path: &str,
+    contract: &ContractBundle,
+) -> Vec<String> {
+    use riffdb_contract_ir::{ExpressionKind, IndexFieldEncodingV1, ValueTypeTag};
+
+    let mut warnings = Vec::new();
+    let schema = contract.schema();
+    for entity in schema.entities() {
+        let pk = entity.primary_key_fields();
+        if pk.len() < 2 {
+            continue;
+        }
+        let Some(aggregate) = schema
+            .aggregates()
+            .iter()
+            .find(|aggregate| aggregate.owns(entity.id()))
+        else {
+            continue;
+        };
+        let Some(partition_node) = aggregate
+            .keys()
+            .expressions()
+            .get(aggregate.keys().partition_expression())
+        else {
+            continue;
+        };
+        let ExpressionKind::SchemaField {
+            entity_type: partition_entity_id,
+            field: partition_field_id,
+        } = partition_node.kind()
+        else {
+            continue;
+        };
+        let Some(partition_field_name) = schema
+            .entity(*partition_entity_id)
+            .and_then(|partition_entity| partition_entity.record().field(*partition_field_id))
+            .map(|field| field.name())
+        else {
+            continue;
+        };
+        let Some(entity_partition_field_id) = entity
+            .record()
+            .fields()
+            .iter()
+            .find(|field| field.name() == partition_field_name)
+            .map(|field| field.id())
+        else {
+            continue;
+        };
+
+        for index in entity.indexes() {
+            if !index.cover_fields().is_empty() {
+                continue;
+            }
+            if !index
+                .encodings()
+                .iter()
+                .all(|encoding| matches!(encoding, IndexFieldEncodingV1::Canonical))
+            {
+                continue;
+            }
+            let is_unique = schema
+                .unique_keys()
+                .iter()
+                .any(|key| key.source_entity() == entity.id() && key.index_id() == index.id());
+            if is_unique {
+                continue;
+            }
+            let fields = index.fields();
+            if fields.len() < 2 || fields.len() > pk.len() || !pk.starts_with(fields) {
+                continue;
+            }
+            let Some(partition_pos) = fields
+                .iter()
+                .position(|field_id| *field_id == entity_partition_field_id)
+            else {
+                continue;
+            };
+            let suffix = &fields[partition_pos + 1..];
+            if suffix.is_empty() {
+                continue;
+            }
+            let suffix_is_fixed_width_ordered = suffix.iter().all(|field_id| {
+                entity.record().field(*field_id).is_some_and(|field| {
+                    matches!(
+                        field.value_type().tag(),
+                        ValueTypeTag::Bool
+                            | ValueTypeTag::I64
+                            | ValueTypeTag::U64
+                            | ValueTypeTag::Timestamp
+                            | ValueTypeTag::Date
+                            | ValueTypeTag::Uuid
+                            | ValueTypeTag::Enum
+                    )
+                })
+            });
+            if !suffix_is_fixed_width_ordered {
+                continue;
+            }
+            let field_names = fields
+                .iter()
+                .filter_map(|field_id| entity.record().field(*field_id).map(|field| field.name()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            warnings.push(format!(
+                "{contract_path}: warning: entity `{}` index `{}` ({field_names}) duplicates a fixed-width primary-key prefix already served directly by PrimaryKeyRange (ADR-0452) and can be removed unless covering fields are needed",
+                entity.name(),
+                index.name(),
+            ));
+        }
+    }
+    warnings
 }
 
 fn add_query_policy_warnings(
@@ -4421,6 +4557,16 @@ fn write_repository(
             )?;
             write_file(
                 root,
+                "vendor/riffdb-application/dist/native.js",
+                TYPESCRIPT_NATIVE_JS.as_bytes(),
+            )?;
+            write_file(
+                root,
+                "vendor/riffdb-application/dist/native.d.ts",
+                TYPESCRIPT_NATIVE_TYPES.as_bytes(),
+            )?;
+            write_file(
+                root,
                 "node_modules/@riffdb/application/package.json",
                 br#"{
   "name": "@riffdb/application",
@@ -4453,6 +4599,16 @@ fn write_repository(
                 root,
                 "node_modules/@riffdb/application/dist/driver.d.ts",
                 TYPESCRIPT_DRIVER_TYPES.as_bytes(),
+            )?;
+            write_file(
+                root,
+                "node_modules/@riffdb/application/dist/native.js",
+                TYPESCRIPT_NATIVE_JS.as_bytes(),
+            )?;
+            write_file(
+                root,
+                "node_modules/@riffdb/application/dist/native.d.ts",
+                TYPESCRIPT_NATIVE_TYPES.as_bytes(),
             )?;
             materialize_installed_typescript_toolchain(root)?;
         }

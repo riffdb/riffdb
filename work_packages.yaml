@@ -50235,8 +50235,13 @@ work_packages:
     scale: Bounded 4 MiB bridge payload ceiling, bounded Tokio runtime, and bounded connection/stream pool limits enforced in Rust before JS allocation.
   human_review_triggers: *id001
   closure:
-    status: in_progress
-    decisions_taken: []
+    status: complete
+    completed_at: '2027-01-01'
+    decisions_taken:
+    - "Added crates/riffdb-client-node-native (napi 3.18.0 / napi-derive 3.9.0 / napi-build 2.8.0, cargo deny clean) over riffdb-driver-host in_process and shared DriverResponse/error helpers with #![deny(unsafe_code)], zero hand-written unsafe (enforced by scripts/check-workspace-policy and scripts/check-crate-graph), bounded 4-thread Tokio runtime, 4 MiB bridge ceiling, and opaque redacted NativeBearerCredential."
+    - "Wired clients/typescript/runtime/src/native.ts into DriverApplicationTransport.connectDirect and connectFromEnv auto-selection (RIFFDB_DRIVER_SOCKET -> riffdb-driverd unchanged; RIFFDB_ENDPOINT -> in-process Rust N-API) while keeping driver.ts free of remote/credential surfaces."
+    - "Raised the minimum Node.js engine floor to >=24 across clients/typescript/runtime, templates/application/package.json, scripts/build-driver-distributions, scripts/check-driver-distribution, scripts/mcp-inspector-smoke, and handbook docs, and added @riffdb/client-{darwin-arm64,linux-arm64,linux-x64} optionalDependencies packaging to scripts/build-driver-distributions, scripts/publish-release-artifacts, scripts/driver-package-arrival, and release/driver-distribution CI workflows."
+    - "Verified OBL-0454-1 (native_node_transport_executes_commands_queries_reactive_and_matches_driverd_errors in tests/public_guarantees) against live verified-TLS riffdbd and riffdb-driverd, plus OBL-0454-2 via ./scripts/check-sdk-runtimes."
 - id: WP-1077
   name: Primary-key ordering diagnostics and cross-SDK patch ergonomics
   tier: surface
@@ -50248,6 +50253,7 @@ work_packages:
   - work_packages.yaml
   - adr/0455-primary-key-ordering-diagnostics-and-patch-ergonomics.md
   - adr/README.md
+  - crates/riffdb-api-mcp/**
   - crates/riffdb-query-compiler/**
   - crates/riffdb-diagnostics/**
   - crates/riffdb-query-module/**
@@ -50272,5 +50278,10 @@ work_packages:
     scale: O(1) compile-time lint over declared entity indexes with zero runtime cost.
   human_review_triggers: *id001
   closure:
-    status: in_progress
-    decisions_taken: []
+    status: complete
+    completed_at: '2027-01-01'
+    decisions_taken:
+    - "Enhanced RDB-QP003 in crates/riffdb-query-compiler to explain length-prefixed string/bytes primary-key ordering refusals and emit a concrete text_key(..., binary_utf8_v1) index suggestion, and added a non-blocking redundant fixed-width PK-prefix secondary-index warning (stderr + JSON index_warnings, exit 0) in riffdb check / riffdb application check."
+    - "Added TypeScript patchFromNullableInput, Go Patch[T] MarshalJSON/UnmarshalJSON with fail-closed validation, Python Patch.from_nullable/Patch.from_json/PATCH_MISSING, and default_factory=Patch.keep on generated Python command input dataclasses."
+    - "Added patch_inputs to fixtures/generated-binding-matrix (and expanded scripts/check-generated-binding-matrix to test TypeScript under both --strict and --strict false), catching and fixing x-riffdb-patch MCP schema admission, TypeScript generated ApplicationValueSchema patch variant, and Rust optional Copy-scalar wire encoding."
+    - "Verified OBL-0455-1 (pk_ordering_diagnostics_and_redundant_index_lint_guide_authors_precisely) RED-then-GREEN and OBL-0455-2 via ./scripts/check-sdk-runtimes, and updated handbook docs."

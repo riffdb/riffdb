@@ -80,7 +80,8 @@ automatically generate an `IdempotencyKey` per command invocation when omitted
 from the input struct, track causal read-your-writes watermarks by default on
 each client handle (`CausalSession()`), expose `riffdb.Patch[T]`
 (`PatchKeep[T]()`, `PatchClear[T]()`, `PatchSet(v)`, with the zero value acting
-as `keep`) for three-state `patch<T>` command inputs (`ADR-0453`), and expose
+as `keep` and fail-closed `json.Marshal` / `json.Unmarshal` support) for
+three-state `patch<T>` command inputs (`ADR-0453`, `ADR-0455`), and expose
 `riffdb.Instant.Time()`, `riffdb.InstantFromTime(t)`, and `json.Marshal` /
 `json.Unmarshal` support on `riffdb.Instant`, `riffdb.ExactDecimal`, and
 `riffdb.ExactMoney`.

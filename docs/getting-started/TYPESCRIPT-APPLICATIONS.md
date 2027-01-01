@@ -1,27 +1,29 @@
 # TypeScript applications
 
-RiffDB TypeScript applications use two compiler- and product-owned layers:
+RiffDB TypeScript applications require **Node.js 24+** (`"engines": { "node": ">=24" }`) and support two first-party Rust transport paths beneath the same generated client API (`ADR-0454`):
+
+1. **In-process Rust N-API transport (recommended for single-container / serverless deployments):** `@riffdb/client` ships prebuilt platform N-API addons (`@riffdb/client-darwin-arm64`, `@riffdb/client-linux-arm64`, `@riffdb/client-linux-x64`) built directly over `riffdb-driver-host`. Set `RIFFDB_ENDPOINT`, `RIFFDB_CREDENTIAL_FILE` (or `RIFFDB_CREDENTIAL`), and `RIFFDB_TLS_TRUST_ROOT` (or call `DriverApplicationTransport.connectDirect(...)` with an opaque `BearerCredential`) — no `riffdb-driverd` sidecar container, shared socket volume, or `allowed_peer_uids` is required.
+2. **Local `riffdb-driverd` Unix-socket transport (shared sidecar / privilege separation):** Set `RIFFDB_DRIVER_SOCKET` so the TypeScript process never holds remote credentials or TLS configuration and delegates over a local Unix socket:
 
 ```text
 generated named operations
         |
         v
-@riffdb/application
+@riffdb/application (or @riffdb/client)
         |
-        v
-private driver socket
+        +--> In-process Rust N-API addon (RIFFDB_ENDPOINT) -> verified TLS riffdbd
         |
-        v
-riffdb-driverd -> verified public RiffDB application surface
+        +--> Local Unix socket (RIFFDB_DRIVER_SOCKET) -> riffdb-driverd -> verified TLS riffdbd
 ```
 
 Server-side application code can connect in one line using
 `connectFromEnv` or `connect` on the generated contract client (which bakes in
 `CONTRACT_LINEAGE`, `CONTRACT_VERSION`, and `CONTRACT_BUNDLE_HASH`), passing
 either `DriverGeneratedApplicationTransport` or `DriverApplicationTransport`
-directly (both classes implement the full generated and raw driver interfaces,
-resolve omitted identity hashes from `riffdb-driverd` when unambiguous so only
-`RIFFDB_DRIVER_SOCKET` is required, and automatically reconnect if
+directly. `connectFromEnv` automatically selects `riffdb-driverd` when
+`<PREFIX>RIFFDB_DRIVER_SOCKET` is set, or the in-process Rust N-API transport
+when `<PREFIX>RIFFDB_ENDPOINT` is set (and in socket mode automatically resolves
+omitted identity hashes from `riffdb-driverd` when unambiguous and reconnects if
 `riffdb-driverd` restarts):
 
 ```ts
@@ -93,10 +95,12 @@ precision in tagged results. Generated decoding also restores it from the
 exact result schema when a compatible older tagged value omits the redundant
 field, while still rejecting a conflicting precision, scale, or currency.
 
-For commands declaring three-state `patch<T>` inputs (`ADR-0453`), `@riffdb/application`
+For commands declaring three-state `patch<T>` inputs (`ADR-0453`, `ADR-0455`), `@riffdb/application`
 exports the closed `Patch<T>` union along with `patchKeep()`, `patchClear()`,
-and `patchSet(value)` constructors so preserving, clearing, and replacing a
-nullable field are distinct compile-time states.
+`patchSet(value)`, and `patchFromNullableInput(value)` (`undefined -> keep`,
+`null -> clear`, present value `-> set`) so preserving, clearing, and replacing
+a nullable field are distinct compile-time states that map cleanly from HTTP
+`PATCH` payloads.
 
 Generated clients are valid under standard strict TypeScript projects with
 both `noUnusedLocals` and `noUnusedParameters` enabled. Compact-carriage decoder
@@ -111,12 +115,17 @@ most 4,096 inputs. They use a bounded worker pool over ordinary generated
 commands; every item keeps its own identity and result, and the collection is
 not atomic.
 
-The protected application-role credential belongs only to `riffdb-driverd`.
-The TypeScript process receives a private socket path and public exact-handshake
-identity, never the credential, remote endpoint, TLS configuration, or a gRPC
-client. Do not expose the driver socket or generated server client to browser
-JavaScript. `CliApplicationTransport` remains a compatibility/debug adapter;
-new generated repositories use the retained host path.
+In Unix-socket mode, the protected application-role credential belongs only to
+`riffdb-driverd`, and the TypeScript process receives only a private socket path
+and public exact-handshake identity. In direct in-process N-API mode
+(`DriverApplicationTransport.connectDirect` or `RIFFDB_ENDPOINT`), credentials
+are held inside opaque Rust-owned `BearerCredential` handles whose `toString()`,
+`toJSON()`, and `util.inspect()` always redact to `BearerCredential([REDACTED])`,
+while TLS verification, retries, and uncertainty recovery still execute
+exclusively in first-party Rust (`riffdb-driver-host`). Do not expose a driver
+socket, bearer credential, or generated server client to browser JavaScript.
+`CliApplicationTransport` remains a compatibility/debug adapter; new generated
+repositories use the retained host or in-process N-API path.
 
 `AbortSignal` cancels query, command, batch, stream, contextual, and live-query
 waits through the local protocol. Stream batch, in-flight, lease, wait, and

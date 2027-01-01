@@ -187,7 +187,7 @@ a separate server download:
 
 | Ecosystem | Runtime Requirement | CLI + Local Server Package | Application Driver Package |
 |---|---|---|---|
-| TypeScript / Node.js | Node.js 20+ | `npm install -g @riffdb/cli` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client` |
+| TypeScript / Node.js | Node.js 24+ | `npm install -g @riffdb/cli` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client` *(includes optional in-process Rust N-API transport addon)* |
 | Python (`uv` / `pip`) | **CPython 3.11+** (`cp311-abi3`) | `pip install riffdb-cli` | `pip install riffdb` |
 | Go | Go 1.24+ | `riffdb` release archive / signed installer | `GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.1` (or vendored by `riffdb new --language go`) |
 | Rust | Rust 1.99.1 | prebuilt archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.1 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.1` |

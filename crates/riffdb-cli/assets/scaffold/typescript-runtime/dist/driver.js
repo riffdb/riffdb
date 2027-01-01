@@ -74,11 +74,38 @@ export class DriverApplicationError extends Error {
         Object.defineProperty(this, RIFFDB_APPLICATION_ERROR, { value: true });
     }
 }
+const NATIVE_BACKEND = Symbol("riffdb.nativeBackend");
+export function getNativeBackend(transport) {
+    return transport[NATIVE_BACKEND];
+}
+export function createNativeDriverTransport(backend) {
+    const transport = Object.create(DriverApplicationTransport.prototype);
+    Object.defineProperty(transport, NATIVE_BACKEND, { value: backend, enumerable: false });
+    return transport;
+}
+export function decodeDriverResponseJson(raw) {
+    const response = exactObject(decodeJson(raw));
+    if (response.type === "error")
+        throw decodeError(response);
+    return decodeResult(response);
+}
+export function decodeDriverBatchResponseJson(raw, expectedTotal, requestedCheckpoint) {
+    const response = exactObject(decodeJson(raw));
+    if (response.type === "error")
+        throw decodeError(response);
+    return decodeBatchResult(response, expectedTotal, requestedCheckpoint);
+}
+export function encodeDriverJsonBody(value) {
+    return encodeFrameBody(value);
+}
+export function validateDriverRecordInput(value) {
+    validateDriverRecord(value);
+}
+export function makeOutcomeUnknownError(operation) {
+    return outcomeUnknown(operation);
+}
 /**
- * One retained, bounded local session to `riffdb-driverd`.
- *
- * This class has no remote endpoint, credential, TLS, gRPC, or retry-status
- * surface. Those semantics remain owned by the Rust host.
+ * One retained, bounded local session to `riffdb-driverd` or an in-process Rust N-API backend.
  */
 export class DriverApplicationTransport {
     #socketPath;
@@ -128,10 +155,16 @@ export class DriverApplicationTransport {
     }
     /** Returns the bound tenant identifier when this session is tenant-scoped. */
     get tenant() {
+        const native = getNativeBackend(this);
+        if (native !== undefined)
+            return native.tenant;
         return this.#tenant;
     }
     /** Returns the resolved application identity verified during driver handshake. */
     get identity() {
+        const native = getNativeBackend(this);
+        if (native !== undefined)
+            return native.identity;
         if (this.#resolvedIdentity === undefined) {
             throw new Error("RiffDB driver session has not completed handshake");
         }
@@ -215,6 +248,11 @@ export class DriverApplicationTransport {
     }
     /** Stops new work, sends a clean local EOF, and rejects unfinished waits. */
     async shutdown() {
+        const native = getNativeBackend(this);
+        if (native !== undefined) {
+            await native.shutdown();
+            return;
+        }
         if (this.#closed)
             return;
         this.#closed = true;

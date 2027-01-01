@@ -246,6 +246,23 @@ Because `keep`, `clear`, and `set` hash to distinct canonical command inputs,
 reusing an `idempotency_key` with a different patch state fails closed with
 `RDB-COMMAND-0101` (`IdempotencyKeyReuse`).
 
+For HTTP `PATCH` handlers and JSON APIs (`ADR-0455`), each SDK provides
+fail-closed ergonomics over the exact same closed wire shape:
+
+- **TypeScript:** `patchFromNullableInput(body.dueAt)` maps `undefined` to
+  `patchKeep()`, `null` to `patchClear()`, and any present value to
+  `patchSet(value)`.
+- **Go:** `Patch[T]` implements `json.Marshaler` and `json.Unmarshaler` for the
+  closed `{"op":"keep"}`, `{"op":"clear"}`, and `{"op":"set","value":...}` JSON
+  format (rejecting unknown fields, extra `"value"` on `keep`/`clear`, or
+  missing/`null` `"value"` on `set`), while the Go zero value defaults to `keep`.
+- **Python:** `Patch.from_nullable(value, missing=PATCH_MISSING)` maps absent
+  keys to `Patch.keep()`, `None` to `Patch.clear()`, and present values to
+  `Patch.set(value)`; `Patch.from_json(raw, decode)` decodes closed JSON patch
+  objects fail-closed; and generated Python `*Input` dataclasses default
+  `Patch[...]` fields to `field(default_factory=Patch.keep)` so omitted kwargs
+  serialize explicitly as `{"op":"keep"}`.
+
 A deliberate replacement without these proofs uses `overwrite`. It can coexist
 with a revision increment or an independent business check. Creation uses
 `set`; initialized bindings are checked for their existing-row case. An

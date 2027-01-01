@@ -3,6 +3,7 @@ contract BindingMatrix version 1 {
   entity Note {
     key (organization_id: uuid, note_id: uuid)
     field title: string<128>
+    field due_date: optional<date>
     field shelf: string<64>
     field secret token: string<128>
     vector_field embedding(4, cosine, (title), staleness_slo 60,
@@ -75,6 +76,17 @@ contract BindingMatrix version 1 {
     mutate Note(organization_id, note_id) as note else NoteMissing {}
     overwrite note.title = "archived"
     return Archived {}
+  }
+
+  command UpdateNoteDueDate {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input note_id: uuid
+    input due_date: patch<date>
+    idempotency_key idempotency_key
+    mutate Note(organization_id, note_id) as note else NoteMissing {}
+    overwrite note.due_date = apply_patch(due_date, note.due_date)
+    return Updated { due_date: note.due_date }
   }
 
   role NoteOrchestrator {

@@ -16,6 +16,7 @@ mod idempotency_group_epochs;
 mod invariant_rejection_boundary;
 mod long_pattern_cold_partitions;
 mod mcp_bound_diagnostics;
+mod native_node_transport_parity;
 mod query_role_auth_agreement;
 mod reaction_uncertainty_reexecution;
 mod rolling_client_rollout;
@@ -236,6 +237,16 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         bounded_progress_transport_parity::bounded_progress_renders_on_every_transport().await?;
         eprintln!(
             "[public_guarantees] bounded_progress_transport_parity passed ({:.2?})",
+            started.elapsed()
+        );
+        executed += 1;
+    }
+
+    if should_run(filter, "native_node_transport_parity") {
+        let started = Instant::now();
+        native_node_transport_parity::native_node_transport_executes_commands_queries_reactive_and_matches_driverd_errors().await?;
+        eprintln!(
+            "[public_guarantees] native_node_transport_parity passed ({:.2?})",
             started.elapsed()
         );
         executed += 1;

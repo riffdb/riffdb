@@ -1,0 +1,40 @@
+[package]
+name = "riffdb-client-node-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "riffdb_client_node_native"
+crate-type = ["cdylib", "rlib"]
+test = false
+doctest = false
+
+[dependencies]
+base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
+napi.workspace = true
+napi-derive.workspace = true
+riffdb-config = { version = "0.3.1", path = "../riffdb-config", default-features = false }
+riffdb-driver-host = { version = "0.3.1", path = "../riffdb-driver-host", default-features = false }
+serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "=1.0.158", default-features = false, features = ["std"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
+
+[build-dependencies]
+napi-build.workspace = true
+
+# ADR-0454: narrow exception below workspace `forbid(unsafe_code)` solely for
+# `#[napi]` macro-generated Node-API C-ABI FFI glue. Hand-written unsafe code
+# is strictly prohibited and enforced by `scripts/check-workspace-policy`.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+correctness = { level = "warn", priority = -1 }
+await_holding_lock = "deny"
+chunks_exact_to_as_chunks = "allow"

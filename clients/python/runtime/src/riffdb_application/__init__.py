@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Generic, Literal, Never, Self, TypeVar, get_args
+from typing import Final, Generic, Literal, Never, Self, TypeVar, cast, get_args
 from uuid import UUID
 
 from . import _native
@@ -63,6 +63,9 @@ class Timestamp:
             raise InvalidInput("RiffDB timestamp is outside its exact range")
 
 
+PATCH_MISSING: Final[object] = object()
+
+
 @dataclass(frozen=True, slots=True)
 class Patch(Generic[T]):
     """Closed three-state patch input for nullable command fields (ADR-0453)."""
@@ -93,6 +96,44 @@ class Patch(Generic[T]):
         if value is None:
             raise InvalidInput("RiffDB Patch.set() requires a non-None value")
         return cls("set", value)
+
+    @classmethod
+    def from_nullable(
+        cls,
+        value: T | None | object,
+        *,
+        missing: object = PATCH_MISSING,
+    ) -> Patch[T]:
+        """Map an HTTP/JSON nullable field into keep/clear/set (ADR-0455)."""
+        if value is missing:
+            return cls.keep()
+        if value is None:
+            return cls.clear()
+        return cls.set(cast(T, value))
+
+    @classmethod
+    def from_json(
+        cls,
+        raw: object,
+        decode: Callable[[object], T] | None = None,
+    ) -> Patch[T]:
+        """Decode a closed JSON patch object {'op': 'keep'|'clear'|'set', ...} fail-closed (ADR-0455)."""
+        if not isinstance(raw, dict):
+            raise InvalidInput("RiffDB Patch JSON must be an object")
+        op = raw.get("op")
+        if op in ("keep", "clear"):
+            if set(raw.keys()) != {"op"}:
+                raise InvalidInput(f"RiffDB Patch JSON '{op}' must not include additional fields")
+            return cls.keep() if op == "keep" else cls.clear()
+        if op == "set":
+            if set(raw.keys()) != {"op", "value"}:
+                raise InvalidInput("RiffDB Patch JSON 'set' must contain only 'op' and 'value'")
+            raw_value = raw["value"]
+            if raw_value is None:
+                raise InvalidInput("RiffDB Patch JSON 'set' value must not be null")
+            decoded = decode(raw_value) if decode is not None else cast(T, raw_value)
+            return cls.set(decoded)
+        raise InvalidInput("RiffDB Patch JSON op must be 'keep', 'clear', or 'set'")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1906,6 +1947,7 @@ __all__ = [
     "Money",
     "OutcomeRecoveryUnsupported",
     "OutcomeUnknown",
+    "PATCH_MISSING",
     "Patch",
     "ProtocolError",
     "QueryOptions",

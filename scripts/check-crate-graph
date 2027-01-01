@@ -31,7 +31,7 @@ LAYERS = [
   %w[riffdb-server riffdb-cli riffdb-mcp-stdio riffdb-operator]
 ].freeze
 
-SPECIAL = %w[riffdb-client-rust riffdb-driver-host riffdb-client-python-native].freeze
+SPECIAL = %w[riffdb-client-rust riffdb-driver-host riffdb-client-node-native riffdb-client-python-native].freeze
 COMPOSITION = %w[riffdb-sim riffdb-testkit riffdb-testkit-server riffdb-bench-root riffdb-ticketdesk
                  riffdb-production-refusals].freeze
 
@@ -63,6 +63,7 @@ EXCEPTIONS = {
   %w[riffdb-cli riffdb-client-rust] => "ADR-0037",
   %w[riffdb-mcp-stdio riffdb-client-rust] => "ADR-0065",
   %w[riffdb-driver-host riffdb-client-rust] => "ADR-0179",
+  %w[riffdb-client-node-native riffdb-driver-host] => "ADR-0454",
   %w[riffdb-client-python-native riffdb-driver-host] => "ADR-0179",
   %w[riffdb-operator riffdb-client-rust] => "ADR-0443"
 }.freeze

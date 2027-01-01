@@ -649,6 +649,7 @@ fn is_schema_keyword(key: &str, root: bool) -> bool {
             | "x-riffdb-minUtf8Bytes"
             | "x-riffdb-moneyCurrency"
             | "x-riffdb-nonemptyUtf8"
+            | "x-riffdb-patch"
             | "x-riffdb-relation"
             | "x-riffdb-strictlyIncreasing"
             | "x-riffdb-strictlyIncreasingBy"
@@ -695,7 +696,11 @@ fn validate_extension_shapes(object: &Map<String, Value>) -> Result<(), SchemaVa
     ] {
         validate_nonnegative_keyword(object, key)?;
     }
-    for key in ["x-riffdb-nonemptyUtf8", "x-riffdb-strictlyIncreasing"] {
+    for key in [
+        "x-riffdb-nonemptyUtf8",
+        "x-riffdb-patch",
+        "x-riffdb-strictlyIncreasing",
+    ] {
         if object
             .get(key)
             .is_some_and(|value| value != &Value::Bool(true))

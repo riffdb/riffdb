@@ -666,6 +666,9 @@ def publish_release_registries(
         cand = drivers_root / target / "npm" / f"riffdb-cli-{platform_os}-{arch}-{version}.tgz"
         if cand.is_file():
             npm_packages.append(cand)
+        client_cand = drivers_root / target / "npm" / f"riffdb-client-{platform_os}-{arch}-{version}.tgz"
+        if client_cand.is_file():
+            npm_packages.append(client_cand)
     npm_packages.append(primary_dist / "npm" / f"riffdb-cli-{version}.tgz")
     npm_packages.append(primary_dist / "npm" / f"riffdb-client-{version}.tgz")
 

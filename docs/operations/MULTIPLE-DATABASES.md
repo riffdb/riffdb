@@ -525,7 +525,7 @@ done
 chmod 0700 /run/riffdb /var/lib/riffdb/secrets /var/lib/riffdb/runtime \
            /var/lib/riffdb/creds/analytics /var/lib/riffdb/creds/scheduling
 # If application containers connect from a distinct non-root UID (for example
-# node:22-slim at UID 1000) via `[driver].allowed_peer_uids = [1000]` in
+# node:24-slim at UID 1000) via `[driver].allowed_peer_uids = [1000]` in
 # driverd.toml, use `chmod 0755 /run/riffdb` instead of `0700` so the peer can
 # traverse the directory while SO_PEERCRED enforces the exact UID allowlist.
 chmod 0755 /var/lib/riffdb/public
@@ -653,7 +653,7 @@ chmod 0644 "$ENV_OUT"/*.env
    export RIFFDB_DRIVER_SOCKET=/run/user/1000/riffdb/driver.sock
    ```
 3. **Container UID (`SO_PEERCRED`), `allowed_peer_uids`, and remote identity hash when sharing a socket across containers:**
-   - Application containers do **not** have to run as UID `65532`. `riffdb-driverd` enforces Linux `SO_PEERCRED` on every accepted Unix socket connection and admits either the socket directory's owner UID (`65532` in the Compose recipe above) **or** up to 16 explicit non-zero UIDs listed under `[driver].allowed_peer_uids` in `driverd.toml` (for example `allowed_peer_uids = [1000]` for a `node:22-slim` container running as `user: "1000:1000"`, with `/run/riffdb` mode `0755`). See [Driver Host: Container deployment architecture and peer UIDs](../sdks/DRIVER-HOST.md#container-deployment-architecture-and-peer-uids) for a complete distinct-UID Compose example and Rootless Podman troubleshooting.
+   - Application containers do **not** have to run as UID `65532`. TypeScript applications on **Node.js 24+** can alternatively connect directly over verified TLS via the in-process Rust N-API addon (`RIFFDB_ENDPOINT` + `RIFFDB_CREDENTIAL_FILE` + `RIFFDB_TLS_TRUST_ROOT`, `ADR-0454`) with no `riffdb-driverd` sidecar or socket volume. When using `riffdb-driverd`, it enforces Linux `SO_PEERCRED` on every accepted Unix socket connection and admits either the socket directory's owner UID (`65532` in the Compose recipe above) **or** up to 16 explicit non-zero UIDs listed under `[driver].allowed_peer_uids` in `driverd.toml` (for example `allowed_peer_uids = [1000]` for a `node:24-slim` container running as `user: "1000:1000"`, with `/run/riffdb` mode `0755`). See [Driver Host: Container deployment architecture and peer UIDs](../sdks/DRIVER-HOST.md#container-deployment-architecture-and-peer-uids) for a complete distinct-UID Compose example and Rootless Podman troubleshooting.
    - `RIFFDB_REMOTE_HASH` in the generated `driver.env` is `sha256("<endpoint>|<tls_server_name>")` for the endpoint used during `riffdb application deploy`. Because `riffdb-deploy` in the Compose recipe above runs on the bridge network against `https://riffdbd:7443 --tls-server-name riffdbd`, the emitted `driver.env` already matches `driverd.toml`. If you ever run `riffdb application deploy` on the host against `https://127.0.0.1:17443` while `driverd.toml` inside a container network connects to `https://riffdbd:7443`, either **omit `RIFFDB_REMOTE_HASH`** so `riffdb-driverd` resolves and returns its verified remote identity hash on handshake, or compute `printf 'https://riffdbd:7443|riffdbd' | sha256sum`.
 4. **Resetting a database after a failed bootstrap attempt:**
    Bootstrap is strictly one-shot per database. Each `<db>.redb` file has
