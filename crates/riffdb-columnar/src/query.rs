@@ -867,6 +867,55 @@ pub trait NearestCandidateAdmission {
 
     /// Decides whether one candidate may enter distance scoring.
     fn admit(&mut self, candidate: NearestCandidate<'_>) -> Result<bool, Self::Error>;
+
+    /// Optional fast path when admission depends only on entity type and raw
+    /// canonical entity-key bytes, avoiding per-row primary-key decoding and
+    /// re-encoding. Returns `None` by default to fall back to [`Self::admit`].
+    fn admit_raw_key(
+        &mut self,
+        _entity_type_id: EntityTypeId,
+        _raw_entity_key: &[u8],
+    ) -> Option<Result<bool, Self::Error>> {
+        None
+    }
+
+    /// Optional immutable identity token for a pre-validated, unprotected
+    /// admission set. When present alongside a pinned immutable snapshot and
+    /// empty scalar predicates, a ready ANN graph built for the exact same
+    /// `(snapshot, admission_pin)` pair can be searched directly without
+    /// re-scanning the org partition. Row-policy admissions MUST return `None`.
+    fn stable_admission_pin(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
+}
+
+/// Borrowed reference to an immutable [`ColumnarSnapshot`], optionally carrying
+/// its owning [`std::sync::Arc`] so disposable graph reuse can prove snapshot
+/// identity in constant time without re-scanning every vector component.
+pub trait ColumnarSnapshotRef {
+    /// Borrows the underlying snapshot.
+    fn as_snapshot(&self) -> &ColumnarSnapshot;
+
+    /// Returns the owning `Arc` when the caller already holds one.
+    fn as_pinned_arc(&self) -> Option<&std::sync::Arc<ColumnarSnapshot>> {
+        None
+    }
+}
+
+impl ColumnarSnapshotRef for &ColumnarSnapshot {
+    fn as_snapshot(&self) -> &ColumnarSnapshot {
+        self
+    }
+}
+
+impl ColumnarSnapshotRef for &std::sync::Arc<ColumnarSnapshot> {
+    fn as_snapshot(&self) -> &ColumnarSnapshot {
+        self
+    }
+
+    fn as_pinned_arc(&self) -> Option<&std::sync::Arc<ColumnarSnapshot>> {
+        Some(self)
+    }
 }
 
 /// Exact-nearest failure preserving columnar validation and caller-owned
@@ -1003,13 +1052,15 @@ pub fn nearest_query_snapshot_with_admission<A: NearestCandidateAdmission>(
 /// generation, history, frontier, model and current policy/capability revision.
 /// It is compared byte-for-byte, together with every admitted key, version and
 /// canonical vector. Continuation executors must pass `None` (ADR-0229).
-pub fn nearest_query_snapshot_with_cache<A: NearestCandidateAdmission>(
+pub fn nearest_query_snapshot_with_cache<S: ColumnarSnapshotRef, A: NearestCandidateAdmission>(
     definition: &RegisteredDefinition,
-    snapshot: &ColumnarSnapshot,
+    snapshot: S,
     request: &NearestQueryRequest,
     admission: &mut A,
     cache: Option<(&crate::NearestGraphCache, &[u8])>,
 ) -> Result<NearestQueryResult, NearestQueryAdmissionError<A::Error>> {
+    let snapshot_arc = snapshot.as_pinned_arc();
+    let snapshot = snapshot.as_snapshot();
     // Validate org scope type.
     if !org_value_matches_type(&request.org_scope, definition.org_scope_type()) {
         return Err(QueryError::OrgScopeTypeMismatch {
@@ -1036,11 +1087,77 @@ pub fn nearest_query_snapshot_with_cache<A: NearestCandidateAdmission>(
         .into());
     }
 
-    let merged = snapshot
-        .merged_org_ref_bounded(&org, request.budget.max_scanned_rows)
-        .ok_or(QueryError::ScanBudgetExceeded {
-            max: request.budget.max_scanned_rows,
-        })?;
+    let ann_config = definition.vector_ann_config(request.vector_field);
+    let admission_pin = if request.predicates.is_empty() {
+        admission.stable_admission_pin()
+    } else {
+        None
+    };
+
+    // Fast path: when there are no scalar predicates and both the immutable
+    // snapshot and pre-validated unprotected admission set are pointer-identical
+    // to a ready cached graph, search the graph's owned vector buffer directly
+    // and look up only the top-k winning rows in the snapshot.
+    if request.predicates.is_empty()
+        && let (Some(config), Some((graph_cache, context)), Some(snap_arc), Some(adm_pin)) =
+            (ann_config, cache, snapshot_arc, admission_pin.as_ref())
+        && let Some(graph) = graph_cache.lookup_ready_pinned(
+            context,
+            org.as_bytes(),
+            request.vector_field,
+            request.metric,
+            snap_arc,
+            adm_pin,
+        )
+        && graph.vectors().len() > config.row_threshold() as usize
+        && graph.scanned_rows() <= request.budget.max_scanned_rows as u64
+    {
+        let scored = graph
+            .index
+            .search(
+                &request.query_vector,
+                graph.vectors(),
+                request.k,
+                config.recall_target_bps(),
+            )
+            .map_err(map_nearest_error)?;
+        let stats = graph.index.stats();
+        let primary_key_fields = definition.primary_key_fields().to_vec();
+        let projected_fields = definition.projected_fields().to_vec();
+        let mut rows = Vec::with_capacity(scored.len());
+        let mut hydrated_all = true;
+        for scored_candidate in scored {
+            let Some((key, _)) = graph.rows().get(scored_candidate.index) else {
+                hydrated_all = false;
+                break;
+            };
+            let Some(merged_row) = snapshot.lookup_org_row(&org, key) else {
+                hydrated_all = false;
+                break;
+            };
+            let primary_key = decode_primary_key(definition, key)?;
+            rows.push(NearestResultRow {
+                primary_key,
+                cells: merged_row.cells.to_vec(),
+                distance: scored_candidate.distance,
+            });
+        }
+        if hydrated_all {
+            return Ok(NearestQueryResult {
+                primary_key_fields,
+                projected_fields,
+                rows,
+                scanned_rows: graph.scanned_rows(),
+                search_kind: NearestSearchKind::Approximate,
+                ann_stats: Some(AnnExecutionStats {
+                    node_count: stats.node_count,
+                    edge_count: stats.edge_count,
+                    maximum_level: stats.maximum_level,
+                }),
+            });
+        }
+    }
+
     // Predicate column indices are resolved lazily on first use and cached, so
     // an unknown predicate field surfaces only when a row actually reaches it —
     // preserving the pre-optimization behavior where an empty or fully-filtered
@@ -1053,51 +1170,74 @@ pub fn nearest_query_snapshot_with_cache<A: NearestCandidateAdmission>(
     // vector cell is read or validated, so a denied row cannot affect exact
     // scoring even when its stored vector is malformed. Candidate rows borrow
     // their cells from the snapshot; only the returned rows clone.
-    let mut candidate_rows: Vec<(&PrimaryKeyBytes, Vec<CanonicalValue>, MergedRowRef<'_>)> =
-        Vec::new();
+    let mut candidate_rows: Vec<(
+        &PrimaryKeyBytes,
+        Option<Vec<CanonicalValue>>,
+        MergedRowRef<'_>,
+    )> = Vec::new();
 
-    for (key, row) in merged {
-        scanned = scanned.saturating_add(1);
-        if scanned > request.budget.max_scanned_rows {
-            return Err(QueryError::ScanBudgetExceeded {
-                max: request.budget.max_scanned_rows,
-            }
-            .into());
-        }
-        if !predicates_match(definition, &row, &mut resolved_predicates)? {
-            continue;
-        }
-
-        let pk_values = decode_primary_key(definition, key)?;
-        let candidate = NearestCandidate {
-            entity_type_id: definition.entity_type_id(),
-            entity_version: row.entity_version,
-            primary_key_fields: definition.primary_key_fields(),
-            primary_key: &pk_values,
-            projected_fields: definition.projected_fields(),
-            cells: row.cells,
-        };
-        if !admission
-            .admit(candidate)
-            .map_err(NearestQueryAdmissionError::Admission)?
-        {
-            continue;
-        }
-
-        // Only admitted candidates reach vector extraction and integrity
-        // validation. Null and non-vector values retain compatibility by not
-        // entering the exact candidate set.
-        let cell = &row.cells[vector_field_index];
-        if let CanonicalValue::Vector(vec_val) = cell {
-            if vec_val.dimension() != declared_dimension {
-                return Err(QueryError::VectorDimensionMismatch {
-                    expected: declared_dimension,
-                    actual: vec_val.dimension(),
+    let within_budget = snapshot.visit_merged_org_ref_bounded(
+        &org,
+        request.budget.max_scanned_rows,
+        |key, row| -> Result<(), NearestQueryAdmissionError<A::Error>> {
+            scanned = scanned.saturating_add(1);
+            if scanned > request.budget.max_scanned_rows {
+                return Err(QueryError::ScanBudgetExceeded {
+                    max: request.budget.max_scanned_rows,
                 }
                 .into());
             }
-            candidate_rows.push((key, pk_values, row));
+            if !predicates_match(definition, &row, &mut resolved_predicates)? {
+                return Ok(());
+            }
+
+            let pk_values =
+                match admission.admit_raw_key(definition.entity_type_id(), key.as_bytes()) {
+                    Some(Ok(true)) => None,
+                    Some(Ok(false)) => return Ok(()),
+                    Some(Err(err)) => return Err(NearestQueryAdmissionError::Admission(err)),
+                    None => {
+                        let pk_values = decode_primary_key(definition, key)?;
+                        let candidate = NearestCandidate {
+                            entity_type_id: definition.entity_type_id(),
+                            entity_version: row.entity_version,
+                            primary_key_fields: definition.primary_key_fields(),
+                            primary_key: &pk_values,
+                            projected_fields: definition.projected_fields(),
+                            cells: row.cells,
+                        };
+                        if !admission
+                            .admit(candidate)
+                            .map_err(NearestQueryAdmissionError::Admission)?
+                        {
+                            return Ok(());
+                        }
+                        Some(pk_values)
+                    }
+                };
+
+            // Only admitted candidates reach vector extraction and integrity
+            // validation. Null and non-vector values retain compatibility by not
+            // entering the exact candidate set.
+            let cell = &row.cells[vector_field_index];
+            if let CanonicalValue::Vector(vec_val) = cell {
+                if vec_val.dimension() != declared_dimension {
+                    return Err(QueryError::VectorDimensionMismatch {
+                        expected: declared_dimension,
+                        actual: vec_val.dimension(),
+                    }
+                    .into());
+                }
+                candidate_rows.push((key, pk_values, row));
+            }
+            Ok(())
+        },
+    )?;
+    if !within_budget {
+        return Err(QueryError::ScanBudgetExceeded {
+            max: request.budget.max_scanned_rows,
         }
+        .into());
     }
 
     // Route only from compiler-owned metadata and the admitted vector count
@@ -1113,7 +1253,6 @@ pub fn nearest_query_snapshot_with_cache<A: NearestCandidateAdmission>(
             _ => unreachable!("only vector-typed admitted rows enter candidate_rows"),
         })
         .collect();
-    let ann_config = definition.vector_ann_config(request.vector_field);
     let config = ann_config.filter(|config| candidate_refs.len() > config.row_threshold() as usize);
     let graph = if config.is_some() {
         cache.and_then(|(cache, context)| {
@@ -1128,6 +1267,10 @@ pub fn nearest_query_snapshot_with_cache<A: NearestCandidateAdmission>(
                 metric: request.metric,
                 rows: &rows,
                 vectors: &candidate_refs,
+                snapshot_arc,
+                admission_pin: admission_pin.as_ref(),
+                scanned_rows: scanned as u64,
+                predicates_empty: request.predicates.is_empty(),
             })
         })
     } else {
@@ -1167,17 +1310,19 @@ pub fn nearest_query_snapshot_with_cache<A: NearestCandidateAdmission>(
     let primary_key_fields = definition.primary_key_fields().to_vec();
     let projected_fields = definition.projected_fields().to_vec();
 
-    let rows = scored
-        .into_iter()
-        .map(|scored_candidate| {
-            let (_, pk_values, merged_row) = &candidate_rows[scored_candidate.index];
-            NearestResultRow {
-                primary_key: pk_values.clone(),
-                cells: merged_row.cells.to_vec(),
-                distance: scored_candidate.distance,
-            }
-        })
-        .collect();
+    let mut rows = Vec::with_capacity(scored.len());
+    for scored_candidate in scored {
+        let (key, pk_values, merged_row) = &candidate_rows[scored_candidate.index];
+        let primary_key = match pk_values {
+            Some(decoded) => decoded.clone(),
+            None => decode_primary_key(definition, key)?,
+        };
+        rows.push(NearestResultRow {
+            primary_key,
+            cells: merged_row.cells.to_vec(),
+            distance: scored_candidate.distance,
+        });
+    }
 
     Ok(NearestQueryResult {
         primary_key_fields,

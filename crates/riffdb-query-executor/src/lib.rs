@@ -6,6 +6,7 @@ mod event_candidate_prefix;
 mod exact_result_set;
 mod page_budget;
 mod query_scan_page;
+mod single_pass_aggregate;
 mod stddev_u256;
 mod storage_executor;
 #[doc(hidden)]
@@ -194,10 +195,10 @@ impl VectorInspectionCandidateV1 {
 pub struct VectorInspectionSnapshotV1 {
     total_entities: u64,
     stale_entities: u64,
-    model_counts: BTreeMap<EmbeddingMetadata, u64>,
+    model_counts: Arc<BTreeMap<EmbeddingMetadata, u64>>,
     revision: Option<CommitSequence>,
     frontier: Option<CommitSequence>,
-    candidates: Vec<VectorInspectionCandidateV1>,
+    candidates: Arc<[VectorInspectionCandidateV1]>,
     continuation: Option<EntityKey>,
     exact_end: bool,
     admission: Option<AuthorizedProjectedRowAdmissionV1>,
@@ -207,7 +208,7 @@ impl VectorInspectionSnapshotV1 {
     /// Constructs an owned result at the storage boundary.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub const fn new(
+    pub fn new(
         total_entities: u64,
         stale_entities: u64,
         model_counts: BTreeMap<EmbeddingMetadata, u64>,
@@ -221,14 +222,43 @@ impl VectorInspectionSnapshotV1 {
         Self {
             total_entities,
             stale_entities,
-            model_counts,
+            model_counts: Arc::new(model_counts),
             revision,
             frontier,
-            candidates,
+            candidates: candidates.into(),
             continuation,
             exact_end,
             admission,
         }
+    }
+
+    /// Cheaply clones an unprotected snapshot by sharing its immutable candidate
+    /// and model-count buffers. Returns `None` when a row-policy admission proof
+    /// is attached so protected snapshots are never shared across requests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn clone_unprotected(&self) -> Option<Self> {
+        if self.admission.is_some() {
+            return None;
+        }
+        Some(Self {
+            total_entities: self.total_entities,
+            stale_entities: self.stale_entities,
+            model_counts: Arc::clone(&self.model_counts),
+            revision: self.revision,
+            frontier: self.frontier,
+            candidates: Arc::clone(&self.candidates),
+            continuation: self.continuation.clone(),
+            exact_end: self.exact_end,
+            admission: None,
+        })
+    }
+
+    /// Shared handle to the immutable candidate page for identity pinning.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn candidates_shared(&self) -> &Arc<[VectorInspectionCandidateV1]> {
+        &self.candidates
     }
     /// Whole-partition entity count.
     #[must_use]
@@ -4113,34 +4143,46 @@ fn evaluate_operational_aggregate_with_scratch(
     }
 
     let output = if is_ungrouped {
-        for (populated, buf) in &mut scratch.filter_cache[..agg_plan.num_unique_filters] {
-            *populated = false;
-            buf.clear();
-        }
-        for (idx, prepared_measure) in agg_plan.active_measures.iter().enumerate() {
-            let measure = &aggregate.measures()[prepared_measure.measure_index];
-            let bound_filter = if let Some(static_filter) = &prepared_measure.static_bound_filter {
-                Some(static_filter.as_ref())
-            } else {
-                dynamic_measure_filters.get(idx).and_then(Option::as_deref)
-            };
-            let cell = evaluate_aggregate_measure(
+        if single_pass_aggregate::is_eligible(aggregate, agg_plan) {
+            single_pass_aggregate::evaluate(
                 aggregate,
-                measure,
-                prepared_measure.scale,
-                prepared_measure.input_field_pos,
-                prepared_measure.filter_slot,
-                prepared_measure.filter_positions.as_deref(),
-                prepared_measure.shares_quantile_input,
+                agg_plan,
                 rows,
-                None,
-                bound_filter,
-                &mut scratch.filter_cache[..agg_plan.num_unique_filters],
-                &mut quantile_cache,
-                &mut seen_values_buf,
+                &dynamic_measure_filters,
+                &mut scratch.cells,
                 &mut fuel,
             )?;
-            scratch.cells.push(cell);
+        } else {
+            for (populated, buf) in &mut scratch.filter_cache[..agg_plan.num_unique_filters] {
+                *populated = false;
+                buf.clear();
+            }
+            for (idx, prepared_measure) in agg_plan.active_measures.iter().enumerate() {
+                let measure = &aggregate.measures()[prepared_measure.measure_index];
+                let bound_filter =
+                    if let Some(static_filter) = &prepared_measure.static_bound_filter {
+                        Some(static_filter.as_ref())
+                    } else {
+                        dynamic_measure_filters.get(idx).and_then(Option::as_deref)
+                    };
+                let cell = evaluate_aggregate_measure(
+                    aggregate,
+                    measure,
+                    prepared_measure.scale,
+                    prepared_measure.input_field_pos,
+                    prepared_measure.filter_slot,
+                    prepared_measure.filter_positions.as_deref(),
+                    prepared_measure.shares_quantile_input,
+                    rows,
+                    None,
+                    bound_filter,
+                    &mut scratch.filter_cache[..agg_plan.num_unique_filters],
+                    &mut quantile_cache,
+                    &mut seen_values_buf,
+                    &mut fuel,
+                )?;
+                scratch.cells.push(cell);
+            }
         }
         if !bound_having.is_empty()
             && !aggregate_row_matches_having_slots(

@@ -143,14 +143,155 @@ pub(crate) fn compute_distance(a: &[f32], b: &[f32], metric: DistanceMetric) -> 
     }
 }
 
+/// Computes the dot product of two equal-length slices with 8-way independent
+/// accumulators so LLVM auto-vectorizes cleanly without `unsafe`.
+#[inline]
+pub(crate) fn dot_product_slices(a: &[f32], b: &[f32]) -> f32 {
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    let mut s4 = 0.0_f32;
+    let mut s5 = 0.0_f32;
+    let mut s6 = 0.0_f32;
+    let mut s7 = 0.0_f32;
+    let a_chunks = a.chunks_exact(8);
+    let b_chunks = b.chunks_exact(8);
+    let a_rem = a_chunks.remainder();
+    let b_rem = b_chunks.remainder();
+    for (ac, bc) in a_chunks.zip(b_chunks) {
+        s0 += ac[0] * bc[0];
+        s1 += ac[1] * bc[1];
+        s2 += ac[2] * bc[2];
+        s3 += ac[3] * bc[3];
+        s4 += ac[4] * bc[4];
+        s5 += ac[5] * bc[5];
+        s6 += ac[6] * bc[6];
+        s7 += ac[7] * bc[7];
+    }
+    let mut dot = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+    for (&ai, &bi) in a_rem.iter().zip(b_rem.iter()) {
+        dot += ai * bi;
+    }
+    dot
+}
+
+/// Computes the squared L2 norm of a vector slice with 8-way accumulators.
+#[inline]
+pub(crate) fn squared_norm_slice(a: &[f32]) -> f32 {
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    let mut s4 = 0.0_f32;
+    let mut s5 = 0.0_f32;
+    let mut s6 = 0.0_f32;
+    let mut s7 = 0.0_f32;
+    let a_chunks = a.chunks_exact(8);
+    let a_rem = a_chunks.remainder();
+    for ac in a_chunks {
+        s0 += ac[0] * ac[0];
+        s1 += ac[1] * ac[1];
+        s2 += ac[2] * ac[2];
+        s3 += ac[3] * ac[3];
+        s4 += ac[4] * ac[4];
+        s5 += ac[5] * ac[5];
+        s6 += ac[6] * ac[6];
+        s7 += ac[7] * ac[7];
+    }
+    let mut norm = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+    for &ai in a_rem {
+        norm += ai * ai;
+    }
+    norm
+}
+
+/// Precomputes `1.0 / ||v||_2` for fast cosine distance:
+/// - `0.0` when `||v||_2 == 0.0` (undefined cosine -> distance `1.0`),
+/// - `f32::NAN` when `||v||_2^2` overflows (propagates to `f32::INFINITY`),
+/// - `1.0 / norm_sq.sqrt()` otherwise.
+#[inline]
+pub(crate) fn inverse_norm_slice(a: &[f32]) -> f32 {
+    let norm_sq = squared_norm_slice(a);
+    if !norm_sq.is_finite() {
+        f32::NAN
+    } else if norm_sq == 0.0 {
+        0.0
+    } else {
+        1.0 / norm_sq.sqrt()
+    }
+}
+
+/// Computes distance using precomputed inverse L2 norms when `metric == Cosine`.
+#[inline]
+pub(crate) fn compute_distance_with_inv_norms(
+    a: &[f32],
+    inv_norm_a: f32,
+    b: &[f32],
+    inv_norm_b: f32,
+    metric: DistanceMetric,
+) -> f32 {
+    #[cfg(test)]
+    DISTANCE_COUNT.set(DISTANCE_COUNT.get() + 1);
+    let distance = match metric {
+        DistanceMetric::Cosine => {
+            if inv_norm_a.is_nan() || inv_norm_b.is_nan() {
+                f32::NAN
+            } else if inv_norm_a == 0.0 || inv_norm_b == 0.0 {
+                1.0
+            } else {
+                let dot = dot_product_slices(a, b);
+                1.0 - (dot * inv_norm_a * inv_norm_b)
+            }
+        }
+        DistanceMetric::Euclidean => euclidean_distance(a, b),
+        DistanceMetric::DotProduct => dot_product_distance(a, b),
+    };
+    if distance.is_finite() {
+        distance
+    } else {
+        f32::INFINITY
+    }
+}
+
 /// Cosine distance = 1 - cosine_similarity.
 /// Range: [0, 2] where 0 = identical direction.
 #[inline]
 fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
-    let mut dot = 0.0_f32;
-    let mut norm_a = 0.0_f32;
-    let mut norm_b = 0.0_f32;
-    for (ai, bi) in a.iter().zip(b.iter()) {
+    let mut dot0 = 0.0_f32;
+    let mut dot1 = 0.0_f32;
+    let mut dot2 = 0.0_f32;
+    let mut dot3 = 0.0_f32;
+    let mut na0 = 0.0_f32;
+    let mut na1 = 0.0_f32;
+    let mut na2 = 0.0_f32;
+    let mut na3 = 0.0_f32;
+    let mut nb0 = 0.0_f32;
+    let mut nb1 = 0.0_f32;
+    let mut nb2 = 0.0_f32;
+    let mut nb3 = 0.0_f32;
+    let a_chunks = a.chunks_exact(4);
+    let b_chunks = b.chunks_exact(4);
+    let a_rem = a_chunks.remainder();
+    let b_rem = b_chunks.remainder();
+    for (ac, bc) in a_chunks.zip(b_chunks) {
+        dot0 += ac[0] * bc[0];
+        dot1 += ac[1] * bc[1];
+        dot2 += ac[2] * bc[2];
+        dot3 += ac[3] * bc[3];
+        na0 += ac[0] * ac[0];
+        na1 += ac[1] * ac[1];
+        na2 += ac[2] * ac[2];
+        na3 += ac[3] * ac[3];
+        nb0 += bc[0] * bc[0];
+        nb1 += bc[1] * bc[1];
+        nb2 += bc[2] * bc[2];
+        nb3 += bc[3] * bc[3];
+    }
+    let mut dot = (dot0 + dot1) + (dot2 + dot3);
+    let mut norm_a = (na0 + na1) + (na2 + na3);
+    let mut norm_b = (nb0 + nb1) + (nb2 + nb3);
+    for (&ai, &bi) in a_rem.iter().zip(b_rem.iter()) {
         dot += ai * bi;
         norm_a += ai * ai;
         norm_b += bi * bi;
@@ -166,8 +307,38 @@ fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
 /// Range: [0, ∞) where 0 = identical.
 #[inline]
 fn euclidean_distance(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum = 0.0_f32;
-    for (ai, bi) in a.iter().zip(b.iter()) {
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    let mut s4 = 0.0_f32;
+    let mut s5 = 0.0_f32;
+    let mut s6 = 0.0_f32;
+    let mut s7 = 0.0_f32;
+    let a_chunks = a.chunks_exact(8);
+    let b_chunks = b.chunks_exact(8);
+    let a_rem = a_chunks.remainder();
+    let b_rem = b_chunks.remainder();
+    for (ac, bc) in a_chunks.zip(b_chunks) {
+        let d0 = ac[0] - bc[0];
+        let d1 = ac[1] - bc[1];
+        let d2 = ac[2] - bc[2];
+        let d3 = ac[3] - bc[3];
+        let d4 = ac[4] - bc[4];
+        let d5 = ac[5] - bc[5];
+        let d6 = ac[6] - bc[6];
+        let d7 = ac[7] - bc[7];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+        s4 += d4 * d4;
+        s5 += d5 * d5;
+        s6 += d6 * d6;
+        s7 += d7 * d7;
+    }
+    let mut sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+    for (&ai, &bi) in a_rem.iter().zip(b_rem.iter()) {
         let diff = ai - bi;
         sum += diff * diff;
     }
@@ -178,11 +349,7 @@ fn euclidean_distance(a: &[f32], b: &[f32]) -> f32 {
 /// Range: (-∞, ∞) but normalized vectors give [−1, 1] mapped to [0, 2].
 #[inline]
 fn dot_product_distance(a: &[f32], b: &[f32]) -> f32 {
-    let mut dot = 0.0_f32;
-    for (ai, bi) in a.iter().zip(b.iter()) {
-        dot += ai * bi;
-    }
-    -dot // negate so lower = closer
+    -dot_product_slices(a, b) // negate so lower = closer
 }
 
 #[cfg(test)]

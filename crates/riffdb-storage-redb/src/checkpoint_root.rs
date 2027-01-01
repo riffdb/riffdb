@@ -60,7 +60,8 @@ use std::time::Instant;
 use redb::{ReadOnlyTable, ReadTransaction, TableDefinition, TableError};
 use riffdb_storage_api::{
     EntityTarget, PartitionIndexTarget, SnapshotIndexDirectionV1, SnapshotIndexRangePageV1,
-    SnapshotIndexRangeRequestV1, StorageError, StoredEntityRecordV1,
+    SnapshotIndexRangeRequestV1, StorageError, StoredEntityRecordV1, VectorEvidenceIndexPageV1,
+    VectorEvidenceIndexScanRequestV1, VectorObservationCountsV1, VectorObservationTargetV1,
 };
 use riffdb_types::CommitSequence;
 
@@ -70,6 +71,28 @@ use crate::layout::{CAPABILITIES, META};
 const MAX_CACHED_ENTITIES_PER_SNAPSHOT: usize = 16_384;
 const MAX_CACHED_INDEX_PAGES_PER_SNAPSHOT: usize = 8_192;
 const MAX_CACHED_INDEX_EPOCHS_PER_SNAPSHOT: usize = 1_024;
+const MAX_CACHED_VECTOR_OBSERVATIONS_PER_SNAPSHOT: usize = 1_024;
+const MAX_CACHED_VECTOR_EVIDENCE_PAGES_PER_SNAPSHOT: usize = 4_096;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct VectorEvidencePageCacheKey(VectorEvidenceIndexScanRequestV1);
+
+impl Ord for VectorEvidencePageCacheKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let a = &self.0;
+        let b = &other.0;
+        a.target()
+            .cmp(b.target())
+            .then_with(|| a.after().cmp(&b.after()))
+            .then_with(|| a.limit().get().cmp(&b.limit().get()))
+    }
+}
+
+impl PartialOrd for VectorEvidencePageCacheKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct IndexRangeCacheKey(SnapshotIndexRangeRequestV1);
@@ -105,6 +128,8 @@ struct LocalSnapshotDecodedCache {
     entities: BTreeMap<EntityTarget, Option<StoredEntityRecordV1>>,
     index_pages: BTreeMap<IndexRangeCacheKey, SnapshotIndexRangePageV1>,
     index_epochs: BTreeMap<PartitionIndexTarget, u64>,
+    vector_observations: BTreeMap<VectorObservationTargetV1, Option<VectorObservationCountsV1>>,
+    vector_evidence_pages: BTreeMap<VectorEvidencePageCacheKey, VectorEvidenceIndexPageV1>,
 }
 
 impl LocalSnapshotDecodedCache {
@@ -114,6 +139,8 @@ impl LocalSnapshotDecodedCache {
             entities: BTreeMap::new(),
             index_pages: BTreeMap::new(),
             index_epochs: BTreeMap::new(),
+            vector_observations: BTreeMap::new(),
+            vector_evidence_pages: BTreeMap::new(),
         }
     }
 
@@ -123,6 +150,8 @@ impl LocalSnapshotDecodedCache {
             self.entities.clear();
             self.index_pages.clear();
             self.index_epochs.clear();
+            self.vector_observations.clear();
+            self.vector_evidence_pages.clear();
         }
     }
 }
@@ -141,6 +170,9 @@ pub(crate) struct SnapshotDecodedCache {
     entities: RwLock<BTreeMap<EntityTarget, Option<StoredEntityRecordV1>>>,
     index_pages: RwLock<BTreeMap<IndexRangeCacheKey, SnapshotIndexRangePageV1>>,
     index_epochs: RwLock<BTreeMap<PartitionIndexTarget, u64>>,
+    vector_observations:
+        RwLock<BTreeMap<VectorObservationTargetV1, Option<VectorObservationCountsV1>>>,
+    vector_evidence_pages: RwLock<BTreeMap<VectorEvidencePageCacheKey, VectorEvidenceIndexPageV1>>,
 }
 
 impl Default for SnapshotDecodedCache {
@@ -150,6 +182,8 @@ impl Default for SnapshotDecodedCache {
             entities: RwLock::new(BTreeMap::new()),
             index_pages: RwLock::new(BTreeMap::new()),
             index_epochs: RwLock::new(BTreeMap::new()),
+            vector_observations: RwLock::new(BTreeMap::new()),
+            vector_evidence_pages: RwLock::new(BTreeMap::new()),
         }
     }
 }
@@ -304,6 +338,118 @@ impl SnapshotDecodedCache {
                 local.reset_if_needed(cache_id);
                 if local.index_pages.len() < MAX_CACHED_INDEX_PAGES_PER_SNAPSHOT {
                     local.index_pages.insert(key, derived.clone());
+                }
+            }
+        });
+        Ok(derived)
+    }
+
+    pub(crate) fn read_vector_observation(
+        &self,
+        target: &VectorObservationTargetV1,
+        derive: impl FnOnce() -> Result<Option<VectorObservationCountsV1>, StorageError>,
+    ) -> Result<Option<VectorObservationCountsV1>, StorageError> {
+        if crate::query_diagnostics::query_execute_diagnostics_enabled() {
+            return derive();
+        }
+        let cache_id = self.cache_id;
+        if let Some(cached) = LOCAL_SNAPSHOT_DECODED_CACHE.with(|cell| {
+            let mut local = cell.try_borrow_mut().ok()?;
+            local.reset_if_needed(cache_id);
+            local.vector_observations.get(target).cloned()
+        }) {
+            return Ok(cached);
+        }
+        let mut can_insert_shared = false;
+        if let Ok(guard) = self.vector_observations.read() {
+            if let Some(cached) = guard.get(target) {
+                let shared = cached.clone();
+                drop(guard);
+                LOCAL_SNAPSHOT_DECODED_CACHE.with(|cell| {
+                    if let Ok(mut local) = cell.try_borrow_mut() {
+                        local.reset_if_needed(cache_id);
+                        if local.vector_observations.len()
+                            < MAX_CACHED_VECTOR_OBSERVATIONS_PER_SNAPSHOT
+                        {
+                            local
+                                .vector_observations
+                                .insert(target.clone(), shared.clone());
+                        }
+                    }
+                });
+                return Ok(shared);
+            }
+            can_insert_shared = guard.len() < MAX_CACHED_VECTOR_OBSERVATIONS_PER_SNAPSHOT;
+        }
+        let derived = derive()?;
+        if can_insert_shared
+            && let Ok(mut guard) = self.vector_observations.write()
+            && guard.len() < MAX_CACHED_VECTOR_OBSERVATIONS_PER_SNAPSHOT
+        {
+            guard.insert(target.clone(), derived.clone());
+        }
+        LOCAL_SNAPSHOT_DECODED_CACHE.with(|cell| {
+            if let Ok(mut local) = cell.try_borrow_mut() {
+                local.reset_if_needed(cache_id);
+                if local.vector_observations.len() < MAX_CACHED_VECTOR_OBSERVATIONS_PER_SNAPSHOT {
+                    local
+                        .vector_observations
+                        .insert(target.clone(), derived.clone());
+                }
+            }
+        });
+        Ok(derived)
+    }
+
+    pub(crate) fn scan_vector_evidence_page(
+        &self,
+        request: &VectorEvidenceIndexScanRequestV1,
+        derive: impl FnOnce() -> Result<VectorEvidenceIndexPageV1, StorageError>,
+    ) -> Result<VectorEvidenceIndexPageV1, StorageError> {
+        if crate::query_diagnostics::query_execute_diagnostics_enabled() {
+            return derive();
+        }
+        let cache_id = self.cache_id;
+        let key = VectorEvidencePageCacheKey(request.clone());
+        if let Some(cached) = LOCAL_SNAPSHOT_DECODED_CACHE.with(|cell| {
+            let mut local = cell.try_borrow_mut().ok()?;
+            local.reset_if_needed(cache_id);
+            local.vector_evidence_pages.get(&key).cloned()
+        }) {
+            return Ok(cached);
+        }
+        let mut can_insert_shared = false;
+        if let Ok(guard) = self.vector_evidence_pages.read() {
+            if let Some(cached) = guard.get(&key) {
+                let shared = cached.clone();
+                drop(guard);
+                LOCAL_SNAPSHOT_DECODED_CACHE.with(|cell| {
+                    if let Ok(mut local) = cell.try_borrow_mut() {
+                        local.reset_if_needed(cache_id);
+                        if local.vector_evidence_pages.len()
+                            < MAX_CACHED_VECTOR_EVIDENCE_PAGES_PER_SNAPSHOT
+                        {
+                            local.vector_evidence_pages.insert(key, shared.clone());
+                        }
+                    }
+                });
+                return Ok(shared);
+            }
+            can_insert_shared = guard.len() < MAX_CACHED_VECTOR_EVIDENCE_PAGES_PER_SNAPSHOT;
+        }
+        let derived = derive()?;
+        if can_insert_shared
+            && let Ok(mut guard) = self.vector_evidence_pages.write()
+            && guard.len() < MAX_CACHED_VECTOR_EVIDENCE_PAGES_PER_SNAPSHOT
+        {
+            guard.insert(key.clone(), derived.clone());
+        }
+        LOCAL_SNAPSHOT_DECODED_CACHE.with(|cell| {
+            if let Ok(mut local) = cell.try_borrow_mut() {
+                local.reset_if_needed(cache_id);
+                if local.vector_evidence_pages.len() < MAX_CACHED_VECTOR_EVIDENCE_PAGES_PER_SNAPSHOT
+                {
+                    local.vector_evidence_pages.insert(key, derived.clone());
                 }
             }
         });

@@ -8,10 +8,13 @@
 #![forbid(unsafe_code)]
 
 use riffdb_types::{CanonicalVector, DistanceMetric};
+use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
-use crate::nearest::{NearestError, ScoredCandidate, compute_distance};
+use crate::nearest::{
+    NearestError, ScoredCandidate, compute_distance_with_inv_norms, inverse_norm_slice,
+};
 
 const MAX_LEVEL: usize = 8;
 const MAX_NEIGHBORS: usize = 16;
@@ -94,15 +97,25 @@ pub(crate) struct BuildStats {
     pub(crate) maximum_level: usize,
 }
 
+std::thread_local! {
+    static SEARCH_VISITED_MARKS: RefCell<VisitedMarks> = RefCell::new(VisitedMarks::new(0));
+}
+
 /// Deterministic HNSW graph over a caller-retained vector slice.
 pub(crate) struct HnswIndex {
     nodes: Vec<Node>,
+    inv_norms: Vec<f32>,
     entry: usize,
     maximum_level: usize,
     metric: DistanceMetric,
 }
 
 impl HnswIndex {
+    #[inline]
+    fn node_inv_norm(&self, index: usize) -> f32 {
+        self.inv_norms.get(index).copied().unwrap_or(1.0)
+    }
+
     #[cfg(test)]
     pub(crate) fn build(
         vectors: &[&CanonicalVector],
@@ -119,6 +132,7 @@ impl HnswIndex {
         let Some(first) = vectors.first() else {
             return Ok(Some(Self {
                 nodes: Vec::new(),
+                inv_norms: Vec::new(),
                 entry: 0,
                 maximum_level: 0,
                 metric,
@@ -134,8 +148,19 @@ impl HnswIndex {
             }
         }
 
+        let inv_norms = if metric == DistanceMetric::Cosine {
+            let mut norms = Vec::with_capacity(vectors.len());
+            for vector in vectors {
+                norms.push(inverse_norm_slice(vector.components()));
+            }
+            norms
+        } else {
+            Vec::new()
+        };
+
         let mut index = Self {
             nodes: Vec::with_capacity(vectors.len()),
+            inv_norms,
             entry: 0,
             maximum_level: 0,
             metric,
@@ -158,6 +183,7 @@ impl HnswIndex {
     #[cfg(test)]
     pub(crate) fn retained_buffer_allocations(&self) -> usize {
         usize::from(self.nodes.capacity() != 0)
+            + usize::from(self.inv_norms.capacity() != 0)
             + self
                 .nodes
                 .iter()
@@ -177,8 +203,9 @@ impl HnswIndex {
     ///
     /// Derived from the types: the node table is allocated once at `rows`
     /// entries, each node owns exactly one list header per layer it occupies
-    /// (levels are a pure function of the node index), and no list's capacity
-    /// exceeds [`MAX_NEIGHBOR_CAPACITY`]. Strictly increasing in `rows`.
+    /// (levels are a pure function of the node index), no list's capacity
+    /// exceeds [`MAX_NEIGHBOR_CAPACITY`], and cosine indices retain one
+    /// precomputed `f32` inverse norm per row. Strictly increasing in `rows`.
     pub(crate) fn retained_bytes_upper_bound(rows: usize) -> Option<usize> {
         let layer_bytes = size_of::<Vec<usize>>()
             .checked_add(MAX_NEIGHBOR_CAPACITY.checked_mul(size_of::<usize>())?)?;
@@ -187,6 +214,7 @@ impl HnswIndex {
             layers = layers.checked_add(deterministic_level(node_index) + 1)?;
         }
         rows.checked_mul(size_of::<Node>())?
+            .checked_add(rows.checked_mul(size_of::<f32>())?)?
             .checked_add(layers.checked_mul(layer_bytes)?)
     }
 
@@ -194,6 +222,7 @@ impl HnswIndex {
     #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn retained_bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Node>()
+            + self.inv_norms.capacity() * size_of::<f32>()
             + self
                 .nodes
                 .iter()
@@ -225,13 +254,16 @@ impl HnswIndex {
             return;
         }
 
+        let query = vectors[node_index].components();
+        let query_inv = self.node_inv_norm(node_index);
         let mut entry = self.entry;
         for layer in ((level + 1)..=self.maximum_level).rev() {
-            entry = self.greedy_closest(vectors[node_index], vectors, entry, layer);
+            entry = self.greedy_closest(query, query_inv, vectors, entry, layer);
         }
         for layer in (0..=level.min(self.maximum_level)).rev() {
             let candidates = self.search_layer_with_marks(
-                vectors[node_index],
+                query,
+                query_inv,
                 vectors,
                 entry,
                 layer,
@@ -239,11 +271,7 @@ impl HnswIndex {
                 node_index,
                 visited,
             );
-            let selected = candidates
-                .iter()
-                .take(MAX_NEIGHBORS)
-                .map(|candidate| candidate.index)
-                .collect::<Vec<_>>();
+            let selected = self.select_neighbors_heuristic(&candidates, vectors, MAX_NEIGHBORS);
             self.nodes[node_index].neighbors[layer] = selected.clone();
             for neighbor in selected {
                 push_neighbor(&mut self.nodes[neighbor].neighbors[layer], node_index);
@@ -259,58 +287,113 @@ impl HnswIndex {
         }
     }
 
+    /// Malkov & Yashunin (2018) Algorithm 4 (`SELECT-NEIGHBORS-HEURISTIC` with
+    /// `keepPrunedConnections = true`), preserving inter-cluster long-range
+    /// edges on clustered embeddings while keeping deterministic tie-breaking.
+    fn select_neighbors_heuristic(
+        &self,
+        candidates: &[ScoredCandidate],
+        vectors: &[&CanonicalVector],
+        max_neighbors: usize,
+    ) -> Vec<usize> {
+        if candidates.len() <= max_neighbors {
+            let mut out = Vec::with_capacity(candidates.len());
+            out.extend(candidates.iter().map(|candidate| candidate.index));
+            return out;
+        }
+        let mut selected: Vec<usize> = Vec::with_capacity(max_neighbors);
+        let mut discarded: Vec<usize> = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            if selected.len() >= max_neighbors {
+                break;
+            }
+            let cand_vec = vectors[candidate.index].components();
+            let cand_inv = self.node_inv_norm(candidate.index);
+            let closer_to_query = selected.iter().all(|&existing| {
+                let inter_dist = compute_distance_with_inv_norms(
+                    cand_vec,
+                    cand_inv,
+                    vectors[existing].components(),
+                    self.node_inv_norm(existing),
+                    self.metric,
+                );
+                candidate.distance.total_cmp(&inter_dist).is_le()
+            });
+            if closer_to_query {
+                selected.push(candidate.index);
+            } else {
+                discarded.push(candidate.index);
+            }
+        }
+        for idx in discarded {
+            if selected.len() >= max_neighbors {
+                break;
+            }
+            selected.push(idx);
+        }
+        selected
+    }
+
     fn prune_neighbors(&mut self, node: usize, layer: usize, vectors: &[&CanonicalVector]) {
         if self.nodes[node].neighbors[layer].len() <= MAX_NEIGHBORS {
             return;
         }
+        let node_vec = vectors[node].components();
+        let node_inv = self.node_inv_norm(node);
         let mut scored = self.nodes[node].neighbors[layer]
             .iter()
             .map(|&index| {
                 RankedCandidate(ScoredCandidate {
                     index,
-                    distance: compute_distance(
-                        vectors[node].components(),
+                    distance: compute_distance_with_inv_norms(
+                        node_vec,
+                        node_inv,
                         vectors[index].components(),
+                        self.node_inv_norm(index),
                         self.metric,
                     ),
                 })
             })
             .collect::<Vec<_>>();
         scored.sort_unstable();
-        scored.truncate(MAX_NEIGHBORS);
-        // Rewrite the list in its own buffer. Collecting the scored candidates
-        // into a new list would reuse their wider allocation and leave twice
-        // the capacity behind every pruned list.
+        let candidates = scored.into_iter().map(|c| c.0).collect::<Vec<_>>();
+        let selected = self.select_neighbors_heuristic(&candidates, vectors, MAX_NEIGHBORS);
+        // Rewrite the list in its own buffer so capacity stays bounded at MAX_NEIGHBOR_CAPACITY.
         let neighbors = &mut self.nodes[node].neighbors[layer];
         neighbors.clear();
-        neighbors.extend(scored.into_iter().map(|candidate| candidate.0.index));
+        neighbors.extend(selected);
     }
 
-    fn greedy_closest(
+    fn greedy_closest<V: std::borrow::Borrow<CanonicalVector>>(
         &self,
-        query: &CanonicalVector,
-        vectors: &[&CanonicalVector],
+        query: &[f32],
+        query_inv: f32,
+        vectors: &[V],
         mut current: usize,
         layer: usize,
     ) -> usize {
-        let mut current_distance = compute_distance(
-            query.components(),
-            vectors[current].components(),
+        let mut current_distance = compute_distance_with_inv_norms(
+            query,
+            query_inv,
+            vectors[current].borrow().components(),
+            self.node_inv_norm(current),
             self.metric,
         );
         loop {
             let mut improved = false;
             if let Some(neighbors) = self.nodes[current].neighbors.get(layer) {
-                for neighbor in neighbors {
-                    let distance = compute_distance(
-                        query.components(),
-                        vectors[*neighbor].components(),
+                for &neighbor in neighbors {
+                    let distance = compute_distance_with_inv_norms(
+                        query,
+                        query_inv,
+                        vectors[neighbor].borrow().components(),
+                        self.node_inv_norm(neighbor),
                         self.metric,
                     );
                     if distance.total_cmp(&current_distance).is_lt()
-                        || (distance == current_distance && *neighbor < current)
+                        || (distance == current_distance && neighbor < current)
                     {
-                        current = *neighbor;
+                        current = neighbor;
                         current_distance = distance;
                         improved = true;
                     }
@@ -323,10 +406,11 @@ impl HnswIndex {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_layer_with_marks(
+    fn search_layer_with_marks<V: std::borrow::Borrow<CanonicalVector>>(
         &self,
-        query: &CanonicalVector,
-        vectors: &[&CanonicalVector],
+        query: &[f32],
+        query_inv: f32,
+        vectors: &[V],
         entry: usize,
         layer: usize,
         ef: usize,
@@ -344,104 +428,48 @@ impl HnswIndex {
         visited.marks[entry] = epoch;
         let first = RankedCandidate(ScoredCandidate {
             index: entry,
-            distance: compute_distance(
-                query.components(),
-                vectors[entry].components(),
+            distance: compute_distance_with_inv_norms(
+                query,
+                query_inv,
+                vectors[entry].borrow().components(),
+                self.node_inv_norm(entry),
                 self.metric,
             ),
         });
-        let mut pending = BinaryHeap::from([Reverse(first.clone())]);
-        let mut nearest = BinaryHeap::from([first]);
-        for _ in 0..capacity {
-            let Some(Reverse(candidate)) = pending.pop() else {
+        let mut pending = BinaryHeap::with_capacity(capacity.saturating_mul(2));
+        let mut nearest = BinaryHeap::with_capacity(capacity);
+        pending.push(Reverse(first.clone()));
+        nearest.push(first);
+        while let Some(Reverse(candidate)) = pending.pop() {
+            if nearest.len() >= capacity
+                && let Some(worst) = nearest.peek()
+                && candidate > *worst
+            {
                 break;
-            };
-            if let Some(neighbors) = self.nodes[candidate.0.index].neighbors.get(layer) {
-                for neighbor in neighbors {
-                    if *neighbor >= node_limit || visited.marks[*neighbor] == epoch {
-                        continue;
-                    }
-                    visited.marks[*neighbor] = epoch;
-                    let scored = RankedCandidate(ScoredCandidate {
-                        index: *neighbor,
-                        distance: compute_distance(
-                            query.components(),
-                            vectors[*neighbor].components(),
-                            self.metric,
-                        ),
-                    });
-                    pending.push(Reverse(scored.clone()));
-                    if nearest.len() < capacity {
-                        nearest.push(scored);
-                    } else if let Some(mut worst) = nearest.peek_mut()
-                        && scored < *worst
-                    {
-                        *worst = scored;
-                    }
-                }
             }
-        }
-        nearest
-            .into_sorted_vec()
-            .into_iter()
-            .map(|candidate| candidate.0)
-            .collect()
-    }
-
-    fn search_layer(
-        &self,
-        query: &CanonicalVector,
-        vectors: &[&CanonicalVector],
-        entry: usize,
-        layer: usize,
-        ef: usize,
-        node_limit: usize,
-    ) -> Vec<ScoredCandidate> {
-        let mut visited = vec![false; node_limit];
-        if entry >= node_limit {
-            return Vec::new();
-        }
-        let capacity = ef.min(node_limit);
-        if capacity == 0 {
-            return Vec::new();
-        }
-        visited[entry] = true;
-        let first = RankedCandidate(ScoredCandidate {
-            index: entry,
-            distance: compute_distance(
-                query.components(),
-                vectors[entry].components(),
-                self.metric,
-            ),
-        });
-        let mut pending = BinaryHeap::from([Reverse(first.clone())]);
-        let mut nearest = BinaryHeap::from([first]);
-        // Preserve the existing fixed expansion budget and discovery semantics:
-        // frontier entries are not discarded when they leave the best-result set.
-        for _ in 0..capacity {
-            let Some(Reverse(candidate)) = pending.pop() else {
-                break;
-            };
             if let Some(neighbors) = self.nodes[candidate.0.index].neighbors.get(layer) {
-                for neighbor in neighbors {
-                    if *neighbor >= node_limit || visited[*neighbor] {
+                for &neighbor in neighbors {
+                    if neighbor >= node_limit || visited.marks[neighbor] == epoch {
                         continue;
                     }
-                    visited[*neighbor] = true;
+                    visited.marks[neighbor] = epoch;
                     let scored = RankedCandidate(ScoredCandidate {
-                        index: *neighbor,
-                        distance: compute_distance(
-                            query.components(),
-                            vectors[*neighbor].components(),
+                        index: neighbor,
+                        distance: compute_distance_with_inv_norms(
+                            query,
+                            query_inv,
+                            vectors[neighbor].borrow().components(),
+                            self.node_inv_norm(neighbor),
                             self.metric,
                         ),
                     });
-                    pending.push(Reverse(scored.clone()));
                     if nearest.len() < capacity {
+                        pending.push(Reverse(scored.clone()));
                         nearest.push(scored);
                     } else if let Some(mut worst) = nearest.peek_mut()
                         && scored < *worst
                     {
+                        pending.push(Reverse(scored.clone()));
                         *worst = scored;
                     }
                 }
@@ -455,6 +483,34 @@ impl HnswIndex {
     }
 
     #[cfg(test)]
+    fn search_layer(
+        &self,
+        query: &CanonicalVector,
+        vectors: &[&CanonicalVector],
+        entry: usize,
+        layer: usize,
+        ef: usize,
+        node_limit: usize,
+    ) -> Vec<ScoredCandidate> {
+        let query_inv = if self.metric == DistanceMetric::Cosine {
+            inverse_norm_slice(query.components())
+        } else {
+            1.0
+        };
+        let mut visited = VisitedMarks::new(node_limit);
+        self.search_layer_with_marks(
+            query.components(),
+            query_inv,
+            vectors,
+            entry,
+            layer,
+            ef,
+            node_limit,
+            &mut visited,
+        )
+    }
+
+    #[cfg(test)]
     fn reference_search_layer(
         &self,
         query: &CanonicalVector,
@@ -465,92 +521,141 @@ impl HnswIndex {
         node_limit: usize,
     ) -> Vec<ScoredCandidate> {
         let mut visited = vec![false; node_limit];
-        let mut discovered = Vec::new();
+        let mut pending = Vec::new();
+        let mut nearest = Vec::new();
         if entry >= node_limit {
-            return discovered;
+            return nearest;
         }
-        visited[entry] = true;
-        discovered.push(ScoredCandidate {
-            index: entry,
-            distance: compute_distance(
-                query.components(),
-                vectors[entry].components(),
-                self.metric,
-            ),
-        });
-        let mut expanded = vec![false; node_limit];
-        for _ in 0..ef.min(node_limit) {
-            let Some((position, candidate)) = discovered
-                .iter()
-                .enumerate()
-                .filter(|(_, candidate)| !expanded[candidate.index])
-                .min_by(|(_, left), (_, right)| {
-                    left.distance
-                        .total_cmp(&right.distance)
-                        .then_with(|| left.index.cmp(&right.index))
-                })
-                .map(|(position, candidate)| (position, candidate.index))
-            else {
-                break;
-            };
-            let _ = position;
-            expanded[candidate] = true;
-            if let Some(neighbors) = self.nodes[candidate].neighbors.get(layer) {
-                for neighbor in neighbors {
-                    if *neighbor >= node_limit || visited[*neighbor] {
-                        continue;
-                    }
-                    visited[*neighbor] = true;
-                    discovered.push(ScoredCandidate {
-                        index: *neighbor,
-                        distance: compute_distance(
-                            query.components(),
-                            vectors[*neighbor].components(),
-                            self.metric,
-                        ),
-                    });
-                }
-            }
+        let capacity = ef.min(node_limit);
+        if capacity == 0 {
+            return nearest;
         }
-        discovered.sort_by(|left, right| {
+        let query_inv = if self.metric == DistanceMetric::Cosine {
+            inverse_norm_slice(query.components())
+        } else {
+            1.0
+        };
+        let cmp = |left: &ScoredCandidate, right: &ScoredCandidate| {
             left.distance
                 .total_cmp(&right.distance)
                 .then_with(|| left.index.cmp(&right.index))
-        });
-        discovered.truncate(ef.min(node_limit));
-        discovered
+        };
+        visited[entry] = true;
+        let first = ScoredCandidate {
+            index: entry,
+            distance: compute_distance_with_inv_norms(
+                query.components(),
+                query_inv,
+                vectors[entry].components(),
+                self.node_inv_norm(entry),
+                self.metric,
+            ),
+        };
+        pending.push(first.clone());
+        nearest.push(first);
+        while !pending.is_empty() {
+            pending.sort_by(cmp);
+            let candidate = pending.remove(0);
+            nearest.sort_by(cmp);
+            if nearest.len() >= capacity && cmp(&candidate, nearest.last().unwrap()).is_gt() {
+                break;
+            }
+            if let Some(neighbors) = self.nodes[candidate.index].neighbors.get(layer) {
+                for &neighbor in neighbors {
+                    if neighbor >= node_limit || visited[neighbor] {
+                        continue;
+                    }
+                    visited[neighbor] = true;
+                    let scored = ScoredCandidate {
+                        index: neighbor,
+                        distance: compute_distance_with_inv_norms(
+                            query.components(),
+                            query_inv,
+                            vectors[neighbor].components(),
+                            self.node_inv_norm(neighbor),
+                            self.metric,
+                        ),
+                    };
+                    nearest.sort_by(cmp);
+                    if nearest.len() < capacity {
+                        pending.push(scored.clone());
+                        nearest.push(scored);
+                    } else if cmp(&scored, nearest.last().unwrap()).is_lt() {
+                        pending.push(scored.clone());
+                        *nearest.last_mut().unwrap() = scored;
+                    }
+                }
+            }
+        }
+        nearest.sort_by(cmp);
+        nearest.truncate(capacity);
+        nearest
     }
 
-    pub(crate) fn search(
+    pub(crate) fn search<V: std::borrow::Borrow<CanonicalVector>>(
         &self,
         query: &CanonicalVector,
-        vectors: &[&CanonicalVector],
+        vectors: &[V],
         k: u32,
         recall_target_bps: u32,
     ) -> Result<Vec<ScoredCandidate>, NearestError> {
         if self.nodes.is_empty() || k == 0 {
             return Ok(Vec::new());
         }
-        if query.dimension() != vectors[0].dimension() {
+        if query.dimension() != vectors[0].borrow().dimension() {
             return Err(NearestError::DimensionMismatch {
                 query: query.dimension(),
-                candidate: vectors[0].dimension(),
+                candidate: vectors[0].borrow().dimension(),
                 index: 0,
             });
         }
+        let query_slice = query.components();
+        let query_inv = if self.metric == DistanceMetric::Cosine {
+            inverse_norm_slice(query_slice)
+        } else {
+            1.0
+        };
         let mut entry = self.entry;
         for layer in (1..=self.maximum_level).rev() {
-            entry = self.greedy_closest(query, vectors, entry, layer);
+            entry = self.greedy_closest(query_slice, query_inv, vectors, entry, layer);
         }
-        let quality_ef = vectors
-            .len()
-            .saturating_mul(recall_target_bps as usize)
-            .div_ceil(10_000);
-        let ef = quality_ef
-            .max(k as usize * 8)
+        let base_ef = if recall_target_bps >= 9_900 {
+            128
+        } else if recall_target_bps >= 9_500 {
+            64
+        } else {
+            48
+        };
+        let ef = base_ef
+            .max((k as usize).saturating_mul(4))
             .clamp(32, MAX_EF_SEARCH)
             .min(vectors.len());
-        let mut result = self.search_layer(query, vectors, entry, 0, ef, vectors.len());
+        let mut result = SEARCH_VISITED_MARKS.with(|cell| {
+            if let Ok(mut marks) = cell.try_borrow_mut() {
+                self.search_layer_with_marks(
+                    query_slice,
+                    query_inv,
+                    vectors,
+                    entry,
+                    0,
+                    ef,
+                    vectors.len(),
+                    &mut marks,
+                )
+            } else {
+                let mut marks = VisitedMarks::new(vectors.len());
+                self.search_layer_with_marks(
+                    query_slice,
+                    query_inv,
+                    vectors,
+                    entry,
+                    0,
+                    ef,
+                    vectors.len(),
+                    &mut marks,
+                )
+            }
+        });
         result.truncate(k as usize);
         Ok(result)
     }
@@ -690,7 +795,11 @@ impl PartitionedHnswIndex {
         rows.min(MAX_HNSW_SHARD_ROWS)
             .checked_mul(size_of::<u32>())?
             .checked_add(candidates)?
-            .checked_add(MAX_NEIGHBORS.checked_mul(size_of::<usize>())?)
+            .checked_add(
+                MAX_NEIGHBORS
+                    .checked_add(EF_CONSTRUCTION)?
+                    .checked_mul(size_of::<usize>())?,
+            )
     }
 
     /// Heap bytes this index holds, measured from buffer capacities.
@@ -705,10 +814,10 @@ impl PartitionedHnswIndex {
                 .sum::<usize>()
     }
 
-    pub(crate) fn search(
+    pub(crate) fn search<V: std::borrow::Borrow<CanonicalVector>>(
         &self,
         query: &CanonicalVector,
-        vectors: &[&CanonicalVector],
+        vectors: &[V],
         k: u32,
         recall_target_bps: u32,
     ) -> Result<Vec<ScoredCandidate>, NearestError> {
@@ -781,7 +890,7 @@ mod tests {
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
     use super::*;
-    use crate::nearest::exact_knn;
+    use crate::nearest::{compute_distance, exact_knn};
 
     const RECALL_TARGET_BPS: u32 = 9_500;
 
@@ -1067,6 +1176,73 @@ mod tests {
         assert!(
             recall >= 0.90,
             "large-shard (> {LARGE_SHARD_THRESHOLD} rows) HNSW top-{k} recall {recall:.3} fell below 0.90"
+        );
+    }
+
+    // req: VEC-006, VEC-007
+    #[test]
+    fn clustered_384_dim_cosine_meets_9500_bps_recall_target() {
+        fn splitmix64(mut x: u64) -> u64 {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        }
+        fn rand_unit(seed: u64) -> f32 {
+            let bits = (splitmix64(seed) >> 40) as u32;
+            (bits as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        }
+        fn clustered_vec(doc_id: u64, topic_idx: usize) -> CanonicalVector {
+            let mut v = vec![0.0_f32; 384];
+            let base_dim = (topic_idx * 16) % 384;
+            for offset in 0..16 {
+                let sign = if (splitmix64((topic_idx as u64) * 97 + offset as u64) & 1) == 0 {
+                    1.0_f32
+                } else {
+                    -1.0_f32
+                };
+                v[(base_dim + offset) % 384] += sign * 1.4;
+            }
+            let sub = (doc_id % 8) as usize;
+            for offset in 0..8 {
+                let d = 320 + ((sub * 8 + offset) % 64);
+                v[d] +=
+                    0.65 * rand_unit((topic_idx as u64) * 1009 + (sub as u64) * 31 + offset as u64);
+            }
+            for (d, val) in v.iter_mut().enumerate() {
+                *val += 0.12 * rand_unit(doc_id * 1_000_003 + d as u64 * 17);
+            }
+            let norm_sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            let inv = (1.0 / norm_sq.sqrt()) as f32;
+            for x in &mut v {
+                *x *= inv;
+            }
+            CanonicalVector::new(v).expect("unit vector")
+        }
+
+        let vectors: Vec<CanonicalVector> = (0..2_000u64)
+            .map(|doc_id| clustered_vec(doc_id, (doc_id as usize) % 20))
+            .collect();
+        let refs: Vec<&CanonicalVector> = vectors.iter().collect();
+        let index = HnswIndex::build(&refs, DistanceMetric::Cosine).expect("build");
+
+        let mut total_hits = 0usize;
+        let query_count = 64usize;
+        for q in 0..query_count {
+            let query = clustered_vec(10_000 + q as u64, q % 20);
+            let exact = exact_knn(&query, &refs, DistanceMetric::Cosine, 10).expect("exact");
+            let approx = index
+                .search(&query, &refs, 10, RECALL_TARGET_BPS)
+                .expect("approx");
+            total_hits += approx
+                .iter()
+                .filter(|c| exact.iter().any(|e| e.index == c.index))
+                .count();
+        }
+        let recall = total_hits as f64 / (query_count * 10) as f64;
+        assert!(
+            recall >= 0.95,
+            "clustered 384-dim HNSW Recall@10 was {recall:.4} (< 0.9500)"
         );
     }
 }

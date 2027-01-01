@@ -5,8 +5,10 @@ use crate::{
 };
 use riffdb_types::{CanonicalVector, DistanceMetric, EntityVersion, FieldId};
 use std::collections::VecDeque;
+#[cfg(any(test, feature = "test-fixtures"))]
+use std::sync::Mutex;
 use std::sync::{
-    Arc, Mutex, Weak,
+    Arc, RwLock, Weak,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
@@ -53,6 +55,10 @@ pub(crate) struct Population {
     metric: DistanceMetric,
     rows: Vec<(PrimaryKeyBytes, EntityVersion)>,
     vectors: Vec<CanonicalVector>,
+    snapshot_pin: Option<Weak<crate::ColumnarSnapshot>>,
+    admission_pin: Option<Weak<dyn std::any::Any + Send + Sync>>,
+    scanned_rows: u64,
+    predicates_empty: bool,
     cancelled: AtomicBool,
     // The graph and all clones share this custody through in-flight searches.
     _reservation: Reservation,
@@ -65,7 +71,40 @@ pub(crate) struct PopulationView<'a> {
     pub metric: DistanceMetric,
     pub rows: &'a [(&'a PrimaryKeyBytes, EntityVersion)],
     pub vectors: &'a [&'a CanonicalVector],
+    pub snapshot_arc: Option<&'a Arc<crate::ColumnarSnapshot>>,
+    pub admission_pin: Option<&'a Arc<dyn std::any::Any + Send + Sync>>,
+    pub scanned_rows: u64,
+    pub predicates_empty: bool,
 }
+
+#[inline]
+fn canonical_vectors_equal_bits(lhs: &[f32], rhs: &[f32]) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    let l_chunks = lhs.chunks_exact(8);
+    let r_chunks = rhs.chunks_exact(8);
+    let l_rem = l_chunks.remainder();
+    let r_rem = r_chunks.remainder();
+    for (lc, rc) in l_chunks.zip(r_chunks) {
+        if lc[0].to_bits() != rc[0].to_bits()
+            || lc[1].to_bits() != rc[1].to_bits()
+            || lc[2].to_bits() != rc[2].to_bits()
+            || lc[3].to_bits() != rc[3].to_bits()
+            || lc[4].to_bits() != rc[4].to_bits()
+            || lc[5].to_bits() != rc[5].to_bits()
+            || lc[6].to_bits() != rc[6].to_bits()
+            || lc[7].to_bits() != rc[7].to_bits()
+        {
+            return false;
+        }
+    }
+    l_rem
+        .iter()
+        .zip(r_rem.iter())
+        .all(|(a, b)| a.to_bits() == b.to_bits())
+}
+
 impl Population {
     fn same_scope(&self, view: &PopulationView<'_>) -> bool {
         self.org == view.org && self.field == view.field && self.metric == view.metric
@@ -74,22 +113,34 @@ impl Population {
     /// Exact population verification (ADR-0229 decision 2): every binding
     /// byte, admitted key, version and canonical vector.
     fn matches(&self, view: &PopulationView<'_>) -> bool {
-        self.context == view.context
-            && self.org == view.org
-            && self.field == view.field
-            && self.metric == view.metric
-            && self.rows.len() == view.rows.len()
-            && self.rows.iter().zip(view.rows.iter()).all(
-                |((lhs_key, lhs_ver), (rhs_key, rhs_ver))| {
-                    lhs_key == *rhs_key && lhs_ver == rhs_ver
-                },
-            )
-            && self.vectors.len() == view.vectors.len()
-            && self
-                .vectors
-                .iter()
-                .zip(view.vectors.iter())
-                .all(|(lhs, rhs)| lhs == *rhs)
+        if self.context != view.context
+            || self.org != view.org
+            || self.field != view.field
+            || self.metric != view.metric
+            || self.rows.len() != view.rows.len()
+            || self.vectors.len() != view.vectors.len()
+        {
+            return false;
+        }
+        if !self.rows.iter().zip(view.rows.iter()).all(
+            |((lhs_key, lhs_ver), (rhs_key, rhs_ver))| lhs_key == *rhs_key && lhs_ver == rhs_ver,
+        ) {
+            return false;
+        }
+        // When both populations were extracted from the exact same live,
+        // immutable `Arc<ColumnarSnapshot>` for the same org, field, and
+        // ordered `(key, version)` sequence, every canonical vector cell is
+        // provably identical in memory without scanning megabytes of floats.
+        if let (Some(pinned), Some(view_arc)) = (self.snapshot_pin.as_ref(), view.snapshot_arc)
+            && let Some(upgraded) = pinned.upgrade()
+            && Arc::ptr_eq(&upgraded, view_arc)
+        {
+            return true;
+        }
+        self.vectors
+            .iter()
+            .zip(view.vectors.iter())
+            .all(|(lhs, rhs)| canonical_vectors_equal_bits(lhs.components(), rhs.components()))
     }
 
     fn retain(view: &PopulationView<'_>) -> Option<Arc<Self>> {
@@ -138,6 +189,10 @@ impl Population {
                 .iter()
                 .map(|vec_val| (*vec_val).clone())
                 .collect(),
+            snapshot_pin: view.snapshot_arc.map(Arc::downgrade),
+            admission_pin: view.admission_pin.map(Arc::downgrade),
+            scanned_rows: view.scanned_rows,
+            predicates_empty: view.predicates_empty,
             cancelled: AtomicBool::new(false),
             _reservation: reservation,
         }))
@@ -151,21 +206,11 @@ struct ScopeObservation {
     pending: Option<Arc<Population>>,
 }
 impl ScopeObservation {
-    /// Selects the newest same-scope entries and refreshes the ready graph's
-    /// LRU position.
-    fn take(state: &mut State, view: &PopulationView<'_>) -> Self {
-        let ready = state
-            .ready
-            .iter()
-            .rposition(|graph| graph.population.same_scope(view))
-            .and_then(|pos| state.ready.remove(pos))
-            .map(|graph| {
-                let cloned = Arc::clone(&graph);
-                state.ready.push_back(graph);
-                cloned
-            });
+    /// Selects the newest same-scope entries under a shared read lock so
+    /// concurrent warm queries never contend on an exclusive lock.
+    fn observe(state: &State, view: &PopulationView<'_>) -> Self {
         Self {
-            ready,
+            ready: Self::ready_in_scope(state, view).cloned(),
             active: Self::active_in_scope(state, view).cloned(),
             pending: Self::pending_in_scope(state, view).cloned(),
         }
@@ -233,6 +278,23 @@ pub(crate) struct CachedGraph {
     #[cfg(test)]
     pub(crate) build_distances: usize,
 }
+
+impl CachedGraph {
+    #[inline]
+    pub(crate) fn rows(&self) -> &[(PrimaryKeyBytes, EntityVersion)] {
+        &self.population.rows
+    }
+
+    #[inline]
+    pub(crate) fn vectors(&self) -> &[CanonicalVector] {
+        &self.population.vectors
+    }
+
+    #[inline]
+    pub(crate) fn scanned_rows(&self) -> u64 {
+        self.population.scanned_rows
+    }
+}
 #[derive(Default)]
 struct State {
     active: Option<Arc<Population>>,
@@ -240,7 +302,9 @@ struct State {
     ready: VecDeque<Arc<CachedGraph>>,
 }
 struct Shared {
-    state: Mutex<State>,
+    state: RwLock<State>,
+    #[cfg(any(test, feature = "test-fixtures"))]
+    idle_mutex: Mutex<()>,
     #[cfg(any(test, feature = "test-fixtures"))]
     idle: std::sync::Condvar,
     #[cfg(test)]
@@ -269,7 +333,9 @@ impl Default for NearestGraphCache {
     fn default() -> Self {
         Self {
             shared: Arc::new(Shared {
-                state: Mutex::new(State::default()),
+                state: RwLock::new(State::default()),
+                #[cfg(any(test, feature = "test-fixtures"))]
+                idle_mutex: Mutex::new(()),
                 #[cfg(any(test, feature = "test-fixtures"))]
                 idle: std::sync::Condvar::new(),
                 #[cfg(test)]
@@ -289,20 +355,53 @@ impl NearestGraphCache {
         Self::default()
     }
 
+    /// Constant-time lookup for an already-ready graph over the exact same
+    /// pinned immutable snapshot and unprotected admission set, avoiding a
+    /// full org-partition scan and 2,000-row vector/key re-collection on warm
+    /// queries while preserving exact ADR-0229 population identity.
+    pub(crate) fn lookup_ready_pinned(
+        &self,
+        context: &[u8],
+        org: &[u8],
+        field: FieldId,
+        metric: DistanceMetric,
+        snapshot_arc: &Arc<crate::ColumnarSnapshot>,
+        admission_pin: &Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Option<Arc<CachedGraph>> {
+        let state = self.shared.state.try_read().ok()?;
+        let graph = state.ready.iter().rev().find(|graph| {
+            let pop = &graph.population;
+            pop.predicates_empty
+                && pop.field == field
+                && pop.metric == metric
+                && pop.org.as_slice() == org
+                && pop.context.as_slice() == context
+                && pop
+                    .snapshot_pin
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|pinned| Arc::ptr_eq(&pinned, snapshot_arc))
+                && pop
+                    .admission_pin
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|pinned| Arc::ptr_eq(&pinned, admission_pin))
+        })?;
+        Some(Arc::clone(graph))
+    }
+
     pub(crate) fn lookup_or_offer(&self, view: PopulationView<'_>) -> Option<Arc<CachedGraph>> {
         // Offering supersedes every same-scope (org, field, metric) graph and
         // population, so the cache holds at most one ready graph, one build
-        // and one queued population per scope. Lookup selects them by scope
-        // under the mutex and verifies the population exactly outside it
-        // (ADR-0229 decision 2). No digest of the population is computed:
-        // hashing every admitted key and vector component on every query cost
-        // more than the exact verification it would have screened.
+        // and one queued population per scope. Warm lookup takes a shared read
+        // lock so concurrent readers never contend or fall back to exact scans,
+        // then verifies the population outside the lock (ADR-0229 decision 2).
         let observed = {
             // Busy or poisoned optimization state never delays the exact path.
-            let Ok(mut state) = self.shared.state.try_lock() else {
+            let Ok(state) = self.shared.state.try_read() else {
                 return None;
             };
-            ScopeObservation::take(&mut state, &view)
+            ScopeObservation::observe(&state, &view)
         };
         if let Some(graph) = &observed.ready
             && graph.population.matches(&view)
@@ -319,9 +418,9 @@ impl NearestGraphCache {
         if self.shared.refuse.load(Ordering::Relaxed) {
             return None;
         }
-        // Retain (and clone vectors/keys) completely outside the cache mutex (P-13).
+        // Retain (and clone vectors/keys) completely outside the cache lock (P-13).
         let population = Population::retain(&view)?;
-        let Ok(mut state) = self.shared.state.try_lock() else {
+        let Ok(mut state) = self.shared.state.try_write() else {
             return None;
         };
         // The same-scope entries were compared with this population outside
@@ -368,7 +467,7 @@ impl NearestGraphCache {
     }
     #[cfg(test)]
     pub(crate) fn retained_allocation_ledger(&self) -> usize {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.state.read().unwrap();
         state
             .ready
             .iter()
@@ -383,7 +482,7 @@ impl NearestGraphCache {
 
     #[cfg(test)]
     pub(crate) fn test_stats(&self) -> (usize, usize, usize) {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.state.read().unwrap();
         (
             self.shared.builds.load(Ordering::Relaxed),
             state.ready.back().map_or(0, |g| g.build_distances),
@@ -402,15 +501,17 @@ impl NearestGraphCache {
     /// Panics when the builder does not go idle within the fixture bound.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn wait_for_idle(&self) {
-        let state = self.shared.state.lock().unwrap();
-        let (state, timeout) = self
-            .shared
-            .idle
-            .wait_timeout_while(state, std::time::Duration::from_secs(120), |state| {
-                state.active.is_some()
-            })
-            .unwrap();
-        assert!(!timeout.timed_out() && state.active.is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut guard = self.shared.idle_mutex.lock().unwrap();
+        while self.shared.state.read().unwrap().active.is_some() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "graph builder did not go idle");
+            let (next_guard, timeout) = self.shared.idle.wait_timeout(guard, remaining).unwrap();
+            guard = next_guard;
+            if timeout.timed_out() {
+                assert!(self.shared.state.read().unwrap().active.is_none());
+            }
+        }
     }
 
     /// The memory accounting of every ready graph, oldest first (fixtures only).
@@ -421,7 +522,7 @@ impl NearestGraphCache {
     #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn ready_graph_memory(&self) -> Vec<ReadyGraphMemory> {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.state.read().unwrap();
         state
             .ready
             .iter()
@@ -516,7 +617,7 @@ fn build_loop_inner(owner: Weak<Shared>, mut population: Arc<Population>) {
         let Some(shared) = owner.upgrade() else {
             return;
         };
-        let Ok(mut state) = shared.state.lock() else {
+        let Ok(mut state) = shared.state.write() else {
             return;
         };
         if !population.cancelled.load(Ordering::Acquire)
@@ -534,8 +635,12 @@ fn build_loop_inner(owner: Weak<Shared>, mut population: Arc<Population>) {
         }
         state.active = None;
         let Some(next) = state.pending.pop_front() else {
+            drop(state);
             #[cfg(any(test, feature = "test-fixtures"))]
-            shared.idle.notify_all();
+            {
+                let _guard = shared.idle_mutex.lock();
+                shared.idle.notify_all();
+            }
             return;
         };
         state.active = Some(Arc::clone(&next));
@@ -574,17 +679,21 @@ mod tests {
             metric: DistanceMetric::Cosine,
             rows: &rows,
             vectors: &vectors,
+            snapshot_arc: None,
+            admission_pin: None,
+            scanned_rows: 0,
+            predicates_empty: false,
         };
         assert!(cache.lookup_or_offer(view(b"first")).is_none());
         start_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        let first = Arc::downgrade(cache.shared.state.lock().unwrap().active.as_ref().unwrap());
+        let first = Arc::downgrade(cache.shared.state.read().unwrap().active.as_ref().unwrap());
         // A hundred offers of the same population must not create queued jobs.
         for _ in 0..100 {
             assert!(cache.lookup_or_offer(view(b"first")).is_none());
         }
-        assert!(cache.shared.state.lock().unwrap().pending.is_empty());
+        assert!(cache.shared.state.read().unwrap().pending.is_empty());
         assert!(cache.lookup_or_offer(view(b"second")).is_none());
-        let second = Arc::downgrade(cache.shared.state.lock().unwrap().pending.back().unwrap());
+        let second = Arc::downgrade(cache.shared.state.read().unwrap().pending.back().unwrap());
         assert!(cache.lookup_or_offer(view(b"third")).is_none());
         assert_eq!(
             second.strong_count(),
@@ -598,7 +707,7 @@ mod tests {
             0,
             "cancelled first build cannot install itself"
         );
-        assert!(cache.shared.state.lock().unwrap().ready.is_empty());
+        assert!(cache.shared.state.read().unwrap().ready.is_empty());
         resume_tx.send(()).unwrap();
         finish_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let graph = cache.lookup_or_offer(view(b"third")).unwrap();
@@ -633,10 +742,14 @@ mod tests {
             metric: DistanceMetric::Cosine,
             rows: &rows,
             vectors: &vectors,
+            snapshot_arc: None,
+            admission_pin: None,
+            scanned_rows: 0,
+            predicates_empty: false,
         });
         start_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let population =
-            Arc::downgrade(cache.shared.state.lock().unwrap().active.as_ref().unwrap());
+            Arc::downgrade(cache.shared.state.read().unwrap().active.as_ref().unwrap());
         let owner = Arc::downgrade(&cache.shared);
         drop(cache);
         assert!(owner.upgrade().is_none());
@@ -672,6 +785,10 @@ mod tests {
             metric: DistanceMetric::Cosine,
             rows: &rows,
             vectors,
+            snapshot_arc: None,
+            admission_pin: None,
+            scanned_rows: 0,
+            predicates_empty: false,
         };
         assert!(cache.lookup_or_offer(view(&built_vectors)).is_none());
         cache.wait_for_idle();
@@ -712,6 +829,10 @@ mod tests {
             metric: DistanceMetric::Cosine,
             rows: &rows,
             vectors: &vectors,
+            snapshot_arc: None,
+            admission_pin: None,
+            scanned_rows: 0,
+            predicates_empty: false,
         };
         assert!(cache.lookup_or_offer(view(b"first")).is_none());
         start_rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -721,7 +842,7 @@ mod tests {
         // install nothing, so it is queued again in place of the second.
         assert!(cache.lookup_or_offer(view(b"first")).is_none());
         {
-            let state = cache.shared.state.lock().unwrap();
+            let state = cache.shared.state.read().unwrap();
             assert_eq!(state.pending.len(), 1);
             assert_eq!(state.pending[0].context, b"first");
         }
@@ -748,6 +869,10 @@ mod tests {
             metric: DistanceMetric::Cosine,
             rows: &rows,
             vectors: &vectors_a,
+            snapshot_arc: None,
+            admission_pin: None,
+            scanned_rows: 0,
+            predicates_empty: false,
         };
         let view_b = PopulationView {
             context: b"ctx",
@@ -756,6 +881,10 @@ mod tests {
             metric: DistanceMetric::Cosine,
             rows: &rows,
             vectors: &vectors_b,
+            snapshot_arc: None,
+            admission_pin: None,
+            scanned_rows: 0,
+            predicates_empty: false,
         };
         assert!(cache.lookup_or_offer(view_a).is_none());
         cache.wait_for_idle();
@@ -784,6 +913,10 @@ mod tests {
             metric: DistanceMetric::Cosine,
             rows: &rows_500,
             vectors: &vecs_500,
+            snapshot_arc: None,
+            admission_pin: None,
+            scanned_rows: 0,
+            predicates_empty: false,
         })
         .expect("retain 500");
         let pop_501 = Population::retain(&PopulationView {
@@ -793,6 +926,10 @@ mod tests {
             metric: DistanceMetric::Cosine,
             rows: &rows_501,
             vectors: &vecs_501,
+            snapshot_arc: None,
+            admission_pin: None,
+            scanned_rows: 0,
+            predicates_empty: false,
         })
         .expect("retain 501");
 
@@ -836,6 +973,10 @@ mod tests {
                 metric: DistanceMetric::Euclidean,
                 rows: &row_refs,
                 vectors: &vector_refs,
+                snapshot_arc: None,
+                admission_pin: None,
+                scanned_rows: 0,
+                predicates_empty: false,
             })
             .expect("retain");
             // The builder's own view of the retained vectors, as in `build_loop_inner`.

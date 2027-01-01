@@ -3447,7 +3447,7 @@ async fn execute_named_query(
     let plan_lookup_started = Instant::now();
     let query_name = QueryOperationName::new(request.query_name)
         .map_err(|_| validation_failure(ValidationCode::InvalidValue))?;
-    let fast_resolution = match (
+    let (fast_resolution, fast_active_snapshot) = match (
         service.providers.query_modules.as_ref(),
         request.contract.exact_identity(),
         request.module_hash,
@@ -3461,7 +3461,7 @@ async fn execute_named_query(
                 module_hash,
                 &query_name,
             ) {
-                Ok(resolution) => resolution,
+                Ok(resolution) => (resolution, None),
                 Err(crate::QueryModuleReadError::Unavailable) => {
                     return Err(PublicError::storage_unavailable().into());
                 }
@@ -3470,12 +3470,47 @@ async fn execute_named_query(
                 }
             }
         }
-        _ => None,
+        (Some(modules), None, Some(module_hash))
+            if matches!(request.contract.selection(), ContractSelection::Active) =>
+        {
+            if let Some(active) = service
+                .providers
+                .catalog
+                .try_cached_active_catalog(context.control())
+            {
+                let active_bundle = active.bundle();
+                match modules.prepare_exact_named_query_borrowed(
+                    context.control(),
+                    active_bundle.lineage(),
+                    active.pointer().contract_version(),
+                    active_bundle.bundle_hash(),
+                    module_hash,
+                    &query_name,
+                ) {
+                    Ok(Some(resolution)) => (Some(resolution), Some(active)),
+                    Ok(None) => (None, None),
+                    Err(crate::QueryModuleReadError::Unavailable) => {
+                        return Err(PublicError::storage_unavailable().into());
+                    }
+                    Err(crate::QueryModuleReadError::Integrity) => {
+                        return Err(
+                            service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
+                        );
+                    }
+                }
+            } else {
+                (None, None)
+            }
+        }
+        _ => (None, None),
     };
     let (bundle, active_snapshot, module, query_index) = if let Some(resolution) = fast_resolution {
         let (bundle, module, query_index) = resolution.into_parts();
         ensure_selected_hash(&request.contract, &bundle)?;
-        let active_snapshot = ensure_contract_within_serving_window(&service, &context, &bundle)?;
+        let active_snapshot = match fast_active_snapshot {
+            Some(active) => Some(active),
+            None => ensure_contract_within_serving_window(&service, &context, &bundle)?,
+        };
         (bundle, active_snapshot, module, query_index)
     } else {
         let (mut bundle, active_snapshot) = prepare_selected_contract_for_query(

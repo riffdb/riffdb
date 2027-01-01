@@ -354,6 +354,80 @@ impl ColumnarSnapshot {
         self.merged_org_ref_bounded_with_segment_filter(org, maximum, |_| true)
     }
 
+    /// Visits one org's merged live rows in canonical primary-key order without
+    /// allocating an intermediate `BTreeMap` in the common delta-only or
+    /// single-unmasked-segment cases. Returns `Ok(false)` if the org exceeds
+    /// `maximum` live rows.
+    pub(crate) fn visit_merged_org_ref_bounded<'s, E>(
+        &'s self,
+        org: &OrgKey,
+        maximum: usize,
+        mut visit: impl FnMut(&'s PrimaryKeyBytes, MergedRowRef<'s>) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let mut matching_segments = self.segments.iter().filter(|segment| &segment.org == org);
+        let first_segment = matching_segments.next();
+        let has_more_segments = matching_segments.next().is_some();
+        let delta = self.delta.get(org);
+        let delta_empty = delta.is_none_or(BTreeMap::is_empty);
+
+        if first_segment.is_none() {
+            if let Some(delta) = delta {
+                if delta.len() > maximum {
+                    return Ok(false);
+                }
+                for (key, row) in delta {
+                    visit(key, MergedRowRef::from_live(row))?;
+                }
+            }
+            return Ok(true);
+        }
+
+        if let Some(segment) = first_segment
+            && !has_more_segments
+            && delta_empty
+            && self.segment_masked.is_empty()
+        {
+            if segment.rows.len() > maximum {
+                return Ok(false);
+            }
+            for (key, row) in &segment.rows {
+                visit(key, MergedRowRef::from_live(row))?;
+            }
+            return Ok(true);
+        }
+
+        let Some(merged) = self.merged_org_ref_bounded(org, maximum) else {
+            return Ok(false);
+        };
+        for (key, row) in merged {
+            visit(key, row)?;
+        }
+        Ok(true)
+    }
+
+    /// Looks up one live merged row for `(org, key)` without scanning the
+    /// partition. Returns `None` if the row is absent or masked.
+    pub(crate) fn lookup_org_row<'s>(
+        &'s self,
+        org: &OrgKey,
+        key: &PrimaryKeyBytes,
+    ) -> Option<MergedRowRef<'s>> {
+        if let Some(row) = self.delta.get(org).and_then(|rows| rows.get(key)) {
+            return Some(MergedRowRef::from_live(row));
+        }
+        if self.segment_masked.contains(key) {
+            return None;
+        }
+        for segment in self.segments.iter().rev() {
+            if &segment.org == org
+                && let Some(row) = segment.rows.get(key)
+            {
+                return Some(MergedRowRef::from_live(row));
+            }
+        }
+        None
+    }
+
     /// Bounded live primary-key extraction for one org without cloning row cells (`P-12`).
     pub fn merged_org_keys_bounded(
         &self,

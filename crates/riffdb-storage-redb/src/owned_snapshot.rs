@@ -976,11 +976,17 @@ impl VectorObservationRepository for RedbOwnedSnapshot {
         target: &VectorObservationTargetV1,
     ) -> Result<Option<VectorObservationCountsV1>, StorageError> {
         self.verify_snapshot_custody()?;
-        let key = encode_vector_observation_key(target).map_err(|_| invariant())?;
         self.access
-            .read_value(JournalTable::VectorObservations, &key)?
-            .map(|bytes| decode_vector_observation_v1(&bytes).map(|decoded| decoded.into_parts().0))
-            .transpose()
+            .decoded_cache()
+            .read_vector_observation(target, || {
+                let key = encode_vector_observation_key(target).map_err(|_| invariant())?;
+                self.access
+                    .read_value(JournalTable::VectorObservations, &key)?
+                    .map(|bytes| {
+                        decode_vector_observation_v1(&bytes).map(|decoded| decoded.into_parts().0)
+                    })
+                    .transpose()
+            })
     }
 
     fn read_vector_health_observation(
@@ -1004,59 +1010,63 @@ impl VectorEvidenceIndexRepository for RedbOwnedSnapshot {
         request: &VectorEvidenceIndexScanRequestV1,
     ) -> Result<VectorEvidenceIndexPageV1, StorageError> {
         self.verify_snapshot_custody()?;
-        let prefix =
-            encode_vector_evidence_index_prefix(request.target()).map_err(|_| invariant())?;
-        let upper = exclusive_prefix_end(&prefix).ok_or_else(invariant)?;
-        let start = request
-            .after()
-            .map_or_else(
-                || Ok(prefix.clone()),
-                |after| encode_vector_evidence_index_key(request.target(), after),
-            )
-            .map_err(|_| invariant())?;
-        let limit = usize::from(request.limit().get());
-        let rows = self.access.read_range(
-            JournalTable::VectorEvidenceIndex,
-            &start,
-            &upper,
-            limit.saturating_add(2),
-        )?;
-        let mut entries = Vec::with_capacity(limit);
-        let mut encoded_bytes = 0usize;
-        let mut more = false;
-        for (key, value) in rows {
-            let (target, entity_key) =
-                decode_vector_evidence_index_key(&key).map_err(|_| corrupt())?;
-            if request.after().is_some_and(|after| after == &entity_key) {
-                continue;
-            }
-            if entries.len() == limit {
-                more = true;
-                break;
-            }
-            let decoded = decode_vector_evidence_index_v1(&value)?;
-            if decoded.value().target() != &target
-                || decoded.value().entity_key() != &entity_key
-                || &target != request.target()
-            {
-                return Err(corrupt());
-            }
-            encoded_bytes = encoded_bytes
-                .checked_add(decoded.encoded_content_charge().get())
-                .ok_or_else(limit_exceeded)?;
-            entries.push(decoded.into_parts().0);
-        }
-        let continuation = more
-            .then(|| entries.last().map(|entry| entry.entity_key().clone()))
-            .flatten();
-        VectorEvidenceIndexPageV1::new(
-            request.target(),
-            entries,
-            continuation,
-            !more,
-            encoded_bytes,
-        )
-        .map_err(value_error)
+        self.access
+            .decoded_cache()
+            .scan_vector_evidence_page(request, || {
+                let prefix = encode_vector_evidence_index_prefix(request.target())
+                    .map_err(|_| invariant())?;
+                let upper = exclusive_prefix_end(&prefix).ok_or_else(invariant)?;
+                let start = request
+                    .after()
+                    .map_or_else(
+                        || Ok(prefix.clone()),
+                        |after| encode_vector_evidence_index_key(request.target(), after),
+                    )
+                    .map_err(|_| invariant())?;
+                let limit = usize::from(request.limit().get());
+                let rows = self.access.read_range(
+                    JournalTable::VectorEvidenceIndex,
+                    &start,
+                    &upper,
+                    limit.saturating_add(2),
+                )?;
+                let mut entries = Vec::with_capacity(limit);
+                let mut encoded_bytes = 0usize;
+                let mut more = false;
+                for (key, value) in rows {
+                    let (target, entity_key) =
+                        decode_vector_evidence_index_key(&key).map_err(|_| corrupt())?;
+                    if request.after().is_some_and(|after| after == &entity_key) {
+                        continue;
+                    }
+                    if entries.len() == limit {
+                        more = true;
+                        break;
+                    }
+                    let decoded = decode_vector_evidence_index_v1(&value)?;
+                    if decoded.value().target() != &target
+                        || decoded.value().entity_key() != &entity_key
+                        || &target != request.target()
+                    {
+                        return Err(corrupt());
+                    }
+                    encoded_bytes = encoded_bytes
+                        .checked_add(decoded.encoded_content_charge().get())
+                        .ok_or_else(limit_exceeded)?;
+                    entries.push(decoded.into_parts().0);
+                }
+                let continuation = more
+                    .then(|| entries.last().map(|entry| entry.entity_key().clone()))
+                    .flatten();
+                VectorEvidenceIndexPageV1::new(
+                    request.target(),
+                    entries,
+                    continuation,
+                    !more,
+                    encoded_bytes,
+                )
+                .map_err(value_error)
+            })
     }
 }
 

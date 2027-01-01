@@ -2067,13 +2067,19 @@ impl fmt::Debug for ColumnarRuntime {
 /// Published observation port over [`ColumnarRuntime`].
 pub(crate) struct ServerColumnarProjectionPort {
     runtime: Arc<ColumnarRuntime>,
+    query_executor:
+        riffdb_query_executor::StorageQueryExecutor<riffdb_storage_redb::RedbSharedPorts>,
 }
 
 impl ServerColumnarProjectionPort {
     /// Shares one startup-fixed runtime with the apply worker.
     #[must_use]
     pub(crate) fn new(runtime: Arc<ColumnarRuntime>) -> Self {
-        Self { runtime }
+        let query_executor = runtime.storage().query_executor();
+        Self {
+            runtime,
+            query_executor,
+        }
     }
 }
 
@@ -2214,7 +2220,7 @@ impl VectorProjectionPort for ServerColumnarProjectionPort {
             request,
             observation,
             self.runtime.storage(),
-            &self.runtime.storage().query_executor(),
+            &self.query_executor,
             cache,
         )
     }
@@ -2239,7 +2245,10 @@ fn trusted_timestamp_lag_ms(
 struct ProductionVectorAdmission<'a> {
     entity: riffdb_types::EntityTypeId,
     key_schema: &'a riffdb_contract_ir::KeySchema,
-    current: BTreeSet<EntityKey>,
+    /// Sorted by canonical entity-key bytes for allocation-free lookup.
+    current: Arc<Vec<EntityKey>>,
+    /// Monotone scan cursor for O(1) admission when columnar rows arrive in key order.
+    cursor: usize,
     policy_pages: Option<&'a [&'a riffdb_policy::AuthorizedProjectedRowAdmissionV1]>,
 }
 
@@ -2254,10 +2263,74 @@ impl NearestCandidateAdmission for ProductionVectorAdmission<'_> {
             .key_schema
             .encode_entity(candidate.primary_key())
             .map_err(|_| ())?;
-        Ok(self.current.contains(&key)
+        Ok(self
+            .current
+            .binary_search_by(|existing| existing.as_bytes().cmp(key.as_bytes()))
+            .is_ok()
             && self
                 .policy_pages
                 .is_none_or(|pages| pages.iter().any(|policy| policy.admits(&key))))
+    }
+
+    fn admit_raw_key(
+        &mut self,
+        entity_type_id: riffdb_types::EntityTypeId,
+        raw_entity_key: &[u8],
+    ) -> Option<Result<bool, Self::Error>> {
+        if entity_type_id != self.entity {
+            return Some(Err(()));
+        }
+        let index = if let Some(candidate) = self.current.get(self.cursor) {
+            match candidate.as_bytes().cmp(raw_entity_key) {
+                std::cmp::Ordering::Equal => {
+                    let hit = self.cursor;
+                    self.cursor += 1;
+                    hit
+                }
+                std::cmp::Ordering::Less => {
+                    let tail = &self.current[self.cursor + 1..];
+                    match tail.binary_search_by(|existing| existing.as_bytes().cmp(raw_entity_key))
+                    {
+                        Ok(rel) => {
+                            let hit = self.cursor + 1 + rel;
+                            self.cursor = hit + 1;
+                            hit
+                        }
+                        Err(rel) => {
+                            self.cursor = self.cursor + 1 + rel;
+                            return Some(Ok(false));
+                        }
+                    }
+                }
+                std::cmp::Ordering::Greater => {
+                    match self.current[..self.cursor]
+                        .binary_search_by(|existing| existing.as_bytes().cmp(raw_entity_key))
+                    {
+                        Ok(hit) => hit,
+                        Err(_) => return Some(Ok(false)),
+                    }
+                }
+            }
+        } else {
+            match self
+                .current
+                .binary_search_by(|existing| existing.as_bytes().cmp(raw_entity_key))
+            {
+                Ok(hit) => hit,
+                Err(_) => return Some(Ok(false)),
+            }
+        };
+        let key = &self.current[index];
+        Some(Ok(self.policy_pages.is_none_or(|pages| {
+            pages.iter().any(|policy| policy.admits(key))
+        })))
+    }
+
+    fn stable_admission_pin(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        if self.policy_pages.is_some() {
+            return None;
+        }
+        Some(Arc::clone(&self.current) as Arc<dyn std::any::Any + Send + Sync>)
     }
 }
 

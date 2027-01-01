@@ -1,7 +1,8 @@
 //! The single composite-query implementation over API-neutral storage readers.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use riffdb_policy::{
     AuthorizedIndexedRelationshipLookupV1, AuthorizedProjectedRowAdmissionV1,
@@ -19,9 +20,10 @@ use riffdb_storage_api::{
     EntityTarget, EventConsumerSnapshotV1, EventPolicyAdmissionFenceV1,
     EventPolicyAdmissionObservationV1, EventPolicyRelationshipObservationV1, IndexLayoutEpoch,
     OwnedSnapshotHandle, OwnedSnapshotReader, PartitionIndexTarget, ProtectedEventReplayCutoffV1,
-    ProtectedEventReplayWork, SnapshotIndexDirectionV1, SnapshotIndexRangeRequestV1, StorageError,
-    StorageErrorKind, StorageScanLimit, StoredCapabilityRecordV1, StoredDurableEventV1,
-    VectorEvidenceIndexEntryV1, VectorEvidenceIndexScanRequestV1, VectorObservationTargetV1,
+    ProtectedEventReplayWork, SnapshotFenceReader, SnapshotIndexDirectionV1,
+    SnapshotIndexRangeRequestV1, StorageError, StorageErrorKind, StorageScanLimit,
+    StoredCapabilityRecordV1, StoredDurableEventV1, VectorEvidenceIndexEntryV1,
+    VectorEvidenceIndexScanRequestV1, VectorObservationRepository, VectorObservationTargetV1,
 };
 use riffdb_types::{
     ApplicationRoleHash, CanonicalValue, ContractBundleHash, ContractLineage,
@@ -39,10 +41,40 @@ use crate::{
     execute_provider_page_in_snapshot, validate_query_execution_group,
 };
 
+static NEXT_STORAGE_EXECUTOR_ID: AtomicU64 = AtomicU64::new(1);
+
+const MAX_CACHED_UNPROTECTED_VECTOR_EVIDENCE: usize = 64;
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct UnprotectedVectorEvidenceKey {
+    lineage: ContractLineage,
+    partition: riffdb_types::PartitionKey,
+    entity: EntityTypeId,
+    field: FieldId,
+    limit: u16,
+    max_candidates: usize,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct VectorObservationStamp {
+    frontier: riffdb_types::CommitSequence,
+    revision: riffdb_types::CommitSequence,
+    total_entities: u64,
+    source_stale_entities: u64,
+}
+
+struct UnprotectedVectorEvidenceEntry {
+    stamp: VectorObservationStamp,
+    pages: Vec<VectorInspectionSnapshotV1>,
+}
+
 /// Composite-query executor assembled around one API-neutral snapshot source.
 #[derive(Clone)]
 pub struct StorageQueryExecutor<S> {
     storage: S,
+    executor_id: u64,
+    vector_evidence_cache:
+        Arc<RwLock<HashMap<UnprotectedVectorEvidenceKey, UnprotectedVectorEvidenceEntry>>>,
 }
 
 /// Closed result of current capability validation before event-row admission.
@@ -110,8 +142,12 @@ pub struct EventRankHiddenObservations(Box<EventPolicyAdmissionFenceV1>);
 impl<S> StorageQueryExecutor<S> {
     /// Assembles execution without granting the backend any query vocabulary.
     #[must_use]
-    pub const fn new(storage: S) -> Self {
-        Self { storage }
+    pub fn new(storage: S) -> Self {
+        Self {
+            storage,
+            executor_id: NEXT_STORAGE_EXECUTOR_ID.fetch_add(1, Ordering::Relaxed),
+            vector_evidence_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     /// Borrows the lower storage source for non-query composition.
@@ -822,7 +858,13 @@ where
             .storage
             .open_owned_snapshot()
             .map_err(map_storage_error)?;
-        let mut view = StorageQueryView::new(&snapshot, program, parameters, policy.token())?;
+        let mut view = StorageQueryView::new(
+            &snapshot,
+            program,
+            parameters,
+            policy.token(),
+            self.executor_id,
+        )?;
         execute_page_in_snapshot(program, parameters, prior, &mut view, policy)
     }
 
@@ -849,6 +891,7 @@ where
                 request.program(),
                 request.parameters(),
                 policy.token(),
+                self.executor_id,
             )?;
             view.hidden_candidates = hidden_candidates;
             view.complete_page_required = enforce_complete;
@@ -881,7 +924,13 @@ where
             .storage
             .open_owned_snapshot()
             .map_err(map_storage_error)?;
-        let mut view = StorageQueryView::new(&snapshot, program, parameters, policy.token())?;
+        let mut view = StorageQueryView::new(
+            &snapshot,
+            program,
+            parameters,
+            policy.token(),
+            self.executor_id,
+        )?;
         execute_operational_page_in_snapshot(
             program, aggregates, parameters, prior, &mut view, policy,
         )
@@ -909,7 +958,13 @@ where
             .storage
             .open_owned_snapshot()
             .map_err(map_storage_error)?;
-        let mut view = StorageQueryView::new(&snapshot, program, parameters, policy.token())?;
+        let mut view = StorageQueryView::new(
+            &snapshot,
+            program,
+            parameters,
+            policy.token(),
+            self.executor_id,
+        )?;
         if view.application_head() != epoch.get() {
             return Err(QueryExecutionError::StaleCursor);
         }
@@ -931,7 +986,13 @@ where
             .storage
             .open_owned_snapshot()
             .map_err(map_storage_error)?;
-        let mut view = StorageQueryView::new(&snapshot, program, parameters, policy.token())?;
+        let mut view = StorageQueryView::new(
+            &snapshot,
+            program,
+            parameters,
+            policy.token(),
+            self.executor_id,
+        )?;
         execute_provider_page_in_snapshot(
             program,
             parameters,
@@ -991,6 +1052,56 @@ where
             .storage
             .open_owned_snapshot()
             .map_err(map_storage_error)?;
+        let unprotected_cacheable = target.after().is_none()
+            && matches!(
+                policy.authority_for(target.entity()),
+                Some(RowAuthorityV1::Unprotected(_))
+            );
+        let cache_probe = if unprotected_cacheable {
+            let lower = VectorObservationTargetV1::new(
+                target.lineage().clone(),
+                target.partition().clone(),
+                target.entity(),
+                target.field(),
+            );
+            let frontier = snapshot.application_frontier().map_err(map_storage_error)?;
+            let observation = snapshot
+                .read_vector_observation(&lower)
+                .map_err(map_storage_error)?;
+            frontier.zip(observation).map(|(frontier, obs)| {
+                let key = UnprotectedVectorEvidenceKey {
+                    lineage: target.lineage().clone(),
+                    partition: target.partition().clone(),
+                    entity: target.entity(),
+                    field: target.field(),
+                    limit: target.limit().get(),
+                    max_candidates,
+                };
+                let stamp = VectorObservationStamp {
+                    frontier,
+                    revision: obs.revision(),
+                    total_entities: obs.total_entities(),
+                    source_stale_entities: obs.source_stale_entities(),
+                };
+                (key, stamp)
+            })
+        } else {
+            None
+        };
+        if let Some((ref key, stamp)) = cache_probe
+            && let Ok(guard) = self.vector_evidence_cache.read()
+            && let Some(entry) = guard.get(key)
+            && entry.stamp == stamp
+        {
+            let cloned: Option<Vec<VectorInspectionSnapshotV1>> = entry
+                .pages
+                .iter()
+                .map(VectorInspectionSnapshotV1::clone_unprotected)
+                .collect();
+            if let Some(pages) = cloned {
+                return Ok(pages);
+            }
+        }
         let page_limit = usize::from(target.limit().get());
         let max_pages = max_candidates.div_ceil(page_limit.max(1)).max(1);
         let mut after = target.after().cloned();
@@ -1017,6 +1128,27 @@ where
                 return Err(QueryExecutionError::BackendIntegrity);
             };
             after = Some(next);
+        }
+        if let Some((key, stamp)) = cache_probe
+            && let Some(cached_pages) = pages
+                .iter()
+                .map(VectorInspectionSnapshotV1::clone_unprotected)
+                .collect::<Option<Vec<_>>>()
+            && let Ok(mut guard) = self.vector_evidence_cache.write()
+        {
+            if guard.len() >= MAX_CACHED_UNPROTECTED_VECTOR_EVIDENCE {
+                guard.retain(|_, existing| existing.stamp.frontier == stamp.frontier);
+                if guard.len() >= MAX_CACHED_UNPROTECTED_VECTOR_EVIDENCE {
+                    guard.clear();
+                }
+            }
+            guard.insert(
+                key,
+                UnprotectedVectorEvidenceEntry {
+                    stamp,
+                    pages: cached_pages,
+                },
+            );
         }
         Ok(pages)
     }
@@ -1152,6 +1284,7 @@ struct StorageQueryView<'a, H> {
     snapshot: &'a H,
     program: &'a QueryAccessProgramV1,
     head: u64,
+    executor_id: u64,
     hidden_candidates: usize,
     complete_page_required: bool,
     relationship_cache: BTreeMap<RelationshipLookupCacheKey, bool>,
@@ -1175,6 +1308,7 @@ where
         program: &'a QueryAccessProgramV1,
         _parameters: &'a QueryParameters,
         _token: &riffdb_policy::ViewConstructionToken,
+        executor_id: u64,
     ) -> Result<Self, QueryExecutionError> {
         let head = snapshot
             .application_frontier()
@@ -1184,6 +1318,7 @@ where
             snapshot,
             program,
             head,
+            executor_id,
             ranked: None,
             hidden_candidates: 0,
             complete_page_required: false,
@@ -1364,6 +1499,26 @@ where
             && !after_inclusive
             && !plan.has_lossy_index_predicate
         {
+            if self.head > 0
+                && let Some(hit) = LOCAL_RANGE_SCAN_ROWS_CACHE.with(|cache| {
+                    let guard = cache.try_borrow().ok()?;
+                    let cached =
+                        guard.find_by_probe(probe_hash, plan_ptr, page_limit, predicates)?;
+                    (cached.executor_id == self.executor_id && cached.head == self.head).then(
+                        || {
+                            QueryScanPage::shared_verified(
+                                Arc::clone(&cached.rows),
+                                cached.epoch,
+                                cached.scanned_rows,
+                                cached.point_reads,
+                                cached.continuation.clone(),
+                            )
+                        },
+                    )?
+                })
+            {
+                return Ok((hit, false));
+            }
             let mut cached_probe = LOCAL_RANGE_SCAN_ROWS_CACHE.with(|cache| {
                 let guard = cache.try_borrow().ok()?;
                 guard
@@ -1390,6 +1545,24 @@ where
                     probe_hash, plan_ptr, page_limit, predicates,
                 )
             {
+                if self.head > 0
+                    && shared_entry.executor_id == self.executor_id
+                    && shared_entry.head == self.head
+                    && let Some(hit) = QueryScanPage::shared_verified(
+                        Arc::clone(&shared_entry.rows),
+                        shared_entry.epoch,
+                        shared_entry.scanned_rows,
+                        shared_entry.point_reads,
+                        shared_entry.continuation.clone(),
+                    )
+                {
+                    LOCAL_RANGE_SCAN_ROWS_CACHE.with(|cache| {
+                        if let Ok(mut guard) = cache.try_borrow_mut() {
+                            guard.insert(shared_entry);
+                        }
+                    });
+                    return Ok((hit, false));
+                }
                 cached_probe = Some((
                     shared_entry.request.clone(),
                     shared_entry.entries_ptr,
@@ -1427,7 +1600,6 @@ where
             {
                 let page = self.snapshot.scan_snapshot_index_range(cached_req)?;
                 if cached_head == self.head
-                    && page.next_after().is_none()
                     && !page.entries().is_empty()
                     && page.entries().as_ptr() as usize == expected_ptr
                     && page.entries().len() == expected_len
@@ -1514,6 +1686,7 @@ where
         let mut last_hidden_before_rows = None;
         let mut physical = 0usize;
         let mut eligible = 0usize;
+        let mut pages_fetched = 0usize;
 
         let mut all_predicates_verified = !plan.has_lossy_index_predicate;
         'ranges: for range in schedule.ranges() {
@@ -1557,11 +1730,10 @@ where
                     Some(prefetched) => prefetched,
                     None => self.snapshot.scan_snapshot_index_range(request.clone())?,
                 };
-                if can_cache_single_page
-                    && lower_after.is_none()
-                    && page.next_after().is_none()
-                    && !page.entries().is_empty()
-                {
+                pages_fetched = pages_fetched.saturating_add(1);
+                if pages_fetched > 1 {
+                    single_page_pin = None;
+                } else if can_cache_single_page && !page.entries().is_empty() {
                     let entries_ptr = page.entries().as_ptr() as usize;
                     let entries_len = page.entries().len();
                     if let Some(hit) = LOCAL_RANGE_SCAN_ROWS_CACHE.with(|cache| {
@@ -1768,6 +1940,7 @@ where
             let entry = CachedRangeScanRows {
                 _page_pin: page_pin,
                 _plan_pin: Arc::clone(&plan),
+                executor_id: self.executor_id,
                 probe_hash,
                 request,
                 index_id,
@@ -2034,6 +2207,26 @@ where
             && !has_lossy_predicate
             && !crate::has_materialized_sibling_mcp_bytes_v1()
         {
+            if self.head > 0
+                && let Some(hit) = LOCAL_COVERED_SCAN_ROWS_CACHE.with(|cache| {
+                    let guard = cache.try_borrow().ok()?;
+                    let cached =
+                        guard.find_by_probe(probe_hash, plan_ptr, page_limit, predicates)?;
+                    (cached.executor_id == self.executor_id && cached.head == self.head).then(
+                        || {
+                            QueryScanPage::shared_verified(
+                                Arc::clone(&cached.rows),
+                                cached.epoch,
+                                cached.scanned_rows,
+                                0,
+                                cached.continuation.clone(),
+                            )
+                        },
+                    )?
+                })
+            {
+                return Ok(Some(hit));
+            }
             let mut cached_probe = LOCAL_COVERED_SCAN_ROWS_CACHE.with(|cache| {
                 let guard = cache.try_borrow().ok()?;
                 guard
@@ -2059,6 +2252,24 @@ where
                     probe_hash, plan_ptr, page_limit, predicates,
                 )
             {
+                if self.head > 0
+                    && shared_entry.executor_id == self.executor_id
+                    && shared_entry.head == self.head
+                    && let Some(hit) = QueryScanPage::shared_verified(
+                        Arc::clone(&shared_entry.rows),
+                        shared_entry.epoch,
+                        shared_entry.scanned_rows,
+                        0,
+                        shared_entry.continuation.clone(),
+                    )
+                {
+                    LOCAL_COVERED_SCAN_ROWS_CACHE.with(|cache| {
+                        if let Ok(mut guard) = cache.try_borrow_mut() {
+                            guard.insert(shared_entry);
+                        }
+                    });
+                    return Ok(Some(hit));
+                }
                 cached_probe = Some((
                     shared_entry.request.clone(),
                     shared_entry.entries_ptr,
@@ -2094,7 +2305,6 @@ where
             {
                 let page = self.snapshot.scan_snapshot_index_range(cached_req)?;
                 if cached_head == self.head
-                    && page.next_after().is_none()
                     && !page.entries().is_empty()
                     && page.entries().as_ptr() as usize == expected_ptr
                     && page.entries().len() == expected_len
@@ -2182,6 +2392,7 @@ where
         let mut last_page_key: Option<Vec<u8>> = None;
         let mut physical = 0usize;
         let mut eligible = 0usize;
+        let mut pages_fetched = 0usize;
         'ranges: for range in schedule.ranges() {
             let Some(window) = range.resume_window(direction, after, false) else {
                 continue;
@@ -2214,11 +2425,10 @@ where
                     Some(prefetched) => prefetched,
                     None => self.snapshot.scan_snapshot_index_range(request.clone())?,
                 };
-                if can_cache_single_page
-                    && lower_after.is_none()
-                    && page.next_after().is_none()
-                    && !page.entries().is_empty()
-                {
+                pages_fetched = pages_fetched.saturating_add(1);
+                if pages_fetched > 1 {
+                    single_page_pin = None;
+                } else if can_cache_single_page && !page.entries().is_empty() {
                     let entries_ptr = page.entries().as_ptr() as usize;
                     let entries_len = page.entries().len();
                     if let Some(hit) = LOCAL_COVERED_SCAN_ROWS_CACHE.with(|cache| {
@@ -2421,6 +2631,7 @@ where
             let entry = CachedCoveredScanRows {
                 _page_pin: page_pin,
                 _plan_pin: Arc::clone(&covered_plan),
+                executor_id: self.executor_id,
                 probe_hash,
                 request,
                 index_id,
@@ -3243,6 +3454,7 @@ trait ScanRowsCacheEntry {
 struct CachedRangeScanRows {
     _page_pin: riffdb_storage_api::SnapshotIndexRangePageV1,
     _plan_pin: Arc<RowMaterializePlan>,
+    executor_id: u64,
     probe_hash: u64,
     request: SnapshotIndexRangeRequestV1,
     index_id: riffdb_types::IndexId,
@@ -3281,6 +3493,7 @@ impl ScanRowsCacheEntry for CachedRangeScanRows {
 struct CachedCoveredScanRows {
     _page_pin: riffdb_storage_api::SnapshotIndexRangePageV1,
     _plan_pin: Arc<CoveredScanPlan>,
+    executor_id: u64,
     probe_hash: u64,
     request: SnapshotIndexRangeRequestV1,
     index_id: riffdb_types::IndexId,

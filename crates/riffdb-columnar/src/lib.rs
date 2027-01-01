@@ -129,10 +129,10 @@ pub use outcome::{
 pub use prepared_generation::{PreparedColumnarGenerationRepository, PreparedColumnarGenerationV1};
 pub use query::{
     AggregateOp, AggregateValue, AnnExecutionStats, ColumnPredicate, ColumnarQueryRequest,
-    ColumnarTimeBucket, GroupBySpec, MAX_COLUMNAR_DISTINCT_VALUES_V1, NearestCandidate,
-    NearestCandidateAdmission, NearestQueryAdmissionError, NearestQueryRequest, NearestQueryResult,
-    NearestResultRow, NearestSearchKind, OrderSpec, QueryBudget, QueryError, QueryResult, QueryRow,
-    QueryRowPosition, QueryRows, QueryRowsPage, SortDirection,
+    ColumnarSnapshotRef, ColumnarTimeBucket, GroupBySpec, MAX_COLUMNAR_DISTINCT_VALUES_V1,
+    NearestCandidate, NearestCandidateAdmission, NearestQueryAdmissionError, NearestQueryRequest,
+    NearestQueryResult, NearestResultRow, NearestSearchKind, OrderSpec, QueryBudget, QueryError,
+    QueryResult, QueryRow, QueryRowPosition, QueryRows, QueryRowsPage, SortDirection,
     nearest_query_snapshot_with_admission, nearest_query_snapshot_with_cache, query_snapshot_page,
     query_snapshot_with_policy_admission,
 };

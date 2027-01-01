@@ -82,99 +82,204 @@ pub(super) fn execute(
             request.row_policy().as_ref(),
         )
         .map_err(map_vector_execution_error)?;
-    let mut evidence_frontier: Option<CommitSequence> = None;
-    let mut observed_stale_entities: Option<u64> = None;
-    let mut all_candidates = BTreeSet::new();
-    let mut current = BTreeSet::new();
-    let mut retained_evidences = Vec::new();
-    // Under row policy the freshness gate counts only admitted stale rows:
-    // a hidden row must not refuse or shape the caller's read (RAP-007).
-    let mut admitted_stale = BTreeSet::new();
-    let mut saw_policy_admission = false;
-    let mut reached_exact_end = false;
 
-    for evidence in evidence_pages {
-        let Some(page_frontier) = evidence.frontier() else {
-            return Err(VectorProjectionPortError::FreshnessUnsatisfied);
-        };
-        if let Some(expected) = evidence_frontier {
-            if page_frontier != expected {
-                return Err(VectorProjectionPortError::FreshnessUnsatisfied);
-            }
-        } else {
-            evidence_frontier = Some(page_frontier);
-        }
-        // `evidence.stale_entities()` is the partition-wide stale count from the
-        // single snapshot; record it once instead of multiplying by page count (F-153).
-        if let Some(expected_stale) = observed_stale_entities {
-            if evidence.stale_entities() != expected_stale {
-                return Err(VectorProjectionPortError::FreshnessUnsatisfied);
-            }
-        } else {
-            observed_stale_entities = Some(evidence.stale_entities());
-        }
-        let mut page_keys = BTreeSet::new();
-        for candidate in evidence.candidates() {
-            let key = candidate.entity_key().clone();
-            page_keys.insert(key.clone());
-            all_candidates.insert(key.clone());
-            // One frontier (ADR-0412 decision 2): the candidate is ranked with
-            // its vector at the published epoch, so it is admitted only when
-            // the current embedding write checked here at the head is the one
-            // that epoch reflects. A write after the epoch leaves it out of
-            // this answer rather than ranking an unchecked vector.
-            if candidate
-                .embedding_write()
-                .is_some_and(|(written, metadata)| {
-                    *written <= epoch && metadata == request.current_model()
-                })
-            {
-                current.insert(key);
-            }
-        }
-        if let Some(admission) = evidence.admission() {
-            if !admission.covers(request.entity(), &page_keys) {
-                return Err(VectorProjectionPortError::Integrity);
-            }
-            admitted_stale.extend(
-                evidence
-                    .candidates()
-                    .iter()
-                    .filter(|candidate| {
-                        admission.admits(candidate.entity_key()) && source_stale(candidate)
-                    })
-                    .map(|candidate| candidate.entity_key().clone()),
-            );
-            saw_policy_admission = true;
-        } else if saw_policy_admission || request.row_policy().protects(request.entity()) {
-            return Err(VectorProjectionPortError::Integrity);
-        }
-        let exact_end = evidence.exact_end();
-        if saw_policy_admission {
-            retained_evidences.push(evidence);
-        }
-        // A size bound, not a freshness condition (ADR-0412 decision 4): it is
-        // refused at once and never retried by the freshness wait.
-        if all_candidates.len() > candidate_ceiling {
-            return Err(VectorProjectionPortError::Unavailable);
-        }
-        if exact_end {
-            reached_exact_end = true;
-            break;
-        }
-    }
-
-    // The partition-wide count includes rows the caller cannot see, so it
-    // gates only a read with whole-partition authority.
-    let total_stale_entities = if saw_policy_admission {
-        u64::try_from(admitted_stale.len()).map_err(|_| VectorProjectionPortError::Integrity)?
+    // Fast path for unprotected warm queries: if every returned evidence page
+    // carries no row-policy proof and matches an already-validated immutable
+    // `(page_slice_ptrs, epoch, current_model, candidate_ceiling)` entry pinned
+    // by its `Arc<[VectorInspectionCandidateV1]>` handles, reuse the sorted
+    // `Arc<[EntityKey]>` without re-scanning or cloning 2,000 keys per query.
+    let unprotected_fast_hit = if !request.row_policy().protects(request.entity())
+        && !evidence_pages.is_empty()
+        && evidence_pages.iter().all(|page| page.admission().is_none())
+    {
+        lookup_prepared_unprotected_admission(
+            &evidence_pages,
+            epoch,
+            request.current_model(),
+            candidate_ceiling,
+        )
     } else {
-        observed_stale_entities.unwrap_or(0)
+        None
     };
 
-    let Some(evidence_head) = evidence_frontier else {
-        return Err(VectorProjectionPortError::FreshnessUnsatisfied);
-    };
+    let mut retained_evidences = Vec::new();
+    let (current, total_stale_entities, evidence_head, reached_exact_end, saw_policy_admission) =
+        if let Some(prepared) = unprotected_fast_hit {
+            (
+                Arc::clone(&prepared.current),
+                prepared.total_stale_entities,
+                prepared.evidence_head,
+                prepared.reached_exact_end,
+                false,
+            )
+        } else {
+            let mut evidence_frontier: Option<CommitSequence> = None;
+            let mut observed_stale_entities: Option<u64> = None;
+            let total_expected = evidence_pages
+                .iter()
+                .map(|page| page.candidates().len())
+                .sum::<usize>();
+            let strictly_ascending = {
+                let mut prev: Option<&EntityKey> = None;
+                let mut ascending = true;
+                'check: for evidence in &evidence_pages {
+                    for candidate in evidence.candidates() {
+                        let key = candidate.entity_key();
+                        if prev.is_some_and(|p| key <= p) {
+                            ascending = false;
+                            break 'check;
+                        }
+                        prev = Some(key);
+                    }
+                }
+                ascending
+            };
+            let mut all_candidates_count: usize = 0;
+            let mut all_candidates_dedup = (!strictly_ascending).then(BTreeSet::new);
+            let mut current: Vec<EntityKey> = Vec::with_capacity(total_expected);
+            let mut current_sorted = strictly_ascending;
+            // Under row policy the freshness gate counts only admitted stale rows:
+            // a hidden row must not refuse or shape the caller's read (RAP-007).
+            let mut admitted_stale = BTreeSet::new();
+            let mut saw_policy_admission = false;
+            let mut reached_exact_end = false;
+            let mut page_pins = Vec::with_capacity(evidence_pages.len());
+
+            for evidence in evidence_pages {
+                let Some(page_frontier) = evidence.frontier() else {
+                    return Err(VectorProjectionPortError::FreshnessUnsatisfied);
+                };
+                if let Some(expected) = evidence_frontier {
+                    if page_frontier != expected {
+                        return Err(VectorProjectionPortError::FreshnessUnsatisfied);
+                    }
+                } else {
+                    evidence_frontier = Some(page_frontier);
+                }
+                // `evidence.stale_entities()` is the partition-wide stale count from the
+                // single snapshot; record it once instead of multiplying by page count (F-153).
+                if let Some(expected_stale) = observed_stale_entities {
+                    if evidence.stale_entities() != expected_stale {
+                        return Err(VectorProjectionPortError::FreshnessUnsatisfied);
+                    }
+                } else {
+                    observed_stale_entities = Some(evidence.stale_entities());
+                }
+                let has_admission = evidence.admission().is_some();
+                if !has_admission {
+                    page_pins.push(Arc::clone(evidence.candidates_shared()));
+                }
+                let mut page_keys = has_admission.then(BTreeSet::new);
+                for candidate in evidence.candidates() {
+                    let key = candidate.entity_key();
+                    if let Some(keys) = page_keys.as_mut() {
+                        keys.insert(key.clone());
+                    }
+                    if let Some(dedup) = all_candidates_dedup.as_mut() {
+                        dedup.insert(key.clone());
+                    } else {
+                        all_candidates_count = all_candidates_count.saturating_add(1);
+                    }
+                    // One frontier (ADR-0412 decision 2): the candidate is ranked with
+                    // its vector at the published epoch, so it is admitted only when
+                    // the current embedding write checked here at the head is the one
+                    // that epoch reflects. A write after the epoch leaves it out of
+                    // this answer rather than ranking an unchecked vector.
+                    if candidate
+                        .embedding_write()
+                        .is_some_and(|(written, metadata)| {
+                            *written <= epoch && metadata == request.current_model()
+                        })
+                    {
+                        if current_sorted
+                            && current
+                                .last()
+                                .is_some_and(|last| key.as_bytes() <= last.as_bytes())
+                        {
+                            current_sorted = false;
+                        }
+                        current.push(key.clone());
+                    }
+                }
+                if let Some(admission) = evidence.admission() {
+                    let page_keys = page_keys
+                        .as_ref()
+                        .expect("populated when admission is some");
+                    if !admission.covers(request.entity(), page_keys) {
+                        return Err(VectorProjectionPortError::Integrity);
+                    }
+                    admitted_stale.extend(
+                        evidence
+                            .candidates()
+                            .iter()
+                            .filter(|candidate| {
+                                admission.admits(candidate.entity_key()) && source_stale(candidate)
+                            })
+                            .map(|candidate| candidate.entity_key().clone()),
+                    );
+                    saw_policy_admission = true;
+                } else if saw_policy_admission || request.row_policy().protects(request.entity()) {
+                    return Err(VectorProjectionPortError::Integrity);
+                }
+                let exact_end = evidence.exact_end();
+                if saw_policy_admission {
+                    retained_evidences.push(evidence);
+                }
+                // A size bound, not a freshness condition (ADR-0412 decision 4): it is
+                // refused at once and never retried by the freshness wait.
+                let total_distinct_candidates = all_candidates_dedup
+                    .as_ref()
+                    .map_or(all_candidates_count, BTreeSet::len);
+                if total_distinct_candidates > candidate_ceiling {
+                    return Err(VectorProjectionPortError::Unavailable);
+                }
+                if exact_end {
+                    reached_exact_end = true;
+                    break;
+                }
+            }
+            if !current_sorted {
+                current.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                current.dedup();
+            }
+
+            // The partition-wide count includes rows the caller cannot see, so it
+            // gates only a read with whole-partition authority.
+            let total_stale_entities = if saw_policy_admission {
+                u64::try_from(admitted_stale.len())
+                    .map_err(|_| VectorProjectionPortError::Integrity)?
+            } else {
+                observed_stale_entities.unwrap_or(0)
+            };
+
+            let Some(evidence_head) = evidence_frontier else {
+                return Err(VectorProjectionPortError::FreshnessUnsatisfied);
+            };
+            let current = Arc::new(current);
+            if !saw_policy_admission
+                && !request.row_policy().protects(request.entity())
+                && reached_exact_end
+                && !page_pins.is_empty()
+            {
+                insert_prepared_unprotected_admission(PreparedUnprotectedAdmission {
+                    page_pins,
+                    epoch,
+                    current_model: request.current_model().clone(),
+                    candidate_ceiling,
+                    evidence_head,
+                    total_stale_entities,
+                    reached_exact_end,
+                    current: Arc::clone(&current),
+                });
+            }
+            (
+                current,
+                total_stale_entities,
+                evidence_head,
+                reached_exact_end,
+                saw_policy_admission,
+            )
+        };
     if evidence_head < epoch {
         return Err(VectorProjectionPortError::Integrity);
     }
@@ -214,6 +319,7 @@ pub(super) fn execute(
         entity: request.entity(),
         key_schema: observation.definition().primary_key_schema(),
         current,
+        cursor: 0,
         policy_pages: saw_policy_admission.then_some(policy_pages.as_slice()),
     };
     let nearest_request = NearestQueryRequest {
@@ -232,7 +338,7 @@ pub(super) fn execute(
         cache.and_then(|(_, generation)| graph_context(&request, &observation, generation));
     let nearest = riffdb_columnar::nearest_query_snapshot_with_cache(
         observation.definition(),
-        observation.snapshot().as_ref(),
+        observation.snapshot(),
         &nearest_request,
         &mut admission,
         cache
@@ -245,6 +351,126 @@ pub(super) fn execute(
         observation.published_frontier().clone(),
         observation.head().clone(),
     ))
+}
+
+/// Bounded cache of validated, unprotected current-model entity key sets pinned
+/// to the exact immutable `Arc<[VectorInspectionCandidateV1]>` pages returned
+/// by `inspect_vector_evidence_bounded`. Because the cache retains `Arc` pins
+/// to every candidate page slice, a pointer match guarantees identical evidence.
+const MAX_PREPARED_UNPROTECTED_ADMISSIONS: usize = 32;
+
+struct PreparedUnprotectedAdmission {
+    page_pins: Vec<Arc<[riffdb_query_executor::VectorInspectionCandidateV1]>>,
+    epoch: CommitSequence,
+    current_model: riffdb_types::EmbeddingMetadata,
+    candidate_ceiling: usize,
+    evidence_head: CommitSequence,
+    total_stale_entities: u64,
+    reached_exact_end: bool,
+    current: Arc<Vec<EntityKey>>,
+}
+
+impl PreparedUnprotectedAdmission {
+    fn matches(
+        &self,
+        evidence_pages: &[riffdb_query_executor::VectorInspectionSnapshotV1],
+        epoch: CommitSequence,
+        current_model: &riffdb_types::EmbeddingMetadata,
+        candidate_ceiling: usize,
+    ) -> bool {
+        if self.epoch != epoch
+            || self.candidate_ceiling != candidate_ceiling
+            || &self.current_model != current_model
+            || self.page_pins.len() != evidence_pages.len()
+        {
+            return false;
+        }
+        for (pin, page) in self.page_pins.iter().zip(evidence_pages.iter()) {
+            if !Arc::ptr_eq(pin, page.candidates_shared())
+                || page.frontier() != Some(self.evidence_head)
+                || page.stale_entities() != self.total_stale_entities
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+static SHARED_PREPARED_UNPROTECTED_ADMISSIONS: std::sync::OnceLock<
+    std::sync::RwLock<Vec<Arc<PreparedUnprotectedAdmission>>>,
+> = std::sync::OnceLock::new();
+
+fn shared_prepared_unprotected_admissions()
+-> &'static std::sync::RwLock<Vec<Arc<PreparedUnprotectedAdmission>>> {
+    SHARED_PREPARED_UNPROTECTED_ADMISSIONS.get_or_init(|| {
+        std::sync::RwLock::new(Vec::with_capacity(MAX_PREPARED_UNPROTECTED_ADMISSIONS))
+    })
+}
+
+std::thread_local! {
+    static LOCAL_PREPARED_UNPROTECTED_ADMISSIONS: std::cell::RefCell<
+        Vec<Arc<PreparedUnprotectedAdmission>>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn lookup_prepared_unprotected_admission(
+    evidence_pages: &[riffdb_query_executor::VectorInspectionSnapshotV1],
+    epoch: CommitSequence,
+    current_model: &riffdb_types::EmbeddingMetadata,
+    candidate_ceiling: usize,
+) -> Option<Arc<PreparedUnprotectedAdmission>> {
+    if let Some(hit) = LOCAL_PREPARED_UNPROTECTED_ADMISSIONS.with(|cell| {
+        let guard = cell.try_borrow().ok()?;
+        guard
+            .iter()
+            .rev()
+            .find(|entry| entry.matches(evidence_pages, epoch, current_model, candidate_ceiling))
+            .cloned()
+    }) {
+        return Some(hit);
+    }
+    let shared_hit = shared_prepared_unprotected_admissions()
+        .read()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .iter()
+                .rev()
+                .find(|entry| {
+                    entry.matches(evidence_pages, epoch, current_model, candidate_ceiling)
+                })
+                .cloned()
+        });
+    if let Some(ref hit) = shared_hit {
+        LOCAL_PREPARED_UNPROTECTED_ADMISSIONS.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if guard.len() >= MAX_PREPARED_UNPROTECTED_ADMISSIONS {
+                    guard.remove(0);
+                }
+                guard.push(Arc::clone(hit));
+            }
+        });
+    }
+    shared_hit
+}
+
+fn insert_prepared_unprotected_admission(entry: PreparedUnprotectedAdmission) {
+    let entry = Arc::new(entry);
+    if let Ok(mut guard) = shared_prepared_unprotected_admissions().write() {
+        if guard.len() >= MAX_PREPARED_UNPROTECTED_ADMISSIONS {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&entry));
+    }
+    LOCAL_PREPARED_UNPROTECTED_ADMISSIONS.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if guard.len() >= MAX_PREPARED_UNPROTECTED_ADMISSIONS {
+                guard.remove(0);
+            }
+            guard.push(entry);
+        }
+    });
 }
 
 /// Whether a candidate's declared source fields were written after its
