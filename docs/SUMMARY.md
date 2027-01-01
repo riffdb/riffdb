@@ -47,6 +47,8 @@
 - [Contextual Agent Subscriptions](reactive/CONTEXTUAL-SUBSCRIPTIONS.md)
 - [Safe Application Profiles](getting-started/SAFE-APPLICATION-PROFILES.md)
 - [Compiled Framework Profiles](integrations/COMPILED-FRAMEWORK-PROFILES.md)
+- [Reliable Cross-System Authorization Writes](integrations/RELIABLE-CROSS-SYSTEM-AUTHORIZATION.md)
+- [Scalable Permission-Filtered Listing](integrations/PERMISSION-FILTERED-LISTING.md)
 - [Authoring Diagnostics](getting-started/AUTHORING-DIAGNOSTICS.md)
 - [Contract and RiffQL Editor Tooling](getting-started/EDITOR-TOOLING.md)
 - [Application Errors](getting-started/APPLICATION-ERRORS.md)

@@ -147,3 +147,171 @@ Recovery actions are guidance constrained by the operation:
 Generated command helpers retain RiffDB's uncertainty rules. Translating a
 kernel command failure into application context does not make an unsafe retry
 safe.
+
+## HTTP error-mapping cookbook
+
+When exposing RiffDB commands and named queries behind an HTTP API (Express,
+Next.js, Axum, Go `net/http`, FastAPI), distinguish **declared business
+outcomes** from **`RiffDbApplicationError` failures**:
+
+- **Declared business outcomes** (`NotFound`, `StaleRevision`, `AlreadyExists`,
+  `InsufficientBalance`) return normally inside `TypedCommandResult.outcome` or
+  `TypedQueryResult.value`—they are **not** thrown as transport errors.
+- **`RiffDbApplicationError` failures** are structured errors with a closed
+  `code`, `category`, `recovery_action`, `fixes`, and opaque `trace_id` /
+  `incident_id` correlation identifiers.
+
+### Recommended HTTP status mapping
+
+| Condition | RiffDB signal | Suggested HTTP status | Notes |
+|---|---|---|---|
+| **Invalid input** | `RDB-INPUT-0101` (`InputInvalid`), `RDB-APP-0001` (`InvalidRequest`), `RDB-CURSOR-0101` (`CursorInvalid`), or client-side `InputBudgetError` | `400 Bad Request` | Return `recovery_action: "correct_request"`; never retry unchanged input. |
+| **Unauthorized operation** | `RDB-AUTH-0214` (`AuthorizationDenied`), `RDB-AUTH-0215` (`CapabilityRevoked`) | `403 Forbidden` | Return `401 Unauthorized` only when the caller failed your HTTP authentication layer before reaching RiffDB. Omit internal capability details. |
+| **Missing entity** | Declared `NotFound` / `TodoMissing` outcome on `one` query or `mutate` command | `404 Not Found` | Normal typed outcome, not an exception. Keep row-policy absence indistinguishable from missing rows. |
+| **Stale revision** | Declared `StaleRevision` / `AlreadyClaimed` / `AlreadyExists` outcome | `409 Conflict` | Include the current revision only when your contract outcome explicitly returns it so the caller can re-read and retry. |
+| **Idempotency key reused with different input** | `RDB-COMMAND-0101` (`IdempotencyKeyReuse`) | `409 Conflict` or `422 Unprocessable Entity` | Never generate a silent retry on the server—the caller must inspect whether the original write already succeeded or submit a fresh `idempotency_key` for the new payload. |
+| **Retryable infrastructure or freshness failure** | `RDB-STORAGE-0101`, `RDB-CAPACITY-0101`, `RDB-QUERY-0102`, `RDB-PROJECTION-0101`, `RDB-PROJECTION-0103`, `RDB-REP-0101`, `RDB-REP-0102`, `RDB-UNCERTAIN-0101` | `503 Service Unavailable` | Include `Retry-After` for bounded backoff. For `RDB-UNCERTAIN-0101`, preserve `recovery_action: "resolve_with_same_idempotency_key"` so clients replay with the **same** idempotency key. |
+| **Operator-action capacity or contract drift** | `RDB-CAPACITY-0102`, `RDB-CONTRACT-0101`, `RDB-MODULE-0101`, `RDB-INTERNAL-0001` | `500 Internal Server Error` or `503 Service Unavailable` | Surface only opaque `trace_id` and `incident_id` for operator correlation; never expose internal causes or stack traces. |
+
+### Preserving recovery actions and correlation IDs
+
+Return a consistent JSON error envelope and mirror correlation identifiers into
+response headers (`X-Trace-Id`, `X-Incident-Id`) so support logs and browser
+requests correlate cleanly without leaking values:
+
+```ts
+import {
+  DriverApplicationError,
+  InputBudgetError,
+} from "@riffdb/application";
+
+export interface HttpErrorResponse {
+  readonly status: number;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: {
+    readonly code: string;
+    readonly message: string;
+    readonly recovery_action: string;
+    readonly fixes?: ReadonlyArray<string>;
+    readonly trace_id?: string;
+    readonly incident_id?: string;
+  };
+}
+
+export function mapRiffDbErrorToHttp(err: unknown): HttpErrorResponse {
+  if (err instanceof InputBudgetError) {
+    return {
+      status: 400,
+      headers: {},
+      body: {
+        code: "RDB-INPUT-0101",
+        message: "request input exceeds compiled bounds",
+        recovery_action: "correct_request",
+      },
+    };
+  }
+
+  if (err instanceof DriverApplicationError) {
+    const d = err.details;
+    const headers: Record<string, string> = {};
+    if (d.traceId !== undefined) headers["X-Trace-Id"] = d.traceId;
+    if (d.incidentId !== undefined) headers["X-Incident-Id"] = d.incidentId;
+
+    let status = 500;
+    switch (d.code) {
+      case "RDB-INPUT-0101":
+      case "RDB-APP-0001":
+      case "RDB-CURSOR-0101":
+      case "RDB-QUERY-0101":
+        status = 400;
+        break;
+      case "RDB-AUTH-0214":
+      case "RDB-AUTH-0215":
+        status = 403;
+        break;
+      case "RDB-COMMAND-0101":
+        status = 409; // or 422 when your API reserves 409 strictly for revision conflicts
+        break;
+      case "RDB-STORAGE-0101":
+      case "RDB-CAPACITY-0101":
+      case "RDB-QUERY-0102":
+      case "RDB-PROJECTION-0101":
+      case "RDB-PROJECTION-0103":
+      case "RDB-REP-0101":
+      case "RDB-REP-0102":
+      case "RDB-UNCERTAIN-0101":
+        status = 503;
+        headers["Retry-After"] = "1";
+        break;
+      case "RDB-APP-0003":
+        status = 504;
+        break;
+    }
+
+    return {
+      status,
+      headers,
+      body: {
+        code: d.code,
+        message: d.message,
+        recovery_action: d.recoveryAction,
+        ...(d.fixes.length > 0 ? { fixes: d.fixes } : {}),
+        ...(d.traceId !== undefined ? { trace_id: d.traceId } : {}),
+        ...(d.incidentId !== undefined ? { incident_id: d.incidentId } : {}),
+      },
+    };
+  }
+
+  return {
+    status: 500,
+    headers: {},
+    body: {
+      code: "RDB-INTERNAL-0001",
+      message: "internal server error",
+      recovery_action: "contact_operator",
+    },
+  };
+}
+```
+
+Handle declared command and query outcomes explicitly in the route handler
+before falling back to `mapRiffDbErrorToHttp`:
+
+```ts
+try {
+  const result = await client.updateTodo({
+    idempotency_key: req.header("Idempotency-Key")!,
+    org_id: req.auth.orgId,
+    todo_id: req.params.todoId,
+    expected_revision: BigInt(req.body.expected_revision),
+    title: req.body.title ?? null,
+    due_date: req.body.due_date,
+  });
+
+  switch (result.outcome.outcome) {
+    case "Updated":
+      return res.status(200).json(result.outcome);
+    case "NotFound":
+      return res.status(404).json({
+        code: "TODO_NOT_FOUND",
+        message: "todo not found",
+        recovery_action: "none",
+      });
+    case "StaleRevision":
+      return res.status(409).json({
+        code: "STALE_REVISION",
+        message: "todo was modified concurrently; re-read and retry",
+        current_revision: result.outcome.actual_revision.toString(),
+        recovery_action: "refresh_and_retry",
+      });
+  }
+} catch (err) {
+  const mapped = mapRiffDbErrorToHttp(err);
+  return res.status(mapped.status).set(mapped.headers).json(mapped.body);
+}
+```
+
+In Rust (Axum), Python (FastAPI), and Go (`net/http`), apply the exact same
+switch over `ApplicationErrorCode` (`err.code()`, `err.recovery_action()`,
+`err.trace_id()`, `err.incident_id()`) so every service preserves identical HTTP
+status semantics and correlation headers.
