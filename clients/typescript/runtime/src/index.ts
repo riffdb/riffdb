@@ -35,8 +35,27 @@ export type ApplicationValueSchema =
   | { readonly kind: "money"; readonly precision?: number; readonly scale?: number; readonly currency?: string }
   | { readonly kind: "enum"; readonly typeId?: number; readonly variants?: Readonly<Record<string, number>> }
   | { readonly kind: "optional"; readonly value: ApplicationValueSchema }
+  | { readonly kind: "patch"; readonly value: ApplicationValueSchema }
   | { readonly kind: "list"; readonly value: ApplicationValueSchema; readonly minimum?: number; readonly maximum?: number; readonly unique?: boolean; readonly aggregateCanonicalElementBytes?: number }
   | { readonly kind: "record"; readonly fields: ReadonlyArray<{ readonly name: string; readonly schema: ApplicationValueSchema; readonly wireId?: number; readonly defaulted?: boolean }> };
+
+/** Closed three-state patch input for nullable command fields (ADR-0453). */
+export type Patch<T> =
+  | { readonly op: "keep" }
+  | { readonly op: "clear" }
+  | { readonly op: "set"; readonly value: T };
+
+export function patchKeep<T = never>(): Patch<T> {
+  return { op: "keep" };
+}
+
+export function patchClear<T = never>(): Patch<T> {
+  return { op: "clear" };
+}
+
+export function patchSet<T>(value: T): Patch<T> {
+  return { op: "set", value };
+}
 
 export type InputBudgetCause = "collection_count" | "individual_value_bytes" | "aggregate_canonical_element_bytes";
 export interface InputBudgetPath { readonly collection: string; readonly index?: number; readonly leaf?: string }
@@ -1943,6 +1962,27 @@ function encodeDriverValue(value: unknown, schema: ApplicationValueSchema, budge
   if (schema.kind === "optional") {
     return value === null || value === undefined ? { type: "null" } : encodeDriverValue(value, schema.value, budgetPath);
   }
+  if (schema.kind === "patch") {
+    const input = exactObject(value);
+    const keys = Object.keys(input);
+    if (input.op === "keep" || input.op === "clear") {
+      if (keys.length !== 1) throw new Error("invalid generated RiffDB patch input");
+      return { type: "record", value: { op: { type: "string", value: input.op } } };
+    }
+    if (input.op === "set") {
+      if (keys.length !== 2 || !Object.prototype.hasOwnProperty.call(input, "value") || input.value === undefined) {
+        throw new Error("invalid generated RiffDB patch input");
+      }
+      return {
+        type: "record",
+        value: {
+          op: { type: "string", value: "set" },
+          value: encodeDriverValue(input.value, schema.value, budgetPath),
+        },
+      };
+    }
+    throw new Error("invalid generated RiffDB patch input");
+  }
   if (schema.kind === "list") {
     if (!Array.isArray(value)
         || value.length < (schema.minimum ?? 0)
@@ -2184,6 +2224,7 @@ function decodeDriverCommandResult<I, R>(
 
 function decodeDriverValue(value: DriverValue, schema: ApplicationValueSchema): unknown {
   if (schema.kind === "optional") return value.type === "null" ? null : decodeDriverValue(value, schema.value);
+  if (schema.kind === "patch") throw new Error("patch values are command inputs only");
   if (schema.kind === "list") {
     if (value.type !== "list"
         || value.value.length < (schema.minimum ?? 0)
@@ -2350,6 +2391,21 @@ function encodeValue(value: unknown, schema: ApplicationValueSchema, budgetPath?
   if (schema.kind === "optional") {
     return value === null || value === undefined ? null : encodeValue(value, schema.value, budgetPath);
   }
+  if (schema.kind === "patch") {
+    const input = exactObject(value);
+    const keys = Object.keys(input);
+    if (input.op === "keep" || input.op === "clear") {
+      if (keys.length !== 1) throw new Error("invalid generated application input");
+      return { op: input.op };
+    }
+    if (input.op === "set") {
+      if (keys.length !== 2 || !Object.prototype.hasOwnProperty.call(input, "value") || input.value === undefined) {
+        throw new Error("invalid generated application input");
+      }
+      return { op: "set", value: encodeValue(input.value, schema.value, budgetPath) };
+    }
+    throw new Error("invalid generated application input");
+  }
   if (schema.kind === "list") {
     if (!Array.isArray(value)
         || (schema.minimum !== undefined && value.length < schema.minimum)
@@ -2471,6 +2527,12 @@ function encodeValue(value: unknown, schema: ApplicationValueSchema, budgetPath?
 function canonicalValueEncodedLength(value: unknown, schema: ApplicationValueSchema): number {
   if (schema.kind === "optional") {
     return value === null || value === undefined ? 2 : canonicalValueEncodedLength(value, schema.value);
+  }
+  if (schema.kind === "patch") {
+    const input = exactObject(value);
+    if (input.op === "keep" || input.op === "clear") return 20;
+    if (input.op === "set") return 20 + 4 + canonicalValueEncodedLength(input.value, schema.value);
+    throw new Error("invalid generated application input");
   }
   if (schema.kind === "list") {
     if (!Array.isArray(value)) throw new Error("invalid generated application input");
@@ -2621,6 +2683,7 @@ function decodeDecimal(input: Record<string, unknown>): {
 
 function decodePlain(value: unknown, schema: ApplicationValueSchema): unknown {
   if (schema.kind === "optional") return value === null ? null : decodePlain(value, schema.value);
+  if (schema.kind === "patch") throw new Error("patch values are command inputs only");
   if (schema.kind === "list") {
     if (!Array.isArray(value)
         || (schema.minimum !== undefined && value.length < schema.minimum)
@@ -2881,6 +2944,7 @@ function encodeCliReactiveValue(value: unknown, schema: ApplicationValueSchema):
     case "limit":
       return { type: "u64", value: String(boundedInteger(value, 1, limitMaximum(schema))) };
     case "optional":
+    case "patch":
     case "list":
     case "record":
       throw new Error("invalid reactive parameter schema");

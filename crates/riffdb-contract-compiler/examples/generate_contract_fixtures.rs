@@ -2175,7 +2175,8 @@ fn fixture_projection_value(
         ValueTypeTag::Optional
         | ValueTypeTag::List
         | ValueTypeTag::Record
-        | ValueTypeTag::Vector => {
+        | ValueTypeTag::Vector
+        | ValueTypeTag::Patch => {
             return Err("projection fixture encountered a non-scalar group component".into());
         }
     };
@@ -2494,6 +2495,10 @@ fn value_type(value: &ValueType) -> String {
                 .expect("vector type has a dimension")
                 .get()
         ),
+        ValueTypeTag::Patch => format!(
+            "patch<{}>",
+            value_type(value.patch_inner().expect("patch type has an inner type"))
+        ),
     }
 }
 
@@ -2549,6 +2554,7 @@ fn binary_operator(operator: BinaryOperator) -> &'static str {
         BinaryOperator::And => "and",
         BinaryOperator::Or => "or",
         BinaryOperator::Coalesce => "coalesce",
+        BinaryOperator::ApplyPatch => "apply-patch",
     }
 }
 

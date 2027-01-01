@@ -251,6 +251,8 @@ pub(crate) enum Token {
     Exists,
     #[token("coalesce")]
     Coalesce,
+    #[token("apply_patch")]
+    ApplyPatch,
     #[token("role")]
     Role,
     #[token("saga")]
@@ -704,6 +706,7 @@ impl Token {
             Self::Not => "not",
             Self::Exists => "exists",
             Self::Coalesce => "coalesce",
+            Self::ApplyPatch => "apply_patch",
             Self::Role => "role",
             Self::Saga => "saga",
             Self::ExecutionRole => "execution_role",

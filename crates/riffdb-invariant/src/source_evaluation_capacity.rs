@@ -98,7 +98,8 @@ fn value_clone(
             | BinaryOperator::GreaterEqual
             | BinaryOperator::And
             | BinaryOperator::Or
-            | BinaryOperator::Coalesce => Ok(0),
+            | BinaryOperator::Coalesce
+            | BinaryOperator::ApplyPatch => Ok(0),
         },
         ExpressionKind::TransactionTime | ExpressionKind::TransactionDate => Ok(0),
         ExpressionKind::InputField(_)

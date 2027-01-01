@@ -341,8 +341,9 @@ fn list_and_detail_choose_expected_physical_accesses() {
             | QueryAccessKind::ExpansionIndex { .. }
             | QueryAccessKind::PartitionSetIndex { .. }
             | QueryAccessKind::DependentPointBatch { .. } => step.maximum_rows(),
-            QueryAccessKind::Nearest { .. } => 0,
-            QueryAccessKind::CandidateRootHydration { .. }
+            QueryAccessKind::Nearest { .. }
+            | QueryAccessKind::PrimaryKeyRange { .. }
+            | QueryAccessKind::CandidateRootHydration { .. }
             | QueryAccessKind::LongPatternCandidate { .. } => 0,
         })
         .sum::<u64>();

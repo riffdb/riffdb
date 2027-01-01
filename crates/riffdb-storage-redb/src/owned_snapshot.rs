@@ -26,13 +26,13 @@ use riffdb_storage_api::{
     FilteredAuthoritativeIndexScanRequest, FilteredAuthoritativeScanReader, IdempotencyIdentity,
     IndexEpochPosition, IndexPartitionFilterScope, IndexRangeEntry, MAX_COMMIT_SCAN_PAGE_BYTES,
     MAX_INDEX_SCAN_INSPECTED_BYTES, MAX_INDEX_SCAN_INSPECTED_ENTRIES, MAX_SCAN_PAGE_BYTES,
-    OwnedSnapshotReader, PartitionIndexTarget, ReadSnapshot, SnapshotFenceReader,
-    SnapshotIndexDirectionV1, SnapshotIndexRangePageV1, SnapshotIndexRangeRequestV1,
-    SnapshotReader, SnapshotRequest, StorageError, StorageErrorKind, StoredCommitRecordV1,
-    StoredDurableEventV1, StoredEntityRecordV1, StoredOutcomeV1, StoredProvenanceRecordV1,
-    VectorEvidenceIndexPageV1, VectorEvidenceIndexRepository, VectorEvidenceIndexScanRequestV1,
-    VectorHealthObservationV1, VectorObservationCountsV1, VectorObservationRepository,
-    VectorObservationTargetV1,
+    OwnedSnapshotReader, PartitionIndexTarget, ReadSnapshot, SnapshotEntityRangePageV1,
+    SnapshotFenceReader, SnapshotIndexDirectionV1, SnapshotIndexRangePageV1,
+    SnapshotIndexRangeRequestV1, SnapshotReader, SnapshotRequest, StorageError, StorageErrorKind,
+    StoredCommitRecordV1, StoredDurableEventV1, StoredEntityRecordV1, StoredOutcomeV1,
+    StoredProvenanceRecordV1, VectorEvidenceIndexPageV1, VectorEvidenceIndexRepository,
+    VectorEvidenceIndexScanRequestV1, VectorHealthObservationV1, VectorObservationCountsV1,
+    VectorObservationRepository, VectorObservationTargetV1,
 };
 use riffdb_types::{CommitSequence, ContractLineage, EventId, FrontierPosition, ProvenanceId};
 
@@ -434,6 +434,67 @@ impl SnapshotFenceReader for RedbOwnedSnapshot {
                 }
                 SnapshotIndexRangePageV1::new(request, entries, has_more).map_err(value_error)
             })
+    }
+
+    fn scan_snapshot_entity_range(
+        &self,
+        request: SnapshotIndexRangeRequestV1,
+    ) -> Result<SnapshotEntityRangePageV1, StorageError> {
+        self.verify_snapshot_custody()?;
+        let wanted = usize::from(request.limit().get());
+        let mut upper = request.upper().to_vec();
+        if request.upper_inclusive() {
+            upper.push(0);
+        }
+        let lower = request.lower();
+        let raw = match request.direction() {
+            SnapshotIndexDirectionV1::Forward => self.access.read_range(
+                JournalTable::Entities,
+                request.after().unwrap_or(lower),
+                &upper,
+                wanted.saturating_add(2),
+            )?,
+            SnapshotIndexDirectionV1::Reverse => self.access.read_range_reverse(
+                JournalTable::Entities,
+                lower,
+                request.after().unwrap_or(upper.as_slice()),
+                wanted.saturating_add(2),
+            )?,
+        };
+        let mut entries = Vec::with_capacity(wanted);
+        let mut encoded_bytes = 0usize;
+        let mut has_more = false;
+        for (physical, encoded) in raw {
+            if request
+                .after()
+                .is_some_and(|after| after == physical.as_ref())
+                || (!request.lower_inclusive() && physical.as_ref() == request.lower())
+                || (!request.upper_inclusive() && physical.as_ref() == request.upper())
+            {
+                continue;
+            }
+            if entries.len() == wanted {
+                has_more = true;
+                break;
+            }
+            let record = decode_entity_record_v1(&encoded)?;
+            if record.value().target().key().as_bytes() != physical.as_ref() {
+                return Err(corrupt());
+            }
+            let next_bytes = encoded_bytes
+                .checked_add(record.encoded_content_charge().get())
+                .ok_or_else(corrupt)?;
+            if next_bytes > MAX_SCAN_PAGE_BYTES {
+                if entries.is_empty() {
+                    return Err(limit_exceeded());
+                }
+                has_more = true;
+                break;
+            }
+            encoded_bytes = next_bytes;
+            entries.push(record);
+        }
+        SnapshotEntityRangePageV1::new(&request, entries, has_more).map_err(value_error)
     }
 
     fn stream_snapshot_index_range_raw(

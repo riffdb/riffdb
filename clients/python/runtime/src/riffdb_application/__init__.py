@@ -64,6 +64,38 @@ class Timestamp:
 
 
 @dataclass(frozen=True, slots=True)
+class Patch(Generic[T]):
+    """Closed three-state patch input for nullable command fields (ADR-0453)."""
+
+    op: Literal["keep", "clear", "set"]
+    value: T | None = None
+
+    def __post_init__(self) -> None:
+        if self.op in ("keep", "clear"):
+            if self.value is not None:
+                raise InvalidInput(f"RiffDB Patch.{self.op}() does not accept a value")
+        elif self.op == "set":
+            if self.value is None:
+                raise InvalidInput("RiffDB Patch.set() requires a non-None value")
+        else:
+            raise InvalidInput("RiffDB Patch op must be 'keep', 'clear', or 'set'")
+
+    @classmethod
+    def keep(cls) -> Patch[T]:
+        return cls("keep")
+
+    @classmethod
+    def clear(cls) -> Patch[T]:
+        return cls("clear")
+
+    @classmethod
+    def set(cls, value: T) -> Patch[T]:
+        if value is None:
+            raise InvalidInput("RiffDB Patch.set() requires a non-None value")
+        return cls("set", value)
+
+
+@dataclass(frozen=True, slots=True)
 class Money:
     currency: str
     amount: Decimal
@@ -1874,6 +1906,7 @@ __all__ = [
     "Money",
     "OutcomeRecoveryUnsupported",
     "OutcomeUnknown",
+    "Patch",
     "ProtocolError",
     "QueryOptions",
     "QueryConsistency",

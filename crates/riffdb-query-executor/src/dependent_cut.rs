@@ -183,6 +183,7 @@ pub(crate) fn cut_binding(
             matches!(
                 step.access(),
                 riffdb_query_ir::QueryAccessKind::Index { .. }
+                    | riffdb_query_ir::QueryAccessKind::PrimaryKeyRange { .. }
             )
         })
         .map(|step| step.binding().to_owned())

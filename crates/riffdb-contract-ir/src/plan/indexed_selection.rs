@@ -151,6 +151,24 @@ impl CommandPlan {
     pub fn requires_ir_v26(&self) -> bool {
         self.indexed_selection().is_some()
     }
+    /// Three-state `patch<T>` command inputs and `apply_patch` expressions require V28 (`ADR-0453`).
+    #[must_use]
+    pub fn requires_ir_v28(&self) -> bool {
+        self.input
+            .record()
+            .fields()
+            .iter()
+            .any(|field| field.value_type().is_patch())
+            || self.expressions().nodes().iter().any(|node| {
+                matches!(
+                    node.kind(),
+                    crate::ExpressionKind::Binary {
+                        operator: crate::BinaryOperator::ApplyPatch,
+                        ..
+                    }
+                )
+            })
+    }
 }
 
 fn invalid_selection() -> IrValidationError {

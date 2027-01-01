@@ -62,6 +62,14 @@ types:
   plus contract-declared `enum` types and `Entity.field` reference types.
 - **Containers and specialized fields:** `optional<T>`, `list<T, N>`, and
   `vector_field<N, metric, ...>`.
+- **Command-only three-state patch inputs (`ADR-0453`):** `patch<T>` (where `T`
+  is a non-optional, non-patch, non-vector scalar or value type) is permitted
+  exclusively on top-level `command` inputs and applied to a matching
+  `optional<T>` entity field via `apply_patch(patch_input, entity.field)` to
+  atomically **keep** (`{"op":"keep"}`), **clear** (`{"op":"clear"}`), or
+  **set** (`{"op":"set","value":...}`) in one command. `patch<T>` is rejected
+  on entity fields, event fields, query parameters, and nested inside
+  `optional<...>` or `list<...>`.
 
 32-bit integer types (`u32`, `i32`) and IEEE floating-point types (`f32`, `f64`)
 are not part of the contract language — use `u64` or `i64` for integers and
@@ -275,20 +283,28 @@ whole shape rather than the part that failed. The conditions most often missed:
 
 ### Primary key vs. explicit secondary indexes
 
-An entity's `key (...)` (primary key) satisfies **only** complete-key equality
-point lookups (`one` / `maybe` where every primary-key field is constrained by
-`==`) and bounded dependent primary-key batches (`in`).
+An entity's `key (...)` (primary key) satisfies complete-key equality point
+lookups (`one` / `maybe` where every primary-key field is constrained by `==`),
+bounded dependent primary-key batches (`in`), and — for fixed-width
+byte-order-preserving primary-key suffixes (`bool`, `i64`, `u64`, `timestamp`,
+`date`, `uuid`, `enum`) — direct primary-key-prefix ordered `many` range scans
+(`ADR-0452`) without declaring a redundant secondary index:
 
-Ordered `many` reads **never** scan the primary-key entity table directly: every
-`many` query requires an explicit `index ... (...)` on the entity whose leading
-components satisfy all `where` predicates and whose remaining suffix matches the
-complete `order by` clause (in wholly forward or wholly reverse direction,
-including deterministic tie-breaker fields). Even when a `many` query filters by
-the partition key and orders by the remaining primary-key column (for example,
-`where owner_id == $owner_id order by category_id asc`), declare an explicit
-secondary index such as `index by_owner (owner_id, category_id)`. When no
-declared index matches, compilation fails closed with `RDB-QP003` and suggests a
-concrete index declaration you can paste into the entity block.
+- If a `many` query constrains a leading prefix of `key (...)` (including the
+  partition key) with `==`, optionally adds a range predicate on the next key
+  component, consumes every `where` predicate through those primary-key
+  components, and orders by the remaining fixed-width primary-key suffix (in
+  wholly `asc` or wholly `desc` direction), the compiler plans a direct
+  `PrimaryKeyRange` scan over `ENTITIES` with zero secondary-index lookups and
+  zero point reads.
+- Explicit `index ... (...)` declarations remain required whenever a `many`
+  query filters or orders by non-key fields, orders or range-filters a
+  variable-length `string`/`bytes` primary-key component (which uses
+  length-prefixed encoding and requires `text_key`), uses a covering projection
+  (`cover (...)`), or uses `presence(...)`. When no declared index or
+  primary-key-prefix scan matches, compilation fails closed with `RDB-QP003`
+  and suggests a concrete index declaration you can paste into the entity
+  block.
 
 Indexes used by null/existence and text-prefix RiffQL predicates declare their
 physical semantics in the contract:

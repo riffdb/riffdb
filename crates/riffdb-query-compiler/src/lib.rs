@@ -3234,6 +3234,9 @@ impl<'a> Planner<'a> {
                 QueryAccessKind::Point { key_fields } => {
                     predicate_fields.extend(key_fields.iter().cloned());
                 }
+                QueryAccessKind::PrimaryKeyRange { key_fields, .. } => {
+                    predicate_fields.extend(key_fields.iter().cloned());
+                }
                 QueryAccessKind::DependentPointBatch { key_fields, .. } => {
                     predicate_fields.extend(key_fields.iter().cloned());
                 }
@@ -3383,7 +3386,9 @@ impl<'a> Planner<'a> {
                 _ => None,
             };
             let index_key_schema = match &access {
-                QueryAccessKind::Point { .. } | QueryAccessKind::DependentPointBatch { .. } => None,
+                QueryAccessKind::Point { .. }
+                | QueryAccessKind::PrimaryKeyRange { .. }
+                | QueryAccessKind::DependentPointBatch { .. } => None,
                 QueryAccessKind::Index { index, .. }
                 | QueryAccessKind::ExpansionIndex { index, .. }
                 | QueryAccessKind::PartitionSetIndex { index, .. } => entity
@@ -4578,6 +4583,10 @@ impl QueryCostAccumulator {
                 self.point_reads = checked_cost_add(self.point_reads, rows, self.primary_span)?;
                 self.dependent_keys =
                     checked_cost_add(self.dependent_keys, rows, self.primary_span)?;
+            }
+            QueryAccessKind::PrimaryKeyRange { .. } => {
+                self.scanned_index_rows =
+                    checked_cost_add(self.scanned_index_rows, rows, self.primary_span)?;
             }
             QueryAccessKind::Index { .. } => {
                 self.scanned_index_rows =
@@ -5825,6 +5834,18 @@ fn choose_access(
         ));
     }
 
+    if let Some(candidate) = primary_key_range_access_candidate(
+        entity,
+        comparisons,
+        binding,
+        &order_fields,
+        first_direction,
+        mixed_order,
+        context.finite_partition_route,
+    ) {
+        return Ok((candidate, None));
+    }
+
     if !context.finite_partition_route && mixed_order {
         return Err(one(
             PlannerDiagnosticCode::Unordered,
@@ -5925,6 +5946,128 @@ fn is_primary_key_membership_access(
         }
     }
     true
+}
+
+/// Returns `QueryAccessKind::PrimaryKeyRange` when no declared secondary index
+/// matches and the entity primary key directly proves the requested bounded
+/// order over byte-order-preserving fixed-width canonical key scalars
+/// (`ADR-0452`).
+fn primary_key_range_access_candidate(
+    entity: &EntitySymbol,
+    comparisons: &[Comparison<'_>],
+    binding: &riffdb_riffql_syntax::Binding,
+    order_fields: &[&str],
+    first_direction: Direction,
+    mixed_order: bool,
+    finite_partition_route: bool,
+) -> Option<QueryAccessKind> {
+    if finite_partition_route || binding.expansion.is_some() || mixed_order {
+        return None;
+    }
+    let pk = entity.primary_key();
+    if pk.is_empty() || order_fields.is_empty() {
+        return None;
+    }
+    let mut consumed = vec![false; comparisons.len()];
+    let mut order_start = 0usize;
+    while order_start < pk.len() {
+        let field = pk[order_start].as_str();
+        let matching = comparisons
+            .iter()
+            .enumerate()
+            .filter(|(_, comparison)| comparison.field == field)
+            .collect::<Vec<_>>();
+        if matching.len() == 1 && matching[0].1.operator.is_binary(BinaryOperator::Equal) {
+            consumed[matching[0].0] = true;
+            order_start += 1;
+        } else {
+            break;
+        }
+    }
+    if order_start == 0
+        || !pk[..order_start]
+            .iter()
+            .any(|field| field == entity.partition_field())
+    {
+        return None;
+    }
+    let suffix = &pk[order_start..];
+    if suffix.len() != order_fields.len()
+        || !suffix
+            .iter()
+            .map(String::as_str)
+            .eq(order_fields.iter().copied())
+    {
+        return None;
+    }
+    // Every ordered/range-compared primary-key suffix component must use a
+    // byte-order-preserving fixed-width canonical codec in `EntityKeyBuilder`.
+    // Length-prefixed `string`/`bytes` components are explicitly excluded.
+    let suffix_is_byte_ordered = suffix.iter().all(|field_name| {
+        entity.field(field_name).is_some_and(|field| {
+            matches!(
+                field.value_type().tag(),
+                ValueTypeTag::Bool
+                    | ValueTypeTag::I64
+                    | ValueTypeTag::U64
+                    | ValueTypeTag::Timestamp
+                    | ValueTypeTag::Date
+                    | ValueTypeTag::Uuid
+                    | ValueTypeTag::Enum
+            )
+        })
+    });
+    if !suffix_is_byte_ordered {
+        return None;
+    }
+    // Validate optional terminal range/complement bounds on `pk[order_start]`.
+    let range_field = pk[order_start].as_str();
+    let range_comparisons = comparisons
+        .iter()
+        .enumerate()
+        .filter(|(_, comparison)| comparison.field == range_field)
+        .collect::<Vec<_>>();
+    if !range_comparisons.is_empty() {
+        let mut lower_count = 0usize;
+        let mut upper_count = 0usize;
+        let mut has_complement = false;
+        for &(index, comparison) in &range_comparisons {
+            match comparison.operator {
+                SourcePredicateOperator::Binary(
+                    BinaryOperator::Greater | BinaryOperator::GreaterEqual,
+                ) => lower_count += 1,
+                SourcePredicateOperator::Binary(
+                    BinaryOperator::Less | BinaryOperator::LessEqual,
+                ) => upper_count += 1,
+                SourcePredicateOperator::Binary(BinaryOperator::NotEqual) => {
+                    has_complement = true;
+                }
+                _ => return None,
+            }
+            consumed[index] = true;
+        }
+        let comparison_shape_is_finite = if has_complement {
+            range_comparisons.len() == 1
+        } else {
+            range_comparisons.len() <= 2 && lower_count <= 1 && upper_count <= 1
+        };
+        if !comparison_shape_is_finite {
+            return None;
+        }
+    }
+    // Every predicate in the `where` clause must be proved by the primary-key
+    // prefix or terminal range so `PrimaryKeyRange` never defers unindexed
+    // filters until after `take` (zero hidden scan amplification).
+    if consumed.iter().any(|c| !c) {
+        return None;
+    }
+    Some(QueryAccessKind::PrimaryKeyRange {
+        key_fields: pk.to_vec(),
+        direction: match first_direction {
+            Direction::Ascending => AccessDirection::Forward,
+            Direction::Descending => AccessDirection::Reverse,
+        },
+    })
 }
 
 fn index_covers_fields(

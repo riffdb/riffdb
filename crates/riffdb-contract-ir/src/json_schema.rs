@@ -35,6 +35,7 @@ pub const JSON_SCHEMA_DIALECT: &str = "https://json-schema.org/draft/2020-12/sch
 const JSON_VECTOR_DESCRIPTION: &str =
     "finite f32 vector components in declaration order; length must equal the declared dimension";
 const JSON_VECTOR_DIMENSION: &str = "x-riffdb-vectorDimension";
+const JSON_PATCH_EXTENSION: &str = "x-riffdb-patch";
 
 /// Maximum canonical bytes in one generated schema artifact.
 pub const MAX_JSON_SCHEMA_ARTIFACT_BYTES: usize = 1024 * 1024;
@@ -862,6 +863,38 @@ fn type_node_size(
                 (JSON_VECTOR_DIMENSION, number_size(dimension)),
             ])
         }
+        JsonSchemaValueConstruction::Patch => {
+            let inner = type_node_size(value_type.patch_inner().expect("patch tag"), schema)?;
+            let keep_op = object_size([("const", string_value_size("keep")?)])?;
+            let keep_props = object_size([("op", keep_op.bytes)])?;
+            let keep_variant = object_size([
+                ("additionalProperties", 5),
+                ("properties", keep_props.bytes),
+                ("required", string_array_size(["op"])?),
+                ("type", string_value_size("object")?),
+            ])?;
+            let clear_op = object_size([("const", string_value_size("clear")?)])?;
+            let clear_props = object_size([("op", clear_op.bytes)])?;
+            let clear_variant = object_size([
+                ("additionalProperties", 5),
+                ("properties", clear_props.bytes),
+                ("required", string_array_size(["op"])?),
+                ("type", string_value_size("object")?),
+            ])?;
+            let set_op = object_size([("const", string_value_size("set")?)])?;
+            let set_props = object_size([("op", set_op.bytes), ("value", inner.bytes)])?;
+            let set_variant = object_size([
+                ("additionalProperties", 5),
+                ("properties", set_props.bytes),
+                ("required", string_array_size(["op", "value"])?),
+                ("type", string_value_size("object")?),
+            ])?;
+            let mut one_of = ArraySizer::new();
+            one_of.push(keep_variant.bytes)?;
+            one_of.push(clear_variant.bytes)?;
+            one_of.push(set_variant.bytes)?;
+            object_size([("oneOf", one_of.finish()), (JSON_PATCH_EXTENSION, 4)])
+        }
     }
 }
 
@@ -1070,6 +1103,61 @@ fn type_node(value_type: &ValueType, schema: &SchemaIr) -> Result<Json, IrValida
                 ("minItems", Json::Number(dimension.to_string())),
                 ("type", Json::String("array".to_owned())),
                 (JSON_VECTOR_DIMENSION, Json::Number(dimension.to_string())),
+            ])
+        }
+        JsonSchemaValueConstruction::Patch => {
+            let inner = type_node(value_type.patch_inner().expect("patch tag"), schema)?;
+            let keep_variant = Json::object([
+                ("additionalProperties", Json::Bool(false)),
+                (
+                    "properties",
+                    Json::object([(
+                        "op",
+                        Json::object([("const", Json::String("keep".to_owned()))]),
+                    )]),
+                ),
+                ("required", Json::Array(vec![Json::String("op".to_owned())])),
+                ("type", Json::String("object".to_owned())),
+            ]);
+            let clear_variant = Json::object([
+                ("additionalProperties", Json::Bool(false)),
+                (
+                    "properties",
+                    Json::object([(
+                        "op",
+                        Json::object([("const", Json::String("clear".to_owned()))]),
+                    )]),
+                ),
+                ("required", Json::Array(vec![Json::String("op".to_owned())])),
+                ("type", Json::String("object".to_owned())),
+            ]);
+            let set_variant = Json::object([
+                ("additionalProperties", Json::Bool(false)),
+                (
+                    "properties",
+                    Json::object([
+                        (
+                            "op",
+                            Json::object([("const", Json::String("set".to_owned()))]),
+                        ),
+                        ("value", inner),
+                    ]),
+                ),
+                (
+                    "required",
+                    Json::Array(vec![
+                        Json::String("op".to_owned()),
+                        Json::String("value".to_owned()),
+                    ]),
+                ),
+                ("type", Json::String("object".to_owned())),
+            ]);
+            Json::object([
+                (
+                    "oneOf",
+                    Json::Array(vec![keep_variant, clear_variant, set_variant]),
+                ),
+                (JSON_PATCH_EXTENSION, Json::Bool(true)),
             ])
         }
     })
@@ -1354,6 +1442,10 @@ mod tests {
             (
                 ValueType::vector(riffdb_types::VectorDimension::new(1536).expect("dim")),
                 r#"{"description":"finite f32 vector components in declaration order; length must equal the declared dimension","items":{"type":"number"},"maxItems":1536,"minItems":1536,"type":"array","x-riffdb-vectorDimension":1536}"#,
+            ),
+            (
+                ValueType::patch(ValueType::date()).expect("patch"),
+                r#"{"oneOf":[{"additionalProperties":false,"properties":{"op":{"const":"keep"}},"required":["op"],"type":"object"},{"additionalProperties":false,"properties":{"op":{"const":"clear"}},"required":["op"],"type":"object"},{"additionalProperties":false,"properties":{"op":{"const":"set"},"value":{"maximum":2147483647,"minimum":-2147483648,"type":"integer"}},"required":["op","value"],"type":"object"}],"x-riffdb-patch":true}"#,
             ),
         ];
         assert_eq!(

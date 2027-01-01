@@ -1021,5 +1021,6 @@ const fn binary_operator(operator: BinaryOperator) -> &'static str {
         BinaryOperator::And => "&&",
         BinaryOperator::Or => "||",
         BinaryOperator::Coalesce => "??",
+        BinaryOperator::ApplyPatch => "apply_patch",
     }
 }

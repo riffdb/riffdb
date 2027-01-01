@@ -3809,7 +3809,7 @@ pub(crate) fn validate_declared_field_type(
     value_type: &crate::ValueType,
     schema: &SchemaIr,
 ) -> Result<(), IrValidationError> {
-    if value_type.tag() == ValueTypeTag::Record {
+    if matches!(value_type.tag(), ValueTypeTag::Record | ValueTypeTag::Patch) {
         return Err(IrValidationError::TypeMismatch {
             context: "declared grammar-v1 field type",
         });
@@ -3836,6 +3836,9 @@ pub(crate) fn validate_command_input_field_type(
     collection_input: bool,
 ) -> Result<(), IrValidationError> {
     if !collection_input {
+        if let Some(inner) = value_type.patch_inner() {
+            return validate_declared_field_type(inner, schema);
+        }
         return validate_declared_field_type(value_type, schema);
     }
     let Some((element, maximum)) = value_type.list_parts() else {
@@ -4330,7 +4333,9 @@ fn is_supported_scalar_columnar_type(value_type: &ValueType) -> bool {
         ValueTypeTag::Optional => value_type
             .optional_inner()
             .is_some_and(is_supported_scalar_columnar_type),
-        ValueTypeTag::Vector | ValueTypeTag::List | ValueTypeTag::Record => false,
+        ValueTypeTag::Vector | ValueTypeTag::List | ValueTypeTag::Record | ValueTypeTag::Patch => {
+            false
+        }
     }
 }
 

@@ -374,6 +374,24 @@ impl<'a> ExpressionLowerer<'a> {
             require_expected(&right_type, expected, span)?;
             return Ok((left_type, right_type.clone(), right_type));
         }
+        if operator == BinaryOperator::ApplyPatch {
+            let left_type = self.infer_type(left, None)?;
+            let Some(inner) = left_type.patch_inner() else {
+                return Err(type_diagnostic(span));
+            };
+            let expected_right =
+                ValueType::optional(inner.clone()).map_err(|_| type_diagnostic(span))?;
+            let right_type = if is_null_literal(right) {
+                expected_right.clone()
+            } else {
+                self.infer_type(right, Some(&expected_right))?
+            };
+            if right_type != expected_right {
+                return Err(type_diagnostic(span));
+            }
+            require_expected(&right_type, expected, span)?;
+            return Ok((left_type, right_type.clone(), right_type));
+        }
         let arithmetic = matches!(
             operator,
             BinaryOperator::Multiply
@@ -951,6 +969,7 @@ fn map_binary(operator: BinaryOperator) -> IrBinaryOperator {
         BinaryOperator::And => IrBinaryOperator::And,
         BinaryOperator::Or => IrBinaryOperator::Or,
         BinaryOperator::Coalesce => IrBinaryOperator::Coalesce,
+        BinaryOperator::ApplyPatch => IrBinaryOperator::ApplyPatch,
     }
 }
 

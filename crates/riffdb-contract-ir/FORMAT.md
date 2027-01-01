@@ -109,6 +109,7 @@ Expression constants use exactly `u32 canonical_document_byte_length || canonica
 | `0x0d` | list |
 | `0x0e` | record |
 | `0x0f` | vector |
+| `0x10` | patch |
 
 ### Expression
 
@@ -158,6 +159,7 @@ Expression constants use exactly `u32 canonical_document_byte_length || canonica
 | `0x0b` | and |
 | `0x0c` | or |
 | `0x0d` | coalesce |
+| `0x0e` | apply-patch |
 
 ### Key purpose
 
@@ -398,6 +400,7 @@ Each row lists all bytes immediately following the tag, in byte order. `empty` m
 | `0x0d` | list | `element_type`: recursive ValueType; `maximum_entries`: u32 |
 | `0x0e` | record | `record_type`: RecordTypeRef tag plus exact selected payload |
 | `0x0f` | vector | `dimension`: u32 in 1..=4096 |
+| `0x10` | patch | `inner_type`: recursive ValueType |
 
 ### KeyPurpose
 

@@ -331,6 +331,9 @@ pub(crate) fn go_type(value: &ValueType, contract: &ContractBundle) -> String {
     if let Some(inner) = value.optional_inner() {
         return format!("*{}", go_type(inner, contract));
     }
+    if let Some(inner) = value.patch_inner() {
+        return format!("riffdb.Patch[{}]", go_type(inner, contract));
+    }
     if let Some((inner, _)) = value.list_parts() {
         return format!("[]{}", go_type(inner, contract));
     }
@@ -356,7 +359,7 @@ pub(crate) fn go_type(value: &ValueType, contract: &ContractBundle) -> String {
             _ => "map[string]riffdb.Value".into(),
         },
         ValueTypeTag::Vector => "[]float32".into(),
-        ValueTypeTag::Optional | ValueTypeTag::List => unreachable!(),
+        ValueTypeTag::Optional | ValueTypeTag::List | ValueTypeTag::Patch => unreachable!(),
     }
 }
 
@@ -364,6 +367,13 @@ pub(crate) fn encode_expr(value: &str, ty: &ValueType, contract: &ContractBundle
     if let Some(inner) = ty.optional_inner() {
         return format!(
             "riffdb.Optional({value}, func(item {}) riffdb.Value {{ return {} }})",
+            go_type(inner, contract),
+            encode_expr("item", inner, contract)
+        );
+    }
+    if let Some(inner) = ty.patch_inner() {
+        return format!(
+            "riffdb.EncodePatch({value}, func(item {}) riffdb.Value {{ return {} }})",
             go_type(inner, contract),
             encode_expr("item", inner, contract)
         );
@@ -398,7 +408,7 @@ pub(crate) fn encode_expr(value: &str, ty: &ValueType, contract: &ContractBundle
             _ => format!("riffdb.Record({value})"),
         },
         ValueTypeTag::Vector => format!("riffdb.VectorFrom({value})"),
-        ValueTypeTag::Optional | ValueTypeTag::List => unreachable!(),
+        ValueTypeTag::Optional | ValueTypeTag::List | ValueTypeTag::Patch => unreachable!(),
     }
 }
 
@@ -460,7 +470,7 @@ pub(crate) fn decode_expr(value: &str, ty: &ValueType, contract: &ContractBundle
             "func() ([]float32, error) {{ result, err := riffdb.VectorValue({value}); if err != nil || len(result) != {} {{ return nil, errors.New(\"invalid RiffDB vector value\") }}; return result, nil }}()",
             ty.vector_dimension().expect("vector dimension").get()
         ),
-        ValueTypeTag::Optional | ValueTypeTag::List => unreachable!(),
+        ValueTypeTag::Optional | ValueTypeTag::List | ValueTypeTag::Patch => unreachable!(),
     }
 }
 

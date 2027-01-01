@@ -5,13 +5,14 @@
 //! and authoritative fences. Query programs, policy contexts, executor values,
 //! and public cursors never cross this boundary.
 
-use riffdb_types::{CommitSequence, IndexEntryKey, MAX_KEY_BYTES, PartitionKey};
+use riffdb_types::{CommitSequence, EntityKey, IndexEntryKey, MAX_KEY_BYTES, PartitionKey};
 
 use crate::{
     AuthoritativePointReader, AuthoritativeScanReader, EncodedPageItem,
     FilteredAuthoritativeScanReader, MAX_SCAN_PAGE_BYTES, PartitionIndexTarget, SnapshotReader,
-    StorageError, StorageScanLimit, StorageValueError, StoredIndexEntryV2,
-    VectorEvidenceIndexRepository, VectorObservationRepository, checked_encoded_page_content,
+    StorageError, StorageErrorKind, StorageScanLimit, StorageValueError, StoredEntityRecordV1,
+    StoredIndexEntryV2, VectorEvidenceIndexRepository, VectorObservationRepository,
+    checked_encoded_page_content,
 };
 
 /// Physical order for one bounded immutable index-range read.
@@ -234,6 +235,65 @@ impl<T> SnapshotIndexRangePageV1<T> {
     }
 }
 
+/// One bounded semantic page from an immutable authoritative entity-key range (`ADR-0452`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotEntityRangePageV1 {
+    entries: std::sync::Arc<[EncodedPageItem<StoredEntityRecordV1>]>,
+    next_after: Option<EntityKey>,
+}
+
+impl SnapshotEntityRangePageV1 {
+    /// Checks bounds, encoded charge, physical range, order, and continuation.
+    pub fn new(
+        request: &SnapshotIndexRangeRequestV1,
+        entries: Vec<EncodedPageItem<StoredEntityRecordV1>>,
+        has_more: bool,
+    ) -> Result<Self, StorageValueError> {
+        if entries.len() > usize::from(request.limit().get()) {
+            return Err(StorageValueError::LimitExceeded);
+        }
+        checked_encoded_page_content(&entries, MAX_SCAN_PAGE_BYTES)?;
+        let mut prior = request.after();
+        for entry in &entries {
+            let key = entry.value().target().key().as_bytes();
+            let lower_ok =
+                key > request.lower() || (request.lower_inclusive() && key == request.lower());
+            let upper_ok =
+                key < request.upper() || (request.upper_inclusive() && key == request.upper());
+            let ordered = prior.is_none_or(|prior| match request.direction() {
+                SnapshotIndexDirectionV1::Forward => prior < key,
+                SnapshotIndexDirectionV1::Reverse => prior > key,
+            });
+            if !lower_ok || !upper_ok || !ordered {
+                return Err(StorageValueError::NonCanonicalOrder);
+            }
+            prior = Some(key);
+        }
+        let next_after = if has_more {
+            let last = entries.last().ok_or(StorageValueError::InvalidShape)?;
+            Some(last.value().target().key().clone())
+        } else {
+            None
+        };
+        Ok(Self {
+            entries: std::sync::Arc::from(entries),
+            next_after,
+        })
+    }
+
+    /// Checked entity records in selected physical primary-key order.
+    #[must_use]
+    pub fn entries(&self) -> &[EncodedPageItem<StoredEntityRecordV1>] {
+        &self.entries
+    }
+
+    /// Exclusive continuation when more rows remain in this exact range.
+    #[must_use]
+    pub const fn next_after(&self) -> Option<&EntityKey> {
+        self.next_after.as_ref()
+    }
+}
+
 /// Control flow returned by a borrowed raw index-range visitor.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -264,6 +324,15 @@ pub trait SnapshotFenceReader {
         &self,
         request: SnapshotIndexRangeRequestV1,
     ) -> Result<SnapshotIndexRangePageV1, StorageError>;
+
+    /// Reads one bounded physical primary-key range from `ENTITIES` in forward
+    /// or reverse order (`ADR-0452`).
+    fn scan_snapshot_entity_range(
+        &self,
+        _request: SnapshotIndexRangeRequestV1,
+    ) -> Result<SnapshotEntityRangePageV1, StorageError> {
+        Err(StorageError::new(StorageErrorKind::Unavailable, None))
+    }
 
     /// Streams raw `(physical_key, encoded_envelope)` entries in the requested
     /// range and direction without allocating intermediate `StoredIndexEntryV2`

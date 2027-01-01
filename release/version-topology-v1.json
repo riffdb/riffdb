@@ -3104,7 +3104,8 @@
             "24",
             "25",
             "26",
-            "27"
+            "27",
+            "28"
           ]
         }
       ],
@@ -3135,7 +3136,8 @@
         "24",
         "25",
         "26",
-        "27"
+        "27",
+        "28"
       ],
       "writable_identities": [
         "1",
@@ -3164,7 +3166,8 @@
         "24",
         "25",
         "26",
-        "27"
+        "27",
+        "28"
       ],
       "current_identities": [
         "1",
@@ -3193,12 +3196,13 @@
         "24",
         "25",
         "26",
-        "27"
+        "27",
+        "28"
       ],
       "writer_policy": "least_sufficient",
       "compatibility_rule": "The compiler emits the oldest bundle capable of representing the exact contract without loss.",
       "breaking_when": "Canonical bytes or semantics change under an existing bundle version.",
-      "supported_release_posture": "V1 through V27 remain active least-sufficient identities. V24 carries explicit overwrite, V25 per-write evidence, and V26 atomic indexed selection with a bounded descriptor and static ownership proof. V27 changes no layout: it is selected only for a successor that removes, changes, or adds a role or row policy, and marks the edge for acknowledgement checks at deployment and on catalog load.",
+      "supported_release_posture": "V1 through V28 remain active least-sufficient identities. V24 carries explicit overwrite, V25 per-write evidence, and V26 atomic indexed selection with a bounded descriptor and static ownership proof. V27 marks role or row-policy acknowledgement edges. V28 carries first-class three-state patch<T> command inputs and apply_patch(patch, current) evaluation (ADR-0453).",
       "lifecycle": {
         "active": [
           "1",
@@ -3227,7 +3231,8 @@
           "24",
           "25",
           "26",
-          "27"
+          "27",
+          "28"
         ],
         "read_only": [],
         "retirement_candidate": [],
@@ -3244,14 +3249,15 @@
         "crates/riffdb-contract-compiler/tests/indexed_selection.rs",
         "fixtures/compatibility/contract-bundle-v27/inventory-v1.txt",
         "fixtures/migrations/policy-acknowledgement/role-row-policy/exact-artifacts.txt",
-        "crates/riffdb-contract-ir/tests/stored_bundle_compatibility.rs"
+        "crates/riffdb-contract-ir/tests/stored_bundle_compatibility.rs",
+        "tests/grpc/p1_riffdbd_restart/patch_command_inputs.rs"
       ],
       "checks": [
         "./scripts/check-generated"
       ],
       "last_change": {
         "classification": "new_domain_identity",
-        "decision": "ADR-0377 (proposed): role and row-policy acknowledgement cutoff V27"
+        "decision": "ADR-0453/WP-1075: first-class three-state patch<T> command inputs and apply_patch V28"
       }
     },
     {
@@ -3291,7 +3297,8 @@
             "24",
             "25",
             "26",
-            "27"
+            "27",
+            "28"
           ]
         }
       ],
@@ -3322,7 +3329,8 @@
         "24",
         "25",
         "26",
-        "27"
+        "27",
+        "28"
       ],
       "writable_identities": [
         "1",
@@ -3351,7 +3359,8 @@
         "24",
         "25",
         "26",
-        "27"
+        "27",
+        "28"
       ],
       "current_identities": [
         "1",
@@ -3380,12 +3389,13 @@
         "24",
         "25",
         "26",
-        "27"
+        "27",
+        "28"
       ],
       "writer_policy": "least_sufficient",
       "compatibility_rule": "Grammar identity advances only for source constructs that require a distinct checked representation.",
       "breaking_when": "Existing source parses or resolves differently under its declared grammar identity.",
-      "supported_release_posture": "V1 through V27 remain active least-sufficient identities. V24 carries explicit overwrite, V25 per-write evidence, and V26 atomic indexed selection with a bounded descriptor and static ownership proof. V27 changes no layout: it is selected only for a successor that removes, changes, or adds a role or row policy, and marks the edge for acknowledgement checks at deployment and on catalog load.",
+      "supported_release_posture": "V1 through V28 remain active least-sufficient identities. V24 carries explicit overwrite, V25 per-write evidence, and V26 atomic indexed selection with a bounded descriptor and static ownership proof. V27 marks role or row-policy acknowledgement edges. V28 carries first-class three-state patch<T> command inputs and apply_patch(patch, current) evaluation (ADR-0453).",
       "lifecycle": {
         "active": [
           "1",
@@ -3414,7 +3424,8 @@
           "24",
           "25",
           "26",
-          "27"
+          "27",
+          "28"
         ],
         "read_only": [],
         "retirement_candidate": [],
@@ -3430,14 +3441,15 @@
         "crates/riffdb-contract-compiler/tests/indexed_selection.rs",
         "fixtures/compatibility/contract-bundle-v27/inventory-v1.txt",
         "fixtures/migrations/policy-acknowledgement/role-row-policy/exact-artifacts.txt",
-        "crates/riffdb-contract-ir/tests/stored_bundle_compatibility.rs"
+        "crates/riffdb-contract-ir/tests/stored_bundle_compatibility.rs",
+        "tests/grpc/p1_riffdbd_restart/patch_command_inputs.rs"
       ],
       "checks": [
         "./scripts/check-generated"
       ],
       "last_change": {
         "classification": "new_domain_identity",
-        "decision": "ADR-0377 (proposed): role and row-policy acknowledgement cutoff V27"
+        "decision": "ADR-0453/WP-1075: first-class three-state patch<T> command inputs and apply_patch V28"
       }
     },
     {
@@ -3477,7 +3489,8 @@
             "24",
             "25",
             "26",
-            "27"
+            "27",
+            "28"
           ]
         }
       ],
@@ -3508,7 +3521,8 @@
         "24",
         "25",
         "26",
-        "27"
+        "27",
+        "28"
       ],
       "writable_identities": [
         "1",
@@ -3537,7 +3551,8 @@
         "24",
         "25",
         "26",
-        "27"
+        "27",
+        "28"
       ],
       "current_identities": [
         "1",
@@ -3566,12 +3581,13 @@
         "24",
         "25",
         "26",
-        "27"
+        "27",
+        "28"
       ],
       "writer_policy": "least_sufficient",
       "compatibility_rule": "IR identity is selected with the bundle from visible static dependencies and exact semantics.",
       "breaking_when": "An instruction or schema node changes meaning under an existing IR identity.",
-      "supported_release_posture": "V1 through V27 remain active least-sufficient identities. V24 carries explicit overwrite, V25 per-write evidence, and V26 atomic indexed selection with a bounded descriptor and static ownership proof. V27 changes no layout: it is selected only for a successor that removes, changes, or adds a role or row policy, and marks the edge for acknowledgement checks at deployment and on catalog load.",
+      "supported_release_posture": "V1 through V28 remain active least-sufficient identities. V24 carries explicit overwrite, V25 per-write evidence, and V26 atomic indexed selection with a bounded descriptor and static ownership proof. V27 marks role or row-policy acknowledgement edges. V28 carries first-class three-state patch<T> command inputs and apply_patch(patch, current) evaluation (ADR-0453).",
       "lifecycle": {
         "active": [
           "1",
@@ -3600,7 +3616,8 @@
           "24",
           "25",
           "26",
-          "27"
+          "27",
+          "28"
         ],
         "read_only": [],
         "retirement_candidate": [],
@@ -3617,14 +3634,15 @@
         "crates/riffdb-contract-compiler/tests/indexed_selection.rs",
         "fixtures/compatibility/contract-bundle-v27/inventory-v1.txt",
         "fixtures/migrations/policy-acknowledgement/role-row-policy/exact-artifacts.txt",
-        "crates/riffdb-contract-ir/tests/stored_bundle_compatibility.rs"
+        "crates/riffdb-contract-ir/tests/stored_bundle_compatibility.rs",
+        "tests/grpc/p1_riffdbd_restart/patch_command_inputs.rs"
       ],
       "checks": [
         "./scripts/check-generated"
       ],
       "last_change": {
         "classification": "new_domain_identity",
-        "decision": "ADR-0377 (proposed): role and row-policy acknowledgement cutoff V27"
+        "decision": "ADR-0453/WP-1075: first-class three-state patch<T> command inputs and apply_patch V28"
       }
     },
     {
@@ -4252,7 +4270,8 @@
             "15",
             "16",
             "17",
-            "18"
+            "18",
+            "19"
           ]
         }
       ],
@@ -4274,7 +4293,8 @@
         "15",
         "16",
         "17",
-        "18"
+        "18",
+        "19"
       ],
       "writable_identities": [
         "1",
@@ -4294,7 +4314,8 @@
         "15",
         "16",
         "17",
-        "18"
+        "18",
+        "19"
       ],
       "current_identities": [
         "1",
@@ -4314,12 +4335,13 @@
         "15",
         "16",
         "17",
-        "18"
+        "18",
+        "19"
       ],
       "writer_policy": "multi_current",
       "compatibility_rule": "Each closed plan family emits its own registered query IR identity.",
       "breaking_when": "A plan family changes semantics under its existing query IR identity.",
-      "supported_release_posture": "Query IR V1 through partition-set V17 remain current; bounded relational-operator V18 is additive.",
+      "supported_release_posture": "Query IR V1 through bounded relational-operator V18 remain current; primary-key-prefix ordered range scan V19 is additive.",
       "lifecycle": {
         "active": [
           "1",
@@ -4339,7 +4361,8 @@
           "15",
           "16",
           "17",
-          "18"
+          "18",
+          "19"
         ],
         "read_only": [],
         "retirement_candidate": [],
@@ -4363,7 +4386,7 @@
       ],
       "last_change": {
         "classification": "new_domain_identity",
-        "decision": "ADR-0185/WP-768 bounded relational-operator query IR V18"
+        "decision": "ADR-0452/WP-1074 primary-key-prefix ordered range scan query IR V19"
       }
     },
     {

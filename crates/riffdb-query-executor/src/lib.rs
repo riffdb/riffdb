@@ -478,6 +478,7 @@ pub fn bind_live_query_dependencies(
                 }
             }
             QueryAccessKind::Point { .. }
+            | QueryAccessKind::PrimaryKeyRange { .. }
             | QueryAccessKind::DependentPointBatch { .. }
             | QueryAccessKind::Index { .. }
             | QueryAccessKind::ExpansionIndex { .. }
@@ -2709,6 +2710,96 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                             &observations,
                         )?;
                         (QueryStepRows::Owned(rows), Some(predicates), true)
+                    }
+                    riffdb_query_ir::QueryAccessKind::PrimaryKeyRange { .. } => {
+                        if step_has_inactive_optional_parameter_v1(step, program, parameters) {
+                            let retain_for_dependents = prepared_step.map_or_else(
+                                || binding_referenced_later(program, step_index, step.binding()),
+                                |s| s.retained_later,
+                            );
+                            if retain_for_dependents {
+                                bindings.insert(
+                                    step.binding().to_owned(),
+                                    QueryStepRows::Owned(Vec::new()),
+                                );
+                            }
+                            continue;
+                        }
+                        refuse_unservable_optional_presence(step, program, parameters)?;
+                        let predicates = bind_active_index_predicates(
+                            step,
+                            program,
+                            parameters,
+                            &bindings,
+                            program.surface().candidates(),
+                        )?;
+                        let mut page = if without_lookahead && Some(step_index) == paged_step_idx {
+                            view.scan_page_without_lookahead(
+                                step,
+                                &predicates,
+                                limit,
+                                after,
+                                false,
+                                policy,
+                            )
+                            .map_err(|error| map_view_error(view, &error))?
+                        } else {
+                            view.scan(step, &predicates, limit, after, false, policy)
+                                .map_err(|error| map_view_error(view, &error))?
+                        };
+                        let page_rows_len = page.rows_len();
+                        if page.scanned_rows > MAX_QUERY_SCANNED_ROWS
+                            || page_rows_len as u64 > limit
+                            || page.point_reads != 0
+                            || page_rows_len as u64 > page.scanned_rows
+                            || page
+                                .continuation
+                                .as_ref()
+                                .is_some_and(|value| value.len() > MAX_QUERY_CONTINUATION_BYTES)
+                        {
+                            return Err(QueryExecutionError::BoundExceeded);
+                        }
+                        if page.bounded_progress {
+                            if step.cursor_parameter().is_none()
+                                || Some(step_index) != paged_step_idx
+                                || !program.surface().aggregates().is_empty()
+                            {
+                                return Err(QueryExecutionError::HiddenWorkCeiling);
+                            }
+                            bounded_progress = true;
+                        }
+                        fuel.scans(page.scanned_rows)?;
+                        fuel.points(page.point_reads)?;
+                        let epoch_key = if let Some(key) =
+                            prepared_step.and_then(|s| s.index_epoch_key.as_ref())
+                        {
+                            key.clone()
+                        } else {
+                            format!("{}.$primary_key", step.entity())
+                        };
+                        index_epochs.insert(epoch_key, page.epoch);
+                        if page.continuation.is_some() {
+                            paged_bindings.insert(step.binding().to_owned());
+                            let is_unpaged_helper = step.result_names().is_empty()
+                                && step.cursor_parameter().is_none()
+                                && program
+                                    .steps()
+                                    .iter()
+                                    .any(|other| !other.result_names().is_empty());
+                            if !is_unpaged_helper {
+                                if continuation.is_some() {
+                                    return Err(QueryExecutionError::InvalidProgram);
+                                }
+                                continuation_binding = Some(step.binding().to_owned());
+                                continuation = page.continuation.take();
+                            }
+                        }
+                        let predicates_verified = page.predicates_verified;
+                        (
+                            page.into_step_rows(),
+                            (!predicates_verified).then_some(predicates),
+                            true,
+                        )
                     }
                     riffdb_query_ir::QueryAccessKind::Index { index, .. } => {
                         if step_has_inactive_optional_parameter_v1(step, program, parameters) {
@@ -6742,6 +6833,9 @@ fn prepared_executor_program_plan(
             });
             let retained_later = binding_referenced_later(program, step_index, step.binding());
             let index_epoch_key = match step.access() {
+                QueryAccessKind::PrimaryKeyRange { .. } => {
+                    Some(format!("{}.$primary_key", step.entity()))
+                }
                 QueryAccessKind::Index { index, .. }
                 | QueryAccessKind::PartitionSetIndex { index, .. }
                 | QueryAccessKind::ExpansionIndex { index, .. } => {

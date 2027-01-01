@@ -19,6 +19,7 @@ from riffdb_application import (
     DatabaseAlias,
     InvalidInput,
     Money,
+    Patch,
     ProtocolError,
     QueryConsistency,
     QueryOptions,
@@ -969,3 +970,48 @@ class AsyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(transport.calls, ["react"])
 
         asyncio.run(exercise())
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PatchTodoInput:
+    due_date: Patch[RiffDate]
+    notes: Patch[str]
+
+
+class PatchInputTests(unittest.TestCase):
+    def test_patch_keep_clear_set_encoding_and_validation(self) -> None:
+        encoded = encode_record(
+            PatchTodoInput(
+                due_date=Patch.set(RiffDate(20909)),
+                notes=Patch.clear(),
+            )
+        )
+        self.assertEqual(
+            encoded,
+            {
+                "due_date": {
+                    "kind": "record",
+                    "value": {
+                        "op": {"kind": "string", "value": "set"},
+                        "value": {"kind": "date", "value": 20909},
+                    },
+                },
+                "notes": {
+                    "kind": "record",
+                    "value": {
+                        "op": {"kind": "string", "value": "clear"},
+                    },
+                },
+            },
+        )
+        kept = encode_record(PatchTodoInput(due_date=Patch.keep(), notes=Patch.keep()))
+        self.assertEqual(
+            kept["due_date"],
+            {"kind": "record", "value": {"op": {"kind": "string", "value": "keep"}}},
+        )
+        with self.assertRaises(InvalidInput):
+            Patch("keep", RiffDate(1))  # type: ignore[arg-type]
+        with self.assertRaises(InvalidInput):
+            Patch.set(None)  # type: ignore[arg-type]
+        with self.assertRaises(InvalidInput):
+            encode_value("not-a-patch", Patch[str])

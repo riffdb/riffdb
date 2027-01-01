@@ -56,7 +56,8 @@ pub(super) fn work_bound(
             | ValueTypeTag::Optional
             | ValueTypeTag::List
             | ValueTypeTag::Record
-            | ValueTypeTag::Vector => return Err(OwnedCapacityInspectionErrorV1),
+            | ValueTypeTag::Vector
+            | ValueTypeTag::Patch => return Err(OwnedCapacityInspectionErrorV1),
         }
         let max_value = measure
             .field()

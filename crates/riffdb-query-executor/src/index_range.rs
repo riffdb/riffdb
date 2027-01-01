@@ -362,6 +362,185 @@ pub fn bound_index_range_schedule_v1(
     encode_prefix_schedule(schema, leading, *direction)
 }
 
+/// Lowers primary-key prefix equality and optional terminal range predicates
+/// into one finite physical `ENTITIES` range schedule (`ADR-0452`).
+///
+/// Non-key residual predicates and non-range filters are skipped here and
+/// evaluated over each decoded entity row by the executor.
+#[doc(hidden)]
+pub fn bound_primary_key_range_schedule_v1(
+    step: &QueryAccessStep,
+    predicates: &[BoundPredicate],
+) -> Result<BoundIndexRangeScheduleV1, QueryExecutionError> {
+    let QueryAccessKind::PrimaryKeyRange {
+        key_fields,
+        direction,
+    } = step.access()
+    else {
+        return Err(QueryExecutionError::InvalidProgram);
+    };
+    let schema = step.internal_entity_key_schema();
+    if schema.components().len() != key_fields.len() {
+        return Err(QueryExecutionError::InvalidProgram);
+    }
+    let mut leading = Vec::<CanonicalValue>::with_capacity(key_fields.len());
+    let mut range_position = None;
+    for (position, field) in key_fields.iter().enumerate() {
+        let mut exact_match: Option<&BoundPredicate> = None;
+        let mut exact_count = 0usize;
+        let mut has_other = false;
+        for predicate in predicates {
+            if predicate.field() == field {
+                if predicate.operator() == QueryPredicateOperator::Equal {
+                    exact_match = Some(predicate);
+                    exact_count += 1;
+                } else {
+                    has_other = true;
+                }
+            }
+        }
+        if exact_count == 1 && !has_other {
+            let Some(predicate) = exact_match else {
+                return Err(QueryExecutionError::InvalidProgram);
+            };
+            let Some(coerced) = crate::coerce_point_key_component_value(
+                schema,
+                position,
+                predicate.value().clone(),
+            ) else {
+                return Ok(BoundIndexRangeScheduleV1 { ranges: Vec::new() });
+            };
+            leading.push(coerced);
+        } else {
+            range_position = Some((position, field.as_str()));
+            break;
+        }
+    }
+    if leading.is_empty() {
+        return Err(QueryExecutionError::InvalidProgram);
+    }
+    let leading_start = schema
+        .encode_entity_prefix(&leading)
+        .map_err(|_| QueryExecutionError::InvalidProgram)?;
+    let leading_end =
+        exclusive_prefix_end_v1(&leading_start).ok_or(QueryExecutionError::InvalidProgram)?;
+
+    let Some((position, range_field)) = range_position else {
+        let ranges = BoundIndexRangeV1::checked(leading_start, leading_end)
+            .into_iter()
+            .collect();
+        return finish_range_schedule(ranges, *direction);
+    };
+
+    let range_preds = predicates
+        .iter()
+        .filter(|predicate| {
+            predicate.field() == range_field
+                && matches!(
+                    predicate.operator(),
+                    QueryPredicateOperator::NotEqual
+                        | QueryPredicateOperator::Greater
+                        | QueryPredicateOperator::GreaterEqual
+                        | QueryPredicateOperator::Less
+                        | QueryPredicateOperator::LessEqual
+                )
+        })
+        .collect::<Vec<_>>();
+    if range_preds.is_empty() {
+        let ranges = BoundIndexRangeV1::checked(leading_start, leading_end)
+            .into_iter()
+            .collect();
+        return finish_range_schedule(ranges, *direction);
+    }
+
+    let component = schema
+        .components()
+        .get(position)
+        .ok_or(QueryExecutionError::InvalidProgram)?;
+    if !matches!(
+        component.value_type().tag(),
+        riffdb_contract_ir::ValueTypeTag::Bool
+            | riffdb_contract_ir::ValueTypeTag::I64
+            | riffdb_contract_ir::ValueTypeTag::U64
+            | riffdb_contract_ir::ValueTypeTag::Timestamp
+            | riffdb_contract_ir::ValueTypeTag::Date
+            | riffdb_contract_ir::ValueTypeTag::Uuid
+            | riffdb_contract_ir::ValueTypeTag::Enum
+    ) {
+        return Err(QueryExecutionError::InvalidProgram);
+    }
+
+    if let [predicate] = range_preds.as_slice()
+        && predicate.operator() == QueryPredicateOperator::NotEqual
+    {
+        let Some(coerced) =
+            crate::coerce_point_key_component_value(schema, position, predicate.value().clone())
+        else {
+            return Err(QueryExecutionError::InvalidProgram);
+        };
+        leading.push(coerced);
+        let exact_start = schema
+            .encode_entity_prefix(&leading)
+            .map_err(|_| QueryExecutionError::InvalidProgram)?;
+        let exact_end =
+            exclusive_prefix_end_v1(&exact_start).ok_or(QueryExecutionError::InvalidProgram)?;
+        let ranges = [
+            BoundIndexRangeV1::checked(leading_start, exact_start),
+            BoundIndexRangeV1::checked(exact_end, leading_end),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        return finish_range_schedule(ranges, *direction);
+    }
+    if range_preds
+        .iter()
+        .any(|predicate| predicate.operator() == QueryPredicateOperator::NotEqual)
+    {
+        return Err(QueryExecutionError::InvalidProgram);
+    }
+
+    let mut start = leading_start;
+    let mut end = leading_end;
+    let mut lower_seen = false;
+    let mut upper_seen = false;
+    for predicate in range_preds {
+        let Some(coerced) =
+            crate::coerce_point_key_component_value(schema, position, predicate.value().clone())
+        else {
+            return Err(QueryExecutionError::InvalidProgram);
+        };
+        leading.push(coerced);
+        let exact_start = schema
+            .encode_entity_prefix(&leading)
+            .map_err(|_| QueryExecutionError::InvalidProgram)?;
+        leading.pop();
+        let exact_end =
+            exclusive_prefix_end_v1(&exact_start).ok_or(QueryExecutionError::InvalidProgram)?;
+        match predicate.operator() {
+            QueryPredicateOperator::Greater if !lower_seen => {
+                start = exact_end;
+                lower_seen = true;
+            }
+            QueryPredicateOperator::GreaterEqual if !lower_seen => {
+                start = exact_start;
+                lower_seen = true;
+            }
+            QueryPredicateOperator::Less if !upper_seen => {
+                end = exact_start;
+                upper_seen = true;
+            }
+            QueryPredicateOperator::LessEqual if !upper_seen => {
+                end = exact_end;
+                upper_seen = true;
+            }
+            _ => return Err(QueryExecutionError::InvalidProgram),
+        }
+    }
+    let ranges = BoundIndexRangeV1::checked(start, end).into_iter().collect();
+    finish_range_schedule(ranges, *direction)
+}
+
 pub(super) fn push_exact_index_prefix_value(
     schema: &riffdb_contract_ir::KeySchema,
     descriptor: &riffdb_query_ir::OperationalIndexComponentV1,

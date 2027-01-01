@@ -10,6 +10,15 @@ const HASH = /^[0-9a-f]{64}$/;
 const SYMBOL = /^[A-Za-z][A-Za-z0-9_.-]{0,255}$/;
 // An application uuid is any 128 bits; its only text form is lowercase 8-4-4-4-12 (ADR-0411).
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export function patchKeep() {
+    return { op: "keep" };
+}
+export function patchClear() {
+    return { op: "clear" };
+}
+export function patchSet(value) {
+    return { op: "set", value };
+}
 export class InputBudgetError extends Error {
     cause;
     path;
@@ -1332,6 +1341,28 @@ function encodeDriverValue(value, schema, budgetPath) {
     if (schema.kind === "optional") {
         return value === null || value === undefined ? { type: "null" } : encodeDriverValue(value, schema.value, budgetPath);
     }
+    if (schema.kind === "patch") {
+        const input = exactObject(value);
+        const keys = Object.keys(input);
+        if (input.op === "keep" || input.op === "clear") {
+            if (keys.length !== 1)
+                throw new Error("invalid generated RiffDB patch input");
+            return { type: "record", value: { op: { type: "string", value: input.op } } };
+        }
+        if (input.op === "set") {
+            if (keys.length !== 2 || !Object.prototype.hasOwnProperty.call(input, "value") || input.value === undefined) {
+                throw new Error("invalid generated RiffDB patch input");
+            }
+            return {
+                type: "record",
+                value: {
+                    op: { type: "string", value: "set" },
+                    value: encodeDriverValue(input.value, schema.value, budgetPath),
+                },
+            };
+        }
+        throw new Error("invalid generated RiffDB patch input");
+    }
     if (schema.kind === "list") {
         if (!Array.isArray(value)
             || value.length < (schema.minimum ?? 0)
@@ -1577,6 +1608,8 @@ function decodeDriverCommandResult(request, value, commitSequence, outcomeUri, r
 function decodeDriverValue(value, schema) {
     if (schema.kind === "optional")
         return value.type === "null" ? null : decodeDriverValue(value, schema.value);
+    if (schema.kind === "patch")
+        throw new Error("patch values are command inputs only");
     if (schema.kind === "list") {
         if (value.type !== "list"
             || value.value.length < (schema.minimum ?? 0)
@@ -1787,6 +1820,22 @@ function encodeValue(value, schema, budgetPath) {
     if (schema.kind === "optional") {
         return value === null || value === undefined ? null : encodeValue(value, schema.value, budgetPath);
     }
+    if (schema.kind === "patch") {
+        const input = exactObject(value);
+        const keys = Object.keys(input);
+        if (input.op === "keep" || input.op === "clear") {
+            if (keys.length !== 1)
+                throw new Error("invalid generated application input");
+            return { op: input.op };
+        }
+        if (input.op === "set") {
+            if (keys.length !== 2 || !Object.prototype.hasOwnProperty.call(input, "value") || input.value === undefined) {
+                throw new Error("invalid generated application input");
+            }
+            return { op: "set", value: encodeValue(input.value, schema.value, budgetPath) };
+        }
+        throw new Error("invalid generated application input");
+    }
     if (schema.kind === "list") {
         if (!Array.isArray(value)
             || (schema.minimum !== undefined && value.length < schema.minimum)
@@ -1913,6 +1962,14 @@ function encodeValue(value, schema, budgetPath) {
 function canonicalValueEncodedLength(value, schema) {
     if (schema.kind === "optional") {
         return value === null || value === undefined ? 2 : canonicalValueEncodedLength(value, schema.value);
+    }
+    if (schema.kind === "patch") {
+        const input = exactObject(value);
+        if (input.op === "keep" || input.op === "clear")
+            return 20;
+        if (input.op === "set")
+            return 20 + 4 + canonicalValueEncodedLength(input.value, schema.value);
+        throw new Error("invalid generated application input");
     }
     if (schema.kind === "list") {
         if (!Array.isArray(value))
@@ -2057,6 +2114,8 @@ function decodeDecimal(input) {
 function decodePlain(value, schema) {
     if (schema.kind === "optional")
         return value === null ? null : decodePlain(value, schema.value);
+    if (schema.kind === "patch")
+        throw new Error("patch values are command inputs only");
     if (schema.kind === "list") {
         if (!Array.isArray(value)
             || (schema.minimum !== undefined && value.length < schema.minimum)
@@ -2341,6 +2400,7 @@ function encodeCliReactiveValue(value, schema) {
         case "limit":
             return { type: "u64", value: String(boundedInteger(value, 1, limitMaximum(schema))) };
         case "optional":
+        case "patch":
         case "list":
         case "record":
             throw new Error("invalid reactive parameter schema");

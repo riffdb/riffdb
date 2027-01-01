@@ -93,6 +93,11 @@ precision in tagged results. Generated decoding also restores it from the
 exact result schema when a compatible older tagged value omits the redundant
 field, while still rejecting a conflicting precision, scale, or currency.
 
+For commands declaring three-state `patch<T>` inputs (`ADR-0453`), `@riffdb/application`
+exports the closed `Patch<T>` union along with `patchKeep()`, `patchClear()`,
+and `patchSet(value)` constructors so preserving, clearing, and replacing a
+nullable field are distinct compile-time states.
+
 Generated clients are valid under standard strict TypeScript projects with
 both `noUnusedLocals` and `noUnusedParameters` enabled. Compact-carriage decoder
 helpers are emitted by reachability from the compiled result layouts: a client

@@ -2047,7 +2047,7 @@ fn production_column_type_supported(value_type: &ValueType) -> bool {
         ValueTypeTag::Optional => value_type
             .optional_inner()
             .is_some_and(production_column_type_supported),
-        ValueTypeTag::List | ValueTypeTag::Record => false,
+        ValueTypeTag::List | ValueTypeTag::Record | ValueTypeTag::Patch => false,
     }
 }
 

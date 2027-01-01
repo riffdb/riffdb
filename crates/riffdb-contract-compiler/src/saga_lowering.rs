@@ -179,7 +179,7 @@ fn lower_one_saga(
     // Resolve input types and allocate deterministic per-saga FieldIds in canonical name order.
     let mut resolved_inputs_by_name = BTreeMap::<String, (Span, ValueType)>::new();
     for input in &saga.inputs {
-        if let Some(ty) = resolve_type(&input.value.ty, symbols, diagnostics) {
+        if let Some(ty) = resolve_type(&input.value.ty, symbols, false, diagnostics) {
             resolved_inputs_by_name
                 .entry(input.value.name.value.clone())
                 .or_insert((input.value.name.span, ty));

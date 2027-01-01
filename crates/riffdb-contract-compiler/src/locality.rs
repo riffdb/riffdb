@@ -525,6 +525,7 @@ fn binary_tag(operator: BinaryOperator) -> u8 {
         BinaryOperator::And => 0x0b,
         BinaryOperator::Or => 0x0c,
         BinaryOperator::Coalesce => 0x0d,
+        BinaryOperator::ApplyPatch => 0x0e,
     }
 }
 

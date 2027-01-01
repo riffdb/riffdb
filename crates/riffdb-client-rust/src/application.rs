@@ -2979,6 +2979,60 @@ impl NamedQuery {
     }
 }
 
+/// Three-state (`keep` / `clear` / `set`) command input patch for nullable entity fields (`ADR-0453`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Patch<T> {
+    /// Preserve the existing stored value (whether `null` or present).
+    #[default]
+    Keep,
+    /// Clear the nullable field to `null`.
+    Clear,
+    /// Replace the nullable field with a present value.
+    Set(T),
+}
+
+impl<T> Patch<T> {
+    /// Preserves the existing stored value.
+    #[must_use]
+    pub const fn keep() -> Self {
+        Self::Keep
+    }
+
+    /// Clears the nullable field to `null`.
+    #[must_use]
+    pub const fn clear() -> Self {
+        Self::Clear
+    }
+
+    /// Replaces the nullable field with `value`.
+    #[must_use]
+    pub const fn set(value: T) -> Self {
+        Self::Set(value)
+    }
+
+    /// Converts this typed patch into its closed wire [`ApplicationValue`] record representation.
+    #[must_use]
+    pub fn into_application_value(
+        self,
+        encode: impl FnOnce(T) -> ApplicationValue,
+    ) -> ApplicationValue {
+        match self {
+            Self::Keep => ApplicationValue::Record(BTreeMap::from([(
+                "op".to_owned(),
+                ApplicationValue::String("keep".to_owned()),
+            )])),
+            Self::Clear => ApplicationValue::Record(BTreeMap::from([(
+                "op".to_owned(),
+                ApplicationValue::String("clear".to_owned()),
+            )])),
+            Self::Set(value) => ApplicationValue::Record(BTreeMap::from([
+                ("op".to_owned(), ApplicationValue::String("set".to_owned())),
+                ("value".to_owned(), encode(value)),
+            ])),
+        }
+    }
+}
+
 /// Typed execution options shared by every generated named query.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryOptions {
@@ -6771,5 +6825,31 @@ mod tests {
                 .expect("primary page 2 stays on primary");
             assert_eq!(primary_page2.outcome, "PrimaryPage2");
         });
+    }
+
+    #[test]
+    fn patch_three_state_helpers_encode_closed_keep_clear_set_wire_values() {
+        assert_eq!(Patch::<i32>::default(), Patch::Keep);
+        assert_eq!(
+            Patch::<i32>::Keep.into_application_value(ApplicationValue::Date),
+            ApplicationValue::Record(BTreeMap::from([(
+                "op".to_owned(),
+                ApplicationValue::String("keep".to_owned()),
+            )]))
+        );
+        assert_eq!(
+            Patch::<i32>::Clear.into_application_value(ApplicationValue::Date),
+            ApplicationValue::Record(BTreeMap::from([(
+                "op".to_owned(),
+                ApplicationValue::String("clear".to_owned()),
+            )]))
+        );
+        assert_eq!(
+            Patch::Set(20_909_i32).into_application_value(ApplicationValue::Date),
+            ApplicationValue::Record(BTreeMap::from([
+                ("op".to_owned(), ApplicationValue::String("set".to_owned())),
+                ("value".to_owned(), ApplicationValue::Date(20_909)),
+            ]))
+        );
     }
 }

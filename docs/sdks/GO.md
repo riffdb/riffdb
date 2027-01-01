@@ -78,9 +78,12 @@ reconnect and verify the handshake before sending requests if `riffdb-driverd`
 restarts on the Unix socket,
 automatically generate an `IdempotencyKey` per command invocation when omitted
 from the input struct, track causal read-your-writes watermarks by default on
-each client handle (`CausalSession()`), and expose `riffdb.Instant.Time()`,
-`riffdb.InstantFromTime(t)`, and `json.Marshal` / `json.Unmarshal` support on
-`riffdb.Instant`, `riffdb.ExactDecimal`, and `riffdb.ExactMoney`.
+each client handle (`CausalSession()`), expose `riffdb.Patch[T]`
+(`PatchKeep[T]()`, `PatchClear[T]()`, `PatchSet(v)`, with the zero value acting
+as `keep`) for three-state `patch<T>` command inputs (`ADR-0453`), and expose
+`riffdb.Instant.Time()`, `riffdb.InstantFromTime(t)`, and `json.Marshal` /
+`json.Unmarshal` support on `riffdb.Instant`, `riffdb.ExactDecimal`, and
+`riffdb.ExactMoney`.
 
 A compiled saga generates `Start<Saga>(ctx, input, wait *time.Duration)`,
 returning `riffdb.SagaStartResult`, and `Get<Saga>`, `Await<Saga>(ctx, sagaID,

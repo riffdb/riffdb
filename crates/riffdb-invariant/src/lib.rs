@@ -706,6 +706,31 @@ fn evaluate_binary(
             CanonicalValue::Null => Ok(right.clone()),
             non_null => Ok(non_null.clone()),
         },
+        BinaryOperator::ApplyPatch => match left {
+            CanonicalValue::Record(record) => match record.fields() {
+                [(op_field, CanonicalValue::U64(op))]
+                    if op_field.get() == riffdb_contract_ir::PATCH_OP_FIELD_ID
+                        && *op == riffdb_contract_ir::PATCH_OP_KEEP =>
+                {
+                    Ok(right.clone())
+                }
+                [(op_field, CanonicalValue::U64(op))]
+                    if op_field.get() == riffdb_contract_ir::PATCH_OP_FIELD_ID
+                        && *op == riffdb_contract_ir::PATCH_OP_CLEAR =>
+                {
+                    Ok(CanonicalValue::Null)
+                }
+                [(op_field, CanonicalValue::U64(op)), (val_field, val)]
+                    if op_field.get() == riffdb_contract_ir::PATCH_OP_FIELD_ID
+                        && *op == riffdb_contract_ir::PATCH_OP_SET
+                        && val_field.get() == riffdb_contract_ir::PATCH_VALUE_FIELD_ID =>
+                {
+                    Ok(val.clone())
+                }
+                _ => Err(EvaluationError::Integrity),
+            },
+            _ => Err(EvaluationError::Integrity),
+        },
     }
 }
 

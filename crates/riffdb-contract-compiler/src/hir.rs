@@ -4613,7 +4613,9 @@ fn is_scalar_columnar_field_type(value_type: &ValueType) -> bool {
         ValueTypeTag::Optional => value_type
             .optional_inner()
             .is_some_and(is_scalar_columnar_field_type),
-        ValueTypeTag::Vector | ValueTypeTag::List | ValueTypeTag::Record => false,
+        ValueTypeTag::Vector | ValueTypeTag::List | ValueTypeTag::Record | ValueTypeTag::Patch => {
+            false
+        }
     }
 }
 

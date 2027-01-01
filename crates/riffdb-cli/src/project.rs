@@ -3194,6 +3194,7 @@ fn value_type_placeholder(ty: &riffdb_contract_ir::ValueType) -> &'static str {
         ValueTypeTag::List => "[]",
         ValueTypeTag::Record => "{}",
         ValueTypeTag::Vector => "[0.0]",
+        ValueTypeTag::Patch => "{\"op\":\"keep\"}",
     }
 }
 

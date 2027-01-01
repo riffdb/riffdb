@@ -255,6 +255,14 @@ pub fn generate_canonical_generation_model(
             .collection_expansion()
             .is_some_and(|expansion| expansion.maximum_aggregate_element_bytes().is_some())
     });
+    let has_patch_inputs = contract.commands().iter().any(|command| {
+        command
+            .input()
+            .record()
+            .fields()
+            .iter()
+            .any(|field| field.value_type().tag() == ValueTypeTag::Patch)
+    });
     let mut commands = contract
         .commands()
         .iter()
@@ -779,6 +787,9 @@ pub fn generate_canonical_generation_model(
             "typescript": typescript,
         },
     });
+    if has_patch_inputs {
+        result["features"]["patch_inputs"] = json!(true);
+    }
     if !sagas.is_empty() {
         let go_sagas = sagas
             .iter()

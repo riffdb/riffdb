@@ -2707,6 +2707,114 @@ fn materialize_value_with_fallback(
             }
             Ok(CanonicalValue::Vector(vector.clone()))
         }
+        (ValueTypeTag::Patch, SubmittedValue::Record(record)) => {
+            let inner = value_type
+                .patch_inner()
+                .ok_or(MaterializationError::Integrity)?;
+            let mut op_value: Option<&SubmittedValue> = None;
+            let mut set_value: Option<&SubmittedValue> = None;
+            for field in record.fields() {
+                match (field.identity().field_id(), field.identity().name()) {
+                    (None, Some(name)) if name.as_str() == "op" => {
+                        if op_value.replace(field.value()).is_some() {
+                            return Err(public_materialization(
+                                ValidationCode::DuplicateField,
+                                path,
+                            ));
+                        }
+                    }
+                    (Some(id), Some(name))
+                        if id.get() == riffdb_contract_ir::PATCH_OP_FIELD_ID
+                            && name.as_str() == "op" =>
+                    {
+                        if op_value.replace(field.value()).is_some() {
+                            return Err(public_materialization(
+                                ValidationCode::DuplicateField,
+                                path,
+                            ));
+                        }
+                    }
+                    (None, Some(name)) if name.as_str() == "value" => {
+                        if set_value.replace(field.value()).is_some() {
+                            return Err(public_materialization(
+                                ValidationCode::DuplicateField,
+                                path,
+                            ));
+                        }
+                    }
+                    (Some(id), Some(name))
+                        if id.get() == riffdb_contract_ir::PATCH_VALUE_FIELD_ID
+                            && name.as_str() == "value" =>
+                    {
+                        if set_value.replace(field.value()).is_some() {
+                            return Err(public_materialization(
+                                ValidationCode::DuplicateField,
+                                path,
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(public_materialization(ValidationCode::UnknownField, path));
+                    }
+                }
+            }
+            let Some(SubmittedValue::String(op)) = op_value else {
+                return Err(public_materialization(ValidationCode::InvalidValue, path));
+            };
+            let op_field_id = FieldId::new(riffdb_contract_ir::PATCH_OP_FIELD_ID)
+                .ok_or(MaterializationError::Integrity)?;
+            match op.as_str() {
+                "keep" => {
+                    if set_value.is_some() {
+                        return Err(public_materialization(ValidationCode::UnknownField, path));
+                    }
+                    CanonicalRecord::new(vec![(
+                        op_field_id,
+                        CanonicalValue::U64(riffdb_contract_ir::PATCH_OP_KEEP),
+                    )])
+                    .map(CanonicalValue::Record)
+                    .map_err(|_| MaterializationError::Integrity)
+                }
+                "clear" => {
+                    if set_value.is_some() {
+                        return Err(public_materialization(ValidationCode::UnknownField, path));
+                    }
+                    CanonicalRecord::new(vec![(
+                        op_field_id,
+                        CanonicalValue::U64(riffdb_contract_ir::PATCH_OP_CLEAR),
+                    )])
+                    .map(CanonicalValue::Record)
+                    .map_err(|_| MaterializationError::Integrity)
+                }
+                "set" => {
+                    let Some(raw_inner) = set_value else {
+                        return Err(public_materialization(
+                            ValidationCode::MissingRequiredValue,
+                            path,
+                        ));
+                    };
+                    let materialized = materialize_value_with_fallback(
+                        schema,
+                        fallback_schema,
+                        inner,
+                        raw_inner,
+                        path,
+                    )?;
+                    let val_field_id = FieldId::new(riffdb_contract_ir::PATCH_VALUE_FIELD_ID)
+                        .ok_or(MaterializationError::Integrity)?;
+                    CanonicalRecord::new(vec![
+                        (
+                            op_field_id,
+                            CanonicalValue::U64(riffdb_contract_ir::PATCH_OP_SET),
+                        ),
+                        (val_field_id, materialized),
+                    ])
+                    .map(CanonicalValue::Record)
+                    .map_err(|_| MaterializationError::Integrity)
+                }
+                _ => Err(public_materialization(ValidationCode::InvalidValue, path)),
+            }
+        }
         _ => Err(public_materialization(ValidationCode::TypeMismatch, path)),
     }
 }

@@ -141,7 +141,10 @@ fn render_public_type(
                     })?;
             format!("List<{},{}>", render_public_type(element, schema)?, maximum)
         }
-        ValueTypeTag::Optional | ValueTypeTag::Record | ValueTypeTag::Vector => {
+        ValueTypeTag::Optional
+        | ValueTypeTag::Record
+        | ValueTypeTag::Vector
+        | ValueTypeTag::Patch => {
             return Err(IrValidationError::TypeMismatch {
                 context: "principal fact type",
             });

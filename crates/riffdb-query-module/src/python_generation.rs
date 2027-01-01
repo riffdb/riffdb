@@ -1171,6 +1171,9 @@ pub(crate) fn python_contract_type(value_type: &ValueType, contract: &ContractBu
     if let Some(inner) = value_type.optional_inner() {
         return format!("{} | None", python_contract_type(inner, contract));
     }
+    if let Some(inner) = value_type.patch_inner() {
+        return format!("Patch[{}]", python_contract_type(inner, contract));
+    }
     if let Some((inner, _)) = value_type.list_parts() {
         return format!("tuple[{}, ...]", python_contract_type(inner, contract));
     }
@@ -1203,7 +1206,7 @@ pub(crate) fn python_contract_type(value_type: &ValueType, contract: &ContractBu
                 .expect("vector dimension")
                 .get()
         ),
-        ValueTypeTag::Optional | ValueTypeTag::List => {
+        ValueTypeTag::Optional | ValueTypeTag::List | ValueTypeTag::Patch => {
             unreachable!("handled above")
         }
     }
@@ -1564,6 +1567,7 @@ const PYTHON_RESERVED_TOP_LEVEL: &[&str] = &[
     "Final",
     "Literal",
     "Money",
+    "Patch",
     "QUERY_MODULE_HASH",
     "QueryOptions",
     "RiffDate",

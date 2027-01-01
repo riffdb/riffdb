@@ -153,6 +153,7 @@ pub(crate) fn is_cursor_paginated_result_step_v1(step: &QueryAccessStep) -> bool
         && matches!(
             step.access(),
             QueryAccessKind::Index { .. }
+                | QueryAccessKind::PrimaryKeyRange { .. }
                 | QueryAccessKind::PartitionSetIndex { .. }
                 | QueryAccessKind::CandidateRootHydration { .. }
         )

@@ -13,7 +13,7 @@ from uuid import UUID
 from riffdb_application import (
 AsyncApplicationTransport, AttemptBudget, CommandBatchOptions,{% if languages.python.sagas is defined %} InvalidInput,
 SagaInstanceView, SagaStartResult, decode_saga_start, decode_saga_view, saga_operation_input, saga_wait_millis,{% endif %}
-CommandBatchProgress, CommandBatchResult, Money, QueryOptions, RiffDate,
+CommandBatchProgress, CommandBatchResult, Money,{% if features.patch_inputs is defined %} Patch,{% endif %} QueryOptions, RiffDate,
 SyncApplicationTransport, Timestamp, TypedCommandResult, TypedQueryResult,{% if features.vector_inspection %}
 TypedVectorInspectionResult, VectorInspectionOptions, VectorModelVersionResult,
 VectorStalenessResult, WorkflowSuccessorRevision{% else %} WorkflowSuccessorRevision{% endif %},

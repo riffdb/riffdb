@@ -90,6 +90,7 @@ tag_registry!(value_type, "Value type", {
     LIST = 0x0d => "list",
     RECORD = 0x0e => "record",
     VECTOR = 0x0f => "vector",
+    PATCH = 0x10 => "patch",
 });
 tag_registry!(expression, "Expression", {
     CONSTANT = 0x01 => "constant",
@@ -130,6 +131,7 @@ tag_registry!(binary_operator, "Binary operator", {
     AND = 0x0b => "and",
     OR = 0x0c => "or",
     COALESCE = 0x0d => "coalesce",
+    APPLY_PATCH = 0x0e => "apply-patch",
 });
 tag_registry!(key_purpose, "Key purpose", {
     ENTITY = 0x01 => "entity",
@@ -428,6 +430,9 @@ pub(crate) const VALUE_TYPE_VARIANTS: &[TaggedVariantLayout] = &[
     }),
     tagged_variant!(value_type::VECTOR, "vector", {
         "dimension" => "u32 in 1..=4096",
+    }),
+    tagged_variant!(value_type::PATCH, "patch", {
+        "inner_type" => "recursive ValueType",
     }),
 ];
 
@@ -1825,6 +1830,8 @@ pub(crate) enum JsonSchemaValueConstruction {
     Record,
     /// Fixed-dimension f32 vector as base64 bytes.
     Vector,
+    /// Closed three-state (`keep` | `clear` | `set`) command input patch object.
+    Patch,
 }
 
 /// One exact, parameterized JSON Schema construction selected by `ValueType`.
@@ -1997,6 +2004,13 @@ pub(crate) const JSON_SCHEMA_VALUE_TEMPLATES: &[JsonSchemaValueTemplate] = &[
         construction: JsonSchemaValueConstruction::Vector,
         canonical_template: r#"{"description":"f32 vector encoded as big-endian bytes: 4-byte dimension followed by dimension * 4 bytes of f32 components","format":"byte","type":"string"}"#,
         rule: "dimension is validated against the contract-declared vector field dimension",
+    },
+    JsonSchemaValueTemplate {
+        tag: value_type::PATCH,
+        name: "patch",
+        construction: JsonSchemaValueConstruction::Patch,
+        canonical_template: r#"{"oneOf":[{"additionalProperties":false,"properties":{"op":{"const":"keep"}},"required":["op"],"type":"object"},{"additionalProperties":false,"properties":{"op":{"const":"clear"}},"required":["op"],"type":"object"},{"additionalProperties":false,"properties":{"op":{"const":"set"},"value":<inner ValueType schema>},"required":["op","value"],"type":"object"}],"x-riffdb-patch":true}"#,
+        rule: "closed three-state patch union (keep, clear, set) restricted to command inputs",
     },
 ];
 
@@ -2291,6 +2305,7 @@ mod tests {
                 ValueTypeTag::List,
                 ValueTypeTag::Record,
                 ValueTypeTag::Vector,
+                ValueTypeTag::Patch,
             ]
             .map(|value| value as u8),
             registry_values(value_type::REGISTRY).as_slice()
@@ -2323,6 +2338,7 @@ mod tests {
                 BinaryOperator::And,
                 BinaryOperator::Or,
                 BinaryOperator::Coalesce,
+                BinaryOperator::ApplyPatch,
             ]
             .map(|value| value as u8),
             registry_values(binary_operator::REGISTRY).as_slice()

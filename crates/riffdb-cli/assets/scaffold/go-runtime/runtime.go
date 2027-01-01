@@ -433,6 +433,53 @@ func Optional[T any](value *T, encode func(T) Value) Value {
 	}
 	return encode(*value)
 }
+
+// Patch represents a closed three-state command input for a nullable field (ADR-0453).
+// The zero value preserves the stored field value ("keep").
+type Patch[T any] struct {
+	op    string
+	value T
+}
+
+func PatchKeep[T any]() Patch[T] {
+	return Patch[T]{op: "keep"}
+}
+
+func PatchClear[T any]() Patch[T] {
+	return Patch[T]{op: "clear"}
+}
+
+func PatchSet[T any](value T) Patch[T] {
+	return Patch[T]{op: "set", value: value}
+}
+
+func (patch Patch[T]) Op() string {
+	if patch.op == "" {
+		return "keep"
+	}
+	return patch.op
+}
+
+func (patch Patch[T]) Value() (T, bool) {
+	if patch.op == "set" {
+		return patch.value, true
+	}
+	var zero T
+	return zero, false
+}
+
+func EncodePatch[T any](patch Patch[T], encode func(T) Value) Value {
+	switch patch.op {
+	case "", "keep":
+		return Record(map[string]Value{"op": String("keep")})
+	case "clear":
+		return Record(map[string]Value{"op": String("clear")})
+	case "set":
+		return Record(map[string]Value{"op": String("set"), "value": encode(patch.value)})
+	default:
+		return Record(map[string]Value{"op": String(patch.op)})
+	}
+}
 func Values[T any](items []T, encode func(T) Value) Value {
 	output := make([]Value, len(items))
 	for index, item := range items {

@@ -793,6 +793,38 @@ pub(crate) fn coalesce_call(
     Ok(expr)
 }
 
+pub(crate) fn contextual_unary_type(
+    name: Spanned<String>,
+    inner: Spanned<TypeExpression>,
+    full_span: Span,
+) -> Result<Spanned<TypeExpression>, SyntaxDiagnostic> {
+    if name.value == "patch" {
+        Ok(Spanned::new(
+            TypeExpression::Patch(Box::new(inner)),
+            full_span,
+        ))
+    } else {
+        Err(SyntaxDiagnostic::new(
+            SyntaxDiagnosticCode::UnexpectedToken,
+            name.span,
+        ))
+    }
+}
+
+pub(crate) fn apply_patch_call(
+    lo: usize,
+    first: ParsedExpression,
+    second: ParsedExpression,
+    hi: usize,
+) -> Result<ParsedExpression, SyntaxDiagnostic> {
+    binary_expression(
+        first,
+        Spanned::new(BinaryOperator::ApplyPatch, span(lo, hi)),
+        second,
+        span(lo, hi),
+    )
+}
+
 fn bounded_expression(
     syntax: Spanned<Expression>,
     depth: usize,
@@ -2465,7 +2497,9 @@ impl NodeCounter {
             | TypeExpression::Vector {
                 dimension: currency,
             } => self.add(1, currency.span),
-            TypeExpression::Optional(inner) => self.type_expression(inner),
+            TypeExpression::Optional(inner) | TypeExpression::Patch(inner) => {
+                self.type_expression(inner)
+            }
             TypeExpression::List {
                 element,
                 minimum,

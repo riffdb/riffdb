@@ -681,6 +681,8 @@ pub enum TypeExpression {
     },
     /// An explicitly nullable nested type.
     Optional(Box<Spanned<TypeExpression>>),
+    /// A three-state (`keep` / `clear` / `set`) command input patch type (`ADR-0453`).
+    Patch(Box<Spanned<TypeExpression>>),
     /// A bounded homogeneous list type.
     List {
         /// The unresolved element type.
@@ -1381,4 +1383,6 @@ pub enum BinaryOperator {
     Or,
     /// Null-coalescing fallback (`??` or `coalesce(a, b)`).
     Coalesce,
+    /// Applies a three-state `patch<T>` input to an `optional<T>` value (`apply_patch(p, cur)`).
+    ApplyPatch,
 }

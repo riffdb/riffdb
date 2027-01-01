@@ -113,6 +113,26 @@ def _encode_typed(value: object, annotation: object) -> dict[str, object]:
         if not isinstance(value, tuple):
             raise TypeError("RiffDB list field requires tuple")
         return {"kind": "list", "value": [_encode_typed(item, arguments[0]) for item in value]}
+    from . import Money, Patch, RiffDate, Timestamp
+
+    if origin is Patch:
+        if not isinstance(value, Patch) or len(arguments) != 1:
+            raise TypeError("RiffDB patch field requires Patch")
+        if value.op == "keep":
+            return {"kind": "record", "value": {"op": {"kind": "string", "value": "keep"}}}
+        if value.op == "clear":
+            return {"kind": "record", "value": {"op": {"kind": "string", "value": "clear"}}}
+        if value.op == "set":
+            if value.value is None:
+                raise ValueError("RiffDB Patch.set() requires a non-None value")
+            return {
+                "kind": "record",
+                "value": {
+                    "op": {"kind": "string", "value": "set"},
+                    "value": _encode_typed(value.value, arguments[0]),
+                },
+            }
+        raise ValueError("invalid RiffDB Patch op")
     if value is None:
         return {"kind": "null"}
     if annotation is bool:
@@ -135,7 +155,6 @@ def _encode_typed(value: object, annotation: object) -> dict[str, object]:
         if not isinstance(value, UUID):
             raise TypeError("RiffDB UUID field requires UUID")
         return {"kind": "uuid", "value": str(value)}
-    from . import Money, RiffDate, Timestamp
 
     if annotation is RiffDate:
         if not isinstance(value, RiffDate):

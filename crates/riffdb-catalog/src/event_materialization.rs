@@ -795,6 +795,10 @@ fn render_value_type(schema: &SchemaIr, value: &ValueType) -> Option<String> {
         }
         ValueTypeTag::Record => "record".to_owned(),
         ValueTypeTag::Vector => format!("vector<{}>", value.vector_dimension()?.get()),
+        ValueTypeTag::Patch => format!(
+            "patch<{}>",
+            render_value_type(schema, value.patch_inner()?)?
+        ),
     })
 }
 

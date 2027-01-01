@@ -117,6 +117,8 @@ pub enum BinaryOperator {
     Or = crate::format_registry::binary_operator::OR,
     /// Left-to-right null-coalescing fallback.
     Coalesce = crate::format_registry::binary_operator::COALESCE,
+    /// Applies a three-state `patch<T>` input to an `optional<T>` value (`ADR-0453`).
+    ApplyPatch = crate::format_registry::binary_operator::APPLY_PATCH,
 }
 
 /// One expression operation. The containing node stores its checked result type.
@@ -690,6 +692,9 @@ fn validate_binary(
         BinaryOperator::Coalesce => left
             .optional_inner()
             .is_some_and(|inner| (right == inner || right == left) && result == right),
+        BinaryOperator::ApplyPatch => left
+            .patch_inner()
+            .is_some_and(|inner| right.optional_inner() == Some(inner) && result == right),
     };
     if valid {
         Ok(())

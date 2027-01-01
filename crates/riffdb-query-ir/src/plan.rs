@@ -472,6 +472,13 @@ pub enum QueryAccessKind {
         /// Primary-key fields in contract order.
         key_fields: Vec<String>,
     },
+    /// Bounded primary-key-prefix ordered range scan over `ENTITIES` (ADR-0452).
+    PrimaryKeyRange {
+        /// Primary-key fields in contract order.
+        key_fields: Vec<String>,
+        /// Whole-key-range traversal direction.
+        direction: AccessDirection,
+    },
     /// Ordered bounded primary-key lookups derived from one earlier `many`.
     DependentPointBatch {
         /// Complete primary-key fields in contract order.
@@ -931,6 +938,33 @@ impl QueryAccessStep {
                         })))
                     && !predicates.iter().any(|predicate| {
                         matches!(predicate.value, QueryPredicateValue::BindingFieldSet { .. })
+                    })
+            }
+            QueryAccessKind::PrimaryKeyRange { key_fields, .. } => {
+                !key_fields.is_empty()
+                    && cardinality == Cardinality::Many
+                    && index_id.is_none()
+                    && index_key_schema.is_none()
+                    && operational_index_descriptor.is_none()
+                    && covered_result_layout.is_none()
+                    && !predicates.iter().any(|predicate| {
+                        matches!(predicate.value, QueryPredicateValue::BindingFieldSet { .. })
+                    })
+                    && predicates.iter().all(|predicate| {
+                        matches!(
+                            predicate.operator,
+                            QueryPredicateOperator::Equal
+                                | QueryPredicateOperator::NotEqual
+                                | QueryPredicateOperator::Less
+                                | QueryPredicateOperator::LessEqual
+                                | QueryPredicateOperator::Greater
+                                | QueryPredicateOperator::GreaterEqual
+                                | QueryPredicateOperator::In
+                                | QueryPredicateOperator::IsNull
+                                | QueryPredicateOperator::IsNotNull
+                                | QueryPredicateOperator::Exists
+                                | QueryPredicateOperator::Prefix
+                        )
                     })
             }
             QueryAccessKind::Index { fields, .. } => {
@@ -1885,8 +1919,12 @@ impl QueryAccessProgramV1 {
         {
             return None;
         }
-        let ir_version = if surface.ir_version() == crate::QUERY_IR_VERSION_RELATIONAL_OPERATORS_V1
+        let ir_version = if steps
+            .iter()
+            .any(|step| matches!(step.access(), QueryAccessKind::PrimaryKeyRange { .. }))
         {
+            crate::QUERY_IR_VERSION_PRIMARY_KEY_RANGE_V1
+        } else if surface.ir_version() == crate::QUERY_IR_VERSION_RELATIONAL_OPERATORS_V1 {
             crate::QUERY_IR_VERSION_RELATIONAL_OPERATORS_V1
         } else if surface.ir_version() == crate::QUERY_IR_VERSION_PARTITION_SET_V1
             || steps
@@ -2075,6 +2113,7 @@ impl QueryAccessProgramV1 {
                 && matches!(
                     step.access,
                     QueryAccessKind::Index { .. }
+                        | QueryAccessKind::PrimaryKeyRange { .. }
                         | QueryAccessKind::PartitionSetIndex { .. }
                         | QueryAccessKind::CandidateRootHydration { .. }
                 );
@@ -2092,7 +2131,13 @@ impl QueryAccessProgramV1 {
     /// Least-sufficient executable IR identity for this exact program.
     #[must_use]
     pub fn ir_version(&self) -> u32 {
-        if self.surface.ir_version() == crate::QUERY_IR_VERSION_RELATIONAL_OPERATORS_V1 {
+        if self
+            .steps
+            .iter()
+            .any(|step| matches!(step.access(), QueryAccessKind::PrimaryKeyRange { .. }))
+        {
+            crate::QUERY_IR_VERSION_PRIMARY_KEY_RANGE_V1
+        } else if self.surface.ir_version() == crate::QUERY_IR_VERSION_RELATIONAL_OPERATORS_V1 {
             crate::QUERY_IR_VERSION_RELATIONAL_OPERATORS_V1
         } else if self.surface.ir_version() == crate::QUERY_IR_VERSION_PARTITION_SET_V1
             || self
@@ -2194,6 +2239,7 @@ fn partition_route_composition_is_valid(
                     matches!(step.row_limit(), QueryRowLimit::CandidateComplete { .. })
                 }
                 QueryAccessKind::Point { .. }
+                | QueryAccessKind::PrimaryKeyRange { .. }
                 | QueryAccessKind::DependentPointBatch { .. }
                 | QueryAccessKind::ExpansionIndex { .. }
                 | QueryAccessKind::Nearest { .. } => false,
@@ -2376,6 +2422,7 @@ fn encode_program(
                 | crate::QUERY_IR_VERSION_BOUNDED_LIMIT_V1
                 | crate::QUERY_IR_VERSION_BOUNDED_RESULT_PIPELINE_V1
                 | crate::QUERY_IR_VERSION_RELATIONAL_OPERATORS_V1
+                | crate::QUERY_IR_VERSION_PRIMARY_KEY_RANGE_V1
         )
     {
         let source = projected_source?;
@@ -2516,6 +2563,17 @@ fn encode_program(
             QueryAccessKind::Point { key_fields } => {
                 out.push(1);
                 write_strings(&mut out, key_fields)?;
+            }
+            QueryAccessKind::PrimaryKeyRange {
+                key_fields,
+                direction,
+            } => {
+                out.push(10);
+                write_strings(&mut out, key_fields)?;
+                out.push(match direction {
+                    AccessDirection::Forward => 1,
+                    AccessDirection::Reverse => 2,
+                });
             }
             QueryAccessKind::Index {
                 index,
@@ -2841,6 +2899,13 @@ fn build_explain(
     for step in steps {
         let access = match &step.access {
             QueryAccessKind::Point { .. } => "primary-key".to_owned(),
+            QueryAccessKind::PrimaryKeyRange { direction, .. } => format!(
+                "primary_key_range {}",
+                match direction {
+                    AccessDirection::Forward => "forward",
+                    AccessDirection::Reverse => "reverse",
+                }
+            ),
             QueryAccessKind::DependentPointBatch {
                 source_binding,
                 source_field,
@@ -3086,6 +3151,13 @@ impl riffdb_types::InspectOwnedCapacityV1 for QueryAccessKind {
         match self {
             Self::Point { key_fields } => {
                 inspection.visit(key_fields)?;
+            }
+            Self::PrimaryKeyRange {
+                key_fields,
+                direction,
+            } => {
+                inspection.visit(key_fields)?;
+                inspection.inline(direction)?;
             }
             Self::DependentPointBatch {
                 key_fields,

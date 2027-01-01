@@ -170,13 +170,16 @@ set item.notes = coalesce(notes, item.notes)
 
 Because `optional<T>` carries two states (`null` or a present value), `due_at ??
 todo.due_at` distinguishes **preserve** (`null`) from **replace** (present),
-which cannot by itself express **clear to `null`** without branching. Avoid
-splitting clearing a nullable field into a second command—that introduces a
-partial-update window between the two commits. Instead, create rows starting at
-`revision = 1`, pair the optional value input with an explicit boolean clear
-flag, and use `observe_or_initialize` + `decide` so missing rows, conflicting
-inputs, and stale revisions reject with zero mutations while **preserve**,
-**replace**, and **clear** all execute atomically under one `idempotency_key`:
+which cannot by itself express **clear to `null`**. Avoid splitting clearing a
+nullable field into a second command—that introduces a partial-update window
+between the two commits.
+
+Use a first-class three-state `patch<T>` command input (`ADR-0453`) paired with
+`apply_patch(patch_input, entity.field)`. Under one `idempotency_key` and
+revision fence, **preserve** (`keep`), **replace** (`set`), and **clear**
+(`clear`) execute atomically with zero branching, closed MCP JSON Schema
+validation, and typed `Patch<T>` helpers across Rust, TypeScript, Go, and
+Python SDKs:
 
 ```riff
 contract TodoWorkbench version 1 {
@@ -214,33 +217,15 @@ contract TodoWorkbench version 1 {
     input todo_id: uuid
     input expected_revision: u64
     input title: optional<string<128>>
-    input due_at: optional<timestamp>
-    input clear_due_at: bool
+    input due_at: patch<timestamp>
     idempotency_key idempotency_key
-    observe_or_initialize Todo(org_id, todo_id) as todo initialize {
-      title: "",
-      due_at: null,
-      revision: 0,
-    }
-    decide todo {
-      when todo.revision == 0 => reject TodoMissing { todo_id: todo_id }
-      when clear_due_at && due_at != null => reject ConflictingDueDatePatch {
-        todo_id: todo_id
-      }
-      when todo.revision != expected_revision => reject StaleRevision {
-        current_revision: todo.revision
-      }
-      when clear_due_at => apply {
-        set todo.revision = todo.revision + 1
-        overwrite todo.title = title ?? todo.title
-        overwrite todo.due_at = null
-      }
-      else => apply {
-        set todo.revision = todo.revision + 1
-        overwrite todo.title = title ?? todo.title
-        overwrite todo.due_at = due_at ?? todo.due_at
-      }
-    }
+    mutate Todo(org_id, todo_id) as todo
+      else TodoMissing { todo_id: todo_id }
+    require revision_matches: todo.revision == expected_revision
+      else StaleRevision { current_revision: todo.revision }
+    set todo.title = title ?? todo.title
+    set todo.due_at = apply_patch(due_at, todo.due_at)
+    set todo.revision = todo.revision + 1
     return Updated {
       todo_id: todo_id,
       revision: todo.revision,
@@ -250,12 +235,16 @@ contract TodoWorkbench version 1 {
 }
 ```
 
-| Desired update to `due_at` | `clear_due_at` | `due_at` | Atomic result |
+| Desired update to `due_at` | Wire / MCP payload | SDK constructor | Atomic result |
 |---|---|---|---|
-| **Preserve** existing value | `false` | `null` (or omitted) | Keeps `todo.due_at` unchanged while updating `title` and `revision` |
-| **Replace** with a new timestamp | `false` | `<timestamp>` | Sets `todo.due_at = due_at` |
-| **Clear** to `null` | `true` | `null` (or omitted) | Sets `todo.due_at = null` atomically with `title` and `revision + 1` |
-| **Invalid** conflicting request | `true` | `<timestamp>` | Rejected fail-closed before mutation with `ConflictingDueDatePatch` |
+| **Preserve** existing value | `{"op": "keep"}` | Rust `Patch::Keep`, TS `patchKeep()`, Go `PatchKeep[Instant]()`, Python `Patch.keep()` | Keeps `todo.due_at` unchanged while updating `title` and `revision` |
+| **Replace** with a new timestamp | `{"op": "set", "value": ...}` | Rust `Patch::Set(ts)`, TS `patchSet(ts)`, Go `PatchSet(ts)`, Python `Patch.set(ts)` | Sets `todo.due_at = ts` |
+| **Clear** to `null` | `{"op": "clear"}` | Rust `Patch::Clear`, TS `patchClear()`, Go `PatchClear[Instant]()`, Python `Patch.clear()` | Sets `todo.due_at = null` atomically with `title` and `revision + 1` |
+| **Invalid** malformed payload | e.g. `{"op": "keep", "value": ...}` or `{"op": "set"}` | Rejected fail-closed before mutation with `RDB-INPUT-0101` | Zero state change |
+
+Because `keep`, `clear`, and `set` hash to distinct canonical command inputs,
+reusing an `idempotency_key` with a different patch state fails closed with
+`RDB-COMMAND-0101` (`IdempotencyKeyReuse`).
 
 A deliberate replacement without these proofs uses `overwrite`. It can coexist
 with a revision increment or an independent business check. Creation uses

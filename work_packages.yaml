@@ -50131,8 +50131,13 @@ work_packages:
     scale: Direct ENTITIES range scans operate within one entity-type partition prefix bounded by MAX_QUERY_SCANNED_ROWS and MAX_SCAN_PAGE_BYTES with zero secondary-index lookups and zero follow-up point reads.
   human_review_triggers: *id001
   closure:
-    status: in_progress
-    decisions_taken: []
+    status: complete
+    completed_at: '2027-01-01'
+    decisions_taken:
+    - "Added QUERY_IR_VERSION_PRIMARY_KEY_RANGE_V1 = 19 and QueryAccessKind::PrimaryKeyRange (canonical access tag 10) in riffdb-query-ir and registered identity 19 in release/version-topology-v1.json."
+    - "Added primary_key_range_access_candidate fallback in riffdb-query-compiler when no declared secondary index matches: requires every where predicate to be consumed by pk[0..order_start] equality or pk[order_start] range (preserving operational_families zero-hidden-scan-amplification invariant), requires partition key inclusion, and rejects length-prefixed string/bytes PK suffix ordering or range predicates fail-closed with RDB-QP003."
+    - "Added SnapshotFenceReader::scan_snapshot_entity_range on riffdb-storage-api and RedbOwnedSnapshot plus StorageQueryView::read_primary_key_range_rows in riffdb-query-executor with zero secondary-index lookups, zero point reads, row-policy noninterference, and application_frontier() cursor fencing."
+    - "Verified OBL-0452-1 (primary_key_prefix_range_scans_order_paginate_filter_and_fence_cursors_without_secondary_index) RED-then-GREEN against live riffdbd and updated docs/riffql/PLANNING.md and docs/contracts/AUTHORING.md."
 - id: WP-1075
   name: First-class three-state patch command inputs
   tier: guarantee
@@ -50152,7 +50157,10 @@ work_packages:
   - crates/riffdb-runtime/**
   - crates/riffdb-commit/**
   - crates/riffdb-catalog/**
+  - crates/riffdb-columnar/**
+  - crates/riffdb-projection/**
   - crates/riffdb-query-ir/**
+  - crates/riffdb-query-compiler/**
   - crates/riffdb-query-module/**
   - crates/riffdb-service/**
   - crates/riffdb-server/**
@@ -50182,5 +50190,10 @@ work_packages:
     scale: ApplyPatch evaluates deterministically in O(1) over a 1-2 field canonical record subject to all existing nesting and byte ceilings.
   human_review_triggers: *id001
   closure:
-    status: in_progress
-    decisions_taken: []
+    status: complete
+    completed_at: '2027-01-01'
+    decisions_taken:
+    - "Added contextual patch<T> type syntax (top-level command inputs only) and dedicated apply_patch(patch, current) binary expression operator with GRAMMAR/EXECUTABLE_IR/BUNDLE_FORMAT_VERSION_V28, ValueTypeTag::Patch (0x10), BinaryOperator::ApplyPatch (0x0e), and release/version-topology-v1.json registration."
+    - "Implemented closed wire materialization ({op: keep|clear} or {op: set, value: T}) into canonical 1-2 field records (FieldId(1)=u64 op tag, FieldId(2)=T), O(1) deterministic ApplyPatch evaluation in riffdb-invariant, closed JSON Schema draft 2020-12 oneOf with x-riffdb-patch:true, and preserved CallerVersionFence/checked_by/overwrite proofs and idempotency payload hashing."
+    - "Exposed first-party Patch<T> types, encoders, unit tests, and generator support across Rust, TypeScript, Go, and Python SDKs (OBL-0453-2 via ./scripts/check-sdk-runtimes) and regenerated CLI assets, LANGUAGE.md, and FORMAT.md."
+    - "Verified OBL-0453-1 (patch_command_preserves_replaces_clears_atomically_with_revision_fence_and_idempotency) RED-then-GREEN against live riffdbd and updated docs/contracts/AUTHORING.md, docs/contracts/COMMAND-INVARIANT-COOKBOOK.md, and SDK handbook pages."

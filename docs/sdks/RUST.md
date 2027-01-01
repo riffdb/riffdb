@@ -178,7 +178,10 @@ Generated entity and outcome decoders consume every wire field exactly once.
 An `optional<T>` field maps a wire null to `None` and a present value to
 `Some(T)` through the same typed decoder used for required fields. This applies
 to command outcomes as well as query results; application code never probes or
-removes a field by its compiler ID.
+removes a field by its compiler ID. For commands declaring a three-state
+`patch<T>` input (`ADR-0453`), generated input structs expose
+`riffdb_client_rust::Patch<T>` (`Patch::Keep`, `Patch::Clear`, `Patch::Set(value)`,
+defaulting to `Patch::Keep`).
 
 Application Source V4 also generates typed durable event consumers and live
 named queries. Event deliveries retain exact lease evidence for generated

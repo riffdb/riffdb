@@ -150,6 +150,14 @@ Rule: only entity and event references are legal inline; the inline record omits
 
 Rule: dimension is validated against the contract-declared vector field dimension.
 
+### `0x10` patch
+
+```text
+{"oneOf":[{"additionalProperties":false,"properties":{"op":{"const":"keep"}},"required":["op"],"type":"object"},{"additionalProperties":false,"properties":{"op":{"const":"clear"}},"required":["op"],"type":"object"},{"additionalProperties":false,"properties":{"op":{"const":"set"},"value":<inner ValueType schema>},"required":["op","value"],"type":"object"}],"x-riffdb-patch":true}
+```
+
+Rule: closed three-state patch union (keep, clear, set) restricted to command inputs.
+
 ## Exact Record, Outcome, and Projection Shapes
 
 ### entity or event output record

@@ -831,7 +831,7 @@ fn materialize_export_value(
                 .collect::<Result<Vec<_>, _>>()?;
             CanonicalValue::Vector(CanonicalVector::new(values).map_err(|_| ())?)
         }
-        ValueTypeTag::Optional => return Err(()),
+        ValueTypeTag::Optional | ValueTypeTag::Patch => return Err(()),
     };
     concrete.validate_value(&result).map_err(|_| ())?;
     Ok(result)

@@ -142,6 +142,14 @@ fn every_real_point_dependency_and_dependent_batch_matches_the_frozen_inventory(
                                 step.maximum_rows().saturating_add(1),
                             )
                         }
+                        QueryAccessKind::PrimaryKeyRange { .. } => {
+                            assert!(!collection);
+                            (
+                                "bounded-primary-key-range",
+                                step.internal_entity_key_schema().maximum_encoded_bytes(),
+                                step.maximum_rows().saturating_add(1),
+                            )
+                        }
                         QueryAccessKind::ExpansionIndex { .. } => {
                             assert!(!collection);
                             (

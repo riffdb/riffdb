@@ -2352,12 +2352,12 @@ impl<'a> Resolver<'a> {
                     maximum: PageBound::Literal(maximum as u64),
                 });
             }
-            ValueTypeTag::Record => {
+            ValueTypeTag::Record | ValueTypeTag::Patch => {
                 return Err(self.diagnostic(
                     QueryDiagnosticCode::InvalidType,
                     span,
                     Vec::new(),
-                    "record references are not legal scalar query parameters or fields",
+                    "record and patch types are not legal scalar query parameters or fields",
                 ));
             }
             ValueTypeTag::Vector => {

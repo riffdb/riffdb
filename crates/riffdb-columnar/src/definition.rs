@@ -484,7 +484,7 @@ fn is_supported_column_type(value_type: &ValueType) -> bool {
         ValueTypeTag::Optional => value_type
             .optional_inner()
             .is_some_and(is_supported_column_type),
-        ValueTypeTag::List | ValueTypeTag::Record => false,
+        ValueTypeTag::List | ValueTypeTag::Record | ValueTypeTag::Patch => false,
         ValueTypeTag::Vector => true,
     }
 }

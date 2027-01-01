@@ -115,7 +115,7 @@
       "patterns": [
         {
           "name": "keyword.other.riff",
-          "match": "\\b(transactionally_ordered|duration_seconds|transaction_time|aggregate_bytes|unicode_fold_v1|binary_utf8_v1|execution_role|policy_anchor|reconstitute|unavailable|capability|expires_at|no_inbound|exhausted|no_effect|principal|reference|approval|attempts|coalesce|frontier|presence|reimport|restrict|revision|text_key|cascade|default|expired|illegal|include|initial|invalid|maximum|reveals|uuid_v7|version|active|exists|import|source|update|count|cover|embed|lease|owner|stale|state|using|fact|from|read|not|row|sum|as|in|is|to)\\b"
+          "match": "\\b(transactionally_ordered|duration_seconds|transaction_time|aggregate_bytes|unicode_fold_v1|binary_utf8_v1|execution_role|policy_anchor|reconstitute|apply_patch|unavailable|capability|expires_at|no_inbound|exhausted|no_effect|principal|reference|approval|attempts|coalesce|frontier|presence|reimport|restrict|revision|text_key|cascade|default|expired|illegal|include|initial|invalid|maximum|reveals|uuid_v7|version|active|exists|import|source|update|count|cover|embed|lease|owner|stale|state|using|fact|from|read|not|row|sum|as|in|is|to)\\b"
         }
       ]
     },

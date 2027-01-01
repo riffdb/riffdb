@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CliApplicationTransport, DriverApplicationError, InputBudgetError, exactDecimal, exactMoney } from "./index.js";
+import { CliApplicationTransport, DriverApplicationError, InputBudgetError, exactDecimal, exactMoney, patchClear, patchKeep, patchSet } from "./index.js";
 test("generated collection schemas reject counts before transport", async () => {
     const transport = new CliApplicationTransport({
         riffdbPath: "/does-not-exist/riffdb",
@@ -705,6 +705,84 @@ exit 137
                 assert.equal(error.details.outcomeUncertain, true);
                 return true;
             });
+        }
+    }
+    finally {
+        await rm(directory, { recursive: true, force: true });
+    }
+});
+test("three-state patch helpers encode closed keep/clear/set wire payloads and reject malformed patches", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "riffdb-typescript-patch-"));
+    const executable = join(directory, "riffdb-fake.cjs");
+    await writeFile(executable, `#!/usr/bin/env node
+const fs = require("node:fs");
+const inputPath = process.argv[process.argv.indexOf("--input") + 1];
+const encoded = fs.readFileSync(inputPath, "utf8").trim();
+process.stdout.write(JSON.stringify({
+  schema: "riffdb.cli.output/v1",
+  ok: true,
+  result: {
+    plan_hash: "${"a".repeat(64)}",
+    outcome_type: "Updated",
+    outcome: {
+      type: "record",
+      fields: [{ field_id: 1, value: { type: "string", value: encoded } }],
+    },
+    contract_version: "1",
+    status: "executed",
+  },
+}) + "\\n");
+`);
+    await chmod(executable, 0o700);
+    try {
+        const transport = new CliApplicationTransport({
+            riffdbPath: executable,
+            endpoint: "http://127.0.0.1:7443",
+            credentialFile: join(directory, "credential"),
+        });
+        const schema = {
+            kind: "record",
+            fields: [
+                { name: "keep_field", schema: { kind: "patch", value: { kind: "date" } } },
+                { name: "clear_field", schema: { kind: "patch", value: { kind: "date" } } },
+                { name: "set_field", schema: { kind: "patch", value: { kind: "date" } } },
+            ],
+        };
+        const result = await transport.executeCommand({
+            contractLineage: "PatchTodo",
+            contractVersion: 1,
+            commandName: "UpdateTodo",
+            planHash: "a".repeat(64),
+            input: {
+                keep_field: patchKeep(),
+                clear_field: patchClear(),
+                set_field: patchSet(20_909),
+            },
+            idempotencyKey: "patch-ts-1",
+            inputSchema: schema,
+            outcomeSchemas: {
+                Updated: { kind: "record", fields: [{ name: "echo", wireId: 1, schema: { kind: "string" } }] },
+            },
+            decodeError: () => new Error("unexpected"),
+        }, 1);
+        const echo = JSON.parse(result.outcome.echo);
+        assert.deepEqual(echo, {
+            keep_field: { op: "keep" },
+            clear_field: { op: "clear" },
+            set_field: { op: "set", value: { $date: 20_909 } },
+        });
+        for (const bad of [{ op: "keep", value: 1 }, { op: "set" }, { op: "bogus" }]) {
+            await assert.rejects(transport.executeCommand({
+                contractLineage: "PatchTodo",
+                contractVersion: 1,
+                commandName: "UpdateTodo",
+                planHash: "a".repeat(64),
+                input: { keep_field: bad, clear_field: patchClear(), set_field: patchKeep() },
+                idempotencyKey: "patch-ts-bad",
+                inputSchema: schema,
+                outcomeSchemas: { Updated: { kind: "record", fields: [] } },
+                decodeError: () => new Error("unexpected"),
+            }, 1), /invalid generated application input/);
         }
     }
     finally {

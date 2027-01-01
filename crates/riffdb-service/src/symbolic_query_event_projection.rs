@@ -27,7 +27,10 @@ pub(super) async fn fetch_event_projection_candidate_rows(
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let projection = bound_schema.schema();
     let group_key_names: &[String] = match step.access() {
-        riffdb_query_ir::QueryAccessKind::Point { key_fields } => key_fields.as_slice(),
+        riffdb_query_ir::QueryAccessKind::Point { key_fields }
+        | riffdb_query_ir::QueryAccessKind::PrimaryKeyRange { key_fields, .. } => {
+            key_fields.as_slice()
+        }
         riffdb_query_ir::QueryAccessKind::Index { fields, .. } => fields.as_slice(),
         _ => return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch)),
     };

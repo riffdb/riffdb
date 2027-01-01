@@ -50,7 +50,7 @@ pub(crate) fn resolve_declared_types(
                             for field in &key.fields {
                                 if let (Some(entity_id), Some(value_type), Some(field_id)) = (
                                     entity_id,
-                                    resolve_type(&field.value.ty, symbols, &mut diagnostics),
+                                    resolve_type(&field.value.ty, symbols, false, &mut diagnostics),
                                     entity_id.and_then(|entity_id| {
                                         symbols
                                             .entity_fields
@@ -65,7 +65,7 @@ pub(crate) fn resolve_declared_types(
                         EntityItem::Field(field) => {
                             if let (Some(entity_id), Some(value_type), Some(field_id)) = (
                                 entity_id,
-                                resolve_type(&field.ty, symbols, &mut diagnostics),
+                                resolve_type(&field.ty, symbols, false, &mut diagnostics),
                                 entity_id.and_then(|entity_id| {
                                     symbols
                                         .entity_fields
@@ -108,7 +108,7 @@ pub(crate) fn resolve_declared_types(
                 for field in &event.fields {
                     if let (Some(event_id), Some(value_type), Some(field_id)) = (
                         event_id,
-                        resolve_type(&field.value.ty, symbols, &mut diagnostics),
+                        resolve_type(&field.value.ty, symbols, false, &mut diagnostics),
                         event_id.and_then(|event_id| {
                             symbols
                                 .event_fields
@@ -133,7 +133,7 @@ pub(crate) fn resolve_declared_types(
                 for input in &command.inputs {
                     if let (Some(command_id), Some(value_type), Some(field_id)) = (
                         command_id,
-                        resolve_type(&input.value.field.ty, symbols, &mut diagnostics),
+                        resolve_type(&input.value.field.ty, symbols, true, &mut diagnostics),
                         command_id.and_then(|command_id| {
                             symbols
                                 .command_inputs
@@ -163,7 +163,7 @@ pub(crate) fn resolve_declared_types(
                 }
             }
             Declaration::PrincipalFact(fact) => {
-                if let Some(value_type) = resolve_type(&fact.ty, symbols, &mut diagnostics) {
+                if let Some(value_type) = resolve_type(&fact.ty, symbols, false, &mut diagnostics) {
                     let valid = value_type.is_projection_group_scalar()
                         || value_type.list_parts().is_some_and(|(element, maximum)| {
                             element.is_projection_group_scalar() && maximum <= 64
@@ -180,7 +180,7 @@ pub(crate) fn resolve_declared_types(
             }
             Declaration::Saga(saga) => {
                 for input in &saga.inputs {
-                    let _ = resolve_type(&input.value.ty, symbols, &mut diagnostics);
+                    let _ = resolve_type(&input.value.ty, symbols, false, &mut diagnostics);
                 }
             }
             Declaration::Enum(_)
@@ -209,6 +209,7 @@ pub(crate) fn resolve_declared_types(
 pub(crate) fn resolve_type(
     source: &Spanned<TypeExpression>,
     symbols: &GenesisSymbols,
+    allow_patch: bool,
     diagnostics: &mut Vec<CompilerDiagnostic>,
 ) -> Option<ValueType> {
     let resolved = match &source.value {
@@ -245,14 +246,22 @@ pub(crate) fn resolve_type(
             .ok()
             .and_then(riffdb_types::VectorDimension::new)
             .map(ValueType::vector),
-        TypeExpression::Optional(inner) => resolve_type(inner, symbols, diagnostics)
+        TypeExpression::Optional(inner) => resolve_type(inner, symbols, false, diagnostics)
             .and_then(|inner| ValueType::optional(inner).ok()),
+        TypeExpression::Patch(inner) => {
+            if !allow_patch {
+                None
+            } else {
+                resolve_type(inner, symbols, false, diagnostics)
+                    .and_then(|inner| ValueType::patch(inner).ok())
+            }
+        }
         TypeExpression::List {
             element,
             minimum: _,
             maximum,
         } => {
-            let element = resolve_type(element, symbols, diagnostics);
+            let element = resolve_type(element, symbols, false, diagnostics);
             let maximum = maximum.value.parse::<usize>().ok();
             element
                 .zip(maximum)

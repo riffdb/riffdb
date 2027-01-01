@@ -2048,7 +2048,8 @@ pub(crate) fn key_type_preserves_value_order(value_type: &ValueType) -> bool {
         | ValueTypeTag::Optional
         | ValueTypeTag::List
         | ValueTypeTag::Record
-        | ValueTypeTag::Vector => false,
+        | ValueTypeTag::Vector
+        | ValueTypeTag::Patch => false,
     }
 }
 
@@ -2131,7 +2132,10 @@ fn org_value_matches_type(value: &CanonicalValue, expected: &ValueType) -> bool 
         },
         // Optional org scopes are rejected at registration; List/Record are
         // never supported column types. Nothing conforms to them here.
-        ValueTypeTag::Optional | ValueTypeTag::List | ValueTypeTag::Record => false,
+        ValueTypeTag::Optional
+        | ValueTypeTag::List
+        | ValueTypeTag::Record
+        | ValueTypeTag::Patch => false,
         // Vectors are stored as entity field values, not as org-scope keys;
         // registration rejects a vector org scope, so nothing conforms here.
         ValueTypeTag::Vector => false,

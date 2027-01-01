@@ -1621,6 +1621,34 @@ fn mcp_contract_type_schema(value_type: &ValueType, contract: &ContractBundle) -
             "type": "array",
         });
     }
+    if let Some(inner) = value_type.patch_inner() {
+        return json!({
+            "oneOf": [
+                {
+                    "additionalProperties": false,
+                    "properties": { "op": { "const": "keep" } },
+                    "required": ["op"],
+                    "type": "object",
+                },
+                {
+                    "additionalProperties": false,
+                    "properties": { "op": { "const": "clear" } },
+                    "required": ["op"],
+                    "type": "object",
+                },
+                {
+                    "additionalProperties": false,
+                    "properties": {
+                        "op": { "const": "set" },
+                        "value": mcp_contract_type_schema(inner, contract),
+                    },
+                    "required": ["op", "value"],
+                    "type": "object",
+                },
+            ],
+            "x-riffdb-patch": true,
+        });
+    }
     match value_type.tag() {
         ValueTypeTag::Bool => json!({"type": "boolean"}),
         ValueTypeTag::I64 | ValueTypeTag::U64 => json!({"type": "integer"}),
@@ -2874,7 +2902,7 @@ fn rust_decode_compact_wire_expr(
                 .get()
         ),
         ValueTypeTag::Optional | ValueTypeTag::List => unreachable!("handled above"),
-        ValueTypeTag::Record => invalid.to_owned(),
+        ValueTypeTag::Record | ValueTypeTag::Patch => invalid.to_owned(),
     }
 }
 
@@ -2972,7 +3000,8 @@ fn ts_decode_compact_wire_expr(
         | ValueTypeTag::Money
         | ValueTypeTag::List
         | ValueTypeTag::Record
-        | ValueTypeTag::Vector => {
+        | ValueTypeTag::Vector
+        | ValueTypeTag::Patch => {
             "(() => { throw new Error(\"invalid RiffDB compact value\"); })()".to_owned()
         }
     }
@@ -3206,7 +3235,8 @@ fn rust_application_partition_expr(value_type: &ValueType, access: &str) -> Stri
         ValueTypeTag::Vector
         | ValueTypeTag::Record
         | ValueTypeTag::Optional
-        | ValueTypeTag::List => {
+        | ValueTypeTag::List
+        | ValueTypeTag::Patch => {
             panic!("checked aggregate partition must be an authoritative scalar")
         }
     }
@@ -3221,6 +3251,12 @@ pub(crate) fn rust_encode_wire_expr(
         return format!(
             "match {access}.as_ref() {{ Some(value) => {}, None => wire_null() }}",
             rust_encode_wire_expr(inner, "value", contract)
+        );
+    }
+    if let Some(inner) = value_type.patch_inner() {
+        let encoded_inner = rust_encode_wire_expr(inner, "value", contract);
+        return format!(
+            "match {access} {{ riffdb_client_rust::Patch::Keep => wire_record(vec![wire_named_field(\"op\", wire_string(\"keep\".to_owned()))]), riffdb_client_rust::Patch::Clear => wire_record(vec![wire_named_field(\"op\", wire_string(\"clear\".to_owned()))]), riffdb_client_rust::Patch::Set(value) => wire_record(vec![wire_named_field(\"op\", wire_string(\"set\".to_owned())), wire_named_field(\"value\", {encoded_inner})]) }}"
         );
     }
     if let Some((inner, _)) = value_type.list_parts() {
@@ -3282,7 +3318,7 @@ pub(crate) fn rust_encode_wire_expr(
                 .expect("vector dimension")
                 .get()
         ),
-        ValueTypeTag::Optional | ValueTypeTag::List => {
+        ValueTypeTag::Optional | ValueTypeTag::List | ValueTypeTag::Patch => {
             unreachable!("handled above")
         }
     }
@@ -3354,7 +3390,7 @@ fn rust_decode_wire_expr(
                 .expect("vector dimension")
                 .get()
         ),
-        ValueTypeTag::Optional | ValueTypeTag::List => {
+        ValueTypeTag::Optional | ValueTypeTag::List | ValueTypeTag::Patch => {
             unreachable!("handled above")
         }
     }
@@ -3382,7 +3418,8 @@ fn rust_decode_wire_function(value_type: &ValueType, contract: &ContractBundle) 
         | ValueTypeTag::Money
         | ValueTypeTag::Optional
         | ValueTypeTag::List
-        | ValueTypeTag::Vector => return None,
+        | ValueTypeTag::Vector
+        | ValueTypeTag::Patch => return None,
     };
     Some(function.to_owned())
 }
@@ -3431,7 +3468,8 @@ impl TypescriptCompactHelperUsage {
             | ValueTypeTag::Money
             | ValueTypeTag::List
             | ValueTypeTag::Record
-            | ValueTypeTag::Vector => {}
+            | ValueTypeTag::Vector
+            | ValueTypeTag::Patch => {}
             ValueTypeTag::Optional => unreachable!("handled above"),
         }
     }
@@ -5834,6 +5872,12 @@ pub(crate) fn rust_contract_type(value_type: &ValueType, contract: &ContractBund
     if let Some(inner) = value_type.optional_inner() {
         return format!("Option<{}>", rust_contract_type(inner, contract));
     }
+    if let Some(inner) = value_type.patch_inner() {
+        return format!(
+            "riffdb_client_rust::Patch<{}>",
+            rust_contract_type(inner, contract)
+        );
+    }
     if let Some((inner, _)) = value_type.list_parts() {
         return format!("Vec<{}>", rust_contract_type(inner, contract));
     }
@@ -6096,6 +6140,12 @@ fn ts_contract_value_schema_with_bounds(
             "value": ts_contract_value_schema_with_bounds(inner, contract, include_value_bounds),
         });
     }
+    if let Some(inner) = value_type.patch_inner() {
+        return json!({
+            "kind": "patch",
+            "value": ts_contract_value_schema_with_bounds(inner, contract, include_value_bounds),
+        });
+    }
     if let Some((inner, maximum)) = value_type.list_parts() {
         return json!({
             "kind": "list",
@@ -6151,7 +6201,7 @@ fn ts_contract_value_schema_with_bounds(
             "string"
         }
         ValueTypeTag::Vector => unreachable!("vector schema returned above"),
-        ValueTypeTag::Optional | ValueTypeTag::List => {
+        ValueTypeTag::Optional | ValueTypeTag::List | ValueTypeTag::Patch => {
             unreachable!("handled above")
         }
     };
@@ -6170,6 +6220,12 @@ fn ts_contract_value_schema_with_bounds(
 pub(crate) fn ts_contract_type(value_type: &ValueType, contract: &ContractBundle) -> String {
     if let Some(inner) = value_type.optional_inner() {
         return format!("{} | null", ts_contract_type(inner, contract));
+    }
+    if let Some(inner) = value_type.patch_inner() {
+        return format!(
+            "{{ readonly op: \"keep\" }} | {{ readonly op: \"clear\" }} | {{ readonly op: \"set\"; readonly value: {} }}",
+            ts_contract_type(inner, contract)
+        );
     }
     if let Some((inner, _)) = value_type.list_parts() {
         return format!("ReadonlyArray<{}>", ts_contract_type(inner, contract));

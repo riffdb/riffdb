@@ -564,6 +564,8 @@ TypeExpression: Spanned<TypeExpression> = {
         => parser::spanned(TypeExpression::Vector { dimension }, lo, hi),
     <lo:@L> "optional" "<" <inner:TypeExpression> ">" <hi:@R>
         => parser::spanned(TypeExpression::Optional(Box::new(inner)), lo, hi),
+    <lo:@L> <name:Identifier> "<" <inner:TypeExpression> ">" <hi:@R>
+        =>? parser::grammar_result(parser::contextual_unary_type(name, inner, parser::span(lo, hi))),
     <lo:@L> "list" "<" <element:TypeExpression> "," <bound:ListBound> ">" <hi:@R>
         => parser::spanned(TypeExpression::List {
             element: Box::new(element),
@@ -1075,6 +1077,8 @@ PrimaryExpression: ParsedExpression = {
     <path:Path> => parser::path_expression(path),
     <lo:@L> "coalesce" "(" <head:Expression> "," <second:Expression> <tail:("," <Expression>)*> Comma? ")" <hi:@R>
         =>? parser::grammar_result(parser::coalesce_call(lo, head, second, tail, hi)),
+    <lo:@L> "apply_patch" "(" <first:Expression> "," <second:Expression> Comma? ")" <hi:@R>
+        =>? parser::grammar_result(parser::apply_patch_call(lo, first, second, hi)),
     <lo:@L> "(" <expression:Expression> ")" <hi:@R>
         =>? parser::grammar_result(parser::parenthesized_expression(expression, parser::span(lo, hi))),
 };
@@ -1334,6 +1338,7 @@ extern {
         "not" => Token::Not,
         "exists" => Token::Exists,
         "coalesce" => Token::Coalesce,
+        "apply_patch" => Token::ApplyPatch,
         "role" => Token::Role,
         "saga" => Token::Saga,
         "execution_role" => Token::ExecutionRole,

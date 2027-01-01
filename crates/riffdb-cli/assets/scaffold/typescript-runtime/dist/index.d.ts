@@ -25,6 +25,9 @@ export type ApplicationValueSchema = {
     readonly kind: "optional";
     readonly value: ApplicationValueSchema;
 } | {
+    readonly kind: "patch";
+    readonly value: ApplicationValueSchema;
+} | {
     readonly kind: "list";
     readonly value: ApplicationValueSchema;
     readonly minimum?: number;
@@ -40,6 +43,18 @@ export type ApplicationValueSchema = {
         readonly defaulted?: boolean;
     }>;
 };
+/** Closed three-state patch input for nullable command fields (ADR-0453). */
+export type Patch<T> = {
+    readonly op: "keep";
+} | {
+    readonly op: "clear";
+} | {
+    readonly op: "set";
+    readonly value: T;
+};
+export declare function patchKeep<T = never>(): Patch<T>;
+export declare function patchClear<T = never>(): Patch<T>;
+export declare function patchSet<T>(value: T): Patch<T>;
 export type InputBudgetCause = "collection_count" | "individual_value_bytes" | "aggregate_canonical_element_bytes";
 export interface InputBudgetPath {
     readonly collection: string;

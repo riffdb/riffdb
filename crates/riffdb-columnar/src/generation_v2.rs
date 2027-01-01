@@ -1020,9 +1020,10 @@ fn logical_type(value_type: &ValueType) -> Result<SegmentV2LogicalType, Columnar
             amount: DecimalSpec::new(MAX_DECIMAL_PRECISION, 2)
                 .map_err(|_| ColumnarV2GenerationError::UnsupportedDefinition)?,
         }),
-        ValueTypeTag::Optional | ValueTypeTag::List | ValueTypeTag::Record => {
-            Err(ColumnarV2GenerationError::UnsupportedDefinition)
-        }
+        ValueTypeTag::Optional
+        | ValueTypeTag::List
+        | ValueTypeTag::Record
+        | ValueTypeTag::Patch => Err(ColumnarV2GenerationError::UnsupportedDefinition),
     }
 }
 

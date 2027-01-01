@@ -502,7 +502,9 @@ fn encode_type(value_type: &ValueType, bytes: &mut Vec<u8>) -> Result<(), Column
                 .ok_or(ColumnarIdentityError)?
                 .get(),
         ),
-        ValueTypeTag::List | ValueTypeTag::Record => return Err(ColumnarIdentityError),
+        ValueTypeTag::List | ValueTypeTag::Record | ValueTypeTag::Patch => {
+            return Err(ColumnarIdentityError);
+        }
         ValueTypeTag::Bool
         | ValueTypeTag::I64
         | ValueTypeTag::U64

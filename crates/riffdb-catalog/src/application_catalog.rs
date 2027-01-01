@@ -921,6 +921,13 @@ fn render_value_type(
                     .get()
             )
         }
+        ValueTypeTag::Patch => format!(
+            "patch<{}>",
+            render_value_type(
+                value_type.patch_inner().ok_or(ApplicationCatalogError)?,
+                contract
+            )?
+        ),
     };
     if rendered.is_empty() || rendered.len() > MAX_APPLICATION_CATALOG_TEXT_BYTES {
         return Err(ApplicationCatalogError);

@@ -166,6 +166,8 @@ pub const BUNDLE_FORMAT_VERSION_V25: u32 = 25;
 pub const BUNDLE_FORMAT_VERSION_V26: u32 = 26;
 /// Bundle framing recording the F-54 post-cutoff strict successor validation boundary.
 pub const BUNDLE_FORMAT_VERSION_V27: u32 = 27;
+/// Bundle framing admitting first-class three-state `patch<T>` command inputs (`ADR-0453`).
+pub const BUNDLE_FORMAT_VERSION_V28: u32 = 28;
 /// Canonical grammar version represented by a bundle.
 pub const GRAMMAR_VERSION_V1: u32 = 1;
 /// Contract grammar containing compiled workflows and service-owned values.
@@ -220,6 +222,8 @@ pub const GRAMMAR_VERSION_V25: u32 = 25;
 pub const GRAMMAR_VERSION_V26: u32 = 26;
 /// Contract grammar pairing with post-cutoff V27 bundles (F-54).
 pub const GRAMMAR_VERSION_V27: u32 = 27;
+/// Contract grammar admitting `patch<T>` command inputs and `apply_patch` (`ADR-0453`).
+pub const GRAMMAR_VERSION_V28: u32 = 28;
 /// Executable IR version represented by a bundle.
 pub const EXECUTABLE_IR_VERSION_V1: u32 = 1;
 /// Executable IR containing compiled workflow transitions and service values.
@@ -281,6 +285,8 @@ pub const EXECUTABLE_IR_VERSION_V25: u32 = 25;
 pub const EXECUTABLE_IR_VERSION_V26: u32 = 26;
 /// Executable IR pairing with post-cutoff V27 bundles (F-54).
 pub const EXECUTABLE_IR_VERSION_V27: u32 = 27;
+/// Executable IR admitting `ValueTypeTag::Patch` and `BinaryOperator::ApplyPatch` (`ADR-0453`).
+pub const EXECUTABLE_IR_VERSION_V28: u32 = 28;
 
 const RELATIONSHIP_SCHEMA_EXTENSION: u32 = 0xffff_fffe;
 const UNIQUE_KEY_SCHEMA_EXTENSION: u32 = 0xffff_fffd;
@@ -1222,11 +1228,14 @@ impl ContractBundle {
         // a successor whose compatibility report names a removed, changed, or
         // added role or row policy, and marks the edge for acknowledgement
         // re-validation on catalog load.
-        let version = if parent.is_some()
+        let version = if commands.iter().any(CommandPlan::requires_ir_v28) {
+            BUNDLE_FORMAT_VERSION_V28
+        } else if parent.is_some()
             && compatibility.entries().iter().any(|entry| {
                 entry.affected_path().starts_with("role:")
                     || entry.affected_path().starts_with("row_policy:")
-            }) {
+            })
+        {
             BUNDLE_FORMAT_VERSION_V27
         } else if schema.requires_ir_v26() || commands.iter().any(CommandPlan::requires_ir_v26) {
             BUNDLE_FORMAT_VERSION_V26
@@ -1477,6 +1486,10 @@ impl ContractBundle {
                 BUNDLE_FORMAT_VERSION_V27,
                 GRAMMAR_VERSION_V27,
                 EXECUTABLE_IR_VERSION_V27
+            ) | (
+                BUNDLE_FORMAT_VERSION_V28,
+                GRAMMAR_VERSION_V28,
+                EXECUTABLE_IR_VERSION_V28
             )
         ) || (ir_version < EXECUTABLE_IR_VERSION_V2
             && (!workflows.is_empty() || commands.iter().any(CommandPlan::requires_ir_v2)))
@@ -1514,6 +1527,8 @@ impl ContractBundle {
                 && commands.iter().any(CommandPlan::requires_ir_v22))
             || (ir_version < EXECUTABLE_IR_VERSION_V23
                 && commands.iter().any(CommandPlan::requires_ir_v23))
+            || (ir_version < EXECUTABLE_IR_VERSION_V28
+                && commands.iter().any(CommandPlan::requires_ir_v28))
             || (ir_version < EXECUTABLE_IR_VERSION_V26
                 && ((strict_schema_v26 && schema.requires_ir_v26())
                     || commands.iter().any(CommandPlan::requires_ir_v26)))
@@ -4090,6 +4105,9 @@ pub(crate) fn encode_value_type(
         ValueTypeTag::Optional => {
             encode_value_type(writer, value_type.optional_inner().expect("optional tag"))
         }
+        ValueTypeTag::Patch => {
+            encode_value_type(writer, value_type.patch_inner().expect("patch tag"))
+        }
         ValueTypeTag::List => {
             let (element, maximum) = value_type.list_parts().expect("list tag");
             encode_value_type(writer, element)?;
@@ -5077,6 +5095,10 @@ fn decode_bundle_with_admission<A: source_decode_sink::BundleDecodeAdmissionV1>(
             BUNDLE_FORMAT_VERSION_V27,
             GRAMMAR_VERSION_V27,
             EXECUTABLE_IR_VERSION_V27
+        ) | (
+            BUNDLE_FORMAT_VERSION_V28,
+            GRAMMAR_VERSION_V28,
+            EXECUTABLE_IR_VERSION_V28
         )
     ) {
         return Err((IrValidationError::UnsupportedVersion {
@@ -6412,6 +6434,11 @@ fn decode_value_type_with_admission<A: source_decode_sink::BundleDecodeAdmission
             admission.retained_box::<ValueType>()?;
             ValueType::optional(inner)
         }
+        value_type_tag::PATCH => {
+            let inner = decode_value_type_with_admission(reader, depth + 1, admission)?;
+            admission.retained_box::<ValueType>()?;
+            ValueType::patch(inner)
+        }
         value_type_tag::LIST => {
             let element = decode_value_type_with_admission(reader, depth + 1, admission)?;
             let maximum = reader.u32()? as usize;
@@ -6810,6 +6837,7 @@ fn decode_binary_operator(tag: u8) -> Result<BinaryOperator, IrValidationError> 
         binary_tag::AND => Ok(BinaryOperator::And),
         binary_tag::OR => Ok(BinaryOperator::Or),
         binary_tag::COALESCE => Ok(BinaryOperator::Coalesce),
+        binary_tag::APPLY_PATCH => Ok(BinaryOperator::ApplyPatch),
         tag => Err(IrValidationError::UnknownTag {
             kind: "binary operator",
             tag,

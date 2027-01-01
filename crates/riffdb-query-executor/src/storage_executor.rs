@@ -1522,6 +1522,17 @@ where
         policy: &PolicyScopedView,
         without_lookahead: bool,
     ) -> Result<(QueryScanPage, bool), StorageError> {
+        if matches!(step.access(), QueryAccessKind::PrimaryKeyRange { .. }) {
+            return self.read_primary_key_range_rows(
+                step,
+                predicates,
+                limit,
+                after,
+                after_inclusive,
+                policy,
+                without_lookahead,
+            );
+        }
         let plan = self.materialize_plan(step)?;
         let page_limit = usize::try_from(limit).map_err(|_| limit_exceeded())?;
         let plan_ptr = Arc::as_ptr(&plan) as usize;
@@ -2015,6 +2026,219 @@ where
             }
         };
         scan_page.predicates_verified = all_predicates_verified;
+        Ok((scan_page, false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_primary_key_range_rows(
+        &mut self,
+        step: &QueryAccessStep,
+        predicates: &[BoundPredicate],
+        limit: u64,
+        after: Option<&[u8]>,
+        after_inclusive: bool,
+        policy: &PolicyScopedView,
+        without_lookahead: bool,
+    ) -> Result<(QueryScanPage, bool), StorageError> {
+        let plan = self.materialize_plan(step)?;
+        let page_limit = usize::try_from(limit).map_err(|_| limit_exceeded())?;
+        let direction = access_direction(step)?;
+        let schedule = crate::bound_primary_key_range_schedule_v1(step, predicates)
+            .map_err(|_| invariant())?;
+        let partition_value = partition_value_at(
+            self.program,
+            step,
+            predicates,
+            plan.partition_predicate_index,
+        )?;
+        let coerced_partition = coerce_point_key_component_value(
+            step.internal_partition_key_schema(),
+            0,
+            partition_value.clone(),
+        )
+        .ok_or_else(invariant)?;
+        let _expected_partition = step
+            .internal_partition_key_schema()
+            .encode_partition(std::slice::from_ref(&coerced_partition))
+            .map_err(|_| invariant())?;
+        let epoch = self.head;
+        let fetch_limit = page_limit.saturating_add(1);
+        let byte_budget = crate::step_page_byte_budget_v1(step);
+        let mut page_bytes = 0usize;
+        let mut effective_page_limit = page_limit;
+        let scan_ceiling = usize::try_from(MAX_QUERY_SCANNED_ROWS).map_err(|_| limit_exceeded())?;
+        let protected = policy.protects(step.internal_entity_id());
+        let mut rows = Vec::<QueryRow>::new();
+        let mut last_page_key: Option<Vec<u8>> = None;
+        let mut hidden_progress = None;
+        let mut stopped_at_limit = false;
+        let mut last_hidden_before_rows = None;
+        let mut physical = 0usize;
+        let mut eligible = 0usize;
+
+        'ranges: for range in schedule.ranges() {
+            let Some(window) = range.resume_window(direction, after, after_inclusive) else {
+                continue;
+            };
+            let mut lower_after = None;
+            loop {
+                let remaining = if protected {
+                    scan_ceiling
+                        .saturating_sub(physical)
+                        .min(scan_ceiling.saturating_sub(self.hidden_candidates))
+                } else {
+                    scan_ceiling.saturating_sub(physical)
+                };
+                if remaining == 0 {
+                    return Err(limit_exceeded());
+                }
+                let request_limit = u16::try_from(
+                    remaining
+                        .min(riffdb_storage_api::MAX_SCAN_PAGE_ENTRIES)
+                        .min(fetch_limit.saturating_sub(rows.len()).max(1)),
+                )
+                .ok()
+                .and_then(StorageScanLimit::new)
+                .ok_or_else(limit_exceeded)?;
+                let request = SnapshotIndexRangeRequestV1::new(
+                    window.start_inclusive().to_vec(),
+                    !window.skip_start_equal(),
+                    window.end_exclusive().to_vec(),
+                    window.include_end_equal(),
+                    storage_direction(direction),
+                    lower_after.take(),
+                    request_limit,
+                )
+                .map_err(|_| invariant())?;
+                let page = self.snapshot.scan_snapshot_entity_range(request)?;
+                if rows.capacity() == 0 {
+                    rows.reserve(page.entries().len().min(fetch_limit).min(scan_ceiling));
+                }
+                for charged in page.entries() {
+                    physical = physical.checked_add(1).ok_or_else(limit_exceeded)?;
+                    if physical > scan_ceiling {
+                        return Err(limit_exceeded());
+                    }
+                    let record = charged.value();
+                    if record.target().entity_type_id() != step.internal_entity_id() {
+                        return Err(corrupt());
+                    }
+                    let admitted_binding = if protected {
+                        match admit_policy_target(
+                            self.snapshot,
+                            &mut self.relationship_cache,
+                            policy,
+                            &plan,
+                            record.target(),
+                        )? {
+                            PolicyTargetAdmission::Missing => return Err(corrupt()),
+                            PolicyTargetAdmission::Deny => {
+                                self.hidden_candidates += 1;
+                                if self.hidden_candidates >= effective_query_hidden_ceiling() {
+                                    hidden_progress =
+                                        Some(record.target().key().as_bytes().to_vec());
+                                    break 'ranges;
+                                }
+                                if rows.is_empty() {
+                                    last_hidden_before_rows =
+                                        Some(record.target().key().as_bytes().to_vec());
+                                }
+                                continue;
+                            }
+                            PolicyTargetAdmission::Unprotected => None,
+                            PolicyTargetAdmission::Allow(binding) => Some(binding),
+                        }
+                    } else {
+                        None
+                    };
+                    let null_fill =
+                        plan.resolve_admitted_null_fill(record, admitted_binding.as_ref())?;
+                    let row = plan.materialize_with_null_fill(record, null_fill)?;
+                    let matches = row.entity() == step.entity()
+                        && crate::predicates_match_at_positions(
+                            &row,
+                            predicates,
+                            plan.predicate_positions.as_deref(),
+                        ) == Ok(true);
+                    if !matches {
+                        continue;
+                    }
+                    eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
+                    if let Some(budget) = byte_budget {
+                        let row_bytes = crate::estimated_query_row_result_bytes_v1(step, &row);
+                        if !rows.is_empty()
+                            && rows.len() < effective_page_limit
+                            && page_bytes.saturating_add(row_bytes) > budget
+                        {
+                            effective_page_limit = rows.len();
+                        }
+                        page_bytes = page_bytes.saturating_add(row_bytes);
+                    }
+                    if without_lookahead && rows.len() >= effective_page_limit {
+                        stopped_at_limit = true;
+                        break 'ranges;
+                    }
+                    rows.push(row);
+                    if rows.len() <= effective_page_limit {
+                        last_page_key = Some(record.target().key().as_bytes().to_vec());
+                    }
+                    if without_lookahead && rows.len() >= effective_page_limit {
+                        stopped_at_limit = true;
+                        break 'ranges;
+                    }
+                    if rows.len() > effective_page_limit {
+                        break 'ranges;
+                    }
+                }
+                let Some(next) = page.next_after() else {
+                    break;
+                };
+                lower_after = Some(next.as_bytes().to_vec());
+            }
+        }
+        let has_more = rows.len() > effective_page_limit;
+        if has_more {
+            rows.truncate(effective_page_limit);
+        }
+        let scanned_rows = u64::try_from(eligible).map_err(|_| limit_exceeded())?;
+        if let Some(continuation) = hidden_progress {
+            let mut page = QueryScanPage::bounded_progress(rows, epoch, scanned_rows, continuation)
+                .ok_or_else(invariant)?;
+            page.point_reads = 0;
+            page.predicates_verified = true;
+            return Ok((page, false));
+        }
+        if stopped_at_limit {
+            let resume = if rows.is_empty() {
+                last_hidden_before_rows
+            } else {
+                last_page_key
+            };
+            let Some(resume) = resume else {
+                let mut page = QueryScanPage::policy_exact_end(rows, epoch, scanned_rows)
+                    .ok_or_else(invariant)?;
+                page.point_reads = 0;
+                page.predicates_verified = true;
+                return Ok((page, true));
+            };
+            let mut page = QueryScanPage::bounded_progress(rows, epoch, scanned_rows, resume)
+                .ok_or_else(invariant)?;
+            page.point_reads = 0;
+            page.predicates_verified = true;
+            return Ok((page, false));
+        }
+        let continuation = if has_more { last_page_key } else { None };
+        let mut scan_page = match continuation {
+            Some(continuation) => {
+                QueryScanPage::continued(rows, epoch, scanned_rows.max(1), continuation)
+                    .ok_or_else(invariant)?
+            }
+            None => {
+                QueryScanPage::policy_exact_end(rows, epoch, scanned_rows).ok_or_else(invariant)?
+            }
+        };
+        scan_page.point_reads = 0;
+        scan_page.predicates_verified = true;
         Ok((scan_page, false))
     }
 
@@ -3147,6 +3371,9 @@ where
         step: &QueryAccessStep,
         predicates: &[BoundPredicate],
     ) -> Result<Option<u64>, Self::Error> {
+        if matches!(step.access(), QueryAccessKind::PrimaryKeyRange { .. }) {
+            return Ok(Some(self.head));
+        }
         let plan = self.materialize_plan(step)?;
         let partition_value = partition_value_at(
             self.program,
@@ -3682,6 +3909,7 @@ pub(crate) fn partition_value_at<'a>(
 pub(crate) fn access_direction(step: &QueryAccessStep) -> Result<AccessDirection, StorageError> {
     match step.access() {
         QueryAccessKind::Index { direction, .. }
+        | QueryAccessKind::PrimaryKeyRange { direction, .. }
         | QueryAccessKind::ExpansionIndex { direction, .. }
         | QueryAccessKind::PartitionSetIndex { direction, .. } => Ok(*direction),
         _ => Err(invariant()),

@@ -987,3 +987,42 @@ func TestErrorDetailsJSONSnakeCase(t *testing.T) {
 		}
 	}
 }
+
+// ADR-0453 OBL-0453-2: Go Patch[T] encodes closed keep/clear/set wire payloads.
+func TestPatchEncoding(t *testing.T) {
+	var zero Patch[int32]
+	if zero.Op() != "keep" {
+		t.Fatalf("zero Patch op = %q, want keep", zero.Op())
+	}
+	if _, ok := zero.Value(); ok {
+		t.Fatalf("zero Patch reported a value")
+	}
+	for _, tc := range []struct {
+		name  string
+		patch Patch[int32]
+		op    string
+		hasV  bool
+		val   string
+	}{
+		{name: "zero", patch: zero, op: "keep", hasV: false},
+		{name: "keep", patch: PatchKeep[int32](), op: "keep", hasV: false},
+		{name: "clear", patch: PatchClear[int32](), op: "clear", hasV: false},
+		{name: "set", patch: PatchSet[int32](20909), op: "set", hasV: true, val: "20909"},
+	} {
+		encoded := EncodePatch(tc.patch, Date)
+		fields, err := RecordFields(encoded)
+		if err != nil {
+			t.Fatalf("%s: expected record value: %v", tc.name, err)
+		}
+		if fields["op"].Type != "string" || fields["op"].Value != tc.op {
+			t.Fatalf("%s: op = %#v, want %q", tc.name, fields["op"], tc.op)
+		}
+		value, hasValue := fields["value"]
+		if hasValue != tc.hasV {
+			t.Fatalf("%s: hasValue = %v, want %v", tc.name, hasValue, tc.hasV)
+		}
+		if tc.hasV && (value.Type != "date" || value.Value != tc.val) {
+			t.Fatalf("%s: value = %#v, want date %q", tc.name, value, tc.val)
+		}
+	}
+}

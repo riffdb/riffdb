@@ -8493,6 +8493,7 @@ fn cached_query_target_template(
                         Some(step.internal_index_id()?)
                     }
                     QueryAccessKind::Point { .. }
+                    | QueryAccessKind::PrimaryKeyRange { .. }
                     | QueryAccessKind::DependentPointBatch { .. }
                     | QueryAccessKind::Nearest { .. }
                     | QueryAccessKind::CandidateRootHydration { .. } => None,
@@ -9141,6 +9142,10 @@ fn render_contract_type(
                 value.vector_dimension().expect("tag checked").get()
             )
         }
+        ValueTypeTag::Patch => format!(
+            "patch<{}>",
+            render_contract_type(catalog, value.patch_inner().expect("tag checked"))
+        ),
     }
 }
 

@@ -7,12 +7,18 @@ execution does not receive source text or perform access-path discovery.
 The v1 planner accepts only:
 
 - one exact partition parameter shared by every binding;
-- complete primary-key point reads for `one` and `maybe` (the primary key
-  satisfies only complete-key equality lookups and dependent primary-key
-  batches; it is never scanned to satisfy `many` ordering);
-- bounded `many` reads whose equality/membership prefix and complete ordering
-  match one explicitly declared secondary `index` (even when that index's
-  columns match or prefix the entity's primary key);
+- complete primary-key point reads for `one` and `maybe`;
+- bounded `many` reads satisfied either by an explicitly declared secondary
+  `index` whose equality/membership prefix and complete ordering match the
+  query, or — when no declared secondary index matches — by a direct
+  primary-key-prefix ordered range scan (`PrimaryKeyRange`, query IR V19) when
+  the equality prefix includes the partition key, every `where` predicate is
+  consumed by the primary-key equality prefix or terminal range component, and
+  every ordered or range-filtered suffix primary-key component is a fixed-width
+  byte-order-preserving scalar (`bool`, `i64`, `u64`, `timestamp`, `date`,
+  `uuid`, or `enum`; variable-length `string`/`bytes` primary-key suffixes
+  still fail closed with `RDB-QP003` and require an explicit secondary index
+  with `text_key`);
 - a bounded dependent primary-key batch where one earlier `many` field supplies
   exactly one complete-key component through `in`, the target bound does not
   exceed the source bound, and a missing-target outcome is declared;
@@ -96,6 +102,16 @@ operational `aggregate` source bindings) on an entity without row-read policy,
 the compiler seals a per-step `CoveredResultLayoutV1`. Covered steps reconstruct
 rows directly from index entries (`scan_covered`) without primary-key point
 reads and charge zero point reads in the whole-query cost vector.
+
+When no declared secondary index matches a `many` binding, the compiler
+evaluates `PrimaryKeyRange` (`ADR-0452`, query IR V19). A primary-key-prefix
+range scan reads rows directly from the authoritative `ENTITIES` table in
+forward or reverse key order with zero secondary-index lookups and zero
+primary-key point reads, enforces row-read policies inside the same snapshot
+before page admission, and fences continuation cursors against
+`application_frontier()`. Variable-length primary-key components (`string`,
+`bytes`) use length-prefixed canonical key encoding that does not preserve
+lexicographic order and are rejected fail-closed with `RDB-QP003`.
 
 One-level expansion repeats a compiler-selected same-partition index access for
 each row of an earlier bounded driver. Planning proves the driver maximum,

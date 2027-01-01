@@ -51,7 +51,7 @@ pub(super) fn type_heap(
             reader.u32()?;
             Ok(0)
         }
-        tag @ (value_type_tag::OPTIONAL | value_type_tag::LIST) => {
+        tag @ (value_type_tag::OPTIONAL | value_type_tag::PATCH | value_type_tag::LIST) => {
             let child = type_heap(reader, depth + 1)?;
             if tag == value_type_tag::LIST {
                 reader.u32()?;

@@ -902,7 +902,8 @@ fn comparison_profile(value_type: &ValueType) -> Option<ExactComparisonProfileV1
         ValueTypeTag::Optional
         | ValueTypeTag::List
         | ValueTypeTag::Record
-        | ValueTypeTag::Vector => return None,
+        | ValueTypeTag::Vector
+        | ValueTypeTag::Patch => return None,
     })
 }
 

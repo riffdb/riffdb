@@ -1509,6 +1509,7 @@ fn verify_program_against_grant(
             matches!(
                 step.access(),
                 riffdb_query_ir::QueryAccessKind::Index { .. }
+                    | riffdb_query_ir::QueryAccessKind::PrimaryKeyRange { .. }
                     | riffdb_query_ir::QueryAccessKind::ExpansionIndex { .. }
                     | riffdb_query_ir::QueryAccessKind::PartitionSetIndex { .. }
                     | riffdb_query_ir::QueryAccessKind::LongPatternCandidate { .. }

@@ -44,7 +44,20 @@ pub enum ValueTypeTag {
     Record = crate::format_registry::value_type::RECORD,
     /// Fixed-dimension f32 vector for nearest-neighbor search.
     Vector = crate::format_registry::value_type::VECTOR,
+    /// Three-state (`keep` / `clear` / `set`) command input patch (`ADR-0453`).
+    Patch = crate::format_registry::value_type::PATCH,
 }
+
+/// Stable internal field ID for the patch discriminator (`op`) in a canonical patch record (`ADR-0453`).
+pub const PATCH_OP_FIELD_ID: u32 = 1;
+/// Stable internal field ID for the patch replacement value (`value`) in a canonical patch record (`ADR-0453`).
+pub const PATCH_VALUE_FIELD_ID: u32 = 2;
+/// Canonical `op` discriminant for preserving the existing nullable value.
+pub const PATCH_OP_KEEP: u64 = 0;
+/// Canonical `op` discriminant for clearing the nullable field to `null`.
+pub const PATCH_OP_CLEAR: u64 = 1;
+/// Canonical `op` discriminant for replacing the nullable field with a present value.
+pub const PATCH_OP_SET: u64 = 2;
 
 /// The stable owner of one record schema.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -102,6 +115,7 @@ enum ValueTypeKind {
     },
     Record(RecordTypeRef),
     Vector(riffdb_types::VectorDimension),
+    Patch(Box<ValueType>),
 }
 
 /// One fully validated transactional value type.
@@ -242,6 +256,25 @@ impl ValueType {
         Self(ValueTypeKind::Vector(dimension))
     }
 
+    /// Three-state (`keep` / `clear` / `set`) command input patch type (`ADR-0453`).
+    ///
+    /// Nested `patch<optional<T>>`, `patch<patch<T>>`, and `patch<record>` are rejected.
+    pub fn patch(inner: Self) -> Result<Self, IrValidationError> {
+        if inner.is_optional() || inner.is_patch() || inner.tag() == ValueTypeTag::Record {
+            return Err(IrValidationError::TypeMismatch {
+                context: "patch inner type",
+            });
+        }
+        if inner.nesting_depth() >= MAX_NESTING_DEPTH {
+            return Err(IrValidationError::LimitExceeded {
+                kind: "type nesting",
+                actual: inner.nesting_depth() + 1,
+                maximum: MAX_NESTING_DEPTH,
+            });
+        }
+        Ok(Self(ValueTypeKind::Patch(Box::new(inner))))
+    }
+
     /// Returns the vector dimension when this is a vector type.
     #[must_use]
     pub const fn vector_dimension(&self) -> Option<riffdb_types::VectorDimension> {
@@ -270,6 +303,7 @@ impl ValueType {
             ValueTypeKind::List { .. } => ValueTypeTag::List,
             ValueTypeKind::Record(_) => ValueTypeTag::Record,
             ValueTypeKind::Vector(_) => ValueTypeTag::Vector,
+            ValueTypeKind::Patch(_) => ValueTypeTag::Patch,
         }
     }
 
@@ -316,6 +350,21 @@ impl ValueType {
             ValueTypeKind::Optional(inner) => Some(inner),
             _ => None,
         }
+    }
+
+    /// Returns the patch inner type (`T` in `patch<T>`).
+    #[must_use]
+    pub fn patch_inner(&self) -> Option<&Self> {
+        match &self.0 {
+            ValueTypeKind::Patch(inner) => Some(inner),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a three-state command input patch type (`ADR-0453`).
+    #[must_use]
+    pub const fn is_patch(&self) -> bool {
+        matches!(self.0, ValueTypeKind::Patch(_))
     }
 
     /// Returns the list element and maximum count.
@@ -372,7 +421,9 @@ impl ValueType {
     /// nesting level. Prices clones held by a provider-admitted constructor.
     pub(crate) fn owned_box_count(&self) -> usize {
         match &self.0 {
-            ValueTypeKind::Optional(inner) | ValueTypeKind::List { element: inner, .. } => {
+            ValueTypeKind::Optional(inner)
+            | ValueTypeKind::Patch(inner)
+            | ValueTypeKind::List { element: inner, .. } => {
                 inner.owned_box_count().saturating_add(1)
             }
             _ => 0,
@@ -395,9 +446,10 @@ impl ValueType {
             | ValueTypeKind::Uuid
             | ValueTypeKind::Enum(_) => true,
             ValueTypeKind::Optional(inner) => inner.supports_equality(),
-            ValueTypeKind::List { .. } | ValueTypeKind::Record(_) | ValueTypeKind::Vector(_) => {
-                false
-            }
+            ValueTypeKind::List { .. }
+            | ValueTypeKind::Record(_)
+            | ValueTypeKind::Vector(_)
+            | ValueTypeKind::Patch(_) => false,
         }
     }
 
@@ -437,6 +489,13 @@ impl ValueType {
                     .ok_or(IrValidationError::SizeOverflow {
                         kind: "vector type",
                     })?
+            }
+            ValueTypeKind::Patch(inner) => {
+                // Canonical Record: header (6B) + FieldId(1) (4B) + U64 (10B) + FieldId(2) (4B) + inner
+                let inner_max = inner.maximum_canonical_bytes()?.unwrap_or(0);
+                24usize
+                    .checked_add(inner_max)
+                    .ok_or(IrValidationError::SizeOverflow { kind: "patch type" })?
             }
         };
         Ok(Some(value))
@@ -493,6 +552,24 @@ impl ValueType {
             (ValueTypeKind::Vector(dim), CanonicalValue::Vector(vec)) => {
                 vec.dimension() == dim.get()
             }
+            (ValueTypeKind::Patch(inner), CanonicalValue::Record(record)) => {
+                match record.fields() {
+                    [(op_field, CanonicalValue::U64(op))]
+                        if op_field.get() == PATCH_OP_FIELD_ID
+                            && matches!(*op, PATCH_OP_KEEP | PATCH_OP_CLEAR) =>
+                    {
+                        true
+                    }
+                    [(op_field, CanonicalValue::U64(op)), (val_field, val)]
+                        if op_field.get() == PATCH_OP_FIELD_ID
+                            && *op == PATCH_OP_SET
+                            && val_field.get() == PATCH_VALUE_FIELD_ID =>
+                    {
+                        inner.validate_value(val).is_ok()
+                    }
+                    _ => false,
+                }
+            }
             _ => false,
         };
         if valid {
@@ -506,7 +583,9 @@ impl ValueType {
 
     fn nesting_depth(&self) -> usize {
         match &self.0 {
-            ValueTypeKind::Optional(inner) => 1 + inner.nesting_depth(),
+            ValueTypeKind::Optional(inner) | ValueTypeKind::Patch(inner) => {
+                1 + inner.nesting_depth()
+            }
             ValueTypeKind::List { element, .. } => 1 + element.nesting_depth(),
             _ => 1,
         }
@@ -597,6 +676,9 @@ impl riffdb_types::InspectOwnedCapacityV1 for ValueTypeKind {
                 inspection.visit(field_0)?;
             }
             Self::Vector(field_0) => {
+                inspection.visit(field_0)?;
+            }
+            Self::Patch(field_0) => {
                 inspection.visit(field_0)?;
             }
         }
