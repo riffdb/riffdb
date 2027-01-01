@@ -40,6 +40,7 @@ use riffdb_types::{
     ServiceAuditTargetsV1, ServiceIngressKindV1, TenantScope, Timestamp,
     hash_contract_migration_input,
 };
+use sha2::{Digest, Sha256};
 
 const PARENT: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -53,8 +54,6 @@ const MIGRATION: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../fixtures/migrations/bundle/v1/required-field.migration.bundle"
 ));
-const CANDIDATE_SHA256: &str = "d3ef04f8a5639e1aa48b2aea0a12176bda81e03dd5bc659f79e2452a4a57cd6e";
-const MIGRATION_SHA256: &str = "12ab16ff54cdc0a6074e3a8c602a9cad58cac95b4246b6c2f5476c4aaecb58c2";
 const CAPABILITY_KEYS: &[u8] = b"riffdb-capability-digest-keys-v1\n7:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n";
 const IDEMPOTENCY_KEYS: &[u8] = b"riffdb-idempotency-digest-keys-v1\n9:202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\n";
 const ENVIRONMENT: &str = "wp408-migration-recovery";
@@ -833,11 +832,11 @@ fn accepted_receipt(
         ContractMigrationOperationArtifactsV1::new(
             ContractMigrationArtifactFileV1::new(
                 u64::try_from(CANDIDATE.len())?,
-                hex_32(CANDIDATE_SHA256)?,
+                sha256_bytes(CANDIDATE),
             )?,
             ContractMigrationArtifactFileV1::new(
                 u64::try_from(MIGRATION.len())?,
-                hex_32(MIGRATION_SHA256)?,
+                sha256_bytes(MIGRATION),
             )?,
         ),
         ContractMigrationAdmissionV1::new(
@@ -1076,16 +1075,8 @@ fn fixture_time() -> TestResult<Timestamp> {
     Ok(Timestamp::new(1_785_000_000, 0)?)
 }
 
-fn hex_32(value: &str) -> TestResult<[u8; 32]> {
-    if value.len() != 64 {
-        return Err(test_failure("fixture checksum length is not SHA-256"));
-    }
-    let mut decoded = [0_u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        let text = std::str::from_utf8(pair)?;
-        decoded[index] = u8::from_str_radix(text, 16)?;
-    }
-    Ok(decoded)
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 fn write_protected_file(path: &Path, contents: &[u8]) -> io::Result<()> {

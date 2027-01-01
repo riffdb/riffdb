@@ -9280,7 +9280,7 @@ mod tests {
         use riffdb_client_rust::{CallMetadata, RiffDbClient, v1};
         use riffdb_config::{
             CanonicalHttpsEndpoint, ClientTlsIdentity, DirectTlsListenerConfig, ProtectedFilePath,
-            ServerTlsFiles, TlsClientConfig, TlsServerIdentity, issue_tls_bundle_at,
+            ServerTlsFiles, TlsClientConfig, TlsServerIdentity, issue_tls_bundle,
             write_protected_pem_file,
         };
 
@@ -9295,18 +9295,16 @@ mod tests {
         let public_endpoint = CanonicalHttpsEndpoint::parse(&format!("https://127.0.0.1:{port}"))
             .expect("public endpoint");
 
-        let bundle = issue_tls_bundle_at(
+        let bundle = issue_tls_bundle(
             &riffdb_config::SystemRandom::new(),
             &public_endpoint,
-            1_767_225_600,
             365,
             true,
         )
         .expect("issue mTLS bundle");
-        let untrusted_bundle = issue_tls_bundle_at(
+        let untrusted_bundle = issue_tls_bundle(
             &riffdb_config::SystemRandom::new(),
             &public_endpoint,
-            1_767_225_600,
             365,
             true,
         )
@@ -9623,10 +9621,9 @@ mod tests {
             TlsServerIdentity::parse("riffdbd").expect("riffdbd"),
             TlsServerIdentity::parse("127.0.0.1").expect("127.0.0.1"),
         ];
-        let bundle = riffdb_config::issue_tls_bundle_for_identities_at(
+        let bundle = riffdb_config::issue_tls_bundle_for_identities(
             &riffdb_config::SystemRandom::new(),
             &identities,
-            1_767_225_600,
             365,
             false,
         )

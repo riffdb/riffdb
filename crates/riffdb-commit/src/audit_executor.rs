@@ -816,8 +816,9 @@ impl AdministrationAuditExecutor {
             .map_err(|_| lifecycle_error(&self.lifecycle))?;
         after_reservation();
         if self.submission_gate.is_closed() {
+            let error = lifecycle_error(&self.lifecycle);
             drop(permit);
-            return Err(lifecycle_error(&self.lifecycle));
+            return Err(error);
         }
         ensure_accepting(&self.lifecycle)?;
         Ok(AdministrationAuditCapacityPermit {
@@ -1045,8 +1046,9 @@ impl ControlPlaneExecutor {
             .await
             .map_err(|_| control_plane_lifecycle_error(&self.lifecycle))?;
         if self.submission_gate.is_closed() {
+            let error = control_plane_lifecycle_error(&self.lifecycle);
             drop(permit);
-            return Err(control_plane_lifecycle_error(&self.lifecycle));
+            return Err(error);
         }
         ensure_control_plane_accepting(&self.lifecycle)?;
         Ok(ControlPlaneExecutionCapacityPermit {
@@ -1745,8 +1747,9 @@ impl CommandExecutor {
         retained_byte_capacity: &Arc<Semaphore>,
     ) -> Result<CommandExecutionCapacityPermit, CommandExecutionAdmissionError> {
         if submission_gate.is_closed() {
+            let error = command_lifecycle_error(lifecycle);
             drop(permit);
-            return Err(command_lifecycle_error(lifecycle));
+            return Err(error);
         }
         ensure_command_accepting(lifecycle)?;
         Ok(CommandExecutionCapacityPermit {
@@ -2162,8 +2165,9 @@ impl CommandIdempotencyInspector {
                 .await
                 .map_err(|_| idempotency_inspection_lifecycle_error(&self.lifecycle))?;
             if self.submission_gate.is_closed() {
+                let error = idempotency_inspection_lifecycle_error(&self.lifecycle);
                 drop(permit);
-                return Err(idempotency_inspection_lifecycle_error(&self.lifecycle));
+                return Err(error);
             }
             let submission = self
                 .submission_gate
@@ -2189,8 +2193,9 @@ impl CommandIdempotencyInspector {
             .await
             .map_err(|_| idempotency_inspection_lifecycle_error(&self.lifecycle))?;
         if self.submission_gate.is_closed() {
+            let error = idempotency_inspection_lifecycle_error(&self.lifecycle);
             drop(permit);
-            return Err(idempotency_inspection_lifecycle_error(&self.lifecycle));
+            return Err(error);
         }
         let submission = self
             .submission_gate

@@ -92,12 +92,12 @@ pub(super) fn install_child_wp1033_probes() -> TestResult<Option<Option<Reservat
     if let Some(dir) = boot_dir_contains(TRANSIENT_PRESSURE_BOOT) {
         let event_sock = dir.join(ATTEMPT_EVENT_SOCKET);
         let control_sock = dir.join(PRESSURE_CONTROL_SOCKET);
-        // Reserve all but 128 MiB of the shared provider budget before starting
-        // the daemon (enough for `pin_admitted_v1` snapshot ownership, but too
-        // small for the partition's row reservations), then release it when the
-        // test connects to `control_sock`.
+        // Reserve all but 24 MiB of the shared provider budget before starting
+        // the daemon (enough for baseline frontier/snapshot work, but too
+        // small for the 240 x 64 KiB partition's row and rebuild reservations),
+        // then release it when the test connects to `control_sock`.
         let held: Reservation = riffdb_server::test_fixtures::reserve_exact_provider_fixture_work(
-            EXACT_PROVIDER_BUDGET_BYTES - 128 * 1024 * 1024,
+            EXACT_PROVIDER_BUDGET_BYTES - 24 * 1024 * 1024,
         )
         .map_err(|_| "failed to reserve transient fixture provider work")?;
         let _ = fs::remove_file(&control_sock);
@@ -435,9 +435,9 @@ pub(super) async fn tokenized_transient_budget_pressure_completes_after_release(
     let owner = ApplicationValue::Uuid(ApplicationUuid::from_text(CALLER_C)?);
     let payload = "x".repeat(65_536);
 
-    // 240 visible rows * ~396 KiB = ~95 MiB (plus ~60 MiB pinned snapshot =
-    // ~155 MiB): fits easily in the 1 GiB whole provider budget, but exceeds
-    // the 128 MiB left free while the fixture holds unrelated work!
+    // 240 visible rows * 64 KiB payloads + tokenized rebuild reservations fit
+    // easily in the 1 GiB whole provider budget, but exceed the 24 MiB left
+    // free while the fixture holds unrelated work!
     // Give the first 5 rows `"needle"` (<= `max_results 50`) and the rest `"other"`.
     let mut head = None;
     for start in (0..240_u64).step_by(8) {

@@ -356,6 +356,15 @@ slow-timeout = { period = "30s", terminate-after = 12, grace-period = "10s" }
 filter = 'binary_id(=riffdb-server::projection_sources_v3) & test(=follower_wp993::follower_rolls_over_before_applying_a_closure_breaking_prune)'
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
+[[profile.ci.overrides]]
+# Multi-SDK (Rust, TypeScript, Python, Go) daemon + driverd proofs can contend
+# heavily when all four run in parallel on a 4-vCPU CI runner, pushing the
+# 4-SDK sibling-reaction proof past the generic 120 s watchdog. Cap concurrency
+# and give the binary a 240 s ceiling while preserving every assertion.
+filter = 'binary_id(=riffdb-server::capability_lineage_outcomes)'
+threads-required = 2
+slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+
 [[profile.ci.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence) | binary_id(=riffdb-testkit-server::saga_authority_boundary) | binary_id(=riffdb-testkit-server::zero_downtime_evolution)'
 list-wrapper = "harnessless"
