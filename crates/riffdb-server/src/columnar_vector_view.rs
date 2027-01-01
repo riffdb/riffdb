@@ -104,11 +104,11 @@ pub(super) fn execute(
 
     let mut retained_evidences = Vec::new();
     let (current, total_stale_entities, evidence_head, reached_exact_end, saw_policy_admission) =
-        if let Some(prepared) = unprotected_fast_hit {
+        if let Some((prepared, live_frontier)) = unprotected_fast_hit {
             (
                 Arc::clone(&prepared.current),
                 prepared.total_stale_entities,
-                prepared.evidence_head,
+                live_frontier,
                 prepared.reached_exact_end,
                 false,
             )
@@ -266,7 +266,6 @@ pub(super) fn execute(
                     epoch,
                     current_model: request.current_model().clone(),
                     candidate_ceiling,
-                    evidence_head,
                     total_stale_entities,
                     reached_exact_end,
                     current: Arc::clone(&current),
@@ -364,36 +363,36 @@ struct PreparedUnprotectedAdmission {
     epoch: CommitSequence,
     current_model: riffdb_types::EmbeddingMetadata,
     candidate_ceiling: usize,
-    evidence_head: CommitSequence,
     total_stale_entities: u64,
     reached_exact_end: bool,
     current: Arc<Vec<EntityKey>>,
 }
 
 impl PreparedUnprotectedAdmission {
-    fn matches(
+    fn matches_and_frontier(
         &self,
         evidence_pages: &[riffdb_query_executor::VectorInspectionSnapshotV1],
         epoch: CommitSequence,
         current_model: &riffdb_types::EmbeddingMetadata,
         candidate_ceiling: usize,
-    ) -> bool {
+    ) -> Option<CommitSequence> {
         if self.epoch != epoch
             || self.candidate_ceiling != candidate_ceiling
             || &self.current_model != current_model
             || self.page_pins.len() != evidence_pages.len()
         {
-            return false;
+            return None;
         }
+        let live_frontier = evidence_pages.first()?.frontier()?;
         for (pin, page) in self.page_pins.iter().zip(evidence_pages.iter()) {
             if !Arc::ptr_eq(pin, page.candidates_shared())
-                || page.frontier() != Some(self.evidence_head)
+                || page.frontier() != Some(live_frontier)
                 || page.stale_entities() != self.total_stale_entities
             {
-                return false;
+                return None;
             }
         }
-        true
+        Some(live_frontier)
     }
 }
 
@@ -419,14 +418,14 @@ fn lookup_prepared_unprotected_admission(
     epoch: CommitSequence,
     current_model: &riffdb_types::EmbeddingMetadata,
     candidate_ceiling: usize,
-) -> Option<Arc<PreparedUnprotectedAdmission>> {
+) -> Option<(Arc<PreparedUnprotectedAdmission>, CommitSequence)> {
     if let Some(hit) = LOCAL_PREPARED_UNPROTECTED_ADMISSIONS.with(|cell| {
         let guard = cell.try_borrow().ok()?;
-        guard
-            .iter()
-            .rev()
-            .find(|entry| entry.matches(evidence_pages, epoch, current_model, candidate_ceiling))
-            .cloned()
+        guard.iter().rev().find_map(|entry| {
+            entry
+                .matches_and_frontier(evidence_pages, epoch, current_model, candidate_ceiling)
+                .map(|frontier| (Arc::clone(entry), frontier))
+        })
     }) {
         return Some(hit);
     }
@@ -434,15 +433,13 @@ fn lookup_prepared_unprotected_admission(
         .read()
         .ok()
         .and_then(|guard| {
-            guard
-                .iter()
-                .rev()
-                .find(|entry| {
-                    entry.matches(evidence_pages, epoch, current_model, candidate_ceiling)
-                })
-                .cloned()
+            guard.iter().rev().find_map(|entry| {
+                entry
+                    .matches_and_frontier(evidence_pages, epoch, current_model, candidate_ceiling)
+                    .map(|frontier| (Arc::clone(entry), frontier))
+            })
         });
-    if let Some(ref hit) = shared_hit {
+    if let Some((ref hit, _)) = shared_hit {
         LOCAL_PREPARED_UNPROTECTED_ADMISSIONS.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if guard.len() >= MAX_PREPARED_UNPROTECTED_ADMISSIONS {
@@ -978,6 +975,120 @@ mod frontier_admission_tests {
         assert_eq!(
             execute(request, observation, runtime.storage(), &evidence, None).err(),
             Some(VectorProjectionPortError::Unavailable)
+        );
+    }
+
+    /// Per-partition admission caching must survive unrelated cross-tenant commits
+    /// (which advance the global evidence frontier while keeping the partition's
+    /// pinned `Arc<[VectorInspectionCandidateV1]>` page unchanged) AND must still
+    /// compute live commit lag against the updated frontier.
+    // req: VEC-005, VEC-010, VEC-011
+    #[test]
+    fn prepared_unprotected_admission_survives_unrelated_frontier_advance_and_checks_live_lag() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CachedArcEvidence {
+            page: VectorInspectionSnapshotV1,
+            live_frontier: AtomicU64,
+        }
+
+        impl QueryExecutionPort for CachedArcEvidence {
+            fn execute_query_page(
+                &self,
+                _program: &riffdb_query_ir::QueryAccessProgramV1,
+                _parameters: &riffdb_query_executor::QueryParameters,
+                _prior: Option<&riffdb_query_executor::QueryContinuation>,
+                _policy: &riffdb_policy::PolicyScopedView,
+            ) -> Result<riffdb_query_executor::QueryOwnedSnapshot, QueryExecutionError>
+            {
+                Err(QueryExecutionError::InvalidProgram)
+            }
+
+            fn execute_query_group(
+                &self,
+                _requests: &[riffdb_query_executor::QueryExecutionRequest<'_>],
+                _policy: &riffdb_policy::PolicyScopedView,
+            ) -> Result<Vec<riffdb_query_executor::QueryOwnedSnapshot>, QueryExecutionError>
+            {
+                Err(QueryExecutionError::InvalidProgram)
+            }
+
+            fn inspect_vector_evidence(
+                &self,
+                _target: &VectorInspectionTargetV1,
+                _policy: &riffdb_policy::PolicyScopedView,
+            ) -> Result<VectorInspectionSnapshotV1, QueryExecutionError> {
+                let frontier = sequence(self.live_frontier.load(Ordering::Relaxed));
+                Ok(self
+                    .page
+                    .clone_unprotected_with_frontier(Some(frontier))
+                    .expect("unprotected evidence page"))
+            }
+        }
+
+        let (runtime, _scope, definition) = vector_definition("frontier-cross-tenant-cache");
+        let entity = definition.entity_type_id();
+        let documents = [
+            (1, [1.0, 0.0, 0.0, 0.0]),
+            (2, [0.9, 0.1, 0.0, 0.0]),
+            (3, [0.8, 0.2, 0.0, 0.0]),
+        ];
+        let base_page = VectorInspectionSnapshotV1::new(
+            3,
+            0,
+            BTreeMap::new(),
+            Some(sequence(HEAD)),
+            Some(sequence(HEAD)),
+            vec![
+                candidate(entity, 1, EPOCH),
+                candidate(entity, 2, EPOCH),
+                candidate(entity, 3, EPOCH),
+            ],
+            None,
+            true,
+            None,
+        );
+        let evidence = CachedArcEvidence {
+            page: base_page,
+            live_frontier: AtomicU64::new(HEAD),
+        };
+
+        // First call populates `PreparedUnprotectedAdmission` pinned to `base_page`'s Arc slice.
+        let (observation, request) = observation_and_request(&definition, &documents, None);
+        let first = execute(
+            request.with_max_lag_commits(Some(5)),
+            observation,
+            runtime.storage(),
+            &evidence,
+            None,
+        )
+        .expect("initial read within max_lag_commits=5 succeeds");
+        assert_eq!(first.nearest().rows.len(), 3);
+
+        // Simulate unrelated cross-tenant commits advancing global frontier from 7 -> 20
+        // without mutating this partition's cached Arc candidates slice.
+        evidence.live_frontier.store(HEAD + 13, Ordering::Relaxed);
+
+        // Without a tight lag ceiling, the prepared admission hit serves cleanly.
+        let (observation, request) = observation_and_request(&definition, &documents, None);
+        let second = execute(request, observation, runtime.storage(), &evidence, None)
+            .expect("cached admission survives unrelated frontier advance");
+        assert_eq!(second.nearest().rows.len(), 3);
+
+        // With `max_lag_commits = Some(5)`, the cached hit MUST still enforce live lag
+        // (`(HEAD + 13) - EPOCH = 16 > 5`) rather than returning stale `HEAD - EPOCH = 3`.
+        let (observation, request) = observation_and_request(&definition, &documents, None);
+        assert_eq!(
+            execute(
+                request.with_max_lag_commits(Some(5)),
+                observation,
+                runtime.storage(),
+                &evidence,
+                None,
+            )
+            .err(),
+            Some(VectorProjectionPortError::FreshnessUnsatisfied),
+            "cached admission hit must evaluate max_lag_commits against live evidence frontier"
         );
     }
 }

@@ -95,6 +95,9 @@ impl SharedRedb {
         custody: SourceCommitCustody<'_, '_>,
     ) -> Result<(), StorageError> {
         custody.require_for_shared(self)?;
+        if !footprint.entities_untouched() {
+            self.entity_mutation_tracker.invalidate_fail_closed();
+        }
         // ADR-0420 Amendment 6: the deferred-rows map this thread staged for
         // this commit; installed with its root, dropped on any failure.
         let deferred = self.deferred_rows.take_staged()?;

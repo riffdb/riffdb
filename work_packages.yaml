@@ -49962,6 +49962,12 @@ work_packages:
     interface_safety: Compact wire codegen eligibility (compact_wire_type_supported) stays unchanged and no query semantics or bounds are weakened.
     scale: Zero point reads per covered index row regardless of window size.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2027-01-01'
+    decisions_taken:
+    - Admitted ValueTypeTag::Decimal and ValueTypeTag::Money in compact_result_type_supported in crates/riffdb-query-compiler/src/lib.rs while preserving compact_wire_type_supported unchanged in crates/riffdb-query-module (verified with ./scripts/check-generated showing zero fixture diffs).
+    - Verified RED-then-GREEN via OBL-0449-1 (money_and_decimal_cover_fields_produce_zero_point_read_covered_plan in crates/riffdb-query-compiler/tests/operational_families.rs) and offline benchmark compiler check confirming BillingKpiWindow attaches CoveredResultLayoutV1 with zero point reads.
 - id: WP-1071
   name: Bounded per-partition mutation watermark isolation across FTS, regex, vector join, and caches
   tier: guarantee
@@ -49991,3 +49997,10 @@ work_packages:
     interface_safety: SnapshotFenceReader::partition_unchanged_in_range defaults to false and fails closed on gaps, overflow, missing attribution, dependency mutations, or direct entity commits.
     scale: EntityMutationTracker is bounded to 1,024 entity types and 8,192 partition pairs with O(1) lookup and update.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2027-01-01'
+    decisions_taken:
+    - Added bounded fail-closed EntityMutationTracker (1,024 entity types, 8,192 partition pairs) in crates/riffdb-storage-redb/src/entity_mutation_tracker.rs and default-false SnapshotFenceReader::partition_unchanged_in_range in crates/riffdb-storage-api/src/owned_snapshot.rs, preserving tracker continuity across already-published journal drains via SourceContinuationFootprint::with_already_published_entities() while failing closed on any direct entity commit.
+    - Scoped covered-scan row caches and vector evidence / unprotected admission caches to partition epochs and live frontiers, and wired partition_unchanged_in_range into exact_text_adapter.rs (TokenizedText + LongPattern) and StorageQueryExecutor::execute_vector_join (checking every join step and policy relationship dependency while preserving ADR-0339 unified snapshot epochs).
+    - Verified via public-boundary proof OBL-0449-2 (cross_tenant_durable_writes_preserve_fts_regex_vector_and_covered_reads_while_same_tenant_invalidates in tests/grpc/p1_riffdbd_restart/cross_tenant_watermark_isolation.rs), unit/architecture checks, and an isolated 8 vCPU AMD EPYC C4D --full run adding uncached unique-window analytics and concurrent cross-tenant durable-write measurements to benchmarks/saas-query-bench/src/fair_bench.rs.

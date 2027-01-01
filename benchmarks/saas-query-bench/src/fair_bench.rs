@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1513,6 +1514,27 @@ pub struct FairDatasetDisclosure {
     pub concurrent_duration_ms: u64,
 }
 
+/// Concurrent mixed-workload comparison under active cross-tenant durable background writes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FairCrossTenantWriteCell {
+    /// Number of concurrent reader workers across orgs `0..(org_count - 1)`.
+    pub reader_concurrency: usize,
+    /// Number of dedicated background writer workers committing durable inserts to the isolated last org.
+    pub writer_concurrency: usize,
+    /// Live `riffdbd` reader latency distribution during concurrent cross-tenant writes.
+    pub riffdb: LatencyDistribution,
+    /// Durable cross-tenant writes committed on RiffDB during the timed window.
+    pub riffdb_bg_writes: u64,
+    /// PostgreSQL `minimal` reader latency distribution during concurrent cross-tenant writes.
+    pub postgres_minimal: LatencyDistribution,
+    /// Durable cross-tenant writes committed on PostgreSQL `minimal` during the timed window.
+    pub postgres_minimal_bg_writes: u64,
+    /// PostgreSQL `safe-app` reader latency distribution during concurrent cross-tenant writes.
+    pub postgres_safe_app: LatencyDistribution,
+    /// Durable cross-tenant writes committed on PostgreSQL `safe-app` during the timed window.
+    pub postgres_safe_app_bg_writes: u64,
+}
+
 /// Complete JSON report emitted by `riffdb-saas-query-bench fair`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FairBenchmarkReport {
@@ -1534,8 +1556,14 @@ pub struct FairBenchmarkReport {
     pub postgres_plans: Vec<PostgresExplainSummary>,
     /// Unary (`c = 1`) steady-state comparison across all 6 workloads.
     pub unary_workloads: Vec<FairUnaryComparison>,
+    /// Unary (`c = 1`) uncached unique-window analytics comparison (0% scan-row/index-page cache hits).
+    #[serde(default)]
+    pub uncached_window_workloads: Vec<FairUnaryComparison>,
     /// Concurrent mixed-workload steady-state comparison (`c = 1, 8, 32`).
     pub concurrent_cells: Vec<ConcurrentComparisonCell>,
+    /// Concurrent mixed-workload comparison under active cross-tenant background writes.
+    #[serde(default)]
+    pub cross_tenant_write_mixed: Option<FairCrossTenantWriteCell>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2128,7 +2156,7 @@ impl FairRiffdbRunner {
                         ae.code() == ApplicationErrorCode::FreshnessUnsatisfied
                     }) =>
                 {
-                    "FreshnessUnsatisfied".to_owned()
+                    "HnswVectorTopkJoin: FreshnessUnsatisfied".to_owned()
                 }
                 _ => format!("HnswVectorTopkJoin: {e}"),
             })?;
@@ -2175,7 +2203,7 @@ impl FairRiffdbRunner {
                         ae.code() == ApplicationErrorCode::FreshnessUnsatisfied
                     }) =>
                 {
-                    "FreshnessUnsatisfied".to_owned()
+                    "FtsBm25Snippets: FreshnessUnsatisfied".to_owned()
                 }
                 _ => format!("FtsBm25Snippets: {e}"),
             })?;
@@ -2356,6 +2384,62 @@ impl FairRiffdbRunner {
                 .await
                 .map(|c| c as usize),
         }
+    }
+
+    async fn commit_bg_billing_invoice(
+        &self,
+        org_uuid: [u8; 16],
+        org_id: &str,
+        seq: u64,
+    ) -> Result<(), String> {
+        let invoice_id = format!("bg-inv-{seq:08}");
+        let issued_at_ms =
+            BASE_EPOCH_MS + ((seq as i64 % 30) * DAY_MS) + ((seq as i64 % 60_000) * 1_000);
+        let cmd = ApplicationCommand::new(
+            "SeedBillingInvoice",
+            Some(FAIR_CONTRACT_VERSION),
+            BTreeMap::from([
+                (
+                    "idempotency_key".to_owned(),
+                    ApplicationValue::String(format!("fair-bg-inv-{org_id}-{seq}")),
+                ),
+                ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
+                (
+                    "invoice_id".to_owned(),
+                    ApplicationValue::String(invoice_id),
+                ),
+                (
+                    "customer_tier".to_owned(),
+                    ApplicationValue::String("enterprise".to_owned()),
+                ),
+                (
+                    "status".to_owned(),
+                    ApplicationValue::String("paid".to_owned()),
+                ),
+                (
+                    "amount".to_owned(),
+                    usd_value(250_000 + (seq as i128 % 10_000)),
+                ),
+                ("discount".to_owned(), usd_value(12_500)),
+                ("seats".to_owned(), ApplicationValue::I64(42)),
+                ("is_enterprise".to_owned(), ApplicationValue::Bool(true)),
+                ("auto_pay".to_owned(), ApplicationValue::Bool(true)),
+                ("issued_at".to_owned(), timestamp_value(issued_at_ms)),
+            ]),
+        )
+        .map_err(|e| format!("{e}"))?;
+        let mut transport = self.transport.clone();
+        let resp = transport
+            .execute_command(cmd, self.attempts, &self.metadata)
+            .await
+            .map_err(|e| format!("bg SeedBillingInvoice: {e}"))?;
+        if resp.outcome.as_deref() != Some("Created") {
+            return Err(format!(
+                "unexpected bg SeedBillingInvoice outcome: {:?}",
+                resp.outcome
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2983,6 +3067,17 @@ impl FairPostgresWorker {
         Ok(row.get::<_, i64>(0) as u64)
     }
 
+    fn run_sla_query(&mut self, q: &FairWindowQuery) -> Result<usize, String> {
+        let rows = self
+            .client
+            .query(
+                &self.stmt_sla,
+                &[&q.org_id, &q.window_start_ms, &q.window_end_ms],
+            )
+            .map_err(|e| format!("pg sla query: {e}"))?;
+        Ok(rows.len())
+    }
+
     fn execute_workload(
         &mut self,
         workload: FairWorkloadKind,
@@ -3474,6 +3569,377 @@ fn measure_pg_concurrent_duration(
     ))
 }
 
+/// Generates a unique shifting 10-day window for every `op` so scan-row/index-page
+/// caches experience 0% hit rate across tens of thousands of operations.
+fn unique_window_query(dataset: &FairDataset, op: usize) -> FairWindowQuery {
+    let org_idx = op % dataset.orgs.len();
+    let (org_uuid, ref org_id) = dataset.orgs[org_idx];
+    let shift_ms = ((op as i64) * 17) % (20 * DAY_MS);
+    let window_start_ms = BASE_EPOCH_MS + shift_ms;
+    let window_end_ms = window_start_ms + 10 * DAY_MS;
+    FairWindowQuery {
+        org_uuid,
+        org_id: org_id.clone(),
+        window_start_ms,
+        window_end_ms,
+    }
+}
+
+async fn measure_riffdb_uncached_window_duration(
+    runner: &FairRiffdbRunner,
+    workload: FairWorkloadKind,
+    dataset: &FairDataset,
+    warmup: Duration,
+    duration: Duration,
+) -> Result<LatencyDistribution, String> {
+    let warm_end = Instant::now() + warmup;
+    let mut op = 0usize;
+    while Instant::now() < warm_end {
+        let q = unique_window_query(dataset, op);
+        match workload {
+            FairWorkloadKind::SlaQuantilesWindow => {
+                let _ = runner.run_sla_query(&q).await?;
+            }
+            FairWorkloadKind::BillingKpiWindow => {
+                let _ = runner.run_billing_query(&q).await?;
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported uncached window workload: {}",
+                    workload.as_str()
+                ));
+            }
+        }
+        op += 1;
+    }
+    let mut samples = Vec::with_capacity(8_192);
+    let wall_t0 = Instant::now();
+    let end = wall_t0 + duration;
+    while Instant::now() < end {
+        let q = unique_window_query(dataset, op);
+        let t0 = Instant::now();
+        match workload {
+            FairWorkloadKind::SlaQuantilesWindow => {
+                let _ = runner.run_sla_query(&q).await?;
+            }
+            FairWorkloadKind::BillingKpiWindow => {
+                let _ = runner.run_billing_query(&q).await?;
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported uncached window workload: {}",
+                    workload.as_str()
+                ));
+            }
+        }
+        samples.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        op += 1;
+    }
+    Ok(LatencyDistribution::from_samples(
+        samples,
+        1,
+        wall_t0.elapsed(),
+    ))
+}
+
+fn measure_pg_uncached_window_duration(
+    worker: &mut FairPostgresWorker,
+    workload: FairWorkloadKind,
+    dataset: &FairDataset,
+    warmup: Duration,
+    duration: Duration,
+) -> Result<LatencyDistribution, String> {
+    let warm_end = Instant::now() + warmup;
+    let mut op = 0usize;
+    while Instant::now() < warm_end {
+        let q = unique_window_query(dataset, op);
+        match workload {
+            FairWorkloadKind::SlaQuantilesWindow => {
+                let _ = worker.run_sla_query(&q)?;
+            }
+            FairWorkloadKind::BillingKpiWindow => {
+                let _ = worker.run_billing_query(&q)?;
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported uncached window workload: {}",
+                    workload.as_str()
+                ));
+            }
+        }
+        op += 1;
+    }
+    let mut samples = Vec::with_capacity(8_192);
+    let wall_t0 = Instant::now();
+    let end = wall_t0 + duration;
+    while Instant::now() < end {
+        let q = unique_window_query(dataset, op);
+        let t0 = Instant::now();
+        match workload {
+            FairWorkloadKind::SlaQuantilesWindow => {
+                let _ = worker.run_sla_query(&q)?;
+            }
+            FairWorkloadKind::BillingKpiWindow => {
+                let _ = worker.run_billing_query(&q)?;
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported uncached window workload: {}",
+                    workload.as_str()
+                ));
+            }
+        }
+        samples.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        op += 1;
+    }
+    Ok(LatencyDistribution::from_samples(
+        samples,
+        1,
+        wall_t0.elapsed(),
+    ))
+}
+
+fn reader_query_indices_excluding_last_org(dataset: &FairDataset) -> Vec<usize> {
+    let last_org = dataset.orgs.len().saturating_sub(1);
+    (0..dataset.scale.query_pool_size())
+        .filter(|&i| i % dataset.orgs.len() != last_org)
+        .collect()
+}
+
+async fn measure_riffdb_cross_tenant_write_mixed(
+    runner: &FairRiffdbRunner,
+    dataset: &Arc<FairDataset>,
+    reader_concurrency: usize,
+    warmup: Duration,
+    duration: Duration,
+) -> Result<(LatencyDistribution, u64), String> {
+    let reader_indices = Arc::new(reader_query_indices_excluding_last_org(dataset));
+    let (writer_org_uuid, writer_org_id) = dataset
+        .orgs
+        .last()
+        .cloned()
+        .ok_or_else(|| "fair dataset has no orgs".to_owned())?;
+    let barrier = Arc::new(tokio::sync::Barrier::new(reader_concurrency + 1));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let writer_session = runner.fresh_worker_session().await?;
+    let writer_barrier = Arc::clone(&barrier);
+    let writer_stop = Arc::clone(&stop);
+    let writer_handle = tokio::spawn(async move {
+        writer_barrier.wait().await;
+        let mut seq = 1u64;
+        let mut committed = 0u64;
+        while !writer_stop.load(Ordering::Relaxed) {
+            writer_session
+                .commit_bg_billing_invoice(writer_org_uuid, &writer_org_id, seq)
+                .await?;
+            seq += 1;
+            committed += 1;
+        }
+        Ok::<u64, String>(committed)
+    });
+
+    let mut handles = Vec::with_capacity(reader_concurrency);
+    for worker_idx in 0..reader_concurrency {
+        let session = runner.fresh_worker_session().await?;
+        let ds = Arc::clone(dataset);
+        let indices = Arc::clone(&reader_indices);
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let mut op = worker_idx * 17;
+            let warm_end = Instant::now() + warmup;
+            while Instant::now() < warm_end {
+                let wl = FairWorkloadKind::ALL[op % FairWorkloadKind::ALL.len()];
+                let q_idx = indices[op % indices.len()];
+                session.execute_workload(wl, &ds, q_idx).await?;
+                op += 1;
+            }
+            b.wait().await;
+            let wall_t0 = Instant::now();
+            let end = wall_t0 + duration;
+            let mut local = Vec::with_capacity(8_192);
+            while Instant::now() < end {
+                let wl = FairWorkloadKind::ALL[op % FairWorkloadKind::ALL.len()];
+                let q_idx = indices[op % indices.len()];
+                let t0 = Instant::now();
+                session.execute_workload(wl, &ds, q_idx).await?;
+                local.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+                op += 1;
+            }
+            Ok::<(Vec<u64>, Duration), String>((local, wall_t0.elapsed()))
+        }));
+    }
+
+    let mut all_samples = Vec::new();
+    let mut max_wall = Duration::ZERO;
+    let mut reader_err: Option<String> = None;
+    for handle in handles {
+        match handle
+            .await
+            .map_err(|e| format!("riffdb cross-tenant reader join: {e}"))
+            .and_then(|res| res)
+        {
+            Ok((local, wall)) => {
+                all_samples.extend(local);
+                if wall > max_wall {
+                    max_wall = wall;
+                }
+            }
+            Err(err) => {
+                stop.store(true, Ordering::Relaxed);
+                if reader_err.is_none() {
+                    reader_err = Some(err);
+                }
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let bg_writes = writer_handle
+        .await
+        .map_err(|e| format!("riffdb cross-tenant writer join: {e}"))??;
+    if let Some(err) = reader_err {
+        return Err(err);
+    }
+    Ok((
+        LatencyDistribution::from_samples(all_samples, reader_concurrency, max_wall),
+        bg_writes,
+    ))
+}
+
+fn measure_pg_cross_tenant_write_mixed(
+    postgres_url: &str,
+    profile: PostgresProfile,
+    dataset: &Arc<FairDataset>,
+    reader_concurrency: usize,
+    warmup: Duration,
+    duration: Duration,
+) -> Result<(LatencyDistribution, u64), String> {
+    let reader_indices = Arc::new(reader_query_indices_excluding_last_org(dataset));
+    let (_, writer_org_id) = dataset
+        .orgs
+        .last()
+        .cloned()
+        .ok_or_else(|| "fair dataset has no orgs".to_owned())?;
+    let barrier = Arc::new(Barrier::new(reader_concurrency + 1));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let writer_url = postgres_url.to_owned();
+    let writer_barrier = Arc::clone(&barrier);
+    let writer_stop = Arc::clone(&stop);
+    let run_tag = profile.as_str().to_owned();
+    let writer_handle = thread::spawn(move || {
+        let mut client = Client::connect(&writer_url, NoTls)
+            .map_err(|e| format!("pg bg writer connect: {e}"))?;
+        let ins_inv = client
+            .prepare(
+                "INSERT INTO fair_billing_invoices \
+                 (org_id, invoice_id, customer_tier, status, amount_cents, discount_cents, seats, is_enterprise, auto_pay, issued_at_ms) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            )
+            .map_err(|e| format!("pg bg writer prepare: {e}"))?;
+        writer_barrier.wait();
+        let mut seq = 1u64;
+        let mut committed = 0u64;
+        while !writer_stop.load(Ordering::Relaxed) {
+            let invoice_id = format!("bg-{run_tag}-{seq:08}");
+            let amount_i64 = 250_000_i64 + (seq as i64 % 10_000);
+            let discount_i64 = Some(12_500_i64);
+            let seats = Some(42_i64);
+            let is_enterprise = true;
+            let auto_pay = Some(true);
+            let issued_at_ms =
+                BASE_EPOCH_MS + ((seq as i64 % 30) * DAY_MS) + ((seq as i64 % 60_000) * 1_000);
+            client
+                .execute(
+                    &ins_inv,
+                    &[
+                        &writer_org_id,
+                        &invoice_id,
+                        &"enterprise",
+                        &"paid",
+                        &amount_i64,
+                        &discount_i64,
+                        &seats,
+                        &is_enterprise,
+                        &auto_pay,
+                        &issued_at_ms,
+                    ],
+                )
+                .map_err(|e| format!("pg bg writer insert: {e}"))?;
+            seq += 1;
+            committed += 1;
+        }
+        Ok::<u64, String>(committed)
+    });
+
+    let mut handles = Vec::with_capacity(reader_concurrency);
+    for worker_idx in 0..reader_concurrency {
+        let url = postgres_url.to_owned();
+        let ds = Arc::clone(dataset);
+        let indices = Arc::clone(&reader_indices);
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let mut worker = FairPostgresWorker::connect(&url, profile)?;
+            let mut op = worker_idx * 17;
+            let warm_end = Instant::now() + warmup;
+            while Instant::now() < warm_end {
+                let wl = FairWorkloadKind::ALL[op % FairWorkloadKind::ALL.len()];
+                let q_idx = indices[op % indices.len()];
+                worker.execute_workload(wl, &ds, q_idx)?;
+                op += 1;
+            }
+            b.wait();
+            let wall_t0 = Instant::now();
+            let end = wall_t0 + duration;
+            let mut local = Vec::with_capacity(8_192);
+            while Instant::now() < end {
+                let wl = FairWorkloadKind::ALL[op % FairWorkloadKind::ALL.len()];
+                let q_idx = indices[op % indices.len()];
+                let t0 = Instant::now();
+                worker.execute_workload(wl, &ds, q_idx)?;
+                local.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+                op += 1;
+            }
+            Ok::<(Vec<u64>, Duration), String>((local, wall_t0.elapsed()))
+        }));
+    }
+
+    let mut all_samples = Vec::new();
+    let mut max_wall = Duration::ZERO;
+    let mut reader_err: Option<String> = None;
+    for handle in handles {
+        match handle
+            .join()
+            .map_err(|_| "pg cross-tenant reader panicked".to_owned())
+            .and_then(|res| res)
+        {
+            Ok((local, wall)) => {
+                all_samples.extend(local);
+                if wall > max_wall {
+                    max_wall = wall;
+                }
+            }
+            Err(err) => {
+                stop.store(true, Ordering::Relaxed);
+                if reader_err.is_none() {
+                    reader_err = Some(err);
+                }
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let bg_writes = writer_handle
+        .join()
+        .map_err(|_| "pg cross-tenant writer panicked".to_owned())??;
+    if let Some(err) = reader_err {
+        return Err(err);
+    }
+    Ok((
+        LatencyDistribution::from_samples(all_samples, reader_concurrency, max_wall),
+        bg_writes,
+    ))
+}
+
 /// Runs the complete fair RiffDB (public gRPC) vs native PostgreSQL 19 + `pgvector` benchmark.
 pub fn run_fair_benchmark(
     riffdbd_bin: &Path,
@@ -3549,6 +4015,46 @@ pub fn run_fair_benchmark(
         });
     }
 
+    let mut uncached_window_workloads = Vec::with_capacity(2);
+    for workload in [
+        FairWorkloadKind::SlaQuantilesWindow,
+        FairWorkloadKind::BillingKpiWindow,
+    ] {
+        eprintln!(
+            "==> [fair] Measuring unary c=1 uncached unique-window ({}s): {}",
+            unary_dur.as_secs(),
+            workload.label()
+        );
+        let riff_stats = rt.block_on(measure_riffdb_uncached_window_duration(
+            &riffdb, workload, &dataset, warmup, unary_dur,
+        ))?;
+        let min_stats = measure_pg_uncached_window_duration(
+            &mut pg_min,
+            workload,
+            &dataset,
+            warmup,
+            unary_dur,
+        )?;
+        let safe_stats = measure_pg_uncached_window_duration(
+            &mut pg_safe,
+            workload,
+            &dataset,
+            warmup,
+            unary_dur,
+        )?;
+        uncached_window_workloads.push(FairUnaryComparison {
+            workload,
+            label: format!("{} [unique uncached windows]", workload.label()),
+            methodology_note: format!(
+                "{} (every request uses unique shifting window bounds: 0% scan-row cache hit rate)",
+                workload.methodology_note()
+            ),
+            riffdb_grpc: riff_stats,
+            postgres_minimal: min_stats,
+            postgres_safe_app: safe_stats,
+        });
+    }
+
     let mut concurrent_cells = Vec::new();
     for &concurrency in scale.concurrency_levels() {
         eprintln!(
@@ -3587,6 +4093,48 @@ pub fn run_fair_benchmark(
         });
     }
 
+    let cross_tenant_readers = match scale {
+        FairScale::Smoke => 4,
+        FairScale::Full => 8,
+    };
+    eprintln!(
+        "==> [fair] Measuring 6-workload mixed under cross-tenant durable background writes (readers={cross_tenant_readers}, writer=1, {}s)...",
+        conc_dur.as_secs()
+    );
+    let (riff_ct, riff_bg_writes) = rt.block_on(measure_riffdb_cross_tenant_write_mixed(
+        &riffdb,
+        &dataset,
+        cross_tenant_readers,
+        warmup,
+        conc_dur,
+    ))?;
+    let (min_ct, min_bg_writes) = measure_pg_cross_tenant_write_mixed(
+        postgres_url,
+        PostgresProfile::Minimal,
+        &dataset,
+        cross_tenant_readers,
+        warmup,
+        conc_dur,
+    )?;
+    let (safe_ct, safe_bg_writes) = measure_pg_cross_tenant_write_mixed(
+        postgres_url,
+        PostgresProfile::SafeApp,
+        &dataset,
+        cross_tenant_readers,
+        warmup,
+        conc_dur,
+    )?;
+    let cross_tenant_write_mixed = Some(FairCrossTenantWriteCell {
+        reader_concurrency: cross_tenant_readers,
+        writer_concurrency: 1,
+        riffdb: riff_ct,
+        riffdb_bg_writes: riff_bg_writes,
+        postgres_minimal: min_ct,
+        postgres_minimal_bg_writes: min_bg_writes,
+        postgres_safe_app: safe_ct,
+        postgres_safe_app_bg_writes: safe_bg_writes,
+    });
+
     drop(daemon);
 
     Ok(FairBenchmarkReport {
@@ -3611,7 +4159,9 @@ pub fn run_fair_benchmark(
         hnsw_recall,
         postgres_plans,
         unary_workloads,
+        uncached_window_workloads,
         concurrent_cells,
+        cross_tenant_write_mixed,
     })
 }
 
@@ -3688,6 +4238,39 @@ pub fn format_fair_markdown_summary(report: &FairBenchmarkReport) -> String {
             );
         }
     }
+    if !report.uncached_window_workloads.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "## Uncached Unique-Window Analytics Comparison (`c = 1`, 0% Scan-Cache Hits)"
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "| Workload | Engine | Ops | QPS | p50 (µs) | p95 (µs) | p99 (µs) | Mean (µs) |"
+        );
+        let _ = writeln!(out, "|---|---|---:|---:|---:|---:|---:|---:|");
+        for w in &report.uncached_window_workloads {
+            for (engine, stats) in [
+                ("RiffDB (gRPC)", &w.riffdb_grpc),
+                ("PG minimal", &w.postgres_minimal),
+                ("PG safe-app", &w.postgres_safe_app),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} | {} | {} | {} | {} |",
+                    w.label,
+                    engine,
+                    stats.operations,
+                    stats.qps,
+                    stats.p50_us,
+                    stats.p95_us,
+                    stats.p99_us,
+                    stats.mean_us
+                );
+            }
+        }
+    }
     let _ = writeln!(out);
     let _ = writeln!(
         out,
@@ -3715,6 +4298,45 @@ pub fn format_fair_markdown_summary(report: &FairBenchmarkReport) -> String {
                 stats.p50_us,
                 stats.p95_us,
                 stats.p99_us
+            );
+        }
+    }
+    if let Some(ct) = &report.cross_tenant_write_mixed {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "## Concurrent 6-Workload Mixed Under Cross-Tenant Durable Writes (`readers = {}, writer = {}`)",
+            ct.reader_concurrency, ct.writer_concurrency
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "| Engine | Read Ops | Read QPS | p50 (µs) | p95 (µs) | p99 (µs) | Cross-Tenant Bg Writes |"
+        );
+        let _ = writeln!(out, "|---|---:|---:|---:|---:|---:|---:|");
+        for (engine, stats, writes) in [
+            ("RiffDB (gRPC)", &ct.riffdb, ct.riffdb_bg_writes),
+            (
+                "PG minimal",
+                &ct.postgres_minimal,
+                ct.postgres_minimal_bg_writes,
+            ),
+            (
+                "PG safe-app",
+                &ct.postgres_safe_app,
+                ct.postgres_safe_app_bg_writes,
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} | {} |",
+                engine,
+                stats.operations,
+                stats.qps,
+                stats.p50_us,
+                stats.p95_us,
+                stats.p99_us,
+                writes
             );
         }
     }
@@ -3752,6 +4374,40 @@ mod tests {
     fn fair_bench_artifacts_and_ground_truth_compile_offline() {
         let artifacts = compile_fair_artifacts().expect("fair artifacts must compile");
         assert_eq!(artifacts.query_module.queries().len(), 6);
+        for query_name in ["BillingKpiWindow", "SlaQuantilesWindow"] {
+            let compiled = artifacts
+                .query_module
+                .queries()
+                .iter()
+                .find(|q| q.name() == query_name)
+                .unwrap_or_else(|| panic!("missing compiled query {query_name}"));
+            let programs: Vec<&riffdb_query_ir::QueryAccessProgramV1> = match compiled.plan() {
+                riffdb_query_module::CompiledNamedQueryPlan::V1(program) => vec![program],
+                riffdb_query_module::CompiledNamedQueryPlan::OperationalV1(family) => family
+                    .members()
+                    .iter()
+                    .map(|member| member.program())
+                    .collect(),
+                riffdb_query_module::CompiledNamedQueryPlan::OrderFamilyV1(family) => family
+                    .members()
+                    .iter()
+                    .map(|member| member.program())
+                    .collect(),
+                other => panic!("unexpected plan variant for {query_name}: {other:?}"),
+            };
+            assert!(!programs.is_empty(), "empty plan for {query_name}");
+            for program in programs {
+                assert!(
+                    program.steps()[0].covered_result_layout().is_some(),
+                    "{query_name} must attach CoveredResultLayoutV1 for zero-point-read index-only scan"
+                );
+                assert_eq!(
+                    program.cost().point_reads(),
+                    0,
+                    "{query_name} must charge 0 point_reads under covering index"
+                );
+            }
+        }
         let ds = FairDataset::generate(FairScale::Smoke);
         assert_eq!(ds.orgs.len(), 2);
         assert_eq!(ds.docs.len(), 1_600);
@@ -3823,6 +4479,23 @@ mod tests {
                 .unwrap_or_else(|e| panic!("workload {} failed: {e}", wl.as_str()));
             assert!(count > 0, "workload {} returned 0 rows", wl.as_str());
         }
+
+        // Verify all 6 workloads stay fresh and error-free under continuous cross-tenant writes.
+        let ds_arc = Arc::new(dataset);
+        let (ct_stats, bg_writes) = rt
+            .block_on(measure_riffdb_cross_tenant_write_mixed(
+                &runner,
+                &ds_arc,
+                4,
+                Duration::from_millis(400),
+                Duration::from_secs(2),
+            ))
+            .expect("cross-tenant concurrent read+write smoke must succeed without FreshnessUnsatisfied");
+        assert!(ct_stats.operations > 0, "expected cross-tenant read ops");
+        assert!(
+            bg_writes > 0,
+            "expected cross-tenant durable background writes"
+        );
 
         drop(daemon);
         let _ = std::fs::remove_dir_all(&work_dir);

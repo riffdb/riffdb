@@ -247,6 +247,20 @@ pub trait SnapshotFenceReader {
         &self,
         request: SnapshotIndexRangeRequestV1,
     ) -> Result<SnapshotIndexRangePageV1, StorageError>;
+
+    /// Returns `true` only when the backend proves with zero gaps that neither
+    /// `(entity_id, partition_hash)` nor any `dependency_entities` mutated in
+    /// `(prior_head, head]`. Defaults to fail-closed (`false`).
+    fn partition_unchanged_in_range(
+        &self,
+        _prior_head: CommitSequence,
+        _head: CommitSequence,
+        _entity_id: riffdb_types::EntityTypeId,
+        _partition_hash: riffdb_types::PartitionKeyHash,
+        _dependency_entities: &[riffdb_types::EntityTypeId],
+    ) -> bool {
+        false
+    }
 }
 
 /// The complete API-neutral reader surface of one pinned backend view.

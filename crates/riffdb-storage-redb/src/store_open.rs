@@ -836,6 +836,8 @@ impl RedbStore {
                 current_read_root: RwLock::new(None),
                 current_read_root_live: AtomicBool::new(false),
                 composite_publication: RwLock::new(None),
+                entity_mutation_tracker:
+                    crate::entity_mutation_tracker::EntityMutationTracker::default(),
                 private_composite_frontier: Mutex::new(None),
                 publication_queue: Mutex::new(PublicationQueue::default()),
                 next_publication_ticket: AtomicU64::new(1),

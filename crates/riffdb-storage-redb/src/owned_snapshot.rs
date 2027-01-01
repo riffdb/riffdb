@@ -86,6 +86,33 @@ pub struct RedbOwnedSnapshot {
 }
 
 impl RedbOwnedSnapshot {
+    /// Returns `true` only when the store's fail-closed in-memory entity
+    /// mutation tracker proves that neither `(entity_id, partition_hash)` nor
+    /// any `dependency_entities` mutated in `(prior_head, head]`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn partition_unchanged_in_range(
+        &self,
+        prior_head: CommitSequence,
+        head: CommitSequence,
+        entity_id: riffdb_types::EntityTypeId,
+        partition_hash: riffdb_types::PartitionKeyHash,
+        dependency_entities: &[riffdb_types::EntityTypeId],
+    ) -> bool {
+        self.shared
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|shared| {
+                shared.entity_mutation_tracker.partition_unchanged_in_range(
+                    prior_head,
+                    head,
+                    entity_id,
+                    partition_hash,
+                    dependency_entities,
+                )
+            })
+    }
+
     fn snapshot_command_member(
         &self,
         kind: riffdb_storage_api::CommandDerivedIndexKindV1,
@@ -305,6 +332,24 @@ impl SnapshotFenceReader for RedbOwnedSnapshot {
     fn application_frontier(&self) -> Result<Option<CommitSequence>, StorageError> {
         self.verify_snapshot_custody()?;
         self.access.application_frontier()
+    }
+
+    fn partition_unchanged_in_range(
+        &self,
+        prior_head: CommitSequence,
+        head: CommitSequence,
+        entity_id: riffdb_types::EntityTypeId,
+        partition_hash: riffdb_types::PartitionKeyHash,
+        dependency_entities: &[riffdb_types::EntityTypeId],
+    ) -> bool {
+        RedbOwnedSnapshot::partition_unchanged_in_range(
+            self,
+            prior_head,
+            head,
+            entity_id,
+            partition_hash,
+            dependency_entities,
+        )
     }
 
     fn index_epoch(&self, target: &PartitionIndexTarget) -> Result<u64, StorageError> {

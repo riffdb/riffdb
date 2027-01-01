@@ -109,6 +109,8 @@ type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[path = "p1_riffdbd_restart/bulk_decision_init_or_mutate.rs"]
 mod bulk_decision_init_or_mutate;
+#[path = "p1_riffdbd_restart/cross_tenant_watermark_isolation.rs"]
+mod cross_tenant_watermark_isolation;
 #[path = "p1_riffdbd_restart/missing_optional_field.rs"]
 mod missing_optional_field;
 #[path = "p1_riffdbd_restart/unbound_event_reads.rs"]

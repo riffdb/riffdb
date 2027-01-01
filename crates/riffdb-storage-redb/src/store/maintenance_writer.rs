@@ -974,6 +974,7 @@ impl SharedRedb {
             composite_predecessor: Some(predecessor),
             composite_stage: Some(RefCell::new(stage)),
             command_prefix_capture: RefCell::default(),
+            mutated_entity_partitions: RefCell::default(),
         })
     }
 

@@ -61,20 +61,32 @@ use crate::exact_provider_graph::{ProviderAdmissionError, ProviderOwnershipGraph
 use crate::exact_provider_owner::{CapturedProviderSlot, OwnedProviderSlot, ProviderOwner};
 
 // Capture only the exact immutable frontier; do not decode a command row.
-fn read_application_head(
+fn read_application_head_snapshot(
     storage: &ProjectionReadSource,
     snapshot_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
     budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
-) -> Result<FrontierPosition, riffdb_storage_api::StorageError> {
+) -> Result<
+    (FrontierPosition, riffdb_storage_redb::RedbOwnedSnapshot),
+    riffdb_storage_api::StorageError,
+> {
     use riffdb_storage_api::{SnapshotFenceReader, StorageError, StorageErrorKind};
     let _work = budget
         .reserve(32 * 1024)
         .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
     let snapshot = storage.pin_admitted_v1(snapshot_budget)?;
-    Ok(snapshot.application_frontier()?.map_or(
+    let head = snapshot.application_frontier()?.map_or(
         FrontierPosition::BeforeFirst,
         FrontierPosition::AppliedThrough,
-    ))
+    );
+    Ok((head, snapshot))
+}
+
+fn read_application_head(
+    storage: &ProjectionReadSource,
+    snapshot_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
+    budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
+) -> Result<FrontierPosition, riffdb_storage_api::StorageError> {
+    read_application_head_snapshot(storage, snapshot_budget, budget).map(|(head, _)| head)
 }
 use crate::projection_read_source::ProjectionReadSource;
 
@@ -589,10 +601,16 @@ impl TokenizedTextEpochs {
     }
 
     fn is_fresh_at(&self, head: CommitSequence) -> bool {
-        self.current()
+        let Some(frontier) = self
+            .current()
             .and_then(TokenizedTextPartitionIndexV1::frontier)
-            == Some(head)
-            || self.observed_unchanged_head == Some(head)
+        else {
+            return false;
+        };
+        frontier == head
+            || self
+                .observed_unchanged_head
+                .is_some_and(|unchanged| head >= frontier && head <= unchanged)
     }
 
     fn select_shared(
@@ -803,13 +821,16 @@ impl LongPatternProviderState {
 
 struct LongPatternEpochs {
     providers: VecDeque<Box<LongPatternProviderState>>,
+    observed_unchanged_head: Option<CommitSequence>,
     source_pin: Option<riffdb_storage_redb::RedbDerivedSourcePin>,
 }
 
 impl LongPatternEpochs {
     fn one(provider: LongPatternProviderState) -> Self {
+        let frontier = provider.frontier;
         Self {
             providers: VecDeque::from([Box::new(provider)]),
+            observed_unchanged_head: Some(frontier),
             source_pin: None,
         }
     }
@@ -818,21 +839,45 @@ impl LongPatternEpochs {
         self.providers.back().map(Box::as_ref)
     }
 
+    fn is_fresh_at(&self, head: CommitSequence) -> bool {
+        let Some(frontier) = self.current().map(|provider| provider.frontier) else {
+            return false;
+        };
+        frontier == head
+            || self
+                .observed_unchanged_head
+                .is_some_and(|unchanged| head >= frontier && head <= unchanged)
+    }
+
     fn select_shared(&self, pinned: Option<CommitSequence>) -> Option<LongPatternProviderState> {
-        pinned
-            .map_or_else(
-                || self.current(),
-                |epoch| {
-                    self.providers
-                        .iter()
-                        .find(|provider| provider.frontier == epoch)
-                        .map(Box::as_ref)
-                },
-            )
-            .map(LongPatternProviderState::capture)
+        match pinned {
+            None => self.current().map(LongPatternProviderState::capture),
+            Some(epoch) => {
+                if let Some(found) = self
+                    .providers
+                    .iter()
+                    .find(|provider| provider.frontier == epoch)
+                {
+                    return Some(found.capture());
+                }
+                let current = self.current()?;
+                if self
+                    .observed_unchanged_head
+                    .is_some_and(|unchanged| epoch > current.frontier && epoch <= unchanged)
+                {
+                    return Some(LongPatternProviderState {
+                        provider: current.provider.clone(),
+                        generation: current.generation,
+                        frontier: epoch,
+                    });
+                }
+                None
+            }
+        }
     }
 
     fn push(&mut self, provider: LongPatternProviderState, retained: usize) {
+        self.observed_unchanged_head = Some(provider.frontier);
         self.providers.push_back(Box::new(provider));
         while self.providers.len() > retained.max(1) {
             self.providers.pop_front();
@@ -2029,7 +2074,7 @@ impl LongPatternProjectionPort for ExactTextRuntime {
         {
             return Err(ExactTextProjectionPortError::Integrity);
         }
-        let head = read_application_head(
+        let (head, head_snapshot) = read_application_head_snapshot(
             &self.storage,
             &self.ownership_graph.snapshot_budget,
             &self.ownership_graph.budget,
@@ -2039,7 +2084,7 @@ impl LongPatternProjectionPort for ExactTextRuntime {
             return Err(ExactTextProjectionPortError::Building);
         };
         let slot = self.long_pattern_slot_for(&request)?;
-        let state = slot
+        let mut state = slot
             .state
             .lock()
             .map_err(|_| ExactTextProjectionPortError::Integrity)?;
@@ -2052,7 +2097,7 @@ impl LongPatternProjectionPort for ExactTextRuntime {
                     .ok_or(ExactTextProjectionPortError::Integrity)
             })
             .transpose()?;
-        let provider = match &*state {
+        let provider = match &mut *state {
             LongPatternSlotState::Building => {
                 self.note_demand(&slot.demanded);
                 return Err(ExactTextProjectionPortError::Building);
@@ -2067,10 +2112,41 @@ impl LongPatternProjectionPort for ExactTextRuntime {
                     return Err(ExactTextProjectionPortError::Rebuilding);
                 }
             },
-            LongPatternSlotState::Ready(epochs) => retained
-                .map(|retained| retained.state.capture())
-                .or_else(|| epochs.select_shared(request.pinned_epoch()))
-                .ok_or(ExactTextProjectionPortError::SnapshotRetired)?,
+            LongPatternSlotState::Ready(epochs) => {
+                if request.pinned_epoch().is_none()
+                    && !epochs.is_fresh_at(head)
+                    && let Some(prior) = epochs
+                        .observed_unchanged_head
+                        .or_else(|| epochs.current().map(|p| p.frontier))
+                    && prior < head
+                {
+                    let entity_id = slot.registration.step().internal_entity_id();
+                    let deps: Vec<riffdb_types::EntityTypeId> = slot
+                        .registration
+                        .row_policy
+                        .internal_relationship_entities(entity_id)
+                        .collect();
+                    let partition_hash =
+                        hash_partition_key(slot.registration.partition_key.as_bytes());
+                    if head_snapshot.partition_unchanged_in_range(
+                        prior,
+                        head,
+                        entity_id,
+                        partition_hash,
+                        &deps,
+                    ) {
+                        epochs.observed_unchanged_head = Some(head);
+                    }
+                }
+                let mut captured = retained
+                    .map(|retained| retained.state.capture())
+                    .or_else(|| epochs.select_shared(request.pinned_epoch()))
+                    .ok_or(ExactTextProjectionPortError::SnapshotRetired)?;
+                if request.pinned_epoch().is_none() && epochs.is_fresh_at(head) {
+                    captured.frontier = head;
+                }
+                captured
+            }
             LongPatternSlotState::Unavailable { .. } => {
                 return Err(ExactTextProjectionPortError::Unavailable);
             }
@@ -2082,6 +2158,7 @@ impl LongPatternProjectionPort for ExactTextRuntime {
             }
         };
         drop(state);
+        drop(head_snapshot);
         if (request.pinned_epoch().is_none() && provider.frontier != head)
             || request
                 .minimum_epoch()
@@ -2173,7 +2250,7 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
         if !policy_binding_is_exact {
             return Err(ExactTextProjectionPortError::Integrity);
         }
-        let head = read_application_head(
+        let (head, head_snapshot) = read_application_head_snapshot(
             &self.storage,
             &self.ownership_graph.snapshot_budget,
             &self.ownership_graph.budget,
@@ -2183,7 +2260,7 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
             return Err(ExactTextProjectionPortError::Building);
         };
         let slot = self.tokenized_slot_for(&request)?;
-        let state = slot
+        let mut state = slot
             .state
             .lock()
             .map_err(|_| ExactTextProjectionPortError::Integrity)?;
@@ -2196,7 +2273,7 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
                     .ok_or(ExactTextProjectionPortError::Integrity)
             })
             .transpose()?;
-        let (provider, fresh_at_head) = match &*state {
+        let (provider, fresh_at_head) = match &mut *state {
             TokenizedTextSlotState::Building => {
                 self.note_demand(&slot.demanded);
                 return Err(ExactTextProjectionPortError::Building);
@@ -2223,15 +2300,46 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
             TokenizedTextSlotState::IntegrityFailure => {
                 return Err(ExactTextProjectionPortError::Integrity);
             }
-            TokenizedTextSlotState::Ready(epochs) => (
-                retained
-                    .map(|lease| lease.provider.clone())
-                    .or_else(|| epochs.select_shared(request.pinned_snapshot()))
-                    .ok_or(ExactTextProjectionPortError::SnapshotRetired)?,
-                epochs.is_fresh_at(head),
-            ),
+            TokenizedTextSlotState::Ready(epochs) => {
+                if request.pinned_snapshot().is_none()
+                    && !epochs.is_fresh_at(head)
+                    && let Some(prior) = epochs.observed_unchanged_head.or_else(|| {
+                        epochs
+                            .current()
+                            .and_then(TokenizedTextPartitionIndexV1::frontier)
+                    })
+                    && prior < head
+                    && let [step] = slot.registration.query.representative_program().steps()
+                {
+                    let entity_id = step.internal_entity_id();
+                    let deps: Vec<riffdb_types::EntityTypeId> = slot
+                        .registration
+                        .row_policy
+                        .internal_relationship_entities(entity_id)
+                        .collect();
+                    let partition_hash =
+                        hash_partition_key(slot.registration.partition_key.as_bytes());
+                    if head_snapshot.partition_unchanged_in_range(
+                        prior,
+                        head,
+                        entity_id,
+                        partition_hash,
+                        &deps,
+                    ) {
+                        epochs.observed_unchanged_head = Some(head);
+                    }
+                }
+                (
+                    retained
+                        .map(|lease| lease.provider.clone())
+                        .or_else(|| epochs.select_shared(request.pinned_snapshot()))
+                        .ok_or(ExactTextProjectionPortError::SnapshotRetired)?,
+                    epochs.is_fresh_at(head),
+                )
+            }
         };
         drop(state);
+        drop(head_snapshot);
         if request.pinned_snapshot().is_none() && !fresh_at_head {
             self.note_demand(&slot.demanded);
             return Err(ExactTextProjectionPortError::FreshnessUnsatisfied);
@@ -2914,7 +3022,7 @@ fn refresh_registered_long_pattern_slots(
         if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
             continue;
         }
-        let head = read_application_head(
+        let (head, head_snapshot) = read_application_head_snapshot(
             &runtime.storage,
             &runtime.ownership_graph.snapshot_budget,
             &runtime.ownership_graph.budget,
@@ -2924,27 +3032,49 @@ fn refresh_registered_long_pattern_slots(
             continue;
         };
         let prior_pin = {
-            let state = slot.state.lock().map_err(|_| ())?;
-            match &*state {
-                LongPatternSlotState::Ready(epochs)
-                    if epochs
-                        .current()
-                        .is_some_and(|provider| provider.frontier == head) =>
-                {
-                    continue;
+            let mut state = slot.state.lock().map_err(|_| ())?;
+            match &mut *state {
+                LongPatternSlotState::Ready(epochs) if epochs.is_fresh_at(head) => continue,
+                LongPatternSlotState::Ready(epochs) => {
+                    if let Some(prior) = epochs
+                        .observed_unchanged_head
+                        .or_else(|| epochs.current().map(|p| p.frontier))
+                        && prior < head
+                    {
+                        let entity_id = slot.registration.step().internal_entity_id();
+                        let deps: Vec<riffdb_types::EntityTypeId> = slot
+                            .registration
+                            .row_policy
+                            .internal_relationship_entities(entity_id)
+                            .collect();
+                        let partition_hash =
+                            hash_partition_key(slot.registration.partition_key.as_bytes());
+                        if head_snapshot.partition_unchanged_in_range(
+                            prior,
+                            head,
+                            entity_id,
+                            partition_hash,
+                            &deps,
+                        ) {
+                            epochs.observed_unchanged_head = Some(head);
+                            continue;
+                        }
+                    }
+                    epochs.source_pin.clone()
                 }
-                LongPatternSlotState::Ready(epochs) => epochs.source_pin.clone(),
                 LongPatternSlotState::IntegrityFailure => continue,
                 _ => None,
             }
         };
+        drop(head_snapshot);
         if let Some(prior_pin) = prior_pin
             && let Ok(prefix) = slot
                 .registration
                 .step()
                 .internal_entity_key_schema()
                 .encode_entity_prefix(std::slice::from_ref(&slot.registration.partition_value))
-            && let Ok(Some(next_pin)) = partition_unchanged_since_pin(
+        {
+            match partition_unchanged_since_pin(
                 runtime,
                 &prior_pin,
                 head,
@@ -2952,28 +3082,17 @@ fn refresh_registered_long_pattern_slots(
                 &prefix,
                 &slot.registration.row_policy,
                 &slot.pin,
-            )
-        {
-            let QueryAccessKind::LongPatternCandidate { pattern, .. } =
-                slot.registration.step().access()
-            else {
-                return Err(());
-            };
-            let retained = usize::try_from(pattern.descriptor().static_bounds().retained_epochs)
-                .map_err(|_| ())?;
-            let mut state = slot.state.lock().map_err(|_| ())?;
-            if let LongPatternSlotState::Ready(epochs) = &mut *state
-                && let Some(current) = epochs.current().map(LongPatternProviderState::capture)
-                && current.frontier < head
-            {
-                let advanced = LongPatternProviderState {
-                    provider: current.provider,
-                    generation: current.generation,
-                    frontier: head,
-                };
-                epochs.push(advanced, retained);
-                epochs.source_pin = Some(next_pin);
-                continue;
+            ) {
+                Ok(Some(next_pin)) => {
+                    let mut state = slot.state.lock().map_err(|_| ())?;
+                    if let LongPatternSlotState::Ready(epochs) = &mut *state {
+                        epochs.observed_unchanged_head = Some(head);
+                        epochs.source_pin = Some(next_pin);
+                        continue;
+                    }
+                }
+                Err(RebuildFailure::Transient) => continue,
+                Ok(None) | Err(_) => {}
             }
         }
         let prior_generation = {
@@ -3333,7 +3452,7 @@ fn refresh_registered_tokenized_slots(
         if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
             continue;
         }
-        let head = read_application_head(
+        let (head, head_snapshot) = read_application_head_snapshot(
             &runtime.storage,
             &runtime.ownership_graph.snapshot_budget,
             &runtime.ownership_graph.budget,
@@ -3352,20 +3471,50 @@ fn refresh_registered_tokenized_slots(
             }
         }
         let prior_pin = {
-            let state = slot.state.lock().map_err(|_| ())?;
-            match &*state {
+            let mut state = slot.state.lock().map_err(|_| ())?;
+            match &mut *state {
                 TokenizedTextSlotState::Ready(epochs) if epochs.is_fresh_at(head) => continue,
-                TokenizedTextSlotState::Ready(epochs) => epochs.source_pin.clone(),
+                TokenizedTextSlotState::Ready(epochs) => {
+                    if let Some(prior) = epochs.observed_unchanged_head.or_else(|| {
+                        epochs
+                            .current()
+                            .and_then(TokenizedTextPartitionIndexV1::frontier)
+                    }) && prior < head
+                        && let [step] = slot.registration.query.representative_program().steps()
+                    {
+                        let entity_id = step.internal_entity_id();
+                        let deps: Vec<riffdb_types::EntityTypeId> = slot
+                            .registration
+                            .row_policy
+                            .internal_relationship_entities(entity_id)
+                            .collect();
+                        let partition_hash =
+                            hash_partition_key(slot.registration.partition_key.as_bytes());
+                        if head_snapshot.partition_unchanged_in_range(
+                            prior,
+                            head,
+                            entity_id,
+                            partition_hash,
+                            &deps,
+                        ) {
+                            epochs.observed_unchanged_head = Some(head);
+                            continue;
+                        }
+                    }
+                    epochs.source_pin.clone()
+                }
                 TokenizedTextSlotState::IntegrityFailure => continue,
                 _ => None,
             }
         };
+        drop(head_snapshot);
         if let Some(prior_pin) = prior_pin
             && let [step] = slot.registration.query.representative_program().steps()
             && let Ok(prefix) = step
                 .internal_entity_key_schema()
                 .encode_entity_prefix(std::slice::from_ref(&slot.registration.partition_value))
-            && let Ok(Some(next_pin)) = partition_unchanged_since_pin(
+        {
+            match partition_unchanged_since_pin(
                 runtime,
                 &prior_pin,
                 head,
@@ -3373,13 +3522,17 @@ fn refresh_registered_tokenized_slots(
                 &prefix,
                 &slot.registration.row_policy,
                 &slot.pin,
-            )
-        {
-            let mut state = slot.state.lock().map_err(|_| ())?;
-            if let TokenizedTextSlotState::Ready(epochs) = &mut *state {
-                epochs.observed_unchanged_head = Some(head);
-                epochs.source_pin = Some(next_pin);
-                continue;
+            ) {
+                Ok(Some(next_pin)) => {
+                    let mut state = slot.state.lock().map_err(|_| ())?;
+                    if let TokenizedTextSlotState::Ready(epochs) = &mut *state {
+                        epochs.observed_unchanged_head = Some(head);
+                        epochs.source_pin = Some(next_pin);
+                        continue;
+                    }
+                }
+                Err(RebuildFailure::Transient) => continue,
+                Ok(None) | Err(_) => {}
             }
         }
         let (prior_generation, has_prior_epoch) = {

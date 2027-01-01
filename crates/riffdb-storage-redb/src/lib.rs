@@ -52,6 +52,7 @@ mod application_export_ledger;
 mod application_installation;
 mod backup;
 mod cache_profile;
+mod entity_mutation_tracker;
 #[doc(hidden)]
 pub use backup::RedbPrivateRestoreAuthorization;
 pub use cache_profile::RedbCacheProfile;

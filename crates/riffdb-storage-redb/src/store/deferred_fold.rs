@@ -49,7 +49,11 @@ impl SharedRedb {
             return Err(error);
         }
         self.deferred_rows.stage(plan.remaining)?;
-        let committed = self.commit_durable(transaction);
+        let committed = self.commit_with_source_footprint(
+            transaction,
+            crate::source_continuation::SourceContinuationFootprint::unknown()
+                .with_already_published_entities(),
+        );
         let unconsumed = self.deferred_rows.take_staged();
         committed?;
         if unconsumed?.is_some() {
@@ -118,7 +122,11 @@ impl SharedRedb {
             return Ok(false);
         };
         self.deferred_rows.stage(snapshot)?;
-        let committed = self.commit_durable(transaction);
+        let committed = self.commit_with_source_footprint(
+            transaction,
+            crate::source_continuation::SourceContinuationFootprint::unknown()
+                .with_already_published_entities(),
+        );
         let unconsumed = self.deferred_rows.take_staged();
         committed?;
         if unconsumed?.is_some() {

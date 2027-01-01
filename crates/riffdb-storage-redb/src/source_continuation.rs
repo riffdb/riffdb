@@ -17,6 +17,9 @@ pub(crate) struct SourceContinuationFootprint {
     append_only: bool,
     /// The commit carries a follower hold advance (`ADR-0413` Amendment 2).
     hold_advance: bool,
+    /// True only when the complete actual mutation set touched neither entity
+    /// rows nor application commit rows (e.g. capability or admin-only writes).
+    entities_untouched: bool,
 }
 
 impl SourceContinuationFootprint {
@@ -24,6 +27,7 @@ impl SourceContinuationFootprint {
         Self {
             append_only: false,
             hold_advance: false,
+            entities_untouched: false,
         }
     }
 
@@ -32,6 +36,7 @@ impl SourceContinuationFootprint {
         Self {
             append_only: true,
             hold_advance: false,
+            entities_untouched: true,
         }
     }
 
@@ -43,12 +48,29 @@ impl SourceContinuationFootprint {
         Self {
             append_only: true,
             hold_advance: true,
+            entities_untouched: true,
         }
     }
 
     pub(crate) fn combine(&mut self, other: Self) {
         self.append_only &= other.append_only;
         self.hold_advance |= other.hold_advance;
+        self.entities_untouched &= other.entities_untouched;
+    }
+
+    /// Whether the complete actual mutation set left entity and application
+    /// commit state untouched.
+    pub(crate) const fn entities_untouched(self) -> bool {
+        self.entities_untouched
+    }
+
+    /// Marks entity writes carried by this footprint as already-published
+    /// journal materialization (checkpoint drain) rather than new logical
+    /// entity mutations. Callers MUST still combine this with any newly
+    /// captured mutations in the same redb transaction.
+    pub(crate) const fn with_already_published_entities(mut self) -> Self {
+        self.entities_untouched = true;
+        self
     }
 
     /// Whether the commit keeps the epoch: a carried hold advance never does.
@@ -70,8 +92,12 @@ impl SourceContinuationFootprint {
         history: ChangelogHistoryStateV3,
         mutations: &[AuthoritativeMutationV3],
     ) -> Self {
+        let entities_untouched = mutations.iter().all(|mutation| {
+            mutation.namespace() != N::Entities && mutation.namespace() != N::Commits
+        });
         Self {
             hold_advance: false,
+            entities_untouched,
             append_only: mutations.iter().all(|mutation| {
                 unchanged_source_or_append(
                     mutation.namespace(),
@@ -90,8 +116,12 @@ impl SourceContinuationFootprint {
         prior: Option<AdministrationSequence>,
         mutations: &[CompositeMutationV1],
     ) -> Self {
+        let entities_untouched = mutations
+            .iter()
+            .all(|mutation| !matches!(mutation.table(), T::Entities | T::Commits));
         Self {
             hold_advance: false,
+            entities_untouched,
             append_only: mutations.iter().all(|mutation| {
                 match mutation.table() {
                     T::Meta => {
@@ -148,8 +178,11 @@ impl SourceContinuationFootprint {
         >,
     ) -> Result<Self, riffdb_storage_api::StorageError> {
         let mut segment = None;
+        let mut entities_untouched = true;
         for mutation in mutations {
-            if Self::composite(prior, std::slice::from_ref(mutation)).is_append_only() {
+            let single = Self::composite(prior, std::slice::from_ref(mutation));
+            entities_untouched &= single.entities_untouched;
+            if single.is_append_only() {
                 continue;
             }
             if mutation.table() != T::Audit
@@ -164,7 +197,11 @@ impl SourceContinuationFootprint {
                 return Ok(Self::unknown());
             }
         }
-        Ok(Self::fresh())
+        Ok(Self {
+            append_only: true,
+            hold_advance: false,
+            entities_untouched,
+        })
     }
 
     /// Checked canonical service-audit materialization before a decoded journal
@@ -183,8 +220,11 @@ impl SourceContinuationFootprint {
         >,
     ) -> Result<Self, riffdb_storage_api::StorageError> {
         let mut segment = None;
+        let mut entities_untouched = true;
         for mutation in mutations {
-            if Self::captured(history, std::slice::from_ref(mutation)).is_append_only() {
+            let single = Self::captured(history, std::slice::from_ref(mutation));
+            entities_untouched &= single.entities_untouched;
+            if single.is_append_only() {
                 continue;
             }
             if mutation.namespace() != N::Audit
@@ -199,7 +239,11 @@ impl SourceContinuationFootprint {
                 return Ok(Self::unknown());
             }
         }
-        Ok(Self::fresh())
+        Ok(Self {
+            append_only: true,
+            hold_advance: false,
+            entities_untouched,
+        })
     }
 }
 

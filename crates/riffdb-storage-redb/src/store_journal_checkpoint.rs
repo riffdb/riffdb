@@ -432,7 +432,8 @@ impl SharedRedb {
         if let Some(snapshot) = deferral.and_then(crate::deferred_rows::Stage::finish) {
             self.deferred_rows.stage(snapshot)?;
         }
-        let committed = self.commit_with_source_footprint(transaction, footprint);
+        let committed = self
+            .commit_with_source_footprint(transaction, footprint.with_already_published_entities());
         let unconsumed = self.deferred_rows.take_staged();
         committed?;
         if unconsumed?.is_some() {

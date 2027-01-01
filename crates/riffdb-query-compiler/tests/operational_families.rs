@@ -1184,3 +1184,60 @@ contract WorkspaceTodos version 1 {
     );
     assert!(covered_program.steps()[0].covered_result_layout().is_some());
 }
+
+#[test]
+fn money_and_decimal_cover_fields_produce_zero_point_read_covered_plan() {
+    let contract = r#"
+contract BillingCover version 1 {
+  entity Invoice {
+    key (org_id: uuid, invoice_id: string<32>)
+    field status: string<32>
+    field amount: money<USD>
+    field discount: optional<money<USD>>
+    field tax_rate: decimal<5, 4>
+    field issued_at: timestamp
+    index by_org_issued (org_id, issued_at, invoice_id) cover (status, amount, discount, tax_rate)
+  }
+  aggregate Invoices {
+    root Invoice
+    partition_by org_id
+    conflict_key (org_id, invoice_id)
+  }
+}
+"#;
+    let query = r#"
+query BillingKpiWindow(
+    $org_id: Invoice.org_id,
+    $start: Invoice.issued_at,
+    $end: Invoice.issued_at
+) {
+    many invoices from Invoice
+        where org_id == $org_id && issued_at >= $start && issued_at <= $end
+        order by issued_at desc, invoice_id desc
+        take 240
+    aggregate summary from invoices {
+        count() as total_count
+        sum(amount) where status == "paid" as paid_revenue
+        sum(discount) where status == "paid" as discount_total
+        sum(tax_rate) as tax_sum
+    }
+    return Found {
+        summary: summary { total_count paid_revenue discount_total tax_sum }
+    }
+    outcomes Found
+}
+"#;
+    let catalog = catalog(contract);
+    let document = parse_query(query).expect("syntax");
+    let family = compile_operational_query_family(&document, &catalog).expect("covered plan");
+    let program = family.select(&[]).expect("sole member").program();
+    assert!(
+        program.steps()[0].covered_result_layout().is_some(),
+        "ADR-0307: covering index over Money and Decimal fields must attach CoveredResultLayoutV1"
+    );
+    assert_eq!(
+        program.cost().point_reads(),
+        0,
+        "covered Money/Decimal operational aggregate scan must charge 0 point reads"
+    );
+}

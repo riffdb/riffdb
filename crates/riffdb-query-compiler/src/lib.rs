@@ -4443,6 +4443,8 @@ fn compact_result_type_supported(value_type: &ValueType) -> bool {
             | ValueTypeTag::Date
             | ValueTypeTag::Uuid
             | ValueTypeTag::Enum
+            | ValueTypeTag::Decimal
+            | ValueTypeTag::Money
     )
 }
 

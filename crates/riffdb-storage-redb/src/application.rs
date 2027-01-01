@@ -3048,6 +3048,10 @@ fn apply_entities(
         if proven_current.is_some() != matches!(observation, EntityObservation::Present(_)) {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
+        access.note_mutated_entity_partition(
+            target.entity_type_id(),
+            records.commit().partition_hash(),
+        );
         let next_bytes = bytes.as_ref().map(|value| value.as_bytes().to_vec());
         match (bytes, proven_current) {
             (Some(bytes), current) => access.put_proven_command_value(

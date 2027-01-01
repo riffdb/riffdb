@@ -238,6 +238,18 @@ impl VectorInspectionSnapshotV1 {
     #[doc(hidden)]
     #[must_use]
     pub fn clone_unprotected(&self) -> Option<Self> {
+        self.clone_unprotected_with_frontier(self.frontier)
+    }
+
+    /// Cheaply clones an unprotected snapshot while stamping the caller's live
+    /// application frontier so unrelated cross-tenant commits do not invalidate
+    /// unchanged per-partition vector evidence.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn clone_unprotected_with_frontier(
+        &self,
+        frontier: Option<CommitSequence>,
+    ) -> Option<Self> {
         if self.admission.is_some() {
             return None;
         }
@@ -246,7 +258,7 @@ impl VectorInspectionSnapshotV1 {
             stale_entities: self.stale_entities,
             model_counts: Arc::clone(&self.model_counts),
             revision: self.revision,
-            frontier: self.frontier,
+            frontier,
             candidates: Arc::clone(&self.candidates),
             continuation: self.continuation.clone(),
             exact_end: self.exact_end,

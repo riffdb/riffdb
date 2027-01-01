@@ -610,6 +610,8 @@ pub(crate) struct SharedRedb {
     /// It is not selected by operational reads until the complete frame-first
     /// path and recovery barriers are installed.
     composite_publication: RwLock<Option<crate::composite_view::RedbCompositePublication>>,
+    /// Fail-closed in-memory watermark of highest published entity/partition mutations.
+    pub(crate) entity_mutation_tracker: crate::entity_mutation_tracker::EntityMutationTracker,
     /// Newest complete writer-private composite successor, including sealed
     /// epochs whose journal fence has not published yet.
     private_composite_frontier: Mutex<Option<OwnedCapacitySharedV1<RedbCompositeReadView>>>,
@@ -1850,6 +1852,8 @@ pub(crate) struct RedbWriteAccess {
     composite_predecessor: Option<OwnedCapacitySharedV1<RedbCompositeReadView>>,
     pub(crate) composite_stage: Option<RefCell<crate::composite_view::RedbCompositeMutationStage>>,
     command_prefix_capture: RefCell<crate::command_prefix::CommandMutationCapture>,
+    mutated_entity_partitions:
+        RefCell<Vec<(riffdb_types::EntityTypeId, riffdb_types::PartitionKeyHash)>>,
 }
 
 /// Write transaction against the derived-state sidecar (ADR-0240).
@@ -1959,6 +1963,7 @@ pub struct RedbDurabilityEpoch {
     journal_mutation_groups: usize,
     composite_predecessor: OwnedCapacitySharedV1<RedbCompositeReadView>,
     composite_stage: Option<crate::composite_view::RedbCompositeMutationStage>,
+    mutated_entity_partitions: Vec<(riffdb_types::EntityTypeId, riffdb_types::PartitionKeyHash)>,
     completed: bool,
 }
 
@@ -2078,6 +2083,12 @@ struct CommandPublication {
     audit_count: usize,
     composite_predecessor: OwnedCapacitySharedV1<RedbCompositeReadView>,
     composite_successor: OwnedCapacitySharedV1<RedbCompositeReadView>,
+    mutated_entities: Option<
+        Vec<(
+            riffdb_types::EntityTypeId,
+            Option<riffdb_types::PartitionKeyHash>,
+        )>,
+    >,
 }
 
 struct RetentionPrunePublication {
@@ -3825,7 +3836,7 @@ impl RedbOperationalPorts {
                 runtime,
                 false,
             ) {
-                Ok(footprint) => footprint,
+                Ok(footprint) => footprint.with_already_published_entities(),
                 Err(error) => {
                     let _ = transaction.abort();
                     if let Some(runtime) = journal_checkpoint {
@@ -3907,6 +3918,7 @@ impl RedbOperationalPorts {
             composite_predecessor: None,
             composite_stage: None,
             command_prefix_capture: RefCell::default(),
+            mutated_entity_partitions: RefCell::default(),
         }))
     }
 
@@ -4062,6 +4074,7 @@ impl RedbOperationalPorts {
             journal_mutation_groups: 0,
             composite_predecessor,
             composite_stage: Some(composite_stage),
+            mutated_entity_partitions: Vec::new(),
             completed: false,
         })
     }
@@ -4189,6 +4202,7 @@ impl RedbOperationalPorts {
             composite_predecessor: Some(composite_predecessor),
             composite_stage: Some(RefCell::new(composite_stage)),
             command_prefix_capture: RefCell::default(),
+            mutated_entity_partitions: RefCell::default(),
         })
     }
 
@@ -4236,6 +4250,19 @@ impl RedbOperationalPorts {
 }
 
 impl RedbWriteAccess {
+    pub(crate) fn note_mutated_entity_partition(
+        &self,
+        entity: riffdb_types::EntityTypeId,
+        partition: riffdb_types::PartitionKeyHash,
+    ) {
+        if let Ok(mut list) = self.mutated_entity_partitions.try_borrow_mut() {
+            let pair = (entity, partition);
+            if !list.contains(&pair) {
+                list.push(pair);
+            }
+        }
+    }
+
     /// The saga row layout of the store this access writes (`ADR-0381`).
     pub(crate) fn saga_row_format(&self) -> Result<riffdb_types::SagaRowFormatV1, StorageError> {
         crate::saga::saga_row_format_for_shared(&self.shared)
@@ -4908,6 +4935,11 @@ impl RedbWriteAccess {
             .checked_add(1)
             .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
         epoch.applied.push(applied);
+        if let Ok(mut recorded) = self.mutated_entity_partitions.try_borrow_mut() {
+            epoch
+                .mutated_entity_partitions
+                .extend(std::mem::take(&mut *recorded));
+        }
         Ok(epoch)
     }
 
@@ -5060,6 +5092,7 @@ impl RedbDurabilityEpoch {
             composite_predecessor: None,
             composite_stage: composite_stage.map(RefCell::new),
             command_prefix_capture: RefCell::default(),
+            mutated_entity_partitions: RefCell::default(),
         })
     }
 
@@ -5114,6 +5147,10 @@ impl RedbDurabilityEpoch {
             .composite_stage
             .take()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        let mutated_entities = collect_mutated_entity_attributions(
+            composite_stage.staged_mutations(),
+            &self.mutated_entity_partitions,
+        );
         let progress_note;
         let (
             receipt,
@@ -5370,6 +5407,7 @@ impl RedbDurabilityEpoch {
                 audit_count,
                 composite_predecessor: (self.composite_predecessor).clone(),
                 composite_successor: published,
+                mutated_entities,
             });
             Some(
                 match self.shared.register_publication(journal_receipt, payload) {
@@ -5516,7 +5554,8 @@ impl SharedRedb {
             self.restore_journal_runtime(runtime)?;
             return Err(error);
         }
-        let committed = self.commit_with_source_footprint(transaction, footprint);
+        let committed = self
+            .commit_with_source_footprint(transaction, footprint.with_already_published_entities());
         let unconsumed = self.deferred_rows.take_staged();
         committed?;
         if unconsumed?.is_some() {
@@ -5790,11 +5829,24 @@ impl SharedRedb {
                 .checkpoint_test_pause(crate::hooks::RedbCheckpointTestPoint::BeforePublication);
         }
         self.after_test_commit(RedbTestOperation::CommandEpochTail)?;
+        let predecessor_application = {
+            let runtime_guard = self.journal_runtime()?;
+            runtime_guard
+                .as_ref()
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
+                .published_sequence
+        };
+        self.entity_mutation_tracker.record_application_publication(
+            predecessor_application,
+            publication.last_sequence,
+            publication.mutated_entities.as_deref(),
+        );
         let published_snapshot = (publication.composite_successor).clone();
         if let Err(error) = self.publish_composite_successor(
             &publication.composite_predecessor,
             publication.composite_successor,
         ) {
+            self.entity_mutation_tracker.invalidate_fail_closed();
             self.fence_writes(error.capacity_refusal());
             return Err(error);
         }
@@ -5884,6 +5936,10 @@ impl SharedRedb {
         if publication.source_reclamation {
             changelog_source_control::crash_edge("reclamation-before-publication");
         }
+        self.entity_mutation_tracker.record_no_entity_publication(
+            publication.predecessor_sequence,
+            publication.covered_sequence,
+        );
         let published_snapshot = (publication.composite_successor).clone();
         if let Err(error) = self.publish_composite_successor(
             &publication.composite_predecessor,
@@ -7232,6 +7288,45 @@ impl SharedRedb {
             controller.observe_audit_sequence_begin_read();
         }
     }
+}
+
+fn collect_mutated_entity_attributions(
+    staged: &[riffdb_storage_api::CompositeMutationV1],
+    attributed: &[(riffdb_types::EntityTypeId, riffdb_types::PartitionKeyHash)],
+) -> Option<
+    Vec<(
+        riffdb_types::EntityTypeId,
+        Option<riffdb_types::PartitionKeyHash>,
+    )>,
+> {
+    let mut out: Vec<(
+        riffdb_types::EntityTypeId,
+        Option<riffdb_types::PartitionKeyHash>,
+    )> = Vec::new();
+    for mutation in staged {
+        if mutation.table() != riffdb_storage_api::CompositeTableV1::Entities {
+            continue;
+        }
+        let key = riffdb_types::EntityKey::from_bytes(mutation.key().to_vec()).ok()?;
+        let entity_id = key.entity_type_id();
+        let mut matched_any = false;
+        for &(attr_entity, attr_partition) in attributed {
+            if attr_entity == entity_id {
+                matched_any = true;
+                let pair = (entity_id, Some(attr_partition));
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+        if !matched_any {
+            let pair = (entity_id, None);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    Some(out)
 }
 
 fn exclusive_byte_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {

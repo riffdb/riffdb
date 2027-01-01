@@ -57,7 +57,6 @@ struct UnprotectedVectorEvidenceKey {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct VectorObservationStamp {
-    frontier: riffdb_types::CommitSequence,
     revision: riffdb_types::CommitSequence,
     total_entities: u64,
     source_stale_entities: u64,
@@ -966,7 +965,45 @@ where
             self.executor_id,
         )?;
         if view.application_head() != epoch.get() {
-            return Err(QueryExecutionError::StaleCursor);
+            let head = riffdb_types::CommitSequence::new(view.application_head())
+                .ok_or(QueryExecutionError::StaleCursor)?;
+            if head < epoch {
+                return Err(QueryExecutionError::StaleCursor);
+            }
+            let partition_value = parameters
+                .get(program.partition_parameter())
+                .ok_or(QueryExecutionError::StaleCursor)?;
+            let mut all_unchanged = true;
+            for step in program.steps() {
+                let entity_id = step.internal_entity_id();
+                let Ok(partition_key) = step
+                    .internal_partition_key_schema()
+                    .encode_partition(std::slice::from_ref(partition_value))
+                else {
+                    all_unchanged = false;
+                    break;
+                };
+                let partition_hash = riffdb_types::hash_partition_key(partition_key.as_bytes());
+                let deps: Vec<EntityTypeId> =
+                    policy.internal_relationship_entities(entity_id).collect();
+                if !snapshot.partition_unchanged_in_range(
+                    epoch,
+                    head,
+                    entity_id,
+                    partition_hash,
+                    &deps,
+                ) {
+                    all_unchanged = false;
+                    break;
+                }
+            }
+            if !all_unchanged {
+                return Err(QueryExecutionError::StaleCursor);
+            }
+            // Every participating entity (root, joined steps, and policy
+            // dependencies) is proven unchanged in `(epoch, head]`, so the
+            // storage view is bit-for-bit equivalent to unified epoch `epoch`.
+            view.head = epoch.get();
         }
         view.ranked = Some(ranked);
         execute_page_in_snapshot(program, parameters, None, &mut view, policy)
@@ -1078,17 +1115,16 @@ where
                     max_candidates,
                 };
                 let stamp = VectorObservationStamp {
-                    frontier,
                     revision: obs.revision(),
                     total_entities: obs.total_entities(),
                     source_stale_entities: obs.source_stale_entities(),
                 };
-                (key, stamp)
+                (key, frontier, stamp)
             })
         } else {
             None
         };
-        if let Some((ref key, stamp)) = cache_probe
+        if let Some((ref key, live_frontier, stamp)) = cache_probe
             && let Ok(guard) = self.vector_evidence_cache.read()
             && let Some(entry) = guard.get(key)
             && entry.stamp == stamp
@@ -1096,7 +1132,7 @@ where
             let cloned: Option<Vec<VectorInspectionSnapshotV1>> = entry
                 .pages
                 .iter()
-                .map(VectorInspectionSnapshotV1::clone_unprotected)
+                .map(|page| page.clone_unprotected_with_frontier(Some(live_frontier)))
                 .collect();
             if let Some(pages) = cloned {
                 return Ok(pages);
@@ -1129,7 +1165,7 @@ where
             };
             after = Some(next);
         }
-        if let Some((key, stamp)) = cache_probe
+        if let Some((key, _live_frontier, stamp)) = cache_probe
             && let Some(cached_pages) = pages
                 .iter()
                 .map(VectorInspectionSnapshotV1::clone_unprotected)
@@ -1137,10 +1173,7 @@ where
             && let Ok(mut guard) = self.vector_evidence_cache.write()
         {
             if guard.len() >= MAX_CACHED_UNPROTECTED_VECTOR_EVIDENCE {
-                guard.retain(|_, existing| existing.stamp.frontier == stamp.frontier);
-                if guard.len() >= MAX_CACHED_UNPROTECTED_VECTOR_EVIDENCE {
-                    guard.clear();
-                }
+                guard.clear();
             }
             guard.insert(
                 key,
@@ -2212,17 +2245,22 @@ where
                     let guard = cache.try_borrow().ok()?;
                     let cached =
                         guard.find_by_probe(probe_hash, plan_ptr, page_limit, predicates)?;
-                    (cached.executor_id == self.executor_id && cached.head == self.head).then(
-                        || {
-                            QueryScanPage::shared_verified(
-                                Arc::clone(&cached.rows),
-                                cached.epoch,
-                                cached.scanned_rows,
-                                0,
-                                cached.continuation.clone(),
-                            )
-                        },
-                    )?
+                    if cached.executor_id != self.executor_id {
+                        return None;
+                    }
+                    let same_partition_epoch = cached.head == self.head
+                        || (cached.epoch > 0
+                            && self.snapshot.index_epoch(&cached.target).ok()
+                                == Some(cached.epoch));
+                    same_partition_epoch.then(|| {
+                        QueryScanPage::shared_verified(
+                            Arc::clone(&cached.rows),
+                            cached.epoch,
+                            cached.scanned_rows,
+                            0,
+                            cached.continuation.clone(),
+                        )
+                    })?
                 })
             {
                 return Ok(Some(hit));
@@ -2252,9 +2290,13 @@ where
                     probe_hash, plan_ptr, page_limit, predicates,
                 )
             {
-                if self.head > 0
+                let same_partition_epoch = self.head > 0
                     && shared_entry.executor_id == self.executor_id
-                    && shared_entry.head == self.head
+                    && (shared_entry.head == self.head
+                        || (shared_entry.epoch > 0
+                            && self.snapshot.index_epoch(&shared_entry.target).ok()
+                                == Some(shared_entry.epoch)));
+                if same_partition_epoch
                     && let Some(hit) = QueryScanPage::shared_verified(
                         Arc::clone(&shared_entry.rows),
                         shared_entry.epoch,
@@ -5260,5 +5302,436 @@ contract TeamPolicy version 1 {
         for (key, expected_allowed) in &candidate_keys {
             assert_eq!(direct_proof.admits(key), *expected_allowed);
         }
+    }
+
+    #[test]
+    fn per_partition_caches_survive_unrelated_head_advance_and_invalidate_on_partition_change() {
+        use riffdb_contract_compiler::compile_contract_source;
+        use riffdb_query_compiler::compile_operational_query_family;
+        use riffdb_query_ir::SymbolicCatalog;
+        use riffdb_riffql_syntax::parse_query;
+        use riffdb_storage_api::{
+            EncodedContentCharge, EncodedPageItem, OwnedSnapshotReader, SnapshotIndexRangePageV1,
+            StoredIndexEntryV2, StoredVectorEmbeddingWriteV1, VectorEvidenceIndexPageV1,
+            VectorObservationCountsV1,
+        };
+        use riffdb_types::{
+            CanonicalRecord, CommitSequence, EmbeddingMetadata, EntityKeyBuilder,
+            PartitionKeyBuilder,
+        };
+        use std::num::NonZeroU16;
+        use std::sync::atomic::AtomicUsize;
+
+        const CONTRACT: &str = r#"
+contract CacheBench version 1 {
+  entity Invoice {
+    key (org_id: uuid, invoice_id: string<32>)
+    field amount: i64
+    index by_org_inv (org_id, invoice_id) cover (amount)
+  }
+  aggregate Invoices {
+    root Invoice
+    partition_by org_id
+    conflict_key (org_id, invoice_id)
+  }
+}
+"#;
+        const QUERY: &str = r#"
+query CoveredInvoices($org_id: Invoice.org_id) {
+    many invoices from Invoice
+        where org_id == $org_id
+        order by invoice_id asc
+        take 10
+    aggregate summary from invoices {
+        sum(amount) as total_amount
+    }
+    return Found { summary: summary { total_amount } }
+    outcomes Found
+}
+"#;
+
+        let bundle = compile_contract_source(CONTRACT).expect("compile contract");
+        let catalog = SymbolicCatalog::from_bundle(&bundle).expect("catalog");
+        let family =
+            compile_operational_query_family(&parse_query(QUERY).expect("parse query"), &catalog)
+                .expect("family");
+        let program = family.members()[0].program();
+        let step = &program.steps()[0];
+        assert!(
+            step.covered_result_layout().is_some(),
+            "CoveredInvoices must compile with CoveredResultLayoutV1"
+        );
+
+        let org_uuid = [0x22_u8; 16];
+        let entity_id = step.internal_entity_id();
+        let index_id = step.internal_index_id().expect("index_id");
+        let invoice_schema = bundle
+            .schema()
+            .entities()
+            .iter()
+            .find(|e| e.name() == "Invoice")
+            .unwrap();
+        let amount_field_id = invoice_schema
+            .record()
+            .fields()
+            .iter()
+            .find(|f| f.name() == "amount")
+            .unwrap()
+            .id();
+        let invoice_index = &invoice_schema.indexes()[0];
+        let index_layout_epoch = riffdb_contract_ir::compute_index_layout_epoch_v1(
+            bundle.schema(),
+            invoice_schema,
+            invoice_index,
+        )
+        .unwrap();
+
+        let partition_key = step
+            .internal_partition_key_schema()
+            .encode_partition(&[CanonicalValue::Uuid(org_uuid)])
+            .expect("partition key");
+        let entity_key = step
+            .internal_entity_key_schema()
+            .encode_entity(&[
+                CanonicalValue::Uuid(org_uuid),
+                CanonicalValue::string("inv-01").unwrap(),
+            ])
+            .expect("entity key");
+        let index_key = step
+            .internal_index_key_schema()
+            .unwrap()
+            .encode_index(
+                &[
+                    CanonicalValue::Uuid(org_uuid),
+                    CanonicalValue::string("inv-01").unwrap(),
+                ],
+                entity_key.clone(),
+            )
+            .expect("index key");
+
+        let index_schema_binding = DurableIndexSchemaBindingV1::new(
+            program.contract().lineage().clone(),
+            entity_id,
+            index_id,
+            IndexLayoutEpoch::new(index_layout_epoch),
+        );
+        let make_index_entry = move |amount: i64| {
+            StoredIndexEntryV2::new(
+                index_key.clone(),
+                index_schema_binding.clone(),
+                CanonicalRecord::new(vec![(amount_field_id, CanonicalValue::I64(amount))]).unwrap(),
+                partition_key.clone(),
+            )
+            .unwrap()
+        };
+
+        let vec_lineage = ContractLineage::new("CacheBench").unwrap();
+        let mut vec_part_builder = PartitionKeyBuilder::new(riffdb_types::AggregateTypeId::first());
+        vec_part_builder.push_uuid(&org_uuid).unwrap();
+        let vec_partition = vec_part_builder.finish().unwrap();
+        let vec_field = FieldId::new(1).unwrap();
+        let vec_obs_target = VectorObservationTargetV1::new(
+            vec_lineage.clone(),
+            vec_partition.clone(),
+            entity_id,
+            vec_field,
+        );
+        let vec_model = EmbeddingMetadata::new("bench-model", "v1").unwrap();
+
+        let make_vec_entry = |doc_byte: u8, seq: u64| {
+            let mut kb = EntityKeyBuilder::new(entity_id);
+            kb.push_uuid(&org_uuid).unwrap();
+            kb.push_uuid(&[doc_byte; 16]).unwrap();
+            let ek = kb.finish().unwrap();
+            let cs = CommitSequence::new(seq).unwrap();
+            VectorEvidenceIndexEntryV1::from_parts(
+                vec_obs_target.clone(),
+                ek,
+                cs,
+                Some(cs),
+                Some(StoredVectorEmbeddingWriteV1::new(cs, vec_model.clone())),
+            )
+            .unwrap()
+        };
+
+        struct CrossTenantMockState {
+            head: AtomicU64,
+            index_epoch: AtomicU64,
+            covered_amount: AtomicU64,
+            index_scans: AtomicUsize,
+            vec_revision: AtomicU64,
+            vec_scans: AtomicUsize,
+            vec_entries: RwLock<Vec<VectorEvidenceIndexEntryV1>>,
+            make_entry_fn: Box<dyn Fn(i64) -> StoredIndexEntryV2 + Send + Sync>,
+            vec_obs_target: VectorObservationTargetV1,
+        }
+
+        struct CrossTenantMockStorage(Arc<CrossTenantMockState>);
+        struct CrossTenantMockSnapshot(Arc<CrossTenantMockState>);
+
+        impl OwnedSnapshotReader for CrossTenantMockStorage {
+            type Snapshot<'a>
+                = CrossTenantMockSnapshot
+            where
+                Self: 'a;
+            fn open_owned_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
+                Ok(CrossTenantMockSnapshot(Arc::clone(&self.0)))
+            }
+        }
+
+        impl riffdb_storage_api::AuthoritativePointReader for CrossTenantMockSnapshot {
+            fn read_entity(
+                &self,
+                _: &EntityTarget,
+            ) -> Result<Option<riffdb_storage_api::StoredEntityRecordV1>, StorageError>
+            {
+                unreachable!("covered scan must not perform entity point reads")
+            }
+            fn read_stored_outcome(
+                &self,
+                _: &riffdb_storage_api::IdempotencyIdentity,
+            ) -> Result<Option<riffdb_storage_api::StoredOutcomeV1>, StorageError> {
+                unreachable!()
+            }
+            fn read_commit(
+                &self,
+                _: CommitSequence,
+            ) -> Result<Option<riffdb_storage_api::StoredCommitRecordV1>, StorageError>
+            {
+                unreachable!()
+            }
+            fn read_provenance(
+                &self,
+                _: riffdb_types::ProvenanceId,
+            ) -> Result<Option<riffdb_storage_api::StoredProvenanceRecordV1>, StorageError>
+            {
+                unreachable!()
+            }
+            fn read_durable_event(
+                &self,
+                _: EventId,
+            ) -> Result<Option<StoredDurableEventV1>, StorageError> {
+                unreachable!()
+            }
+        }
+        impl riffdb_storage_api::AuthoritativeScanReader for CrossTenantMockSnapshot {
+            fn scan_index(
+                &self,
+                _: riffdb_storage_api::AuthoritativeIndexScanRequest,
+            ) -> Result<riffdb_storage_api::AuthoritativeIndexScanPage, StorageError> {
+                unreachable!()
+            }
+            fn scan_commits(
+                &self,
+                _: riffdb_storage_api::CommitScanRequest,
+            ) -> Result<riffdb_storage_api::CommitScanPageV1, StorageError> {
+                unreachable!()
+            }
+        }
+        impl riffdb_storage_api::FilteredAuthoritativeScanReader for CrossTenantMockSnapshot {
+            fn scan_index_filtered(
+                &self,
+                _: riffdb_storage_api::FilteredAuthoritativeIndexScanRequest,
+            ) -> Result<riffdb_storage_api::FilteredAuthoritativeIndexScanPage, StorageError>
+            {
+                unreachable!()
+            }
+        }
+        impl riffdb_storage_api::SnapshotReader for CrossTenantMockSnapshot {
+            fn read_snapshot(
+                &self,
+                _: riffdb_storage_api::SnapshotRequest,
+            ) -> Result<riffdb_storage_api::ReadSnapshot, StorageError> {
+                unreachable!()
+            }
+        }
+        impl riffdb_storage_api::SnapshotFenceReader for CrossTenantMockSnapshot {
+            fn application_frontier(&self) -> Result<Option<CommitSequence>, StorageError> {
+                Ok(CommitSequence::new(self.0.head.load(Ordering::Relaxed)))
+            }
+            fn index_epoch(&self, _: &PartitionIndexTarget) -> Result<u64, StorageError> {
+                Ok(self.0.index_epoch.load(Ordering::Relaxed))
+            }
+            fn scan_snapshot_index_range(
+                &self,
+                request: SnapshotIndexRangeRequestV1,
+            ) -> Result<SnapshotIndexRangePageV1, StorageError> {
+                self.0.index_scans.fetch_add(1, Ordering::Relaxed);
+                let amt = self.0.covered_amount.load(Ordering::Relaxed) as i64;
+                let entry = (self.0.make_entry_fn)(amt);
+                Ok(SnapshotIndexRangePageV1::new(
+                    &request,
+                    vec![EncodedPageItem::new(
+                        entry,
+                        EncodedContentCharge::new(64).unwrap(),
+                    )],
+                    false,
+                )
+                .unwrap())
+            }
+        }
+        impl riffdb_storage_api::VectorObservationRepository for CrossTenantMockSnapshot {
+            fn read_vector_observation(
+                &self,
+                target: &VectorObservationTargetV1,
+            ) -> Result<Option<VectorObservationCountsV1>, StorageError> {
+                let rev = CommitSequence::new(self.0.vec_revision.load(Ordering::Relaxed)).unwrap();
+                let count = self.0.vec_entries.read().unwrap().len() as u64;
+                Ok(Some(
+                    VectorObservationCountsV1::from_parts(
+                        target.clone(),
+                        count,
+                        0,
+                        Vec::new(),
+                        rev,
+                    )
+                    .unwrap(),
+                ))
+            }
+            fn read_vector_health_observation(
+                &self,
+                _: &ContractLineage,
+            ) -> Result<Option<riffdb_storage_api::VectorHealthObservationV1>, StorageError>
+            {
+                unreachable!()
+            }
+        }
+        impl riffdb_storage_api::VectorEvidenceIndexRepository for CrossTenantMockSnapshot {
+            fn scan_vector_evidence_index(
+                &self,
+                _: &VectorEvidenceIndexScanRequestV1,
+            ) -> Result<VectorEvidenceIndexPageV1, StorageError> {
+                self.0.vec_scans.fetch_add(1, Ordering::Relaxed);
+                let entries = self.0.vec_entries.read().unwrap().clone();
+                Ok(
+                    VectorEvidenceIndexPageV1::new(
+                        &self.0.vec_obs_target,
+                        entries,
+                        None,
+                        true,
+                        128,
+                    )
+                    .unwrap(),
+                )
+            }
+        }
+
+        let state = Arc::new(CrossTenantMockState {
+            head: AtomicU64::new(5),
+            index_epoch: AtomicU64::new(2),
+            covered_amount: AtomicU64::new(100),
+            index_scans: AtomicUsize::new(0),
+            vec_revision: AtomicU64::new(3),
+            vec_scans: AtomicUsize::new(0),
+            vec_entries: RwLock::new(vec![make_vec_entry(1, 3)]),
+            make_entry_fn: Box::new(make_index_entry),
+            vec_obs_target: vec_obs_target.clone(),
+        });
+        let executor = StorageQueryExecutor::new(CrossTenantMockStorage(Arc::clone(&state)));
+        let policy = PolicyScopedView::test_unprotected_fixture([entity_id]);
+
+        // 1. Covered scan cache: warm at head=5, epoch=2.
+        let params = QueryParameters::checked(BTreeMap::from([(
+            "org_id".to_owned(),
+            CanonicalValue::Uuid(org_uuid),
+        )]))
+        .unwrap();
+        let snap1 = executor
+            .execute_operational_query_page(program, family.aggregates(), &params, None, &policy)
+            .expect("first covered query");
+        assert_eq!(state.index_scans.load(Ordering::Relaxed), 1);
+        let extract_amount = |snap: &QueryOwnedSnapshot| -> i128 {
+            match snap.fields().get("summary").unwrap() {
+                crate::QueryResultValue::AggregateOne(row) => {
+                    match row.fields().get("total_amount").unwrap() {
+                        crate::QueryAggregateCell::ExactDecimal { coefficient, .. } => *coefficient,
+                        other => panic!("unexpected total_amount {other:?}"),
+                    }
+                }
+                other => panic!("unexpected summary {other:?}"),
+            }
+        };
+        assert_eq!(extract_amount(&snap1), 100);
+
+        // Unrelated cross-tenant commit advances head=5 -> 12 while Org A's index_epoch stays 2.
+        state.head.store(12, Ordering::Relaxed);
+        let snap2 = executor
+            .execute_operational_query_page(program, family.aggregates(), &params, None, &policy)
+            .expect("second covered query after unrelated commit");
+        assert_eq!(
+            state.index_scans.load(Ordering::Relaxed),
+            1,
+            "covered scan cache must hit across unrelated cross-tenant commits when index_epoch is unchanged"
+        );
+        assert_eq!(extract_amount(&snap2), 100);
+
+        // Same-partition mutation bumps index_epoch=2 -> 3 and updates covered amount=100 -> 250.
+        state.covered_amount.store(250, Ordering::Relaxed);
+        state.index_epoch.store(3, Ordering::Relaxed);
+        state.head.store(13, Ordering::Relaxed);
+        let snap3 = executor
+            .execute_operational_query_page(program, family.aggregates(), &params, None, &policy)
+            .expect("third covered query after partition mutation");
+        assert_eq!(
+            state.index_scans.load(Ordering::Relaxed),
+            2,
+            "covered scan cache must invalidate immediately when partition index_epoch advances"
+        );
+        assert_eq!(extract_amount(&snap3), 250);
+
+        // 2. Vector evidence cache: warm at head=13, revision=3.
+        let vec_target = VectorInspectionTargetV1::new(
+            vec_lineage,
+            vec_partition,
+            entity_id,
+            vec_field,
+            None,
+            NonZeroU16::new(100).unwrap(),
+        );
+        let pages1 = executor
+            .inspect_vector_evidence_bounded(&vec_target, 500, &policy)
+            .expect("first vector inspect");
+        assert_eq!(state.vec_scans.load(Ordering::Relaxed), 1);
+        assert_eq!(pages1[0].frontier(), CommitSequence::new(13));
+        assert_eq!(pages1[0].candidates().len(), 1);
+
+        // Unrelated cross-tenant commit advances head=13 -> 25 while vec_revision stays 3.
+        state.head.store(25, Ordering::Relaxed);
+        let pages2 = executor
+            .inspect_vector_evidence_bounded(&vec_target, 500, &policy)
+            .expect("second vector inspect after unrelated commit");
+        assert_eq!(
+            state.vec_scans.load(Ordering::Relaxed),
+            1,
+            "vector evidence cache must hit across unrelated commits when partition revision is unchanged"
+        );
+        assert!(
+            Arc::ptr_eq(pages1[0].candidates_shared(), pages2[0].candidates_shared()),
+            "cache hit must preserve identical Arc candidates slice for PreparedUnprotectedAdmission"
+        );
+        assert_eq!(
+            pages2[0].frontier(),
+            CommitSequence::new(25),
+            "cache hit must stamp the live application frontier onto returned evidence pages"
+        );
+
+        // Same-partition vector mutation bumps vec_revision=3 -> 26 and adds a 2nd doc.
+        state
+            .vec_entries
+            .write()
+            .unwrap()
+            .push(make_vec_entry(2, 26));
+        state.vec_revision.store(26, Ordering::Relaxed);
+        state.head.store(26, Ordering::Relaxed);
+        let pages3 = executor
+            .inspect_vector_evidence_bounded(&vec_target, 500, &policy)
+            .expect("third vector inspect after partition mutation");
+        assert_eq!(
+            state.vec_scans.load(Ordering::Relaxed),
+            2,
+            "vector evidence cache must invalidate immediately when partition revision advances"
+        );
+        assert_eq!(pages3[0].frontier(), CommitSequence::new(26));
+        assert_eq!(pages3[0].candidates().len(), 2);
     }
 }

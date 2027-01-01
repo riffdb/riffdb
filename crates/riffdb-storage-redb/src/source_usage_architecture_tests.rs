@@ -672,31 +672,6 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["3872bc10942dad0d3b6ccf2f38484adb52f05a647033b36e13a1b5e42fdfc504"],
     ),
     (
-        // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold of a
-        // Hardened direct commit's deferred rows. Under the mutation lease and
-        // the write fence it writes only the engine-derived COMMAND_LOCATORS
-        // and OUTBOX_PENDING rows and the engine-derived `META` fold
-        // watermark key, refusing a differing prior row as corruption, in
-        // one durable commit; it opens no Source table.
-        "store/deferred_fold.rs",
-        "fold_deferred_rows_once_under_lease",
-        1,
-        &["9595c173f2ad345a4003ab5108a969aefcb8a467a4dd1d04e60f5903a0d35844"],
-    ),
-    (
-        // Admitted for WP-1015 (ADR-0420 Amendments 5 and 7): a Standard
-        // standalone fold through a target sequence (online retention or
-        // overlay-ceiling admission when no async checkpoint is in flight).
-        // Under the mutation lease and write fence it calls only
-        // `stage.fold_through`, writing engine-derived COMMAND_LOCATORS and
-        // OUTBOX_PENDING rows and the `META` fold watermark key in one durable
-        // commit; it opens no Source table.
-        "store/deferred_fold.rs",
-        "fold_standard_deferred_through",
-        1,
-        &["18107bc8e7026f1d23833b1091fdf3e80ae33014215082dd8c21a7323a3930b3"],
-    ),
-    (
         // Renewed for WP-978 (ADR-0399): the legacy-fixture source creation
         // arm is deleted; Fresh V3 initialization is unchanged.
         // Renewed for the WP-1016 review: a write fence names its cause
@@ -1056,8 +1031,21 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // `mutation_gate` off-lease for all in-flight checkpoints and
         // `poll_async_checkpoint_locked` drops `journal_checkpoint` before blocking;
         // no source-table write recipe changed.
+        // Renewed for per-entity/partition mutation watermark tracking: records
+        // published entity mutations in `EntityMutationTracker` and marks
+        // already-published journal drains with `with_already_published_entities`;
+        // no source-table write recipe changed.
         "store.rs",
-        "cdf9af9a01f4df58b49d90a41a7749c0949665c36f151cfd35df26b589a2e152",
+        "e9b743f4b68c73c223f4e926d5f467246b31f17a3a167c8ecbcbd40ea32d8a37",
+    ),
+    (
+        // Pinned whole-file after moving `fold_deferred_rows_once_under_lease`
+        // and `fold_standard_deferred_through` to `commit_with_source_footprint`
+        // with `with_already_published_entities()`; writes only engine-derived
+        // COMMAND_LOCATORS, OUTBOX_PENDING, and the `META` fold watermark key,
+        // opening no Source table.
+        "store/deferred_fold.rs",
+        "d34852ffbba7c3c842efd97cf70c968c6da4d5a7ac585cfe52c47f97d3d62897",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
