@@ -159,11 +159,25 @@ New to RiffDB? Start with [Learn RiffDB in Six Stages](https://docs.riffdb.com/g
 
 ---
 
-## Verified Performance (`v0.3.1` vs Native PostgreSQL 19.0)
+## Verified Performance (`v0.3.1` vs Native PostgreSQL 19.0 + `pgvector 1.0.0`)
 
-Measured on an 8-vCPU `AMD EPYC 9B45` host (30 GiB RAM, balanced durable SSD, `same_device: true`, `fdatasync` p50 `1.15–1.16 ms`) with both RiffDB `0.3.1` (clean release binaries over public gRPC) and native PostgreSQL `19.0` (`fsync = on`, `full_page_writes = on`, `synchronous_commit = on`) running on host loopback.
+Measured on an 8-vCPU `AMD EPYC 9B45` host (30 GiB RAM, balanced durable SSD, `same_device: true`, `fdatasync` p50 `1.15–1.16 ms`) with both RiffDB `0.3.1` (clean release binaries over public gRPC) and native PostgreSQL `19.0` (`pgvector 1.0.0`, `pg_trgm`, `fsync = on`, `full_page_writes = on`, `synchronous_commit = on`) running on host loopback.
 
-The table below reports only our steady-state, eligibility-checked `app-baseline` load suite (8 clients, 3 repetitions, ~14.6k rows on the same durable SSD):
+### Fair Search, Vector & Analytics Suite (`riffdb.fair-postgres-comparison/v1`, 3-run medians)
+
+5 orgs, 10,000 multi-sentence docs × 384-dim embeddings, 2,500 logs, 20,000 invoices, 20,000 tasks, 64 rotating parameterized queries, 5 s unary / 15 s concurrent steady-state windows, and **0/36** PostgreSQL `Seq Scan`s across `EXPLAIN (ANALYZE)` checks (HNSW Recall@10: RiffDB `0.861` vs `pgvector` `1.000`):
+
+| Workload (`c = 1` unary unless noted) | RiffDB `0.3.1` (public gRPC) | Native PG 19.0 `minimal` | Native PG 19.0 `safe-app` | RiffDB vs PG `minimal` / `safe-app` |
+|---|---:|---:|---:|---:|
+| **Hybrid Text-Admitted Vector Rerank RRF** *(384-dim)* | **2,634 QPS** (`387 µs` p50) | 1,319 QPS (`786 µs` p50) | 1,244 QPS (`828 µs` p50) | **2.00×** / **2.12×** |
+| **Full-Text Search + Snippets** *(indexed FTS)* | **3,283 QPS** (`308 µs` p50) | 1,970 QPS (`527 µs` p50) | 1,842 QPS (`565 µs` p50) | **1.67×** / **1.78×** |
+| **Trigram-Indexed Regex + Snippets** | **2,642 QPS** (`376 µs` p50) | 1,890 QPS (`529 µs` p50) | 1,803 QPS (`554 µs` p50) | **1.40×** / **1.47×** |
+| **SLA Quantiles + Dispersion** *(240-row window)* | 3,722 QPS (`260 µs` p50) | **6,400 QPS** (`155 µs` p50) | **6,263 QPS** (`158 µs` p50) | 0.58× / 0.59× |
+| **Conditional Billing KPIs** *(240-row window)* | 3,217 QPS (`310 µs` p50) | **17,474 QPS** (`57 µs` p50) | **16,530 QPS** (`60 µs` p50) | 0.18× / 0.19× |
+| **HNSW Vector Top-10 + Project Join** *(384-dim)* | 281 QPS (`3,520 µs` p50) | **4,034 QPS** (`246 µs` p50) | **3,696 QPS** (`266 µs` p50) | 0.07× / 0.08× |
+| **6-Workload Concurrent Mix (`c = 8`)** | 4,773 QPS (`914 µs` p50) | **11,744 QPS** (`553 µs` p50) | **12,918 QPS** (`509 µs` p50) | 0.41× / 0.37× |
+
+### Application Baseline Load Suite (`app-baseline`, `c = 8`, 3 reps)
 
 | Workload (`app-baseline`, `c = 8`) | RiffDB `0.3.1` (public gRPC) | Native PG 19.0 `minimal` | Spread / Eligibility |
 |---|---:|---:|---|
@@ -171,8 +185,7 @@ The table below reports only our steady-state, eligibility-checked `app-baseline
 | **Write-only** (100% durable commands) | 2,384 ops/s (`2,228 µs` p50, `28,312 µs` p99) | **8,518 ops/s** (`918 µs` p50, `1,704 µs` p99) | `1.017×` / `1.008×` (eligible, stable) |
 
 > **Honest scope & methodology note:**
-> - On bare single-row interactive or write-only OLTP without RiffDB's compiled command, idempotency, provenance, and projection envelope, native PostgreSQL is substantially faster. RiffDB is built for multi-tenant SaaS and agent backends that want transactions, invariants, search, vectors, analytics, and events inside one consistent boundary rather than stitched across five services.
-> - Earlier `saas-query-bench` search/analytics ratios (including the `2.2×` hybrid/BM25 figures) were removed from this landing page after a methodology audit: the v1 parity harness used a tiny 128-row, 4-word, 8-dimensional corpus without `pgvector` HNSW or native PostgreSQL FTS/analytics idioms, short burst windows, and extra `safe-app` round-trips. Those parity numbers remain archived with full caveats in [v0.3.1 vs Native PostgreSQL 19.0 on C4D](docs/performance/v0.3.1-native-postgresql-19-c4d-2026-12.md) while we re-run against our full-scale, idiomatic PostgreSQL 19 + `pgvector` HNSW + native FTS/analytics suite (`benchmarks/saas-query-bench`).
+> - RiffDB `0.3.1` leads native PostgreSQL 19.0 on indexed FTS, hybrid text-admitted vector rerank, and trigram regex (**1.40×–2.12×**), while native PostgreSQL 19.0 + `pgvector 1.0.0` leads on bare OLTP, covering-index window analytics, and standalone HNSW top-k (`v0.3.1` currently performs a per-query redb evidence scan before consulting the cached HNSW graph — tracked for `v0.3.2`). Full tables, per-run spreads, `EXPLAIN (ANALYZE)` plans, and archived v1 parity caveats live in [v0.3.1 vs Native PostgreSQL 19.0 on C4D](docs/performance/v0.3.1-native-postgresql-19-c4d-2026-12.md).
 > - Multi-node partitioned write placement and distributed cross-partition consensus remain outside the `0.3.x` series (see [Compatibility](https://docs.riffdb.com/compatibility.html) and [Multi-Node Release Qualification](https://docs.riffdb.com/operations/MULTI-NODE-QUALIFICATION.html)).
 
 ---
