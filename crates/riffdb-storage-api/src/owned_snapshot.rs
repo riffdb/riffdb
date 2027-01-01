@@ -234,6 +234,23 @@ impl<T> SnapshotIndexRangePageV1<T> {
     }
 }
 
+/// Control flow returned by a borrowed raw index-range visitor.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BorrowedIndexScanControlV1 {
+    /// Continue scanning subsequent rows in the range.
+    Continue,
+    /// Stop scanning immediately.
+    Stop,
+    /// Abort the borrowed fast path so the caller falls back to full decoding.
+    Fallback,
+}
+
+/// Visitor callback type for [`SnapshotFenceReader::stream_snapshot_index_range_raw`].
+#[doc(hidden)]
+pub type BorrowedIndexScanVisitorV1<'a> =
+    &'a mut dyn FnMut(&[u8], &[u8]) -> Result<BorrowedIndexScanControlV1, StorageError>;
+
 /// Exact application and index fences captured by one owned snapshot.
 pub trait SnapshotFenceReader {
     /// Application head pinned by the snapshot.
@@ -247,6 +264,24 @@ pub trait SnapshotFenceReader {
         &self,
         request: SnapshotIndexRangeRequestV1,
     ) -> Result<SnapshotIndexRangePageV1, StorageError>;
+
+    /// Streams raw `(physical_key, encoded_envelope)` entries in the requested
+    /// range and direction without allocating intermediate `StoredIndexEntryV2`
+    /// or `Box<[u8]>` buffers.
+    ///
+    /// Returns `Ok(Some(has_more))` if the backend completed the streaming scan
+    /// (where `has_more` is `true` iff at least one additional in-range entry
+    /// existed beyond `request.limit()`), or `Ok(None)` if unsupported or if
+    /// the visitor requested `Fallback` (default fail-safe fallback to
+    /// [`Self::scan_snapshot_index_range`]).
+    #[doc(hidden)]
+    fn stream_snapshot_index_range_raw(
+        &self,
+        _request: &SnapshotIndexRangeRequestV1,
+        _visitor: BorrowedIndexScanVisitorV1<'_>,
+    ) -> Result<Option<bool>, StorageError> {
+        Ok(None)
+    }
 
     /// Returns `true` only when the backend proves with zero gaps that neither
     /// `(entity_id, partition_hash)` nor any `dependency_entities` mutated in
@@ -301,6 +336,14 @@ pub trait OwnedSnapshotReader {
     fn open_event_admission_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
         self.open_owned_snapshot()
     }
+
+    /// Pins an authoritative-only read view for query execution that never
+    /// reads the derived sidecar store. Backends that store derived projections
+    /// in a separate engine may skip opening a derived read transaction.
+    #[doc(hidden)]
+    fn open_authoritative_query_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
+        self.open_owned_snapshot()
+    }
 }
 
 impl<T> OwnedSnapshotReader for &T
@@ -318,6 +361,10 @@ where
 
     fn open_event_admission_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
         T::open_event_admission_snapshot(*self)
+    }
+
+    fn open_authoritative_query_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
+        T::open_authoritative_query_snapshot(*self)
     }
 }
 

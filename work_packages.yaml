@@ -50036,4 +50036,10 @@ work_packages:
     scale: O(groups + quantile samples) streaming memory bounded by maximum_groups and AggregateExecutionFuel; hard-capped non-blocking (try_read/try_write) caches prevent cold-miss lock contention.
   human_review_triggers: *id001
   closure:
-    status: planned
+    status: complete
+    completed_at: '2027-01-01'
+    decisions_taken:
+    - Added zero-alloc fail-closed compact V2 index envelope inspection (crates/riffdb-proto/src/durable.rs, envelope.rs), borrowed canonical record visiting and O(1) POW10_I128 DecimalSpec coefficient limits (crates/riffdb-types/src/codec_decode_capacity.rs, decimal.rs), and selective zero-alloc index key visiting (crates/riffdb-contract-ir/src/key_schema.rs).
+    - Added default-Ok(None) SnapshotFenceReader::stream_snapshot_index_range_raw and default-delegating OwnedSnapshotReader::open_authoritative_query_snapshot (crates/riffdb-storage-api/src/owned_snapshot.rs, composite_view.rs, proto_codec/application.rs) with direct borrowed redb range streaming, zero-copy Composite overlay 2-way merge, and authoritative-only query snapshots on RedbOperationalPorts and RedbSharedPorts (crates/riffdb-storage-redb/src/owned_snapshot.rs).
+    - Wired streaming borrowed scans into read_covered_rows and read_covered_scan_page and added direct streaming covered-index operational aggregate evaluation with bounded non-blocking (try_read/try_write) partition-epoch-fenced caching in crates/riffdb-query-executor/src/streaming_covered_aggregate.rs.
+    - Verified via unit differential and fail-closed corruption tests (crates/riffdb-proto, crates/riffdb-types, crates/riffdb-storage-redb/src/streaming_covered_tests.rs), live gRPC public-boundary proof OBL-0450-1 (streaming_covered_aggregates_preserve_exact_results_continuations_and_partition_invalidation in tests/grpc/p1_riffdbd_restart/streaming_covered_aggregates.rs), and isolated 8 vCPU AMD EPYC --full benchmarking (cold uncached SlaQuantilesWindow 555 -> 225 us / 2.47x faster, BillingKpiWindow 561 -> 188 us / 2.98x faster; warm SlaQuantilesWindow 116 -> 91 us, BillingKpiWindow 82 -> 69 us).

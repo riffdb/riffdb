@@ -17,6 +17,48 @@ pub struct DecimalSpec {
     scale: u8,
 }
 
+const POW10_I128: [i128; 39] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+    100_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000_000_000,
+];
+
 impl DecimalSpec {
     /// Validates and creates a decimal specification.
     pub const fn new(precision: u8, scale: u8) -> Result<Self, DecimalSpecError> {
@@ -41,8 +83,9 @@ impl DecimalSpec {
         self.scale
     }
 
+    #[inline]
     const fn coefficient_limit(self) -> i128 {
-        10_i128.pow(self.precision as u32)
+        POW10_I128[self.precision as usize]
     }
 }
 
@@ -89,8 +132,10 @@ pub struct Decimal {
 
 impl Decimal {
     /// Validates and creates a decimal from its type and coefficient.
+    #[inline]
     pub const fn new(spec: DecimalSpec, coefficient: i128) -> Result<Self, DecimalError> {
-        if coefficient <= -spec.coefficient_limit() || coefficient >= spec.coefficient_limit() {
+        let limit = spec.coefficient_limit();
+        if coefficient <= -limit || coefficient >= limit {
             return Err(DecimalError::CoefficientOutOfRange { spec });
         }
         Ok(Self { spec, coefficient })

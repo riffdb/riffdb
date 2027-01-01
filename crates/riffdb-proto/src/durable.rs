@@ -2145,6 +2145,172 @@ where
     readable_record_registry().decode_current_message(encoded, M::record_schema())
 }
 
+/// Zero-allocation borrowed slices of one checked compact-V2 `StoredIndexEntryV2`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BorrowedCompactIndexEntryV2<'a> {
+    pub index_entry_key: &'a [u8],
+    pub canonical_covered_values: &'a [u8],
+    pub partition_key: &'a [u8],
+    pub index_schema_binding_bytes: &'a [u8],
+}
+
+/// Pre-encodes one canonical `DurableIndexSchemaBindingV1` payload so hot-path
+/// index scans can validate field 5 by exact byte-slice equality.
+#[doc(hidden)]
+pub fn encode_canonical_index_schema_binding_v1(
+    contract_lineage: &str,
+    entity_type_id: u32,
+    index_id: u32,
+    index_layout_epoch: u64,
+) -> Vec<u8> {
+    let msg = v1::DurableIndexSchemaBindingV1 {
+        contract_lineage: contract_lineage.to_owned(),
+        entity_type_id,
+        index_id,
+        index_layout_epoch,
+    };
+    msg.encode_to_vec()
+}
+
+/// Verifies a compact-V2 `StoredIndexEntryV2` envelope in one zero-allocation
+/// pass, returning borrowed slices for fields 1, 3, 4, and 5.
+///
+/// Returns `Ok(None)` when the row uses legacy V1 framing or legacy field 2
+/// (`schema_binding`) so the caller falls back to `decode_readable_message`.
+/// Malformed or non-canonical compact-V2 rows return `Err(...)` fail-closed.
+#[doc(hidden)]
+pub fn inspect_compact_index_entry_v2(
+    encoded: &[u8],
+) -> Result<Option<BorrowedCompactIndexEntryV2<'_>>, crate::envelope::EnvelopeError> {
+    use crate::envelope::{
+        COMPACT_RECORD_HEADER_V2_BYTES, COMPACT_RECORD_MAGIC_V2, EnvelopeError,
+        MAX_STORED_ENVELOPE_BYTES, PayloadValidationError, STORAGE_FORMAT_VERSION_V2,
+        payload_crc32c,
+    };
+
+    #[inline]
+    fn read_canonical_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let b0 = *buf.get(*pos)?;
+        *pos += 1;
+        if b0 < 0x80 {
+            return Some(u64::from(b0));
+        }
+        let mut value = u64::from(b0 & 0x7f);
+        let mut shift = 7u32;
+        loop {
+            if shift >= 64 {
+                return None;
+            }
+            let b = *buf.get(*pos)?;
+            *pos += 1;
+            if shift == 63 && b > 1 {
+                return None;
+            }
+            value |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                if b == 0 {
+                    return None;
+                }
+                return Some(value);
+            }
+            shift += 7;
+        }
+    }
+
+    #[inline]
+    fn read_nonempty_bytes<'a>(buf: &'a [u8], pos: &mut usize, tag: u8) -> Option<&'a [u8]> {
+        if *buf.get(*pos)? != tag {
+            return None;
+        }
+        *pos += 1;
+        let len = usize::try_from(read_canonical_varint(buf, pos)?).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let end = pos.checked_add(len)?;
+        let slice = buf.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    }
+
+    if encoded.len() > MAX_STORED_ENVELOPE_BYTES {
+        return Err(EnvelopeError::EnvelopeTooLarge);
+    }
+    if !encoded.starts_with(&COMPACT_RECORD_MAGIC_V2) {
+        return Ok(None);
+    }
+    if encoded.len() < COMPACT_RECORD_HEADER_V2_BYTES {
+        return Err(EnvelopeError::Malformed);
+    }
+    if encoded[4] as u32 != STORAGE_FORMAT_VERSION_V2 {
+        return Err(EnvelopeError::UnsupportedStorageFormatVersion);
+    }
+    let compact_tag = encoded[5];
+    let schema_revision = u16::from_be_bytes([encoded[6], encoded[7]]);
+    if compact_tag == 0 || schema_revision == 0 {
+        return Err(EnvelopeError::InvalidCompactIdentity);
+    }
+    if compact_tag != INDEX_V2_RECORD_SCHEMA.compact_tag()
+        || schema_revision != INDEX_V2_RECORD_SCHEMA.schema_revision()
+    {
+        return Ok(None);
+    }
+    let payload_len =
+        u32::from_be_bytes([encoded[8], encoded[9], encoded[10], encoded[11]]) as usize;
+    let expected_len = COMPACT_RECORD_HEADER_V2_BYTES
+        .checked_add(payload_len)
+        .ok_or(EnvelopeError::EnvelopeTooLarge)?;
+    if expected_len != encoded.len() {
+        return Err(EnvelopeError::Malformed);
+    }
+    let payload = &encoded[COMPACT_RECORD_HEADER_V2_BYTES..];
+    if payload.len() > INDEX_V2_RECORD_SCHEMA.max_payload_bytes() {
+        return Err(EnvelopeError::PayloadTooLarge);
+    }
+    let checksum = u32::from_be_bytes([encoded[12], encoded[13], encoded[14], encoded[15]]);
+    if payload_crc32c(payload) != checksum {
+        return Err(EnvelopeError::ChecksumMismatch);
+    }
+
+    let mut pos = 0usize;
+    let Some(index_entry_key) = read_nonempty_bytes(payload, &mut pos, 0x0a) else {
+        return Err(EnvelopeError::InvalidPayload(
+            PayloadValidationError::NonCanonical,
+        ));
+    };
+    // Legacy field 2 (`schema_binding`) falls back to the general decoder.
+    if payload.get(pos) == Some(&0x12) {
+        return Ok(None);
+    }
+    let Some(canonical_covered_values) = read_nonempty_bytes(payload, &mut pos, 0x1a) else {
+        return Err(EnvelopeError::InvalidPayload(
+            PayloadValidationError::NonCanonical,
+        ));
+    };
+    let Some(partition_key) = read_nonempty_bytes(payload, &mut pos, 0x22) else {
+        return Err(EnvelopeError::InvalidPayload(
+            PayloadValidationError::NonCanonical,
+        ));
+    };
+    let Some(index_schema_binding_bytes) = read_nonempty_bytes(payload, &mut pos, 0x2a) else {
+        return Err(EnvelopeError::InvalidPayload(
+            PayloadValidationError::NonCanonical,
+        ));
+    };
+    if pos != payload.len() {
+        return Err(EnvelopeError::InvalidPayload(
+            PayloadValidationError::NonCanonical,
+        ));
+    }
+    Ok(Some(BorrowedCompactIndexEntryV2 {
+        index_entry_key,
+        canonical_covered_values,
+        partition_key,
+        index_schema_binding_bytes,
+    }))
+}
+
 /// Fixed-cardinality phase timing for one exact current readable decode.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3355,5 +3521,98 @@ mod tests {
             assert!(super::readable_record_schema(schema.record_type()).is_some());
             assert!(super::writable_record_schema(schema.record_type()).is_none());
         }
+    }
+
+    #[test]
+    fn inspect_compact_index_entry_v2_matches_prost_decoder_and_rejects_corruption() {
+        let message = v1::StoredIndexEntryV2 {
+            index_entry_key: vec![0x49, 0x01, 0, 0, 0, 1, 0, 0, 0, 2, b'a', b'b'],
+            schema_binding: None,
+            canonical_covered_values: vec![0x01, 0x0e, 0, 0, 0, 0],
+            partition_key: vec![0x50, 0x01, 0, 0, 0, 7, 0, 0, 0, 3, b'o', b'r', b'g'],
+            index_schema_binding: Some(v1::DurableIndexSchemaBindingV1 {
+                contract_lineage: "acme.billing".to_owned(),
+                entity_type_id: 7,
+                index_id: 11,
+                index_layout_epoch: 3,
+            }),
+        };
+        let encoded_compact = encode_current_message(&message).expect("compact V2 encode");
+        let decoded = decode_readable_message::<v1::StoredIndexEntryV2>(&encoded_compact)
+            .expect("prost decode");
+        assert_eq!(decoded, message);
+
+        let inspected = inspect_compact_index_entry_v2(&encoded_compact)
+            .expect("zero-copy inspect")
+            .expect("compact V2 returns Some");
+        assert_eq!(
+            inspected.index_entry_key,
+            message.index_entry_key.as_slice()
+        );
+        assert_eq!(
+            inspected.canonical_covered_values,
+            message.canonical_covered_values.as_slice()
+        );
+        assert_eq!(inspected.partition_key, message.partition_key.as_slice());
+        let expected_binding = encode_canonical_index_schema_binding_v1("acme.billing", 7, 11, 3);
+        assert_eq!(
+            inspected.index_schema_binding_bytes,
+            expected_binding.as_slice()
+        );
+
+        // Legacy V1 envelope returns Ok(None) for clean fallback.
+        let index_schema =
+            writable_record_schema("riffdb.storage.v1.StoredIndexEntryV2").expect("index schema");
+        let v1_envelope = crate::envelope::encode_v1(index_schema, &message.encode_to_vec())
+            .expect("legacy V1 envelope");
+        assert!(
+            inspect_compact_index_entry_v2(&v1_envelope)
+                .expect("legacy V1 ok")
+                .is_none()
+        );
+
+        // Legacy field 2 (`schema_binding`) returns Ok(None) for clean fallback.
+        let legacy_field_msg = v1::StoredIndexEntryV2 {
+            schema_binding: Some(v1::DurableKeySchemaBindingV1 {
+                contract_lineage: "acme.billing".to_owned(),
+                contract_version: 1,
+                contract_bundle_hash: vec![0x5a; 32],
+            }),
+            index_schema_binding: None,
+            ..message.clone()
+        };
+        let encoded_legacy_field =
+            encode_current_message(&legacy_field_msg).expect("legacy field compact encode");
+        assert!(
+            inspect_compact_index_entry_v2(&encoded_legacy_field)
+                .expect("legacy field ok")
+                .is_none()
+        );
+
+        // Flipping every single byte of the compact V2 frame MUST fail closed
+        // (either directly in `inspect_compact_index_entry_v2` or upon fallback
+        // to `decode_readable_message::<v1::StoredIndexEntryV2>`).
+        for byte_idx in 0..encoded_compact.len() {
+            let mut corrupted = encoded_compact.clone();
+            corrupted[byte_idx] ^= 0x01;
+            match inspect_compact_index_entry_v2(&corrupted) {
+                Err(_) => {}
+                Ok(None) => {
+                    assert!(
+                        decode_readable_message::<v1::StoredIndexEntryV2>(&corrupted).is_err(),
+                        "fallback decoder must reject corruption at byte {byte_idx}"
+                    );
+                }
+                Ok(Some(_)) => panic!("corruption at byte {byte_idx} was accepted"),
+            }
+        }
+
+        // Trailing bytes and truncated frames MUST fail closed.
+        let mut with_trailing = encoded_compact.clone();
+        with_trailing.push(0x00);
+        assert!(inspect_compact_index_entry_v2(&with_trailing).is_err());
+        assert!(
+            inspect_compact_index_entry_v2(&encoded_compact[..encoded_compact.len() - 1]).is_err()
+        );
     }
 }

@@ -35,7 +35,7 @@ pub const STORAGE_FORMAT_VERSION_V2: u32 = 2;
 /// Exact fixed byte length of the compact V2 record header.
 pub const COMPACT_RECORD_HEADER_V2_BYTES: usize = 16;
 
-const COMPACT_RECORD_MAGIC_V2: [u8; 4] = *b"RDB2";
+pub(crate) const COMPACT_RECORD_MAGIC_V2: [u8; 4] = *b"RDB2";
 
 /// Absolute upper bound for an encoded envelope or its payload.
 pub const MAX_STORED_ENVELOPE_BYTES: usize = 16 * 1024 * 1024;
@@ -338,13 +338,18 @@ impl<'a> RecordRegistry<'a> {
         if compact_tag == 0 || schema_revision == 0 {
             return Err(EnvelopeError::InvalidCompactIdentity);
         }
-        let schema = self
-            .schemas
-            .iter()
-            .find(|schema| {
-                schema.compact_tag == compact_tag && schema.schema_revision == schema_revision
-            })
-            .ok_or(EnvelopeError::UnknownCompactIdentity)?;
+        let schema = if expected_schema.compact_tag == compact_tag
+            && expected_schema.schema_revision == schema_revision
+        {
+            expected_schema
+        } else {
+            self.schemas
+                .iter()
+                .find(|schema| {
+                    schema.compact_tag == compact_tag && schema.schema_revision == schema_revision
+                })
+                .ok_or(EnvelopeError::UnknownCompactIdentity)?
+        };
         if schema.record_type != expected_schema.record_type {
             return Err(EnvelopeError::UnknownRecordType);
         }
@@ -410,13 +415,18 @@ impl<'a> RecordRegistry<'a> {
         if compact_tag == 0 || schema_revision == 0 {
             return Err(EnvelopeError::InvalidCompactIdentity);
         }
-        let schema = self
-            .schemas
-            .iter()
-            .find(|schema| {
-                schema.compact_tag == compact_tag && schema.schema_revision == schema_revision
-            })
-            .ok_or(EnvelopeError::UnknownCompactIdentity)?;
+        let schema = if expected_schema.compact_tag == compact_tag
+            && expected_schema.schema_revision == schema_revision
+        {
+            expected_schema
+        } else {
+            self.schemas
+                .iter()
+                .find(|schema| {
+                    schema.compact_tag == compact_tag && schema.schema_revision == schema_revision
+                })
+                .ok_or(EnvelopeError::UnknownCompactIdentity)?
+        };
         if schema.record_type != expected_schema.record_type {
             return Err(EnvelopeError::UnknownRecordType);
         }

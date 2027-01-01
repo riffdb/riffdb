@@ -766,6 +766,9 @@ pub use maintenance::{
 #[cfg(test)]
 mod source_usage_architecture_tests;
 
+#[cfg(test)]
+mod streaming_covered_tests;
+
 #[cfg(any(test, feature = "projection-source-driver"))]
 mod source_staging_backend;
 

@@ -304,12 +304,23 @@ impl KeySchema {
     /// dropped rather than collected, so a caller that only needs the key
     /// proved well formed does not pay for a vector it discards.
     pub fn validate_entity(&self, key: &EntityKey) -> Result<(), IrValidationError> {
+        self.validate_entity_bytes(key.as_bytes())
+    }
+
+    /// Validates raw canonical entity primary key bytes without allocating an
+    /// owned [`EntityKey`] or component vector.
+    pub fn validate_entity_bytes(&self, bytes: &[u8]) -> Result<(), IrValidationError> {
+        if bytes.len() > riffdb_types::MAX_KEY_BYTES {
+            return Err(IrValidationError::InvalidKey {
+                reason: "invalid nested entity key envelope",
+            });
+        }
         let KeyPurpose::Entity(owner) = self.purpose else {
             return Err(IrValidationError::InvalidKey {
                 reason: "not an entity key schema",
             });
         };
-        complete_components::<false>(key.as_bytes(), &[0x45, 0x01], owner.get(), &self.components)
+        complete_components::<false>(bytes, &[0x45, 0x01], owner.get(), &self.components)
             .map(|_| ())
     }
 
@@ -403,6 +414,209 @@ impl KeySchema {
     pub fn decode_index(&self, key: &IndexEntryKey) -> Result<DecodedIndexKey, IrValidationError> {
         let (values, entity_key) = self.walk_index::<true>(key)?;
         Ok(DecodedIndexKey { values, entity_key })
+    }
+
+    /// Validates raw canonical index key bytes and nested entity key bytes in
+    /// one pass, materializing only the index components where `retain_index[i]`
+    /// is `true` and optionally decoding entity key components only when
+    /// `decode_entity` is `true`.
+    pub fn decode_index_bytes_selective(
+        &self,
+        raw_key: &[u8],
+        retain_index: &[bool],
+        decode_entity: bool,
+    ) -> Result<(Vec<CanonicalValue>, Vec<CanonicalValue>), IrValidationError> {
+        let mut index_values = Vec::new();
+        let mut entity_values = Vec::new();
+        self.decode_index_bytes_selective_into(
+            raw_key,
+            retain_index,
+            decode_entity,
+            &mut index_values,
+            &mut entity_values,
+        )?;
+        Ok((index_values, entity_values))
+    }
+
+    /// Reusable-buffer variant of [`Self::decode_index_bytes_selective`].
+    pub fn decode_index_bytes_selective_into(
+        &self,
+        raw_key: &[u8],
+        retain_index: &[bool],
+        decode_entity: bool,
+        index_values: &mut Vec<CanonicalValue>,
+        entity_values: &mut Vec<CanonicalValue>,
+    ) -> Result<(), IrValidationError> {
+        index_values.clear();
+        entity_values.clear();
+        if raw_key.len() > riffdb_types::MAX_KEY_BYTES {
+            return Err(IrValidationError::InvalidKey {
+                reason: "index key exceeds bound",
+            });
+        }
+        let KeyPurpose::Index { index_id, .. } = self.purpose else {
+            return Err(IrValidationError::InvalidKey {
+                reason: "not an index key schema",
+            });
+        };
+        let mut cursor = KeyCursor::new(raw_key);
+        cursor.expect_prefix(&[0x49, 0x01], index_id.get())?;
+        let any_retained = retain_index.iter().any(|&flag| flag);
+        if any_retained && index_values.capacity() < self.components.len() {
+            index_values.reserve(self.components.len() - index_values.capacity());
+        }
+        for (idx, component) in self.components.iter().enumerate() {
+            if retain_index.get(idx).copied().unwrap_or(false) {
+                index_values.push(cursor.read_component::<true>(component)?);
+            } else {
+                let _ = cursor.read_component::<false>(component)?;
+                if any_retained {
+                    index_values.push(CanonicalValue::Null);
+                }
+            }
+        }
+        let length = cursor.read_u32()? as usize;
+        let entity_bytes = cursor.read(length)?;
+        if !cursor.is_empty() {
+            return Err(IrValidationError::TrailingBytes);
+        }
+        let entity_schema =
+            self.entity_key_schema
+                .as_ref()
+                .ok_or(IrValidationError::InvalidKey {
+                    reason: "missing entity key schema",
+                })?;
+        if decode_entity {
+            if entity_bytes.len() > riffdb_types::MAX_KEY_BYTES {
+                return Err(IrValidationError::InvalidKey {
+                    reason: "invalid nested entity key envelope",
+                });
+            }
+            let KeyPurpose::Entity(owner) = entity_schema.purpose else {
+                return Err(IrValidationError::InvalidKey {
+                    reason: "not an entity key schema",
+                });
+            };
+            let mut entity_cursor = KeyCursor::new(entity_bytes);
+            entity_cursor.expect_prefix(&[0x45, 0x01], owner.get())?;
+            if entity_values.capacity() < entity_schema.components.len() {
+                entity_values.reserve(entity_schema.components.len() - entity_values.capacity());
+            }
+            for schema in &entity_schema.components {
+                entity_values.push(entity_cursor.read_component::<true>(schema)?);
+            }
+            if !entity_cursor.is_empty() {
+                return Err(IrValidationError::TrailingBytes);
+            }
+        } else {
+            entity_schema.validate_entity_bytes(entity_bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if any retained index component or (when `visit_entity`
+    /// is `true`) any entity key component uses [`KeyComponentCodecV1::OrderedBytes`],
+    /// which requires unescaping and therefore cannot be borrowed directly from
+    /// raw key bytes.
+    #[must_use]
+    pub fn has_retained_ordered_bytes(&self, retain_index: &[bool], visit_entity: bool) -> bool {
+        if self.components.iter().enumerate().any(|(idx, c)| {
+            retain_index.get(idx).copied().unwrap_or(false)
+                && c.codec == KeyComponentCodecV1::OrderedBytes
+        }) {
+            return true;
+        }
+        if visit_entity
+            && let Some(entity_schema) = self.entity_key_schema.as_ref()
+            && entity_schema
+                .components
+                .iter()
+                .any(|c| c.codec == KeyComponentCodecV1::OrderedBytes)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Zero-allocation single-pass validator and selective borrowed visitor
+    /// over raw index entry key bytes and nested entity key bytes.
+    ///
+    /// Performs every check [`Self::decode_index`] performs, borrowing UTF-8
+    /// strings and length-prefixed bytes directly from `raw_key`. `visitor`
+    /// receives `(is_entity_component, component_index, borrowed_value)`.
+    /// Callers MUST ensure `!self.has_retained_ordered_bytes(retain_index, visit_entity)`.
+    pub fn visit_index_bytes_selective<'a, E>(
+        &self,
+        raw_key: &'a [u8],
+        retain_index: &[bool],
+        visit_entity: bool,
+        mut visitor: impl FnMut(
+            bool,
+            usize,
+            riffdb_types::CanonicalBorrowedValueV1<'a>,
+        ) -> Result<(), E>,
+    ) -> Result<(), Result<IrValidationError, E>> {
+        if raw_key.len() > riffdb_types::MAX_KEY_BYTES {
+            return Err(Ok(IrValidationError::InvalidKey {
+                reason: "index key exceeds bound",
+            }));
+        }
+        let KeyPurpose::Index { index_id, .. } = self.purpose else {
+            return Err(Ok(IrValidationError::InvalidKey {
+                reason: "not an index key schema",
+            }));
+        };
+        let mut cursor = KeyCursor::new(raw_key);
+        cursor
+            .expect_prefix(&[0x49, 0x01], index_id.get())
+            .map_err(Ok)?;
+        for (idx, component) in self.components.iter().enumerate() {
+            if retain_index.get(idx).copied().unwrap_or(false) {
+                let value = cursor.borrow_component(component).map_err(Ok)?;
+                visitor(false, idx, value).map_err(Err)?;
+            } else {
+                let _ = cursor.read_component::<false>(component).map_err(Ok)?;
+            }
+        }
+        let length = cursor.read_u32().map_err(Ok)? as usize;
+        let entity_bytes = cursor.read(length).map_err(Ok)?;
+        if !cursor.is_empty() {
+            return Err(Ok(IrValidationError::TrailingBytes));
+        }
+        let entity_schema =
+            self.entity_key_schema
+                .as_ref()
+                .ok_or(Ok(IrValidationError::InvalidKey {
+                    reason: "missing entity key schema",
+                }))?;
+        if visit_entity {
+            if entity_bytes.len() > riffdb_types::MAX_KEY_BYTES {
+                return Err(Ok(IrValidationError::InvalidKey {
+                    reason: "invalid nested entity key envelope",
+                }));
+            }
+            let KeyPurpose::Entity(owner) = entity_schema.purpose else {
+                return Err(Ok(IrValidationError::InvalidKey {
+                    reason: "not an entity key schema",
+                }));
+            };
+            let mut entity_cursor = KeyCursor::new(entity_bytes);
+            entity_cursor
+                .expect_prefix(&[0x45, 0x01], owner.get())
+                .map_err(Ok)?;
+            for (idx, component) in entity_schema.components.iter().enumerate() {
+                let value = entity_cursor.borrow_component(component).map_err(Ok)?;
+                visitor(true, idx, value).map_err(Err)?;
+            }
+            if !entity_cursor.is_empty() {
+                return Err(Ok(IrValidationError::TrailingBytes));
+            }
+        } else {
+            entity_schema
+                .validate_entity_bytes(entity_bytes)
+                .map_err(Ok)?;
+        }
+        Ok(())
     }
 
     /// Validates a complete local-index entry key and returns only the owning
@@ -980,6 +1194,113 @@ impl<'a> KeyCursor<'a> {
         };
         validate_key_value(schema, &value)?;
         Ok(value)
+    }
+
+    fn borrow_component(
+        &mut self,
+        schema: &KeyComponentSchema,
+    ) -> Result<riffdb_types::CanonicalBorrowedValueV1<'a>, IrValidationError> {
+        use riffdb_types::CanonicalBorrowedValueV1 as Borrowed;
+        if schema.codec == KeyComponentCodecV1::OrderedBytes {
+            return Err(IrValidationError::InvalidKey {
+                reason: "ordered-bytes component cannot be borrowed directly",
+            });
+        }
+        match schema.value_type.tag() {
+            ValueTypeTag::Bool => match self.read(1)?[0] {
+                0 => Ok(Borrowed::Bool(false)),
+                1 => Ok(Borrowed::Bool(true)),
+                _ => Err(IrValidationError::InvalidKey {
+                    reason: "invalid Boolean key",
+                }),
+            },
+            ValueTypeTag::I64 => {
+                let mut bytes: [u8; 8] = self.read_array()?;
+                bytes[0] ^= 0x80;
+                Ok(Borrowed::I64(i64::from_be_bytes(bytes)))
+            }
+            ValueTypeTag::U64 => Ok(Borrowed::U64(u64::from_be_bytes(self.read_array()?))),
+            ValueTypeTag::Timestamp => {
+                let mut seconds: [u8; 8] = self.read_array()?;
+                seconds[0] ^= 0x80;
+                let nanos = u32::from_be_bytes(self.read_array()?);
+                let ts = Timestamp::new(i64::from_be_bytes(seconds), nanos).map_err(|_| {
+                    IrValidationError::InvalidKey {
+                        reason: "invalid timestamp key",
+                    }
+                })?;
+                Ok(Borrowed::Timestamp(ts))
+            }
+            ValueTypeTag::Date => {
+                let mut bytes: [u8; 4] = self.read_array()?;
+                bytes[0] ^= 0x80;
+                Ok(Borrowed::Date(Date::new(i32::from_be_bytes(bytes))))
+            }
+            ValueTypeTag::Uuid => Ok(Borrowed::Uuid(self.read_array()?)),
+            ValueTypeTag::Enum => {
+                let type_id =
+                    schema
+                        .value_type
+                        .enum_type_id()
+                        .ok_or(IrValidationError::InvalidKey {
+                            reason: "missing enum type",
+                        })?;
+                let variant_id = EnumVariantId::new(u32::from_be_bytes(self.read_array()?)).ok_or(
+                    IrValidationError::InvalidKey {
+                        reason: "zero enum variant",
+                    },
+                )?;
+                if schema.enum_variants.binary_search(&variant_id).is_err() {
+                    return Err(IrValidationError::InvalidKey {
+                        reason: "enum key component has an undeclared variant",
+                    });
+                }
+                Ok(Borrowed::Enum(type_id, variant_id))
+            }
+            ValueTypeTag::String => {
+                let length = self.read_u32()? as usize;
+                let bytes = self.read(length)?;
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| IrValidationError::InvalidText { kind: "key" })?;
+                if length > riffdb_types::MAX_STRING_BYTES {
+                    return Err(IrValidationError::InvalidKey {
+                        reason: "oversized string key",
+                    });
+                }
+                if schema
+                    .value_type
+                    .byte_bound()
+                    .is_none_or(|max| length > max)
+                {
+                    return Err(IrValidationError::TypeMismatch {
+                        context: "canonical value",
+                    });
+                }
+                Ok(Borrowed::String(text))
+            }
+            ValueTypeTag::Bytes => {
+                let length = self.read_u32()? as usize;
+                let bytes = self.read(length)?;
+                if length > riffdb_types::MAX_BYTES_VALUE_BYTES {
+                    return Err(IrValidationError::InvalidKey {
+                        reason: "oversized bytes key",
+                    });
+                }
+                if schema
+                    .value_type
+                    .byte_bound()
+                    .is_none_or(|max| length > max)
+                {
+                    return Err(IrValidationError::TypeMismatch {
+                        context: "canonical value",
+                    });
+                }
+                Ok(Borrowed::Bytes(bytes))
+            }
+            _ => Err(IrValidationError::InvalidKey {
+                reason: "invalid authoritative key component type",
+            }),
+        }
     }
 
     fn read_u32(&mut self) -> Result<u32, IrValidationError> {

@@ -1343,6 +1343,48 @@ impl FrozenCompositeOverlay {
         self.encoded_frame_bytes
     }
 
+    /// Returns whether `table` has any overlay entry (put or tombstone) whose
+    /// key falls in `[start_inclusive, end_exclusive)`.
+    #[must_use]
+    pub fn table_has_entries_in_range(
+        &self,
+        table: CompositeTableV1,
+        start_inclusive: &[u8],
+        end_exclusive: Option<&[u8]>,
+    ) -> bool {
+        self.tables[table.index()].has_entries_in_range(start_inclusive, end_exclusive)
+    }
+
+    /// Borrows overlay entries in `[start_inclusive, end_exclusive)` in
+    /// ascending key order without copying keys or values. Tombstones yield
+    /// `None` as the value slice.
+    #[doc(hidden)]
+    pub fn table_borrowed_range<'map>(
+        &'map self,
+        table: CompositeTableV1,
+        start_inclusive: &'map [u8],
+        end_exclusive: &'map [u8],
+    ) -> impl Iterator<Item = (&'map [u8], Option<&'map [u8]>)> + 'map {
+        self.tables[table.index()]
+            .range(Included(start_inclusive), Excluded(end_exclusive))
+            .map(|(k, v)| (k, v.as_bytes()))
+    }
+
+    /// Borrows overlay entries in `[start_inclusive, end_exclusive)` in
+    /// descending key order without copying keys or values. Tombstones yield
+    /// `None` as the value slice.
+    #[doc(hidden)]
+    pub fn table_borrowed_range_reverse<'map>(
+        &'map self,
+        table: CompositeTableV1,
+        start_inclusive: &'map [u8],
+        end_exclusive: &'map [u8],
+    ) -> impl Iterator<Item = (&'map [u8], Option<&'map [u8]>)> + 'map {
+        self.tables[table.index()]
+            .range_reverse(Included(start_inclusive), Excluded(end_exclusive))
+            .map(|(k, v)| (k, v.as_bytes()))
+    }
+
     /// Returns the conservative overlay-memory charge.
     #[must_use]
     pub const fn charged_bytes(&self) -> usize {
@@ -2312,6 +2354,20 @@ impl PersistentOverlayMap {
             }
         }
         None
+    }
+    fn has_entries_in_range(&self, start_inclusive: &[u8], end_exclusive: Option<&[u8]>) -> bool {
+        let mut current = self.root.as_deref();
+        while let Some(node) = current {
+            let key = node.key.as_ref();
+            if key < start_inclusive {
+                current = node.right.as_deref();
+            } else if end_exclusive.is_some_and(|end| key >= end) {
+                current = node.left.as_deref();
+            } else {
+                return true;
+            }
+        }
+        false
     }
     fn insert(&mut self, key: OverlayBytes, value: OverlayValue) -> Result<(), StorageValueError> {
         self.insert_replacing(key, value).map(|_| ())

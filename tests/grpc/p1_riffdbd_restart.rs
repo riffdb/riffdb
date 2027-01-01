@@ -113,6 +113,8 @@ mod bulk_decision_init_or_mutate;
 mod cross_tenant_watermark_isolation;
 #[path = "p1_riffdbd_restart/missing_optional_field.rs"]
 mod missing_optional_field;
+#[path = "p1_riffdbd_restart/streaming_covered_aggregates.rs"]
+mod streaming_covered_aggregates;
 #[path = "p1_riffdbd_restart/unbound_event_reads.rs"]
 mod unbound_event_reads;
 

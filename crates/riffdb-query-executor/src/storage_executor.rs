@@ -855,7 +855,7 @@ where
         }
         let snapshot = self
             .storage
-            .open_owned_snapshot()
+            .open_authoritative_query_snapshot()
             .map_err(map_storage_error)?;
         let mut view = StorageQueryView::new(
             &snapshot,
@@ -879,7 +879,7 @@ where
         validate_query_execution_group(requests)?;
         let snapshot = self
             .storage
-            .open_owned_snapshot()
+            .open_authoritative_query_snapshot()
             .map_err(map_storage_error)?;
         let mut hidden_candidates = 0;
         let mut snapshots = Vec::with_capacity(requests.len());
@@ -921,7 +921,7 @@ where
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
         let snapshot = self
             .storage
-            .open_owned_snapshot()
+            .open_authoritative_query_snapshot()
             .map_err(map_storage_error)?;
         let mut view = StorageQueryView::new(
             &snapshot,
@@ -930,6 +930,11 @@ where
             policy.token(),
             self.executor_id,
         )?;
+        if let Some(result) = crate::streaming_covered_aggregate::try_execute(
+            program, aggregates, parameters, prior, &mut view, policy,
+        )? {
+            return Ok(result);
+        }
         execute_operational_page_in_snapshot(
             program, aggregates, parameters, prior, &mut view, policy,
         )
@@ -955,7 +960,7 @@ where
         }
         let snapshot = self
             .storage
-            .open_owned_snapshot()
+            .open_authoritative_query_snapshot()
             .map_err(map_storage_error)?;
         let mut view = StorageQueryView::new(
             &snapshot,
@@ -1021,7 +1026,7 @@ where
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
         let snapshot = self
             .storage
-            .open_owned_snapshot()
+            .open_authoritative_query_snapshot()
             .map_err(map_storage_error)?;
         let mut view = StorageQueryView::new(
             &snapshot,
@@ -1301,7 +1306,7 @@ pub(crate) fn inspect_vector_evidence_bounded_default<P: QueryExecutionPort + ?S
     Ok(pages)
 }
 
-enum StorageQueryViewError {
+pub(crate) enum StorageQueryViewError {
     Storage(StorageError),
     HiddenWorkCeiling,
 }
@@ -1312,12 +1317,12 @@ impl From<StorageError> for StorageQueryViewError {
     }
 }
 
-struct StorageQueryView<'a, H> {
+pub(crate) struct StorageQueryView<'a, H> {
     ranked: Option<QueryNearestPage>,
-    snapshot: &'a H,
+    pub(crate) snapshot: &'a H,
     program: &'a QueryAccessProgramV1,
-    head: u64,
-    executor_id: u64,
+    pub(crate) head: u64,
+    pub(crate) executor_id: u64,
     hidden_candidates: usize,
     complete_page_required: bool,
     relationship_cache: BTreeMap<RelationshipLookupCacheKey, bool>,
@@ -1387,7 +1392,7 @@ where
         Ok(plan)
     }
 
-    fn covered_plan(
+    pub(crate) fn covered_plan(
         &self,
         step: &QueryAccessStep,
     ) -> Result<Option<Arc<CoveredScanPlan>>, StorageError> {
@@ -2069,8 +2074,10 @@ where
         let needs_entity_key = covered_plan.needs_entity_key;
         let cover_positions = &covered_plan.cover_positions;
         let predicate_positions = covered_plan.predicate_positions.as_deref();
+        let expected_binding_bytes = covered_plan.expected_binding_bytes.as_deref();
         let mut rows = Vec::<Vec<CanonicalValue>>::with_capacity(fetch_limit.min(scan_ceiling));
-        let mut last_page_key: Option<Vec<u8>> = None;
+        let mut last_page_key = Vec::<u8>::new();
+        let mut has_last_page_key = false;
         let mut physical = 0usize;
         let mut eligible = 0usize;
         'ranges: for range in schedule.ranges() {
@@ -2104,6 +2111,157 @@ where
                     request_limit,
                 )
                 .map_err(|_| invariant())?;
+
+                if let Some(expected_binding_bytes) = expected_binding_bytes {
+                    let rows_before = rows.len();
+                    let physical_before = physical;
+                    let eligible_before = eligible;
+                    let page_bytes_before = page_bytes;
+                    let effective_before = effective_page_limit;
+                    let last_key_before = has_last_page_key.then(|| last_page_key.clone());
+                    let mut last_visited_key = Vec::<u8>::new();
+                    let mut stream_stopped_full = false;
+                    let expected_part_bytes = target.partition_key().as_bytes();
+                    let field_count = layout.fields().len();
+                    let retain_index = &covered_plan.all_retain_index_components;
+                    let cover_to_layout = &covered_plan.all_cover_field_to_layout_pos;
+                    let index_to_layout = &covered_plan.all_index_field_to_layout_pos;
+                    let entity_to_layout = &covered_plan.all_entity_field_to_layout_pos;
+                    let mut index_values_buf = Vec::<CanonicalValue>::new();
+                    let mut entity_values_buf = Vec::<CanonicalValue>::new();
+
+                    let streamed = self.snapshot.stream_snapshot_index_range_raw(
+                        &request,
+                        &mut |physical_key, encoded| {
+                            use riffdb_storage_api::BorrowedIndexScanControlV1 as Ctrl;
+                            let Some(borrowed) =
+                                riffdb_storage_api::proto_codec::inspect_compact_index_entry_v2(
+                                    encoded,
+                                )
+                                .map_err(|_| corrupt())?
+                            else {
+                                return Ok(Ctrl::Fallback);
+                            };
+                            if borrowed.index_entry_key != physical_key {
+                                return Err(corrupt());
+                            }
+                            if borrowed.index_schema_binding_bytes != expected_binding_bytes {
+                                return Ok(Ctrl::Fallback);
+                            }
+                            physical = physical.checked_add(1).ok_or_else(limit_exceeded)?;
+                            last_visited_key.clear();
+                            last_visited_key.extend_from_slice(physical_key);
+                            if borrowed.partition_key != expected_part_bytes {
+                                return Ok(Ctrl::Continue);
+                            }
+                            eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
+                            schema
+                                .decode_index_bytes_selective_into(
+                                    physical_key,
+                                    retain_index,
+                                    needs_entity_key,
+                                    &mut index_values_buf,
+                                    &mut entity_values_buf,
+                                )
+                                .map_err(|_| corrupt())?;
+                            let mut values = vec![CanonicalValue::Null; field_count];
+                            for &(idx_pos, layout_pos) in index_to_layout {
+                                let slot = index_values_buf.get_mut(idx_pos).ok_or_else(corrupt)?;
+                                values[layout_pos] = std::mem::replace(slot, CanonicalValue::Null);
+                            }
+                            if needs_entity_key {
+                                for &(ent_pos, layout_pos) in entity_to_layout {
+                                    let slot =
+                                        entity_values_buf.get_mut(ent_pos).ok_or_else(corrupt)?;
+                                    values[layout_pos] =
+                                        std::mem::replace(slot, CanonicalValue::Null);
+                                }
+                            }
+                            let mut cover_idx = 0usize;
+                            let visit_result = riffdb_types::visit_canonical_record_fields_v1(
+                                borrowed.canonical_covered_values,
+                                |field_id, borrowed_val| -> Result<(), StorageError> {
+                                    if expected_cover_ids.get(cover_idx) != Some(&field_id) {
+                                        return Err(invariant());
+                                    }
+                                    if let Some(layout_pos) = cover_to_layout[cover_idx] {
+                                        values[layout_pos] =
+                                            borrowed_val.into_owned().map_err(|_| corrupt())?;
+                                    }
+                                    cover_idx += 1;
+                                    Ok(())
+                                },
+                            );
+                            match visit_result {
+                                Ok(()) => {}
+                                Err(Ok(_)) => return Err(corrupt()),
+                                Err(Err(err)) => return Err(err),
+                            }
+                            if cover_idx != expected_cover_ids.len() {
+                                return Err(invariant());
+                            }
+                            let matches = covered_row_matches_predicates_at_positions_v1(
+                                layout,
+                                &values,
+                                predicates,
+                                predicate_positions,
+                            )
+                            .map_err(|_| invariant())?;
+                            if !matches {
+                                return Ok(Ctrl::Continue);
+                            }
+                            if let Some(budget) = byte_budget {
+                                let row_bytes =
+                                    crate::estimated_covered_row_result_bytes_v1(step, &values);
+                                if !rows.is_empty()
+                                    && rows.len() < effective_page_limit
+                                    && page_bytes.saturating_add(row_bytes) > budget
+                                {
+                                    effective_page_limit = rows.len();
+                                }
+                                page_bytes = page_bytes.saturating_add(row_bytes);
+                            }
+                            rows.push(values);
+                            if rows.len() <= effective_page_limit {
+                                last_page_key.clear();
+                                last_page_key.extend_from_slice(physical_key);
+                                has_last_page_key = true;
+                            }
+                            if rows.len() > effective_page_limit {
+                                stream_stopped_full = true;
+                                return Ok(Ctrl::Stop);
+                            }
+                            Ok(Ctrl::Continue)
+                        },
+                    )?;
+                    if let Some(has_more_in_range) = streamed {
+                        if stream_stopped_full {
+                            break 'ranges;
+                        }
+                        if !has_more_in_range || last_visited_key.is_empty() {
+                            break;
+                        }
+                        lower_after = Some(last_visited_key);
+                        continue;
+                    }
+                    // Fallback requested: roll back partial state for this page.
+                    rows.truncate(rows_before);
+                    physical = physical_before;
+                    eligible = eligible_before;
+                    page_bytes = page_bytes_before;
+                    effective_page_limit = effective_before;
+                    match last_key_before {
+                        Some(prev) => {
+                            last_page_key = prev;
+                            has_last_page_key = true;
+                        }
+                        None => {
+                            last_page_key.clear();
+                            has_last_page_key = false;
+                        }
+                    }
+                }
+
                 let page = self.snapshot.scan_snapshot_index_range(request)?;
                 physical = physical
                     .checked_add(page.entries().len())
@@ -2131,9 +2289,6 @@ where
                             .decode_entity(decoded.entity_key())
                             .map_err(|_| corrupt())?
                     } else {
-                        step.internal_entity_key_schema()
-                            .validate_entity(decoded.entity_key())
-                            .map_err(|_| corrupt())?;
                         Vec::new()
                     };
                     let values = layout
@@ -2180,7 +2335,9 @@ where
                     }
                     rows.push(values);
                     if rows.len() <= effective_page_limit {
-                        last_page_key = Some(entry.key().as_bytes().to_vec());
+                        last_page_key.clear();
+                        last_page_key.extend_from_slice(entry.key().as_bytes());
+                        has_last_page_key = true;
                     }
                     if rows.len() > effective_page_limit {
                         break 'ranges;
@@ -2196,7 +2353,7 @@ where
         if has_more {
             rows.truncate(effective_page_limit);
         }
-        let continuation = if has_more { last_page_key } else { None };
+        let continuation = (has_more && has_last_page_key).then_some(last_page_key);
         CoveredResultBatch::checked(
             layout.clone(),
             rows,
@@ -2344,6 +2501,7 @@ where
                 cached_scanned,
                 cached_cont,
             )) = cached_probe
+                && expected_ptr != 0
             {
                 let page = self.snapshot.scan_snapshot_index_range(cached_req)?;
                 if cached_head == self.head
@@ -2426,15 +2584,17 @@ where
             && !has_lossy_predicate;
         let mut single_page_pin: Option<(
             SnapshotIndexRangeRequestV1,
-            riffdb_storage_api::SnapshotIndexRangePageV1,
+            Option<riffdb_storage_api::SnapshotIndexRangePageV1>,
             usize,
             usize,
         )> = None;
         let mut rows = Vec::<QueryRow>::new();
-        let mut last_page_key: Option<Vec<u8>> = None;
+        let mut last_page_key = Vec::<u8>::new();
+        let mut has_last_page_key = false;
         let mut physical = 0usize;
         let mut eligible = 0usize;
         let mut pages_fetched = 0usize;
+        let expected_binding_bytes = covered_plan.expected_binding_bytes.as_deref();
         'ranges: for range in schedule.ranges() {
             let Some(window) = range.resume_window(direction, after, false) else {
                 continue;
@@ -2463,6 +2623,180 @@ where
                     request_limit,
                 )
                 .map_err(|_| invariant())?;
+
+                // Fast zero-copy streaming path: borrow directly from storage
+                // without allocating `Box<[u8]>`, `StoredIndexEntryV2`, or
+                // `OnceLock` buffers. Falls back seamlessly on legacy/migration rows.
+                if prefetched_first_page.is_none()
+                    && let Some(expected_binding_bytes) = expected_binding_bytes
+                {
+                    let rows_before = rows.len();
+                    let physical_before = physical;
+                    let eligible_before = eligible;
+                    let page_bytes_before = page_bytes;
+                    let effective_before = effective_page_limit;
+                    let last_key_before = has_last_page_key.then(|| last_page_key.clone());
+                    let mut last_visited_key = Vec::<u8>::new();
+                    let mut stream_stopped_full = false;
+                    let expected_part_bytes = target.partition_key().as_bytes();
+                    let field_count = layout.fields().len();
+                    let retain_index = &covered_plan.retain_index_components;
+                    let cover_to_layout = &covered_plan.cover_field_to_layout_pos;
+                    let index_to_layout = &covered_plan.index_field_to_layout_pos;
+                    let entity_to_layout = &covered_plan.entity_field_to_layout_pos;
+                    let mut index_values_buf = Vec::<CanonicalValue>::new();
+                    let mut entity_values_buf = Vec::<CanonicalValue>::new();
+
+                    let streamed = self.snapshot.stream_snapshot_index_range_raw(
+                        &request,
+                        &mut |physical_key, encoded| {
+                            use riffdb_storage_api::BorrowedIndexScanControlV1 as Ctrl;
+                            let Some(borrowed) =
+                                riffdb_storage_api::proto_codec::inspect_compact_index_entry_v2(
+                                    encoded,
+                                )
+                                .map_err(|_| corrupt())?
+                            else {
+                                return Ok(Ctrl::Fallback);
+                            };
+                            if borrowed.index_entry_key != physical_key {
+                                return Err(corrupt());
+                            }
+                            if borrowed.index_schema_binding_bytes != expected_binding_bytes {
+                                return Ok(Ctrl::Fallback);
+                            }
+                            physical = physical.checked_add(1).ok_or_else(limit_exceeded)?;
+                            last_visited_key.clear();
+                            last_visited_key.extend_from_slice(physical_key);
+                            if borrowed.partition_key != expected_part_bytes {
+                                return Ok(Ctrl::Continue);
+                            }
+                            eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
+                            schema
+                                .decode_index_bytes_selective_into(
+                                    physical_key,
+                                    retain_index,
+                                    needs_entity_key,
+                                    &mut index_values_buf,
+                                    &mut entity_values_buf,
+                                )
+                                .map_err(|_| corrupt())?;
+                            let mut values = vec![CanonicalValue::Null; field_count];
+                            for &(idx_pos, layout_pos) in index_to_layout {
+                                let slot = index_values_buf.get_mut(idx_pos).ok_or_else(corrupt)?;
+                                values[layout_pos] = std::mem::replace(slot, CanonicalValue::Null);
+                            }
+                            if needs_entity_key {
+                                for &(ent_pos, layout_pos) in entity_to_layout {
+                                    let slot =
+                                        entity_values_buf.get_mut(ent_pos).ok_or_else(corrupt)?;
+                                    values[layout_pos] =
+                                        std::mem::replace(slot, CanonicalValue::Null);
+                                }
+                            }
+                            let mut cover_idx = 0usize;
+                            let visit_result = riffdb_types::visit_canonical_record_fields_v1(
+                                borrowed.canonical_covered_values,
+                                |field_id, borrowed_val| -> Result<(), StorageError> {
+                                    if expected_cover_ids.get(cover_idx) != Some(&field_id) {
+                                        return Err(invariant());
+                                    }
+                                    if let Some(layout_pos) = cover_to_layout[cover_idx] {
+                                        values[layout_pos] =
+                                            borrowed_val.into_owned().map_err(|_| corrupt())?;
+                                    }
+                                    cover_idx += 1;
+                                    Ok(())
+                                },
+                            );
+                            match visit_result {
+                                Ok(()) => {}
+                                Err(Ok(_)) => return Err(corrupt()),
+                                Err(Err(err)) => return Err(err),
+                            }
+                            if cover_idx != expected_cover_ids.len() {
+                                return Err(invariant());
+                            }
+                            let matches = covered_row_matches_predicates_at_positions_v1(
+                                layout,
+                                &values,
+                                predicates,
+                                predicate_positions,
+                            )
+                            .map_err(|_| invariant())?;
+                            if !matches {
+                                return Ok(Ctrl::Continue);
+                            }
+                            let values_arc: Arc<[CanonicalValue]> = values.into();
+                            let row = QueryRow::from_lazy_values(
+                                (entity).clone(),
+                                (covered_plan.empty_fields).clone(),
+                                (field_names).clone(),
+                                values_arc,
+                                selected_prevalidated,
+                            )
+                            .ok_or_else(invariant)?;
+                            if let Some(budget) = byte_budget {
+                                let row_bytes =
+                                    crate::estimated_query_row_result_bytes_v1(step, &row);
+                                if !rows.is_empty()
+                                    && rows.len() < effective_page_limit
+                                    && page_bytes.saturating_add(row_bytes) > budget
+                                {
+                                    effective_page_limit = rows.len();
+                                }
+                                page_bytes = page_bytes.saturating_add(row_bytes);
+                            }
+                            if rows.capacity() == 0 {
+                                rows.reserve(fetch_limit.min(scan_ceiling));
+                            }
+                            rows.push(row);
+                            if rows.len() <= effective_page_limit {
+                                last_page_key.clear();
+                                last_page_key.extend_from_slice(physical_key);
+                                has_last_page_key = true;
+                            }
+                            if rows.len() > effective_page_limit {
+                                stream_stopped_full = true;
+                                return Ok(Ctrl::Stop);
+                            }
+                            Ok(Ctrl::Continue)
+                        },
+                    )?;
+                    if let Some(has_more_in_range) = streamed {
+                        pages_fetched = pages_fetched.saturating_add(1);
+                        if pages_fetched > 1 {
+                            single_page_pin = None;
+                        } else if can_cache_single_page && !rows.is_empty() {
+                            single_page_pin = Some((request, None, 0, 0));
+                        }
+                        if stream_stopped_full {
+                            break 'ranges;
+                        }
+                        if !has_more_in_range || last_visited_key.is_empty() {
+                            break;
+                        }
+                        lower_after = Some(last_visited_key);
+                        continue;
+                    }
+                    // Fallback requested: roll back partial state for this page.
+                    rows.truncate(rows_before);
+                    physical = physical_before;
+                    eligible = eligible_before;
+                    page_bytes = page_bytes_before;
+                    effective_page_limit = effective_before;
+                    match last_key_before {
+                        Some(prev) => {
+                            last_page_key = prev;
+                            has_last_page_key = true;
+                        }
+                        None => {
+                            last_page_key.clear();
+                            has_last_page_key = false;
+                        }
+                    }
+                }
+
                 let page = match prefetched_first_page.take() {
                     Some(prefetched) => prefetched,
                     None => self.snapshot.scan_snapshot_index_range(request.clone())?,
@@ -2520,7 +2854,7 @@ where
                         });
                         return Ok(Some(hit));
                     }
-                    single_page_pin = Some((request, page.clone(), entries_ptr, entries_len));
+                    single_page_pin = Some((request, Some(page.clone()), entries_ptr, entries_len));
                 }
                 if rows.capacity() == 0 {
                     rows.reserve(page.entries().len().min(fetch_limit).min(scan_ceiling));
@@ -2552,9 +2886,6 @@ where
                                 .decode_entity(decoded.entity_key())
                                 .map_err(|_| corrupt())?
                         } else {
-                            step.internal_entity_key_schema()
-                                .validate_entity(decoded.entity_key())
-                                .map_err(|_| corrupt())?;
                             Vec::new()
                         };
                         let values = layout
@@ -2587,13 +2918,16 @@ where
                                         }
                                     }
                                     CoveredResultSourceV1::Cover => {
-                                        let val = extract_covered_field_v1(
-                                            covered,
-                                            *position,
-                                            field.internal_field_id(),
-                                            exact_cover,
-                                        )?;
-                                        Ok(if needed { val } else { CanonicalValue::Null })
+                                        if needed {
+                                            extract_covered_field_v1(
+                                                covered,
+                                                *position,
+                                                field.internal_field_id(),
+                                                exact_cover,
+                                            )
+                                        } else {
+                                            Ok(CanonicalValue::Null)
+                                        }
                                     }
                                 }
                             })
@@ -2631,7 +2965,9 @@ where
                     }
                     rows.push(row);
                     if rows.len() <= effective_page_limit {
-                        last_page_key = Some(entry.key().as_bytes().to_vec());
+                        last_page_key.clear();
+                        last_page_key.extend_from_slice(entry.key().as_bytes());
+                        has_last_page_key = true;
                     }
                     if rows.len() > effective_page_limit {
                         break 'ranges;
@@ -2650,7 +2986,11 @@ where
         if effective_page_limit < page_limit {
             single_page_pin = None;
         }
-        let continuation = if has_more { last_page_key } else { None };
+        let continuation = if has_more && has_last_page_key {
+            Some(last_page_key)
+        } else {
+            None
+        };
         let scanned_rows = u64::try_from(eligible).map_err(|_| limit_exceeded())?;
         if (rows.len() as u64) > scanned_rows {
             return Err(invariant());
@@ -3310,7 +3650,7 @@ fn indexed_relationship_exists<H: OwnedSnapshotHandle>(
     }
 }
 
-fn partition_value_at<'a>(
+pub(crate) fn partition_value_at<'a>(
     program: &QueryAccessProgramV1,
     step: &QueryAccessStep,
     predicates: &'a [BoundPredicate],
@@ -3339,7 +3679,7 @@ fn partition_value_at<'a>(
         .ok_or_else(invariant)
 }
 
-fn access_direction(step: &QueryAccessStep) -> Result<AccessDirection, StorageError> {
+pub(crate) fn access_direction(step: &QueryAccessStep) -> Result<AccessDirection, StorageError> {
     match step.access() {
         QueryAccessKind::Index { direction, .. }
         | QueryAccessKind::ExpansionIndex { direction, .. }
@@ -3348,7 +3688,7 @@ fn access_direction(step: &QueryAccessStep) -> Result<AccessDirection, StorageEr
     }
 }
 
-const fn storage_direction(direction: AccessDirection) -> SnapshotIndexDirectionV1 {
+pub(crate) const fn storage_direction(direction: AccessDirection) -> SnapshotIndexDirectionV1 {
     match direction {
         AccessDirection::Forward => SnapshotIndexDirectionV1::Forward,
         AccessDirection::Reverse => SnapshotIndexDirectionV1::Reverse,
@@ -3533,7 +3873,7 @@ impl ScanRowsCacheEntry for CachedRangeScanRows {
 
 #[derive(Clone)]
 struct CachedCoveredScanRows {
-    _page_pin: riffdb_storage_api::SnapshotIndexRangePageV1,
+    _page_pin: Option<riffdb_storage_api::SnapshotIndexRangePageV1>,
     _plan_pin: Arc<CoveredScanPlan>,
     executor_id: u64,
     probe_hash: u64,
@@ -3751,7 +4091,7 @@ fn lookup_shared_covered_scan_rows(
 
 fn insert_shared_covered_scan_rows(entry: CachedCoveredScanRows) {
     let shard = (entry.probe_hash as usize) & (SHARED_SCAN_ROWS_CACHE_SHARDS - 1);
-    if let Ok(mut guard) = shared_covered_scan_rows_cache()[shard].lock() {
+    if let Ok(mut guard) = shared_covered_scan_rows_cache()[shard].try_lock() {
         guard.insert(entry);
     }
 }
@@ -4123,20 +4463,29 @@ fn extract_covered_field_v1(
 
 const MAX_CACHED_STORAGE_PROGRAM_PLANS: usize = 256;
 
-struct CoveredScanPlan {
-    expected_cover_ids: Arc<[FieldId]>,
+pub(crate) struct CoveredScanPlan {
+    pub(crate) expected_cover_ids: Arc<[FieldId]>,
+    pub(crate) expected_binding_bytes: Option<Vec<u8>>,
     entity: Arc<str>,
     field_names: Arc<[Arc<str>]>,
     empty_fields: crate::SharedRowFieldMap,
-    rows_valid: bool,
-    selected_prevalidated: bool,
-    predicate_positions: Option<Vec<usize>>,
+    pub(crate) rows_valid: bool,
+    pub(crate) selected_prevalidated: bool,
+    pub(crate) predicate_positions: Option<Vec<usize>>,
     needs_entity_key: bool,
-    page_needs_entity_key: bool,
+    pub(crate) page_needs_entity_key: bool,
     page_needed_positions: Vec<bool>,
     cover_positions: Vec<usize>,
-    partition_predicate_index: Option<usize>,
-    has_lossy_index_predicate: bool,
+    pub(crate) retain_index_components: Vec<bool>,
+    pub(crate) cover_field_to_layout_pos: Vec<Option<usize>>,
+    pub(crate) index_field_to_layout_pos: Vec<(usize, usize)>,
+    pub(crate) entity_field_to_layout_pos: Vec<(usize, usize)>,
+    all_retain_index_components: Vec<bool>,
+    all_cover_field_to_layout_pos: Vec<Option<usize>>,
+    all_index_field_to_layout_pos: Vec<(usize, usize)>,
+    all_entity_field_to_layout_pos: Vec<(usize, usize)>,
+    pub(crate) partition_predicate_index: Option<usize>,
+    pub(crate) has_lossy_index_predicate: bool,
 }
 
 impl CoveredScanPlan {
@@ -4254,10 +4603,70 @@ impl CoveredScanPlan {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let index_component_count = step
+            .internal_index_key_schema()
+            .map_or(0, |schema| schema.components().len());
+        let mut retain_index_components = vec![false; index_component_count];
+        let mut cover_field_to_layout_pos = vec![None; expected_cover_ids.len()];
+        let mut index_field_to_layout_pos = Vec::new();
+        let mut entity_field_to_layout_pos = Vec::new();
+        let mut all_retain_index_components = vec![false; index_component_count];
+        let mut all_cover_field_to_layout_pos = vec![None; expected_cover_ids.len()];
+        let mut all_index_field_to_layout_pos = Vec::new();
+        let mut all_entity_field_to_layout_pos = Vec::new();
+        for (layout_pos, (field, &cover_pos)) in
+            layout.fields().iter().zip(&cover_positions).enumerate()
+        {
+            let page_needed = page_needed_positions
+                .get(layout_pos)
+                .copied()
+                .unwrap_or(true);
+            match field.internal_source() {
+                CoveredResultSourceV1::IndexKey(idx) => {
+                    let idx = usize::from(idx);
+                    if let Some(slot) = all_retain_index_components.get_mut(idx) {
+                        *slot = true;
+                    }
+                    all_index_field_to_layout_pos.push((idx, layout_pos));
+                    if page_needed {
+                        if let Some(slot) = retain_index_components.get_mut(idx) {
+                            *slot = true;
+                        }
+                        index_field_to_layout_pos.push((idx, layout_pos));
+                    }
+                }
+                CoveredResultSourceV1::EntityKey(idx) => {
+                    all_entity_field_to_layout_pos.push((usize::from(idx), layout_pos));
+                    if page_needed {
+                        entity_field_to_layout_pos.push((usize::from(idx), layout_pos));
+                    }
+                }
+                CoveredResultSourceV1::Cover => {
+                    if let Some(slot) = all_cover_field_to_layout_pos.get_mut(cover_pos) {
+                        *slot = Some(layout_pos);
+                    }
+                    if page_needed && let Some(slot) = cover_field_to_layout_pos.get_mut(cover_pos)
+                    {
+                        *slot = Some(layout_pos);
+                    }
+                }
+            }
+        }
+        let expected_binding_bytes = step
+            .internal_index_id()
+            .and_then(|index_id| {
+                expected_index_schema_binding_v1(program, step, index_id)
+                    .ok()
+                    .flatten()
+            })
+            .map(|binding| {
+                riffdb_storage_api::proto_codec::encode_canonical_index_schema_binding_v1(&binding)
+            });
         let partition_predicate_index = find_partition_predicate_index(program, step);
         let has_lossy_index_predicate = step_has_lossy_index_predicate(step);
         Ok(Some(Self {
             expected_cover_ids,
+            expected_binding_bytes,
             entity,
             field_names,
             empty_fields: Arc::new(BTreeMap::new()),
@@ -4268,6 +4677,14 @@ impl CoveredScanPlan {
             page_needs_entity_key,
             page_needed_positions,
             cover_positions,
+            retain_index_components,
+            cover_field_to_layout_pos,
+            index_field_to_layout_pos,
+            entity_field_to_layout_pos,
+            all_retain_index_components,
+            all_cover_field_to_layout_pos,
+            all_index_field_to_layout_pos,
+            all_entity_field_to_layout_pos,
             partition_predicate_index,
             has_lossy_index_predicate,
         }))
@@ -4385,7 +4802,7 @@ fn exclusive_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(upper)
 }
 
-fn map_storage_error(error: StorageError) -> QueryExecutionError {
+pub(crate) fn map_storage_error(error: StorageError) -> QueryExecutionError {
     match storage_fault(&error) {
         QueryBackendFault::Unavailable => QueryExecutionError::BackendUnavailable,
         QueryBackendFault::StorageCorruption(cause) => {

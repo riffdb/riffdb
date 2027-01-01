@@ -21,10 +21,10 @@ mod engine_tests;
 use riffdb_storage_api::{
     AuthoritativeEntityPartitionScanPage, AuthoritativeEntityPartitionScanRequest,
     AuthoritativeIndexScanPage, AuthoritativeIndexScanRequest, AuthoritativePointReader,
-    AuthoritativeScanReader, CommitScanPageV1, CommitScanRequest, EncodedPageItem, EntityTarget,
-    FilteredAuthoritativeIndexScanPage, FilteredAuthoritativeIndexScanRequest,
-    FilteredAuthoritativeScanReader, IdempotencyIdentity, IndexEpochPosition,
-    IndexPartitionFilterScope, IndexRangeEntry, MAX_COMMIT_SCAN_PAGE_BYTES,
+    AuthoritativeScanReader, BorrowedIndexScanControlV1, CommitScanPageV1, CommitScanRequest,
+    CompositeTableV1, EncodedPageItem, EntityTarget, FilteredAuthoritativeIndexScanPage,
+    FilteredAuthoritativeIndexScanRequest, FilteredAuthoritativeScanReader, IdempotencyIdentity,
+    IndexEpochPosition, IndexPartitionFilterScope, IndexRangeEntry, MAX_COMMIT_SCAN_PAGE_BYTES,
     MAX_INDEX_SCAN_INSPECTED_BYTES, MAX_INDEX_SCAN_INSPECTED_ENTRIES, MAX_SCAN_PAGE_BYTES,
     OwnedSnapshotReader, PartitionIndexTarget, ReadSnapshot, SnapshotFenceReader,
     SnapshotIndexDirectionV1, SnapshotIndexRangePageV1, SnapshotIndexRangeRequestV1,
@@ -312,6 +312,21 @@ impl OwnedSnapshotReader for RedbOperationalPorts {
             event_command: None,
         })
     }
+
+    fn open_authoritative_query_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
+        let access = self.begin_composite_read()?;
+        Ok(RedbOwnedSnapshot {
+            access,
+            derived: None,
+            _derived_engine: None,
+            _derived_readonly: None,
+            source_pins: None,
+            shared: Some(std::sync::Arc::downgrade(&self.shared)),
+            validated_custody: None,
+            provider_ownership: None,
+            event_command: None,
+        })
+    }
 }
 
 impl OwnedSnapshotReader for RedbSharedPorts {
@@ -325,6 +340,10 @@ impl OwnedSnapshotReader for RedbSharedPorts {
         let mut snapshot = self.open_owned_snapshot()?;
         snapshot.event_command = Some(Default::default());
         Ok(snapshot)
+    }
+
+    fn open_authoritative_query_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
+        self.operational().open_authoritative_query_snapshot()
     }
 }
 
@@ -415,6 +434,288 @@ impl SnapshotFenceReader for RedbOwnedSnapshot {
                 }
                 SnapshotIndexRangePageV1::new(request, entries, has_more).map_err(value_error)
             })
+    }
+
+    fn stream_snapshot_index_range_raw(
+        &self,
+        request: &SnapshotIndexRangeRequestV1,
+        visitor: riffdb_storage_api::BorrowedIndexScanVisitorV1<'_>,
+    ) -> Result<Option<bool>, StorageError> {
+        use redb::ReadableTable as _;
+
+        self.verify_snapshot_custody()?;
+        let wanted = usize::from(request.limit().get());
+        let mut upper_owned = Vec::new();
+        let upper: &[u8] = if request.upper_inclusive() {
+            upper_owned.reserve(request.upper().len().saturating_add(1));
+            upper_owned.extend_from_slice(request.upper());
+            upper_owned.push(0);
+            upper_owned.as_slice()
+        } else {
+            request.upper()
+        };
+        let lower = request.lower();
+        let (start, end) = match request.direction() {
+            SnapshotIndexDirectionV1::Forward => (request.after().unwrap_or(lower), upper),
+            SnapshotIndexDirectionV1::Reverse => (lower, request.after().unwrap_or(upper)),
+        };
+        if start >= end {
+            return Ok(Some(false));
+        }
+
+        let mut emitted = 0usize;
+        let mut total_bytes = 0usize;
+        let mut has_more = false;
+        let mut visit_entry =
+            |physical: &[u8], encoded: &[u8]| -> Result<BorrowedIndexScanControlV1, StorageError> {
+                if request.after().is_some_and(|after| after == physical)
+                    || (!request.lower_inclusive() && physical == request.lower())
+                    || (!request.upper_inclusive() && physical == request.upper())
+                {
+                    return Ok(BorrowedIndexScanControlV1::Continue);
+                }
+                if emitted == wanted {
+                    has_more = true;
+                    return Ok(BorrowedIndexScanControlV1::Stop);
+                }
+                if encoded.is_empty() {
+                    return Err(corrupt());
+                }
+                let next_bytes = total_bytes
+                    .checked_add(encoded.len())
+                    .ok_or_else(limit_exceeded)?;
+                if next_bytes > MAX_SCAN_PAGE_BYTES {
+                    return Err(limit_exceeded());
+                }
+                total_bytes = next_bytes;
+                emitted = emitted.saturating_add(1);
+                visitor(physical, encoded)
+            };
+
+        match &self.access {
+            crate::store::RedbReadAccess::Current(root)
+            | crate::store::RedbReadAccess::Durable(root) => {
+                let table = root
+                    .journal_byte_table(JournalTable::SecondaryIndexes)
+                    .ok_or_else(invariant)?
+                    .map_err(crate::error::table_error)?;
+                let range = table
+                    .range((
+                        std::ops::Bound::Included(start),
+                        std::ops::Bound::Excluded(end),
+                    ))
+                    .map_err(crate::error::precommit_storage_error)?;
+                match request.direction() {
+                    SnapshotIndexDirectionV1::Forward => {
+                        for row in range {
+                            let (k, v) = row.map_err(crate::error::precommit_storage_error)?;
+                            match visit_entry(k.value(), v.value())? {
+                                BorrowedIndexScanControlV1::Continue => {}
+                                BorrowedIndexScanControlV1::Stop => return Ok(Some(has_more)),
+                                BorrowedIndexScanControlV1::Fallback => return Ok(None),
+                            }
+                        }
+                    }
+                    SnapshotIndexDirectionV1::Reverse => {
+                        for row in range.rev() {
+                            let (k, v) = row.map_err(crate::error::precommit_storage_error)?;
+                            match visit_entry(k.value(), v.value())? {
+                                BorrowedIndexScanControlV1::Continue => {}
+                                BorrowedIndexScanControlV1::Stop => return Ok(Some(has_more)),
+                                BorrowedIndexScanControlV1::Fallback => return Ok(None),
+                            }
+                        }
+                    }
+                }
+                Ok(Some(has_more))
+            }
+            crate::store::RedbReadAccess::Composite(view) => {
+                let table = view
+                    .checkpoint_root()
+                    .journal_byte_table(JournalTable::SecondaryIndexes)
+                    .ok_or_else(invariant)?
+                    .map_err(crate::error::table_error)?;
+                let range = table
+                    .range((
+                        std::ops::Bound::Included(start),
+                        std::ops::Bound::Excluded(end),
+                    ))
+                    .map_err(crate::error::precommit_storage_error)?;
+                if !view.overlay().table_has_entries_in_range(
+                    CompositeTableV1::SecondaryIndexes,
+                    start,
+                    Some(end),
+                ) {
+                    match request.direction() {
+                        SnapshotIndexDirectionV1::Forward => {
+                            for row in range {
+                                let (k, v) = row.map_err(crate::error::precommit_storage_error)?;
+                                match visit_entry(k.value(), v.value())? {
+                                    BorrowedIndexScanControlV1::Continue => {}
+                                    BorrowedIndexScanControlV1::Stop => return Ok(Some(has_more)),
+                                    BorrowedIndexScanControlV1::Fallback => return Ok(None),
+                                }
+                            }
+                        }
+                        SnapshotIndexDirectionV1::Reverse => {
+                            for row in range.rev() {
+                                let (k, v) = row.map_err(crate::error::precommit_storage_error)?;
+                                match visit_entry(k.value(), v.value())? {
+                                    BorrowedIndexScanControlV1::Continue => {}
+                                    BorrowedIndexScanControlV1::Stop => return Ok(Some(has_more)),
+                                    BorrowedIndexScanControlV1::Fallback => return Ok(None),
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Some(has_more));
+                }
+
+                // Zero-copy streaming 2-way merge between the immutable redb
+                // checkpoint range and the persistent in-memory overlay range.
+                match request.direction() {
+                    SnapshotIndexDirectionV1::Forward => {
+                        let mut base_iter = range;
+                        let mut overlay_iter = view.overlay().table_borrowed_range(
+                            CompositeTableV1::SecondaryIndexes,
+                            start,
+                            end,
+                        );
+                        let mut base_next = base_iter
+                            .next()
+                            .transpose()
+                            .map_err(crate::error::precommit_storage_error)?;
+                        let mut overlay_next = overlay_iter.next();
+                        loop {
+                            let ctrl = match (&base_next, overlay_next) {
+                                (None, None) => break,
+                                (Some((bk, bv)), None) => {
+                                    let c = visit_entry(bk.value(), bv.value())?;
+                                    base_next = base_iter
+                                        .next()
+                                        .transpose()
+                                        .map_err(crate::error::precommit_storage_error)?;
+                                    c
+                                }
+                                (None, Some((ok, ov))) => {
+                                    overlay_next = overlay_iter.next();
+                                    if let Some(val) = ov {
+                                        visit_entry(ok, val)?
+                                    } else {
+                                        BorrowedIndexScanControlV1::Continue
+                                    }
+                                }
+                                (Some((bk, bv)), Some((ok, ov))) => match bk.value().cmp(ok) {
+                                    std::cmp::Ordering::Less => {
+                                        let c = visit_entry(bk.value(), bv.value())?;
+                                        base_next = base_iter
+                                            .next()
+                                            .transpose()
+                                            .map_err(crate::error::precommit_storage_error)?;
+                                        c
+                                    }
+                                    std::cmp::Ordering::Greater => {
+                                        overlay_next = overlay_iter.next();
+                                        if let Some(val) = ov {
+                                            visit_entry(ok, val)?
+                                        } else {
+                                            BorrowedIndexScanControlV1::Continue
+                                        }
+                                    }
+                                    std::cmp::Ordering::Equal => {
+                                        base_next = base_iter
+                                            .next()
+                                            .transpose()
+                                            .map_err(crate::error::precommit_storage_error)?;
+                                        overlay_next = overlay_iter.next();
+                                        if let Some(val) = ov {
+                                            visit_entry(ok, val)?
+                                        } else {
+                                            BorrowedIndexScanControlV1::Continue
+                                        }
+                                    }
+                                },
+                            };
+                            match ctrl {
+                                BorrowedIndexScanControlV1::Continue => {}
+                                BorrowedIndexScanControlV1::Stop => return Ok(Some(has_more)),
+                                BorrowedIndexScanControlV1::Fallback => return Ok(None),
+                            }
+                        }
+                    }
+                    SnapshotIndexDirectionV1::Reverse => {
+                        let mut base_iter = range.rev();
+                        let mut overlay_iter = view.overlay().table_borrowed_range_reverse(
+                            CompositeTableV1::SecondaryIndexes,
+                            start,
+                            end,
+                        );
+                        let mut base_next = base_iter
+                            .next()
+                            .transpose()
+                            .map_err(crate::error::precommit_storage_error)?;
+                        let mut overlay_next = overlay_iter.next();
+                        loop {
+                            let ctrl = match (&base_next, overlay_next) {
+                                (None, None) => break,
+                                (Some((bk, bv)), None) => {
+                                    let c = visit_entry(bk.value(), bv.value())?;
+                                    base_next = base_iter
+                                        .next()
+                                        .transpose()
+                                        .map_err(crate::error::precommit_storage_error)?;
+                                    c
+                                }
+                                (None, Some((ok, ov))) => {
+                                    overlay_next = overlay_iter.next();
+                                    if let Some(val) = ov {
+                                        visit_entry(ok, val)?
+                                    } else {
+                                        BorrowedIndexScanControlV1::Continue
+                                    }
+                                }
+                                (Some((bk, bv)), Some((ok, ov))) => match bk.value().cmp(ok) {
+                                    std::cmp::Ordering::Greater => {
+                                        let c = visit_entry(bk.value(), bv.value())?;
+                                        base_next = base_iter
+                                            .next()
+                                            .transpose()
+                                            .map_err(crate::error::precommit_storage_error)?;
+                                        c
+                                    }
+                                    std::cmp::Ordering::Less => {
+                                        overlay_next = overlay_iter.next();
+                                        if let Some(val) = ov {
+                                            visit_entry(ok, val)?
+                                        } else {
+                                            BorrowedIndexScanControlV1::Continue
+                                        }
+                                    }
+                                    std::cmp::Ordering::Equal => {
+                                        base_next = base_iter
+                                            .next()
+                                            .transpose()
+                                            .map_err(crate::error::precommit_storage_error)?;
+                                        overlay_next = overlay_iter.next();
+                                        if let Some(val) = ov {
+                                            visit_entry(ok, val)?
+                                        } else {
+                                            BorrowedIndexScanControlV1::Continue
+                                        }
+                                    }
+                                },
+                            };
+                            match ctrl {
+                                BorrowedIndexScanControlV1::Continue => {}
+                                BorrowedIndexScanControlV1::Stop => return Ok(Some(has_more)),
+                                BorrowedIndexScanControlV1::Fallback => return Ok(None),
+                            }
+                        }
+                    }
+                }
+                Ok(Some(has_more))
+            }
+        }
     }
 }
 

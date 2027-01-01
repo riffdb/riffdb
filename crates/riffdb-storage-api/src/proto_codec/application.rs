@@ -628,6 +628,34 @@ pub fn decode_index_entry_v2(
     decode_message::<wire::StoredIndexEntryV2, _, _>(INDEX_ENTRY, encoded, index_entry_from_proto)
 }
 
+/// Zero-allocation borrowed view of a checked compact-V2 `StoredIndexEntryV2`.
+#[doc(hidden)]
+pub use riffdb_proto::durable::BorrowedCompactIndexEntryV2;
+
+/// Pre-encodes one canonical `DurableIndexSchemaBindingV1` payload for O(1)
+/// byte-slice equality verification during borrowed index scans.
+#[doc(hidden)]
+pub fn encode_canonical_index_schema_binding_v1(
+    binding: &crate::DurableIndexSchemaBindingV1,
+) -> Vec<u8> {
+    riffdb_proto::durable::encode_canonical_index_schema_binding_v1(
+        binding.lineage().as_str(),
+        binding.entity_type_id().get(),
+        binding.index_id().get(),
+        binding.index_layout_epoch().get(),
+    )
+}
+
+/// Verifies a compact-V2 `StoredIndexEntryV2` envelope in one zero-allocation
+/// pass, returning `Ok(None)` when the row requires legacy fallback decoding.
+#[doc(hidden)]
+pub fn inspect_compact_index_entry_v2(
+    encoded: &[u8],
+) -> Result<Option<BorrowedCompactIndexEntryV2<'_>>, DurableCodecError> {
+    riffdb_proto::durable::inspect_compact_index_entry_v2(encoded)
+        .map_err(DurableCodecError::from_decode_envelope)
+}
+
 /// Decodes one legacy migration-only index-entry post-image.
 pub fn decode_index_entry_v1(
     encoded: &[u8],

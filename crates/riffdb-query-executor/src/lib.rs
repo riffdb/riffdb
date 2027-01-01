@@ -9,6 +9,7 @@ mod query_scan_page;
 mod single_pass_aggregate;
 mod stddev_u256;
 mod storage_executor;
+mod streaming_covered_aggregate;
 #[doc(hidden)]
 pub use storage_executor::authorize_provider_projected_candidates_admitted_v1;
 mod tokenized_text;

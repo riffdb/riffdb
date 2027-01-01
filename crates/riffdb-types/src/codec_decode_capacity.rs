@@ -247,6 +247,265 @@ pub fn borrow_canonical_record_fields_v1(
     Ok(fields)
 }
 
+/// Zero-allocation borrowed canonical value produced during a single-pass
+/// validated record walk.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum CanonicalBorrowedValueV1<'a> {
+    Null,
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    Decimal(Decimal),
+    Money(Money),
+    String(&'a str),
+    Bytes(&'a [u8]),
+    Timestamp(Timestamp),
+    Date(Date),
+    Uuid([u8; 16]),
+    Enum(EnumTypeId, EnumVariantId),
+    Complex(CanonicalEncodedValueV1<'a>),
+}
+
+impl<'a> CanonicalBorrowedValueV1<'a> {
+    /// Materializes an owned [`CanonicalValue`] only when needed by the caller.
+    pub fn into_owned(self) -> Result<CanonicalValue, CanonicalCodecError> {
+        Ok(match self {
+            Self::Null => CanonicalValue::Null,
+            Self::Bool(v) => CanonicalValue::Bool(v),
+            Self::I64(v) => CanonicalValue::I64(v),
+            Self::U64(v) => CanonicalValue::U64(v),
+            Self::Decimal(v) => CanonicalValue::Decimal(v),
+            Self::Money(v) => CanonicalValue::Money(v),
+            Self::String(s) => CanonicalValue::String(CanonicalString::new(s).map_err(|_| {
+                CanonicalCodecError::StringTooLarge {
+                    actual: s.len(),
+                    maximum: MAX_STRING_BYTES,
+                }
+            })?),
+            Self::Bytes(b) => {
+                CanonicalValue::Bytes(CanonicalBytes::new(b.to_vec()).map_err(|_| {
+                    CanonicalCodecError::BytesTooLarge {
+                        actual: b.len(),
+                        maximum: MAX_BYTES_VALUE_BYTES,
+                    }
+                })?)
+            }
+            Self::Timestamp(v) => CanonicalValue::Timestamp(v),
+            Self::Date(v) => CanonicalValue::Date(v),
+            Self::Uuid(v) => CanonicalValue::Uuid(v),
+            Self::Enum(type_id, variant_id) => CanonicalValue::Enum {
+                type_id,
+                variant_id,
+            },
+            Self::Complex(encoded) => decode_canonical_value(encoded.0)?,
+        })
+    }
+
+    /// Exact canonical encoded byte length of this borrowed value without
+    /// allocating an owned [`CanonicalValue`].
+    pub fn encoded_len(&self) -> Result<usize, CanonicalCodecError> {
+        let len = match self {
+            Self::Null => 2,
+            Self::Bool(_) => 3,
+            Self::I64(_) | Self::U64(_) => 10,
+            Self::Decimal(_) => 20,
+            Self::Money(_) => 23,
+            Self::String(s) => {
+                if s.len() > MAX_STRING_BYTES {
+                    return Err(CanonicalCodecError::StringTooLarge {
+                        actual: s.len(),
+                        maximum: MAX_STRING_BYTES,
+                    });
+                }
+                6 + s.len()
+            }
+            Self::Bytes(b) => {
+                if b.len() > MAX_BYTES_VALUE_BYTES {
+                    return Err(CanonicalCodecError::BytesTooLarge {
+                        actual: b.len(),
+                        maximum: MAX_BYTES_VALUE_BYTES,
+                    });
+                }
+                6 + b.len()
+            }
+            Self::Timestamp(_) => 14,
+            Self::Date(_) => 6,
+            Self::Uuid(_) => 18,
+            Self::Enum(_, _) => 10,
+            Self::Complex(encoded) => encoded.0.len(),
+        };
+        if len > MAX_CANONICAL_DOCUMENT_BYTES {
+            return Err(CanonicalCodecError::DocumentTooLarge {
+                actual: len,
+                maximum: MAX_CANONICAL_DOCUMENT_BYTES,
+            });
+        }
+        Ok(len)
+    }
+
+    /// Appends the exact canonical v1 encoding of this borrowed value into
+    /// `output` without allocating a [`CanonicalValue`].
+    pub fn encode_into(&self, output: &mut Vec<u8>) -> Result<(), CanonicalCodecError> {
+        let len = self.encoded_len()?;
+        output.reserve(len);
+        match *self {
+            Self::Null => output.extend_from_slice(&[CANONICAL_VALUE_VERSION, TAG_NULL]),
+            Self::Bool(v) => {
+                output.extend_from_slice(&[CANONICAL_VALUE_VERSION, TAG_BOOL, u8::from(v)])
+            }
+            Self::I64(v) => {
+                output.extend_from_slice(&[CANONICAL_VALUE_VERSION, TAG_I64]);
+                output.extend_from_slice(&v.to_be_bytes());
+            }
+            Self::U64(v) => {
+                output.extend_from_slice(&[CANONICAL_VALUE_VERSION, TAG_U64]);
+                output.extend_from_slice(&v.to_be_bytes());
+            }
+            Self::Decimal(v) => {
+                output.extend_from_slice(&[
+                    CANONICAL_VALUE_VERSION,
+                    TAG_DECIMAL,
+                    v.spec().precision(),
+                    v.spec().scale(),
+                ]);
+                output.extend_from_slice(&v.coefficient().to_be_bytes());
+            }
+            Self::Money(v) => {
+                output.extend_from_slice(&[CANONICAL_VALUE_VERSION, TAG_MONEY]);
+                output.extend_from_slice(v.currency().as_bytes());
+                output
+                    .extend_from_slice(&[v.amount().spec().precision(), v.amount().spec().scale()]);
+                output.extend_from_slice(&v.amount().coefficient().to_be_bytes());
+            }
+            Self::String(s) => {
+                output.extend_from_slice(&[CANONICAL_VALUE_VERSION, TAG_STRING]);
+                output.extend_from_slice(&(s.len() as u32).to_be_bytes());
+                output.extend_from_slice(s.as_bytes());
+            }
+            Self::Bytes(b) => {
+                output.extend_from_slice(&[CANONICAL_VALUE_VERSION, TAG_BYTES]);
+                output.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                output.extend_from_slice(b);
+            }
+            Self::Timestamp(v) => {
+                output.extend_from_slice(&[CANONICAL_VALUE_VERSION, TAG_TIMESTAMP]);
+                output.extend_from_slice(&v.seconds().to_be_bytes());
+                output.extend_from_slice(&v.nanoseconds().to_be_bytes());
+            }
+            Self::Date(v) => {
+                output.extend_from_slice(&[CANONICAL_VALUE_VERSION, TAG_DATE]);
+                output.extend_from_slice(&v.days_since_unix_epoch().to_be_bytes());
+            }
+            Self::Uuid(v) => {
+                output.extend_from_slice(&[CANONICAL_VALUE_VERSION, TAG_UUID]);
+                output.extend_from_slice(&v);
+            }
+            Self::Enum(type_id, variant_id) => {
+                output.extend_from_slice(&[CANONICAL_VALUE_VERSION, TAG_ENUM]);
+                output.extend_from_slice(&type_id.get().to_be_bytes());
+                output.extend_from_slice(&variant_id.get().to_be_bytes());
+            }
+            Self::Complex(encoded) => output.extend_from_slice(encoded.0),
+        }
+        Ok(())
+    }
+}
+
+/// Validates a complete canonical record in one zero-allocation pass, invoking
+/// `visitor` with each checked `(FieldId, CanonicalBorrowedValueV1)` in strict
+/// ascending field-ID order.
+#[doc(hidden)]
+pub fn visit_canonical_record_fields_v1<'a, E>(
+    input: &'a [u8],
+    mut visitor: impl FnMut(FieldId, CanonicalBorrowedValueV1<'a>) -> Result<(), E>,
+) -> Result<(), Result<CanonicalCodecError, E>> {
+    let mut decoder = bounded_decoder(input).map_err(Ok)?;
+    let count = read_record_header(&mut decoder).map_err(Ok)?;
+    let mut previous = None;
+    for _ in 0..count {
+        let id = read_record_field_id(&mut decoder, &mut previous).map_err(Ok)?;
+        let value = borrow_typed_value(&mut decoder, 1).map_err(Ok)?;
+        visitor(id, value).map_err(Err)?;
+    }
+    finish_record_decode(&decoder).map_err(Ok)?;
+    Ok(())
+}
+
+fn borrow_typed_value<'a>(
+    decoder: &mut Decoder<'a>,
+    depth: usize,
+) -> Result<CanonicalBorrowedValueV1<'a>, CanonicalCodecError> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(CanonicalCodecError::NestingTooDeep {
+            depth,
+            maximum: MAX_NESTING_DEPTH,
+        });
+    }
+    let start = decoder.position;
+    let version = decoder.read_u8()?;
+    if version != CANONICAL_VALUE_VERSION {
+        return Err(CanonicalCodecError::UnsupportedVersion { version });
+    }
+    Ok(match decoder.read_u8()? {
+        TAG_NULL => CanonicalBorrowedValueV1::Null,
+        TAG_BOOL => match decoder.read_u8()? {
+            0 => CanonicalBorrowedValueV1::Bool(false),
+            1 => CanonicalBorrowedValueV1::Bool(true),
+            value => return Err(CanonicalCodecError::InvalidBoolean { value }),
+        },
+        TAG_I64 => CanonicalBorrowedValueV1::I64(i64::from_be_bytes(decoder.read_array()?)),
+        TAG_U64 => CanonicalBorrowedValueV1::U64(u64::from_be_bytes(decoder.read_array()?)),
+        TAG_DECIMAL => CanonicalBorrowedValueV1::Decimal(decoder.decode_decimal()?),
+        TAG_MONEY => {
+            let bytes = decoder.read_array::<3>()?;
+            let currency =
+                std::str::from_utf8(&bytes).map_err(|_| CanonicalCodecError::InvalidCurrency)?;
+            let code =
+                CurrencyCode::new(currency).map_err(|_| CanonicalCodecError::InvalidCurrency)?;
+            let amount = decoder.decode_decimal()?;
+            CanonicalBorrowedValueV1::Money(Money::new(code, amount))
+        }
+        TAG_STRING => {
+            let start_bytes = decoder.position;
+            let len = decoder.decode_bounded_bytes(BoundedKind::String)?.len();
+            let bytes = &decoder.input[start_bytes + 4..start_bytes + 4 + len];
+            let text = std::str::from_utf8(bytes).map_err(|_| CanonicalCodecError::InvalidUtf8)?;
+            CanonicalBorrowedValueV1::String(text)
+        }
+        TAG_BYTES => {
+            let start_bytes = decoder.position;
+            let len = decoder.decode_bounded_bytes(BoundedKind::Bytes)?.len();
+            let bytes = &decoder.input[start_bytes + 4..start_bytes + 4 + len];
+            CanonicalBorrowedValueV1::Bytes(bytes)
+        }
+        TAG_TIMESTAMP => {
+            let seconds = i64::from_be_bytes(decoder.read_array()?);
+            let nanos = u32::from_be_bytes(decoder.read_array()?);
+            let ts = Timestamp::new(seconds, nanos)
+                .map_err(|_| CanonicalCodecError::InvalidTimestamp)?;
+            CanonicalBorrowedValueV1::Timestamp(ts)
+        }
+        TAG_DATE => CanonicalBorrowedValueV1::Date(Date::from_days_since_unix_epoch(
+            i32::from_be_bytes(decoder.read_array()?),
+        )),
+        TAG_UUID => CanonicalBorrowedValueV1::Uuid(decoder.read_array()?),
+        TAG_ENUM => {
+            let type_id = EnumTypeId::new(u32::from_be_bytes(decoder.read_array()?))
+                .ok_or(CanonicalCodecError::ZeroEnumTypeId)?;
+            let variant_id = EnumVariantId::new(u32::from_be_bytes(decoder.read_array()?))
+                .ok_or(CanonicalCodecError::ZeroEnumVariantId)?;
+            CanonicalBorrowedValueV1::Enum(type_id, variant_id)
+        }
+        TAG_LIST | TAG_RECORD | TAG_VECTOR => {
+            decoder.position = start;
+            let encoded = borrow_value(decoder, depth)?;
+            CanonicalBorrowedValueV1::Complex(encoded)
+        }
+        tag => return Err(CanonicalCodecError::UnknownTag { tag }),
+    })
+}
+
 fn borrow_value<'a>(
     decoder: &mut Decoder<'a>,
     depth: usize,
@@ -535,5 +794,124 @@ mod tests {
         .unwrap();
         assert!(bound.owned_heap_bytes() >= observed.unshared_bytes());
         assert_eq!(decoded, value);
+    }
+
+    #[test]
+    fn visit_canonical_record_fields_v1_matches_canonical_decoder_and_borrowed_encoding() {
+        let decimal =
+            crate::Decimal::new(crate::DecimalSpec::new(12, 2).unwrap(), -98_765).unwrap();
+        let nested_record = crate::CanonicalRecord::new(vec![
+            (FieldId::new(1).unwrap(), CanonicalValue::Bool(true)),
+            (FieldId::new(2).unwrap(), CanonicalValue::I64(42)),
+        ])
+        .unwrap();
+        let record = crate::CanonicalRecord::new(vec![
+            (FieldId::new(1).unwrap(), CanonicalValue::Null),
+            (FieldId::new(2).unwrap(), CanonicalValue::Bool(false)),
+            (FieldId::new(3).unwrap(), CanonicalValue::I64(-123_456)),
+            (FieldId::new(4).unwrap(), CanonicalValue::U64(987_654)),
+            (FieldId::new(5).unwrap(), CanonicalValue::Decimal(decimal)),
+            (
+                FieldId::new(6).unwrap(),
+                CanonicalValue::Money(crate::Money::new(
+                    crate::CurrencyCode::new("USD").unwrap(),
+                    decimal,
+                )),
+            ),
+            (
+                FieldId::new(7).unwrap(),
+                CanonicalValue::String(crate::CanonicalString::new("hello-riffdb").unwrap()),
+            ),
+            (
+                FieldId::new(8).unwrap(),
+                CanonicalValue::Bytes(crate::CanonicalBytes::new(vec![1, 2, 3, 255]).unwrap()),
+            ),
+            (
+                FieldId::new(9).unwrap(),
+                CanonicalValue::Timestamp(crate::Timestamp::new(1_700_000_000, 123_456).unwrap()),
+            ),
+            (
+                FieldId::new(10).unwrap(),
+                CanonicalValue::Date(crate::Date::from_days_since_unix_epoch(19_500)),
+            ),
+            (FieldId::new(11).unwrap(), CanonicalValue::Uuid([0xab; 16])),
+            (
+                FieldId::new(12).unwrap(),
+                CanonicalValue::Enum {
+                    type_id: crate::EnumTypeId::first(),
+                    variant_id: crate::EnumVariantId::first(),
+                },
+            ),
+            (
+                FieldId::new(13).unwrap(),
+                CanonicalValue::List(
+                    CanonicalList::new(vec![
+                        CanonicalValue::I64(1),
+                        CanonicalValue::String(crate::CanonicalString::new("x").unwrap()),
+                    ])
+                    .unwrap(),
+                ),
+            ),
+            (
+                FieldId::new(14).unwrap(),
+                CanonicalValue::Record(nested_record),
+            ),
+            (
+                FieldId::new(15).unwrap(),
+                CanonicalValue::Vector(crate::CanonicalVector::new(vec![1.0, -2.5, 0.0]).unwrap()),
+            ),
+        ])
+        .unwrap();
+        let encoded = crate::encode_canonical_record(&record).unwrap();
+        let mut visited = Vec::new();
+        visit_canonical_record_fields_v1(&encoded, |field_id, borrowed| -> Result<(), ()> {
+            let owned = borrowed.into_owned().unwrap();
+            let mut buf = Vec::new();
+            borrowed.encode_into(&mut buf).unwrap();
+            let expected_bytes = encode_canonical_value(&owned).unwrap();
+            assert_eq!(
+                buf, expected_bytes,
+                "borrowed encode_into mismatch for field {field_id:?}"
+            );
+            assert_eq!(
+                borrowed.encoded_len().unwrap(),
+                expected_bytes.len(),
+                "borrowed encoded_len mismatch for field {field_id:?}"
+            );
+            visited.push((field_id, owned));
+            Ok(())
+        })
+        .unwrap();
+        let expected: Vec<_> = record
+            .fields()
+            .iter()
+            .map(|(id, v)| (*id, v.clone()))
+            .collect();
+        assert_eq!(visited, expected);
+
+        // Malformed records (duplicate field ID, truncated, trailing byte, bad bool) must fail closed.
+        let mut dup = vec![1, TAG_RECORD];
+        dup.extend_from_slice(&2_u32.to_be_bytes());
+        dup.extend_from_slice(&1_u32.to_be_bytes());
+        dup.extend_from_slice(&[1, TAG_NULL]);
+        dup.extend_from_slice(&1_u32.to_be_bytes());
+        dup.extend_from_slice(&[1, TAG_NULL]);
+        assert!(
+            visit_canonical_record_fields_v1(&dup, |_, _| -> Result<(), ()> { Ok(()) }).is_err()
+        );
+
+        let mut trailing = encoded.clone();
+        trailing.push(0x00);
+        assert!(
+            visit_canonical_record_fields_v1(&trailing, |_, _| -> Result<(), ()> { Ok(()) })
+                .is_err()
+        );
+        assert!(
+            visit_canonical_record_fields_v1(
+                &encoded[..encoded.len() - 1],
+                |_, _| -> Result<(), ()> { Ok(()) }
+            )
+            .is_err()
+        );
     }
 }
