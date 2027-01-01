@@ -486,6 +486,8 @@ record with no front matter.
 | [0451](0451-retire-redb-fork-and-adopt-upstream-redb-5-0-1.md) | Retire the redb Fork and Adopt Upstream redb 5.0.1 | Accepted | guarantee |
 | [0452](0452-primary-key-prefix-ordered-range-scans.md) | Primary-Key-Prefix Ordered Range Scans | Accepted | surface |
 | [0453](0453-first-class-three-state-patch-command-inputs.md) | First-Class Three-State Patch Command Inputs | Accepted | guarantee |
+| [0454](0454-in-process-rust-napi-typescript-transport.md) | In-Process Rust N-API Transport for TypeScript and Node 24+ Minimum | Accepted | guarantee |
+| [0455](0455-primary-key-ordering-diagnostics-and-patch-ergonomics.md) | Primary-Key Ordering Diagnostics and Cross-SDK Patch Ergonomics | Accepted | surface |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
