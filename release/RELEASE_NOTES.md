@@ -1,3 +1,12 @@
+# RiffDB v0.3.3
+
+`v0.3.3` is a drop-in patch release over `v0.3.2` (same durable epoch 2, writer 10 format; same gRPC/MCP wire protocol; same Contract IR V28 and Query IR V19) that fixes a release-packaging regression so all three prebuilt Node.js 24+ N-API platform packages (`@riffdb/client-linux-x64`, `@riffdb/client-linux-arm64`, `@riffdb/client-darwin-arm64`) publish with full OIDC provenance alongside `@riffdb/client`.
+
+## Packaging and release-gate fixes
+
+- **Preserve platform Node N-API addons across reproducible binary refresh:** Fixed `scripts/build-driver-distributions --refresh-binaries` to preserve each target's compiled `package/riffdb.node` addon when refreshing reproducible release-bundle binaries into the `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` driver distributions (in `v0.3.2`, only `@riffdb/client-linux-arm64` published to npm).
+- **Fail-closed npm platform package verification:** Updated `scripts/publish-release-artifacts` (and its `--self-test`) to fail closed before publication if any target's platform CLI or Node N-API `.tgz` archive is missing.
+
 # RiffDB v0.3.2
 
 `v0.3.2` is a drop-in compatible feature and performance release in the `0.3.x` series (same durable epoch 2, writer 10 format; same gRPC/MCP wire protocol; additive Contract IR V28 and Query IR V19) delivering an in-process Rust N-API transport for Node.js 24+ TypeScript applications, major query/vector/analytics performance gains, automatic primary-key-prefix range scans, first-class three-state `patch<T>` inputs, upstream `redb 5.0.1` adoption, and comprehensive developer-experience fixes.

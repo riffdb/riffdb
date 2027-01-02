@@ -18,16 +18,16 @@ test-fixtures = ["riffdb-commit/test-fixtures"]
 openraft = { workspace = true }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 prost = { version = "=0.14.6", default-features = false, features = ["std"] }
-riffdb-commit = { version = "0.3.2", path = "../riffdb-commit", default-features = false }
-riffdb-proto = { version = "0.3.2", path = "../riffdb-proto", default-features = false }
-riffdb-storage-api = { version = "0.3.2", path = "../riffdb-storage-api", default-features = false }
-riffdb-types = { version = "0.3.2", path = "../riffdb-types", default-features = false }
+riffdb-commit = { version = "0.3.3", path = "../riffdb-commit", default-features = false }
+riffdb-proto = { version = "0.3.3", path = "../riffdb-proto", default-features = false }
+riffdb-storage-api = { version = "0.3.3", path = "../riffdb-storage-api", default-features = false }
+riffdb-types = { version = "0.3.3", path = "../riffdb-types", default-features = false }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
-riffdb-commit = { version = "0.3.2", path = "../riffdb-commit", default-features = false, features = ["test-fixtures"] }
-riffdb-replication = { version = "0.3.2", path = ".", default-features = false, features = ["test-fixtures"] }
-riffdb-storage-redb = { version = "0.3.2", path = "../riffdb-storage-redb", default-features = false, features = ["test-fixtures"] }
+riffdb-commit = { version = "0.3.3", path = "../riffdb-commit", default-features = false, features = ["test-fixtures"] }
+riffdb-replication = { version = "0.3.3", path = ".", default-features = false, features = ["test-fixtures"] }
+riffdb-storage-redb = { version = "0.3.3", path = "../riffdb-storage-redb", default-features = false, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 

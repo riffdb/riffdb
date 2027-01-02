@@ -272,7 +272,7 @@ When running in Docker Compose with a published host port (for example
 
 > [!NOTE]
 > **Published container image includes `riffdb-driverd`:**
-> The published `ghcr.io/riffdb/riffdb:0.3.2` image includes `/usr/local/bin/riffdb`,
+> The published `ghcr.io/riffdb/riffdb:0.3.3` image includes `/usr/local/bin/riffdb`,
 > `/usr/local/bin/riffdbd`, `/usr/local/bin/riffdb-driverd`, and `/usr/local/bin/copy-protected`
 > (built from `release/container/Dockerfile` and verified end-to-end by
 > `./scripts/check-container-startup`). No separate candidate image build is required.
@@ -285,7 +285,7 @@ reruns, and retained-state container restarts.
 
 ### 1. Container image contents and locked application trees
 
-- **Published RiffDB container (`ghcr.io/riffdb/riffdb:0.3.2`, built from `release/container/Dockerfile`):**
+- **Published RiffDB container (`ghcr.io/riffdb/riffdb:0.3.3`, built from `release/container/Dockerfile`):**
   Runs as UID/GID `65532:65532` and installs `/usr/local/bin/riffdb`,
   `/usr/local/bin/riffdbd`, `/usr/local/bin/riffdb-driverd`, and
   `/usr/local/bin/copy-protected` alongside POSIX `/bin/sh` and coreutils
@@ -302,7 +302,7 @@ reruns, and retained-state container restarts.
 
 ```dockerfile
 # syntax=docker/dockerfile:1
-ARG RIFFDB_BASE_IMAGE=ghcr.io/riffdb/riffdb:0.3.2
+ARG RIFFDB_BASE_IMAGE=ghcr.io/riffdb/riffdb:0.3.3
 
 FROM ${RIFFDB_BASE_IMAGE}
 USER 0:0
@@ -420,7 +420,7 @@ namespace and endpoint required by RiffDB's security model:
 3. `riffdbd` (`user: "65532:65532"`): runs the server with an unauthenticated liveness healthcheck against `https://127.0.0.1:7443` (omitting `--database` and `--tls-server-name`).
 4. `riffdb-bootstrap` (`network_mode: "service:riffdbd"`): runs inside `riffdbd`'s network namespace so `https://127.0.0.1:7443` is local loopback. Checks existing operator credentials first via `server health` so reruns and restarts are idempotent and never pass `--force` over a valid credential.
 5. `riffdb-deploy` (bridge network): runs `riffdb application deploy` against `https://riffdbd:7443 --tls-server-name riffdbd` — the **exact endpoint that `riffdb-driverd` and direct-TLS application services use** — so `driverd.toml` and `RIFFDB_REMOTE_HASH` in `*.env` match without overrides.
-6. `riffdb-driverd` (`user: "65532:65532"`): runs `/usr/local/bin/riffdb-driverd /var/lib/riffdb/runtime/driver/driverd.toml` (included in the published `ghcr.io/riffdb/riffdb:0.3.2` image built from `release/container/Dockerfile` and inherited by `*riffdb-tools` alongside `/opt/riffdb-apps/*/riffdb.application.lock.json`), serving `/run/riffdb/driver.sock` to client containers whose UID matches `65532` or is explicitly listed in `[driver].allowed_peer_uids` (`SO_PEERCRED`).
+6. `riffdb-driverd` (`user: "65532:65532"`): runs `/usr/local/bin/riffdb-driverd /var/lib/riffdb/runtime/driver/driverd.toml` (included in the published `ghcr.io/riffdb/riffdb:0.3.3` image built from `release/container/Dockerfile` and inherited by `*riffdb-tools` alongside `/opt/riffdb-apps/*/riffdb.application.lock.json`), serving `/run/riffdb/driver.sock` to client containers whose UID matches `65532` or is explicitly listed in `[driver].allowed_peer_uids` (`SO_PEERCRED`).
 
 ```yaml
 x-riffdb-tools: &riffdb-tools
@@ -451,7 +451,7 @@ services:
       - riffdb-public:/var/lib/riffdb/public
 
   riffdbd:
-    image: ${RIFFDB_BASE_IMAGE:-ghcr.io/riffdb/riffdb:0.3.2}
+    image: ${RIFFDB_BASE_IMAGE:-ghcr.io/riffdb/riffdb:0.3.3}
     user: "65532:65532"
     command: ["riffdbd", "--config", "/var/lib/riffdb/secrets/riffdbd.toml"]
     restart: unless-stopped

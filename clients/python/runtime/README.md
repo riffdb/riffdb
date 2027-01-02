@@ -7,8 +7,8 @@ compiler IDs, storage keys, or an authorization bypass.
 ## Install
 
 ```bash
-pip install riffdb-cli==0.3.2
-pip install riffdb==0.3.2
+pip install riffdb-cli==0.3.3
+pip install riffdb==0.3.3
 ```
 
 ## Four-step application story

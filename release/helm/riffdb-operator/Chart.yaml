@@ -2,8 +2,8 @@ apiVersion: v2
 name: riffdb-operator
 description: First-party Rust Kubernetes Operator for RiffDB standalone pools and HA Raft clusters (ADR-0443)
 type: application
-version: 0.3.2
-appVersion: "0.3.2"
+version: 0.3.3
+appVersion: "0.3.3"
 kubeVersion: ">=1.29.0-0"
 home: https://riffdb.dev
 sources:

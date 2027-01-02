@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to verify (for example v0.3.2)"
+        description: "Release tag to verify (for example v0.3.3)"
         required: false
-        default: "v0.3.2"
+        default: "v0.3.3"
 
 permissions:
   contents: read
@@ -70,7 +70,7 @@ jobs:
           if [[ "${{ github.event_name }}" == "push" ]]; then
             release_tag="${GITHUB_REF_NAME}"
           else
-            release_tag="${{ inputs.release_tag || 'v0.3.2' }}"
+            release_tag="${{ inputs.release_tag || 'v0.3.3' }}"
           fi
           [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
           ./scripts/check-version-topology --release-tag "$release_tag"

@@ -206,16 +206,16 @@ for removal and upgrade procedures.
 
 ## Manual System Installation From a Verified Release Bundle
 
-Download the server archive (`riffdb-0.3.2-x86_64-unknown-linux-gnu.tar.gz`)
+Download the server archive (`riffdb-0.3.3-x86_64-unknown-linux-gnu.tar.gz`)
 and the combined release `SHA256SUMS` file (plus `SHA256SUMS.sig` and
 `riffdb-release-allowed-signers` for signature verification; see
 [Release Verification](../release.md)), verify the checksums, and extract the
 bundle:
 
 ```bash
-grep "riffdb-0.3.2-<target>.tar.gz$" SHA256SUMS | sha256sum -c -
-tar -xzf riffdb-0.3.2-<target>.tar.gz
-cd riffdb-0.3.2-<target>
+grep "riffdb-0.3.3-<target>.tar.gz$" SHA256SUMS | sha256sum -c -
+tar -xzf riffdb-0.3.3-<target>.tar.gz
+cd riffdb-0.3.3-<target>
 sha256sum -c SHA256SUMS
 ```
 

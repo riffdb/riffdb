@@ -13,9 +13,9 @@ archives for Linux x86-64 (`x86_64-unknown-linux-gnu`) and Apple Silicon macOS
 - **`riffdb-mcp`** — the stdio Model Context Protocol bridge for AI agents.
 
 Linux ARM64 (`aarch64-unknown-linux-gnu`) servers are distributed via the
-multi-arch container image (`ghcr.io/riffdb/riffdb:0.3.2`, **Option 2**) or
+multi-arch container image (`ghcr.io/riffdb/riffdb:0.3.3`, **Option 2**) or
 built from source, while Linux ARM64 CLI and driver packages ship in
-`riffdb-driver-distribution-0.3.2-aarch64-unknown-linux-gnu.tar.gz` and through
+`riffdb-driver-distribution-0.3.3-aarch64-unknown-linux-gnu.tar.gz` and through
 the language package registries.
 
 For application-language driver packages (`@riffdb/client`,
@@ -36,9 +36,9 @@ binaries on your `PATH`:
 
 ```bash
 # Linux: replace `shasum -a 256` with `sha256sum` if preferred
-grep "riffdb-0.3.2-<target>.tar.gz$" SHA256SUMS | shasum -a 256 -c -
-tar -xzf riffdb-0.3.2-<target>.tar.gz
-cd riffdb-0.3.2-<target>
+grep "riffdb-0.3.3-<target>.tar.gz$" SHA256SUMS | shasum -a 256 -c -
+tar -xzf riffdb-0.3.3-<target>.tar.gz
+cd riffdb-0.3.3-<target>
 shasum -a 256 -c SHA256SUMS
 
 mkdir -p "$HOME/.local/bin"
@@ -57,9 +57,9 @@ With `riffdb` and `riffdbd` in `$HOME/.local/bin`, you can immediately run
 without configuring systemd or provisioning digest keys manually. Note that the
 server release archive does not bundle the offline `riffdb-application` Python
 wheel used by `riffdb new --language python`; for Python `riffdb new` scaffolds,
-either install via `riffdb-driver-distribution-0.3.2-<target>.tar.gz`
+either install via `riffdb-driver-distribution-0.3.3-<target>.tar.gz`
 (`install/riffdb-install`), set `RIFFDB_APPLICATION_WHEEL`, or use
-`riffdb init <name> --generator python --starter` with `pip install riffdb==0.3.2`.
+`riffdb init <name> --generator python --starter` with `pip install riffdb==0.3.3`.
 
 ## Option 2: Run With Docker (Persistent Container Pilot)
 
@@ -69,7 +69,7 @@ either install via `riffdb-driver-distribution-0.3.2-<target>.tar.gz`
 > an isolated ephemeral database, digest keys, and role credentials in
 > `.riffdb/dev/` with zero container volume setup.
 
-The release container image (`ghcr.io/riffdb/riffdb:0.3.2`, defined in
+The release container image (`ghcr.io/riffdb/riffdb:0.3.3`, defined in
 `release/container/Dockerfile`) runs as non-root user `65532:65532` and packages
 `/usr/local/bin/riffdb`, `/usr/local/bin/riffdbd`,
 `/usr/local/bin/riffdb-driverd`, and `/usr/local/bin/copy-protected`
@@ -82,7 +82,7 @@ immediately.
 To start a persistent local container pilot with verified direct TLS,
 auto-provisioned X.509 certificates (`riffdb tls issue`), and durable host
 directories (commands below run on the host shell using the installed `riffdb`
-CLI and POSIX `od /dev/urandom`, or inside a `ghcr.io/riffdb/riffdb:0.3.2`
+CLI and POSIX `od /dev/urandom`, or inside a `ghcr.io/riffdb/riffdb:0.3.3`
 init container):
 
 ```bash
@@ -138,7 +138,7 @@ podman run -d --name riffdb-pilot \
   -v "$RIFFDB_PILOT_DIR/secrets:/run/secrets:ro" \
   -v "$RIFFDB_PILOT_DIR/data:/var/lib/riffdb/data" \
   -v "$RIFFDB_PILOT_DIR/backups:/var/lib/riffdb/backups" \
-  ghcr.io/riffdb/riffdb:0.3.2
+  ghcr.io/riffdb/riffdb:0.3.3
 
 #   Docker (either run as your host UID/GID or chown secrets/data/backups to 65532:65532):
 docker run -d --name riffdb-pilot \
@@ -148,7 +148,7 @@ docker run -d --name riffdb-pilot \
   -v "$RIFFDB_PILOT_DIR/secrets:/run/secrets:ro" \
   -v "$RIFFDB_PILOT_DIR/data:/var/lib/riffdb/data" \
   -v "$RIFFDB_PILOT_DIR/backups:/var/lib/riffdb/backups" \
-  ghcr.io/riffdb/riffdb:0.3.2
+  ghcr.io/riffdb/riffdb:0.3.3
 ```
 
 Verify container liveness over TLS using the generated CA certificate:
@@ -189,8 +189,8 @@ a separate server download:
 |---|---|---|---|
 | TypeScript / Node.js | Node.js 24+ | `npm install -g @riffdb/cli` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client` *(includes optional in-process Rust N-API transport addon)* |
 | Python (`uv` / `pip`) | **CPython 3.11+** (`cp311-abi3`) | `pip install riffdb-cli` | `pip install riffdb` |
-| Go | Go 1.24+ | `riffdb` release archive / signed installer | `GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.2` (or vendored by `riffdb new --language go`) |
-| Rust | Rust 1.99.1 | prebuilt archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.2 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.2` |
+| Go | Go 1.24+ | `riffdb` release archive / signed installer | `GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.3` (or vendored by `riffdb new --language go`) |
+| Rust | Rust 1.99.1 | prebuilt archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.3 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.3` |
 
 > [!NOTE]
 > **Python ABI compatibility:** The native `riffdb-application`

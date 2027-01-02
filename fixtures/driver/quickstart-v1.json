@@ -1,6 +1,6 @@
 {
   "schema": "riffdb.driver-quickstart/v1",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "workflow_step_count": 4,
   "workflow": [
     {
@@ -27,22 +27,22 @@
   "languages": {
     "go": {
       "tools": "verified RiffDB binary installer",
-      "runtime": "GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.2",
+      "runtime": "GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.3",
       "language_query_command": "go run ."
     },
     "python": {
-      "tools": "pip install riffdb-cli==0.3.2",
-      "runtime": "pip install riffdb==0.3.2",
+      "tools": "pip install riffdb-cli==0.3.3",
+      "runtime": "pip install riffdb==0.3.3",
       "language_query_command": "python -m inventory"
     },
     "rust": {
-      "tools": "cargo install --git https://github.com/riffdb/riffdb --tag v0.3.2 --locked riffdb-cli riffdb-server",
-      "runtime": "cargo add riffdb-client-rust@0.3.2",
+      "tools": "cargo install --git https://github.com/riffdb/riffdb --tag v0.3.3 --locked riffdb-cli riffdb-server",
+      "runtime": "cargo add riffdb-client-rust@0.3.3",
       "language_query_command": "cargo run"
     },
     "typescript": {
-      "tools": "npm install -g @riffdb/cli@0.3.2",
-      "runtime": "npm install @riffdb/client@0.3.2",
+      "tools": "npm install -g @riffdb/cli@0.3.3",
+      "runtime": "npm install @riffdb/client@0.3.3",
       "language_query_command": "npm start"
     }
   },

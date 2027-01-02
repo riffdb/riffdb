@@ -14,9 +14,9 @@ description = "Public-boundary refusal tests built with the production feature s
 # scripts/check-production-refusals proves the resolution and runs it alone.
 
 [dev-dependencies]
-riffdb-proto = { version = "0.3.2", path = "../riffdb-proto" }
-riffdb-storage-api = { version = "0.3.2", path = "../riffdb-storage-api" }
-riffdb-types = { version = "0.3.2", path = "../riffdb-types" }
+riffdb-proto = { version = "0.3.3", path = "../riffdb-proto" }
+riffdb-storage-api = { version = "0.3.3", path = "../riffdb-storage-api" }
+riffdb-types = { version = "0.3.3", path = "../riffdb-types" }
 
 [lints]
 workspace = true

@@ -85,7 +85,7 @@ metadata:
 spec:
   image:
     repository: ghcr.io/riffdb/riffdb
-    tag: "0.3.2"
+    tag: "0.3.3"
   topology:
     mode: raft
     voters: 3

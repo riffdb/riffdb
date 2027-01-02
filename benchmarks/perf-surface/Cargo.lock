@@ -815,7 +815,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "riffdb-auth"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-client-rust"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -846,14 +846,14 @@ dependencies = [
 
 [[package]]
 name = "riffdb-config"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "ring",
 ]
 
 [[package]]
 name = "riffdb-contract-compiler"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "riffdb-contract-ir",
  "riffdb-contract-syntax",
@@ -862,14 +862,14 @@ dependencies = [
 
 [[package]]
 name = "riffdb-contract-ir"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "riffdb-types",
 ]
 
 [[package]]
 name = "riffdb-contract-syntax"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "lalrpop",
  "lalrpop-util",
@@ -878,14 +878,14 @@ dependencies = [
 
 [[package]]
 name = "riffdb-errors"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "riffdb-types",
 ]
 
 [[package]]
 name = "riffdb-observability"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "riffdb-errors",
  "riffdb-types",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-perf-surface"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "riffdb-auth",
  "riffdb-client-rust",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-proto"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "crc32c",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-query-ir"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "riffdb-contract-ir",
  "riffdb-riffql-syntax",
@@ -932,14 +932,14 @@ dependencies = [
 
 [[package]]
 name = "riffdb-riffql-syntax"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "riffdb-types",
 ]
 
 [[package]]
 name = "riffdb-storage-api"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "prost",
  "riffdb-contract-ir",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "riffdb-types"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "caseless",
  "hmac",
