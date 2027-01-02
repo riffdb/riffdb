@@ -20,7 +20,7 @@ riffdb-config = { version = "0.3.3", path = "../riffdb-config", default-features
 riffdb-driver-host = { version = "0.3.3", path = "../riffdb-driver-host", default-features = false }
 serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "=1.0.158", default-features = false, features = ["std"] }
-tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
 
 [build-dependencies]
 napi-build.workspace = true

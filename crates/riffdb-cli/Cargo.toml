@@ -31,8 +31,8 @@ riffdb-types = { version = "0.3.3", path = "../riffdb-types", default-features =
 serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "=1.0.158", default-features = false, features = ["std"] }
 sha2 = { version = "=0.11.3", default-features = false }
-tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "signal"] }
-toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde", "std"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["macros", "rt-multi-thread", "signal"] }
+toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
