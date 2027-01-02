@@ -3051,6 +3051,27 @@ pub(crate) async fn diff_sdk_session_and_contract_calls(
     };
     assert_answers_noninterfering(&format!("{label}[verify_active_contract]"), &va, &vb)?;
 
+    // 1b. StableApplicationClient::describe_active_contract_identity
+    let da = match client_a
+        .describe_active_contract_identity(None, &meta_a)
+        .await
+    {
+        Ok(res) => CanonicalAnswer::Ok(serde_json::json!({ "identity": format!("{res:?}") })),
+        Err(err) => canonicalise_app_error(&err),
+    };
+    let db = match client_b
+        .describe_active_contract_identity(None, &meta_b)
+        .await
+    {
+        Ok(res) => CanonicalAnswer::Ok(serde_json::json!({ "identity": format!("{res:?}") })),
+        Err(err) => canonicalise_app_error(&err),
+    };
+    assert_answers_noninterfering(
+        &format!("{label}[describe_active_contract_identity]"),
+        &da,
+        &db,
+    )?;
+
     // 2. StableApplicationClient::preflight_application_features
     let pa = match client_a
         .preflight_application_features(ApplicationContract::Active, &meta_a)

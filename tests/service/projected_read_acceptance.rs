@@ -4263,8 +4263,30 @@ fn named_vector_join_hydrates_only_matching_tickets_at_the_ranked_epoch() {
         assert!(rows.is_empty(), "neither remaining driver has a ticket");
         assert!(last.next_cursor().is_none());
         assert_eq!(last.application_head(), epoch.get());
-        let note = harness.create_note_request("advance", organization, uuid(0x44), "advance");
+        // ADR-0449: an unrelated entity commit (Note) leaves the joined
+        // (Document, Ticket) partition unchanged, so the ranked epoch remains servable.
+        let note = harness.create_note_request("unrelated", organization, uuid(0x44), "unrelated");
         journaled(&harness, 0x63, note).await;
+        let (ctx, _guard) = harness.context(0x67);
+        let still_valid = harness
+            .service
+            .execute_named_symbolic_query(ctx, request())
+            .await
+            .expect("unrelated entity mutation must not invalidate Document+Ticket vector join");
+        assert_eq!(still_valid.application_head(), epoch.get());
+        // Mutating a participating entity (Ticket) in the same organization advances
+        // the joined storage snapshot past the ranked epoch.
+        let advancing_ticket = harness.create_ticket_request(
+            "advance",
+            organization,
+            uuid(0x88),
+            similar_document_id(2),
+            uuid(0x52),
+            uuid(0x53),
+            "Open",
+            "advance",
+        );
+        journaled(&harness, 0x68, advancing_ticket).await;
         let (ctx, _guard) = harness.context(0x64);
         let failure = harness
             .service

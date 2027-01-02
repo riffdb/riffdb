@@ -15,6 +15,7 @@
 #                                   `riffdbd-online-cutover-fixture`
 #                                   (riffdb-server with test-fixtures)
 #   RIFFDB_PG_PYTHON_NATIVE         Python native extension (cdylib)
+#   RIFFDB_NATIVE_ADDON_PATH        Node.js N-API native addon (cdylib)
 #
 # Cargo gives a test only its own package's binaries (CARGO_BIN_EXE_*). A
 # test that finds no such binary built beside its own builds one itself,
@@ -80,6 +81,7 @@ provide() {
 plain=()
 fixture=false
 python_native=false
+node_native=false
 for binary in "$@"; do
   case "$binary" in
     riffdb) plain+=(riffdb-cli:riffdb:RIFFDB_TEST_RIFFDB_BIN) ;;
@@ -89,13 +91,14 @@ for binary in "$@"; do
     campaign_workload) plain+=(riffdb-ticketdesk:campaign_workload:RIFFDB_TEST_CAMPAIGN_WORKLOAD_BIN) ;;
     riffdbd-online-cutover-fixture) fixture=true ;;
     riffdb-client-python-native) python_native=true ;;
+    riffdb-client-node-native) node_native=true ;;
     *)
       printf 'nextest-sibling-binaries: unknown binary: %s\n' "$binary" >&2
       exit 2
       ;;
   esac
 done
-if [[ ${#plain[@]} -eq 0 && "$fixture" == false && "$python_native" == false ]]; then
+if [[ ${#plain[@]} -eq 0 && "$fixture" == false && "$python_native" == false && "$node_native" == false ]]; then
   printf '%s\n' 'usage: nextest-sibling-binaries <binary>...' >&2
   exit 2
 fi
@@ -121,6 +124,21 @@ if [[ "$python_native" == true && -z "${RIFFDB_PG_PYTHON_NATIVE:-}" ]]; then
     exit 1
   fi
   lines+=("RIFFDB_PG_PYTHON_NATIVE=$native_path")
+fi
+
+if [[ "$node_native" == true && -z "${RIFFDB_NATIVE_ADDON_PATH:-}" ]]; then
+  "$cargo" build --locked --quiet -p riffdb-client-node-native --lib \
+    --target-dir "$target/nextest-siblings"
+  case "$(uname -s)" in
+    Darwin) node_lib=libriffdb_client_node_native.dylib ;;
+    *) node_lib=libriffdb_client_node_native.so ;;
+  esac
+  node_path="$target/nextest-siblings/debug/$node_lib"
+  if [[ ! -f "$node_path" ]]; then
+    printf 'nextest-sibling-binaries: not built: %s\n' "$node_lib" >&2
+    exit 1
+  fi
+  lines+=("RIFFDB_NATIVE_ADDON_PATH=$node_path")
 fi
 
 if [[ ${#lines[@]} -eq 0 ]]; then

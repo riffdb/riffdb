@@ -904,6 +904,11 @@ pub(crate) const SDK_CALLS: &[RegisteredOperation] = &[
     ),
     tpl(
         SurfaceKind::SdkCall,
+        "StableApplicationClient::describe_active_contract_identity",
+        "sdk_rust",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
         "StableApplicationClient::verify_active_contract_with_ancestry",
         "sdk_rust",
     ),

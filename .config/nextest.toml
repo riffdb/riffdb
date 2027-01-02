@@ -32,6 +32,10 @@ slow-timeout = { period = "60s", terminate-after = 20 }
 command = { command-line = "scripts/nextest-sibling-binaries riffdb-client-python-native", relative-to = "workspace-root" }
 slow-timeout = { period = "60s", terminate-after = 20 }
 
+[scripts.setup.sibling-node-native]
+command = { command-line = "scripts/nextest-sibling-binaries riffdb-client-node-native", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 20 }
+
 [scripts.setup.sibling-campaign-workload]
 command = { command-line = "scripts/nextest-sibling-binaries campaign_workload", relative-to = "workspace-root" }
 slow-timeout = { period = "60s", terminate-after = 20 }
@@ -47,6 +51,10 @@ setup = "sibling-daemons"
 [[profile.default.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-server::capability_lineage_outcomes) | binary_id(=riffdb-testkit-server::endurance_history)'
 setup = "sibling-python-native"
+
+[[profile.default.scripts]]
+filter = 'binary_id(=riffdb-testkit-server::public_guarantees)'
+setup = "sibling-node-native"
 
 [[profile.default.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::endurance_history)'

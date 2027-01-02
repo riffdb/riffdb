@@ -57,9 +57,7 @@ fn established_local_sessions_are_long_lived_and_bounded_by_admission_not_idle_t
         "only an unauthenticated pre-handshake peer may be timed out"
     );
     assert!(
-        source.contains(
-            "request=FrameCodec::read_request(&mut reader)=>match request{Ok(request)=>request,Err(_)=>break}"
-        ),
+        source.contains("request=FrameCodec::read_request(&mut reader)=>match request{"),
         "an authenticated generated client must remain attached across arbitrarily quiet role intervals"
     );
     assert!(

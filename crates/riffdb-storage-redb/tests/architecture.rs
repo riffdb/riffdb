@@ -328,7 +328,7 @@ fn dependency_surface_keeps_redb_private_and_excludes_infrastructure_assemblies(
     let manifest = read(crate_root().join("Cargo.toml"));
     assert!(manifest.contains("cap-std = { version = \"=4.0.3\", default-features = false }"));
     assert!(manifest.contains(
-        "redb = { version = \"=5.0.0\", default-features = false, features = [\"std\"] }"
+        "redb = { version = \"=5.0.1\", default-features = false, features = [\"std\"] }"
     ));
     assert!(manifest.contains("sha2 = { version = \"=0.11.3\", default-features = false }"));
     assert!(manifest.contains(
@@ -1374,7 +1374,7 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     assert_eq!(
         checkpoint
             .matches(
-                "letcommitted=self.commit_with_source_footprint(transaction,footprint);\
+                "letcommitted=self.commit_with_source_footprint(transaction,footprint.with_already_published_entities());\
                  letunconsumed=self.deferred_rows.take_staged();committed?;"
             )
             .count(),

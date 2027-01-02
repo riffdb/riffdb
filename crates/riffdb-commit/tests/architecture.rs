@@ -1708,6 +1708,9 @@ fn reviewed_tokio_owner_and_lock_graph_are_frozen() {
             "riffdb-api-grpc",
             "riffdb-api-mcp",
             "riffdb-cli",
+            // ADR-0454 Node.js N-API extension: bridges JS Promises onto the
+            // same first-party Tokio runtime and driver pool as the Rust client.
+            "riffdb-client-node-native",
             // Python extension: bridges Python awaitables onto the same
             // current first-party Tokio runtime as the Rust client.
             "riffdb-client-python-native",
