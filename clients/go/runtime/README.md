@@ -8,7 +8,7 @@ compiler IDs, storage keys, or an authorization bypass.
 
 ```bash
 verified RiffDB binary installer
-GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.1
+GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.2
 ```
 
 ## Four-step application story

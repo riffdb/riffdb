@@ -2,7 +2,7 @@
   "name": "riffdb-docs-site",
   "private": true,
   "type": "module",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "scripts": {
     "sync": "node scripts/generate-grammars.mjs && node scripts/sync-docs.mjs",
     "dev": "npm run sync && astro dev --host 127.0.0.1",

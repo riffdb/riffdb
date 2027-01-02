@@ -7,8 +7,8 @@ compiler IDs, storage keys, or an authorization bypass.
 ## Install
 
 ```bash
-cargo install --git https://github.com/riffdb/riffdb --tag v0.3.1 --locked riffdb-cli riffdb-server
-cargo add riffdb-client-rust@0.3.1
+cargo install --git https://github.com/riffdb/riffdb --tag v0.3.2 --locked riffdb-cli riffdb-server
+cargo add riffdb-client-rust@0.3.2
 ```
 
 ## Four-step application story

@@ -1,10 +1,10 @@
 {
   "schema": "riffdb.durable-format-manifest/v1",
-  "release": "0.3.1",
+  "release": "0.3.2",
   "alpha_epoch": 2,
   "writer": 10,
-  "minimum_supported_source_release": "0.3.1",
-  "maximum_supported_source_release": "0.3.1",
+  "minimum_supported_source_release": "0.3.2",
+  "maximum_supported_source_release": "0.3.2",
   "readable_storage_versions": [1, 2],
   "writable_storage_versions": [2],
   "readable_redb_layout_versions": [1],

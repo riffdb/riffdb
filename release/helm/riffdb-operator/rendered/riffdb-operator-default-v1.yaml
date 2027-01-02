@@ -8,7 +8,7 @@ metadata:
   labels:
     app.kubernetes.io/name: riffdb-operator
     app.kubernetes.io/instance: riffdb-operator
-    app.kubernetes.io/version: "0.3.1"
+    app.kubernetes.io/version: "0.3.2"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: controller
 automountServiceAccountToken: true
@@ -22,7 +22,7 @@ metadata:
   labels:
     app.kubernetes.io/name: riffdb-operator
     app.kubernetes.io/instance: riffdb-operator
-    app.kubernetes.io/version: "0.3.1"
+    app.kubernetes.io/version: "0.3.2"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: controller
 rules:
@@ -75,7 +75,7 @@ metadata:
   labels:
     app.kubernetes.io/name: riffdb-operator
     app.kubernetes.io/instance: riffdb-operator
-    app.kubernetes.io/version: "0.3.1"
+    app.kubernetes.io/version: "0.3.2"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: controller
 roleRef:
@@ -97,7 +97,7 @@ metadata:
   labels:
     app.kubernetes.io/name: riffdb-operator
     app.kubernetes.io/instance: riffdb-operator
-    app.kubernetes.io/version: "0.3.1"
+    app.kubernetes.io/version: "0.3.2"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: controller
 spec:
@@ -122,7 +122,7 @@ metadata:
   labels:
     app.kubernetes.io/name: riffdb-operator
     app.kubernetes.io/instance: riffdb-operator
-    app.kubernetes.io/version: "0.3.1"
+    app.kubernetes.io/version: "0.3.2"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: controller
 spec:
@@ -150,7 +150,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: manager
-          image: ghcr.io/riffdb/riffdb-operator:0.3.1
+          image: ghcr.io/riffdb/riffdb-operator:0.3.2
           imagePullPolicy: IfNotPresent
           args:
             - run

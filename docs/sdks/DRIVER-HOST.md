@@ -244,7 +244,7 @@ streams_per_connection = 64
 ```yaml
 services:
   riffdb-volumes:
-    image: ghcr.io/riffdb/riffdb:0.3.1
+    image: ghcr.io/riffdb/riffdb:0.3.2
     user: "0:0"
     entrypoint:
       - /bin/sh

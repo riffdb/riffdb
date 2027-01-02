@@ -1,3 +1,33 @@
+# RiffDB v0.3.2
+
+`v0.3.2` is a drop-in compatible feature and performance release in the `0.3.x` series (same durable epoch 2, writer 10 format; same gRPC/MCP wire protocol; additive Contract IR V28 and Query IR V19) delivering an in-process Rust N-API transport for Node.js 24+ TypeScript applications, major query/vector/analytics performance gains, automatic primary-key-prefix range scans, first-class three-state `patch<T>` inputs, upstream `redb 5.0.1` adoption, and comprehensive developer-experience fixes.
+
+## Direct in-process TypeScript transport (`ADR-0454`, `WP-1076`)
+
+- **Prebuilt platform N-API addons for Node.js 24+:** `@riffdb/client` now ships optional platform packages (`@riffdb/client-darwin-arm64`, `@riffdb/client-linux-arm64`, `@riffdb/client-linux-x64`) built directly over `riffdb-driver-host`, allowing single-container and serverless TypeScript apps to connect directly to `riffdbd` over verified TLS via `DriverApplicationTransport.connectDirect(...)` or `RIFFDB_ENDPOINT` without deploying a `riffdb-driverd` sidecar container, shared socket volume, or `allowed_peer_uids`.
+- **Same safety and parity guarantees:** Direct connections hold credentials inside opaque Rust-owned `BearerCredential` handles (`BearerCredential([REDACTED])` on `toString()`, `toJSON()`, and `util.inspect()`), verify `database`, `contractLineage`, `contractVersion`, `contractBundleHash`, and `remoteIdentityHash` against authoritative server metadata (failing closed with `RDB-DRIVER-0002` on mismatches or lock-only assertions such as `RIFFDB_ROLE`), preserve cross-version saga identity semantics, return typed `RDB-CAPACITY-0101` on capacity exhaustion, and cancel queued batch admission cleanly on `shutdown()` or `AbortSignal`.
+- **Socket transport cancellation hardening:** `riffdb-driverd` (`riffdb-driver-host`) now reserves cancellation identities synchronously before spawning `Invoke`/`Batch` tasks, cancels connection-isolated in-flight work on client disconnect/EOF, and uses bounded cancellation-aware batch admission; `DriverApplicationTransport.shutdown()` sends explicit `cancel` frames before EOF.
+
+## Query engine, storage, and performance (`ADR-0449`, `ADR-0450`, `ADR-0451`)
+
+- **Per-partition watermark isolation and decimal covering indexes (`ADR-0449`, `WP-1070`, `WP-1071`):**
+  - Admitted `decimal` and `money` columns into compact index-only covering scans (`Index-Only Scan`) without weakening exact decimal wire encoding.
+  - Added bounded fail-closed `EntityMutationTracker` and `SnapshotFenceReader::partition_unchanged_in_range` so FTS, trigram regex, HNSW vector joins, and covered scan caches remain isolated from unrelated cross-tenant and unrelated-entity commits while preserving `ADR-0339` unified snapshot semantics and immediate same-partition invalidation.
+- **Zero-copy streaming covered scans and operational aggregates (`ADR-0450`, `WP-1072`):**
+  - Added zero-copy streaming covered index scans and direct streaming operational aggregates (with canonical group-key ordering preserved with and without `having`), single-pass ungrouped aggregates, and warm `ContractSelection::Active` fast paths.
+- **Upstream `redb 5.0.1` (`ADR-0451`, `WP-1073`):**
+  - Retired the forked `redb` dependency and adopted upstream `redb 5.0.1` directly from crates.io.
+
+## Language, compiler, and developer experience (`ADR-0452`, `ADR-0453`, `ADR-0455`)
+
+- **Primary-key-prefix range scans (`ADR-0452`, `WP-1074`, Query IR V19):** Named queries ordered by the trailing primary-key suffix can now execute directly against the primary key without requiring a redundant secondary index, and the redundant-index lint aligns conservatively with the planner's eligibility proof.
+- **First-class three-state `patch<T>` inputs (`ADR-0453`, `ADR-0455`, `WP-1075`, `WP-1077`, Contract IR V28):** Added `patch<T>` input types and `apply_patch(...)` in contracts, along with `Patch<T>`, `patchKeep()`, `patchClear()`, `patchSet(value)`, and `patchFromNullableInput(value)` helpers in `@riffdb/client` so preserving, clearing, and replacing nullable fields happen atomically in one command.
+- **Diagnostics, CLI, and TypeScript DX fixes:**
+  - Fixed starter-less `riffdb init` + `riffdb check --sync-manifest` zero-role diagnostics (`RDB-AR012` / `RDB-AS011`).
+  - Added concrete `index ...` declaration suggestions to `RDB-QP003` missing-index diagnostics.
+  - Fixed generated TypeScript application-error narrowing under non-strict (`strict: false`) `tsconfig.json` settings and attached non-enumerable `toJSON()` support to complete result envelopes as well as decoded records.
+  - Added handbook integration cookbooks for reliable cross-system OpenFGA authorization writes, scalable permission-filtered listing, and HTTP error mapping (verified by TypeScript compilation in CI), plus updated multi-database Compose, distinct-UID `allowed_peer_uids`, and direct-TLS documentation.
+
 # RiffDB v0.3.1
 
 `v0.3.1` is a drop-in compatible patch release in the `0.3.x` series (same durable epoch 2, writer 10 format; same gRPC/MCP wire protocol; same contract/query IR) delivering correctness fixes surfaced by downstream adapter qualification (`riffdb-langgraph`, `riffdb-mlflow`), bundled single-install CLI distribution, major developer-experience upgrades, the Astro Starlight documentation portal, PostgreSQL 19 benchmark comparators, and dependency security/maintenance upgrades.

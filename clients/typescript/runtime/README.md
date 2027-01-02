@@ -7,8 +7,8 @@ compiler IDs, storage keys, or an authorization bypass.
 ## Install
 
 ```bash
-npm install -g @riffdb/cli@0.3.1
-npm install @riffdb/client@0.3.1
+npm install -g @riffdb/cli@0.3.2
+npm install @riffdb/client@0.3.2
 ```
 
 ## Direct in-process TLS connection (`ADR-0454`, Node.js 24+)

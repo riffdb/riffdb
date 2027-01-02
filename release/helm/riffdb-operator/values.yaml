@@ -55,7 +55,7 @@ starterCluster:
   voters: 1
   riffdbImage:
     repository: ghcr.io/riffdb/riffdb
-    tag: "0.3.1"
+    tag: "0.3.2"
     pullPolicy: IfNotPresent
   storage:
     dataSize: 10Gi
