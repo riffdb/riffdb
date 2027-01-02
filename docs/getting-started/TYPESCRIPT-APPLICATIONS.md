@@ -122,20 +122,38 @@ and public exact-handshake identity. In direct in-process N-API mode
 are held inside opaque Rust-owned `BearerCredential` handles whose `toString()`,
 `toJSON()`, and `util.inspect()` always redact to `BearerCredential([REDACTED])`,
 while TLS verification, retries, and uncertainty recovery still execute
-exclusively in first-party Rust (`riffdb-driver-host`). Do not expose a driver
-socket, bearer credential, or generated server client to browser JavaScript.
-`CliApplicationTransport` remains a compatibility/debug adapter; new generated
-repositories use the retained host or in-process N-API path.
+exclusively in first-party Rust (`riffdb-driver-host`). Direct connections verify
+`database`, `contractLineage`, `contractVersion`, `contractBundleHash`, and
+`remoteIdentityHash` against authoritative server metadata returned by `riffdbd`;
+lock- and role-pinned identity assertions — `role` (`RIFFDB_ROLE`),
+`roleDefinitionHash` (`RIFFDB_ROLE_HASH`), `applicationManifestHash`
+(`RIFFDB_MANIFEST_HASH`), and `operationCatalogHash` (`RIFFDB_CATALOG_HASH`) —
+require `riffdb-driverd` and fail closed with `RDB-DRIVER-0002` on direct
+connections even when `RIFFDB_ROLE` names the credential's actual role. When
+migrating an existing deployment from `riffdb-driverd` to direct TLS, unset
+`RIFFDB_ROLE` and those lock-hash environment variables (or stay on
+`riffdb-driverd` when role/lock identity pinning is required). Do not expose a
+driver socket, bearer credential, or generated server client to browser
+JavaScript. `CliApplicationTransport` remains a compatibility/debug adapter; new
+generated repositories use the retained host or in-process N-API path.
 
-`AbortSignal` cancels query, command, stream, contextual, and live-query waits
-(as well as lower-level `DriverApplicationTransport.batch` calls) through the
-local protocol. Generated `CommandBatchOptions` exposes `concurrency`,
-`checkpoint`, and `onProgress`; calling `transport.shutdown()` stops queued
-batch admission, cancels active items, and preserves `RDB-UNCERTAIN-0101`
-uncertainty for already-dispatched writes. Stream batch, in-flight, lease,
-wait, and negative-acknowledgement delay bounds are transmitted exactly rather
-than being advisory client values. Async iterators retain cursors and stop on
-typed terminal results. Call `shutdown()` during server drain.
+`AbortSignal` is accepted by generated reactive methods (`EventStreamOptions`,
+`ContextualWorkOptions`, and `LiveQueryOptions` on `*ReactiveClient`) and by
+lower-level transport methods (`DriverApplicationTransport.invoke`,
+`DriverApplicationTransport.batch`,
+`DriverGeneratedApplicationTransport.executeNamedQuery`, and
+`DriverGeneratedApplicationTransport.executeCommand`). Ordinary generated
+contract client query (`QueryOptions`: `cursor`, `readAfterCommit`,
+`consistency`, `maximumAttempts`), command (`client.putEvent(input)`), and batch
+(`CommandBatchOptions`: `concurrency`, `checkpoint`, `onProgress`) convenience
+methods do not take an `AbortSignal`; cancel in-flight work on those methods via
+`client.close()` or `transport.shutdown()`, which stops queued batch admission,
+cancels active items on both the native N-API and `riffdb-driverd` Unix-socket
+transports, and preserves `RDB-UNCERTAIN-0101` uncertainty for already-dispatched
+writes. Stream batch, in-flight, lease, wait, and negative-acknowledgement delay
+bounds are transmitted exactly rather than being advisory client values. Async
+iterators retain cursors and stop on typed terminal results. Call `shutdown()`
+during server drain.
 
 ## JSON serialization and web framework responses
 

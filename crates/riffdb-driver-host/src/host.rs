@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -401,6 +401,17 @@ impl DriverHostInner {
     }
 }
 
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() || *rx.borrow_and_update() {
+            return;
+        }
+    }
+}
+
 struct InflightRegistration {
     inflight: Arc<Mutex<BTreeMap<String, InflightRequest>>>,
     request_id: String,
@@ -774,6 +785,17 @@ impl DriverHost {
                 "regenerate_bindings",
             );
         }
+        if parent_cancelled.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return local_error(
+                Some(request_id),
+                Some(operation),
+                "RDB-APP-0002",
+                "control",
+                "application batch was cancelled",
+                false,
+                "none",
+            );
+        }
         let permit = match self.inner.pool.try_admit() {
             Ok(permit) => permit,
             Err(_) => {
@@ -823,22 +845,21 @@ impl DriverHost {
         );
         let execution = self.execute(request_id.clone(), &spec, input, options, permit);
         let response = tokio::select! {
-            result = tokio::time::timeout(deadline, execution) => match result {
-                Ok(response) => response,
-                Err(_) => local_error(Some(request_id.clone()), Some(operation.clone()), "RDB-APP-0003", "control", "application request deadline elapsed", submits_command, if submits_command { "resolve_with_same_idempotency_key" } else { "retry" }),
-            },
-            changed = cancelled.changed() => {
-                let _ = changed;
+            biased;
+            () = wait_cancelled(&mut cancelled) => {
                 local_error(Some(request_id.clone()), Some(operation.clone()), "RDB-APP-0002", "control", "application request was cancelled", submits_command, if submits_command { "resolve_with_same_idempotency_key" } else { "none" })
             },
-            changed = async {
+            () = async {
                 match parent_cancelled.as_mut() {
-                    Some(cancelled) => cancelled.changed().await,
+                    Some(cancelled) => wait_cancelled(cancelled).await,
                     None => std::future::pending().await,
                 }
             } => {
-                let _ = changed;
                 local_error(Some(request_id.clone()), Some(operation.clone()), "RDB-APP-0002", "control", "application batch was cancelled", submits_command, if submits_command { "resolve_with_same_idempotency_key" } else { "none" })
+            },
+            result = tokio::time::timeout(deadline, execution) => match result {
+                Ok(response) => response,
+                Err(_) => local_error(Some(request_id.clone()), Some(operation.clone()), "RDB-APP-0003", "control", "application request deadline elapsed", submits_command, if submits_command { "resolve_with_same_idempotency_key" } else { "retry" }),
             },
         };
         response
@@ -850,7 +871,7 @@ impl DriverHost {
             let inflight = self.inflight();
             match inflight.get(&target_request_id) {
                 Some(target) => {
-                    let _ = target.cancel.send(true);
+                    target.cancel.send_replace(true);
                     (false, target.command)
                 }
                 None => (true, false),
@@ -861,6 +882,14 @@ impl DriverHost {
             target_request_id,
             terminal,
             outcome_uncertain: uncertain,
+        }
+    }
+
+    /// Cancels every in-flight operation registered on this isolated socket session.
+    pub(crate) fn cancel_all_inflight(&self) {
+        let inflight = self.inflight();
+        for target in inflight.values() {
+            target.cancel.send_replace(true);
         }
     }
 
@@ -926,7 +955,7 @@ impl DriverHost {
                 );
             }
         };
-        let (cancel, cancelled) = watch::channel(false);
+        let (cancel, mut cancelled) = watch::channel(false);
         {
             let mut inflight = self.inflight();
             if inflight.contains_key(&request_id) {
@@ -953,67 +982,115 @@ impl DriverHost {
             request_id: request_id.clone(),
             cancel,
         };
-        let limit = Arc::new(Semaphore::new(usize::try_from(concurrency).unwrap_or(1)));
+        let limit = usize::try_from(concurrency).unwrap_or(1).max(1);
         let mut tasks = tokio::task::JoinSet::new();
         let prefix = request_id.chars().take(96).collect::<String>();
-        for (index, input) in items
+        let mut pending = items
             .into_iter()
             .enumerate()
-            .skip(usize::try_from(checkpoint).unwrap_or(usize::MAX))
-        {
-            let host = self.clone();
-            let permit = limit.clone();
-            let operation = operation.clone();
-            let input_schema_hash = input_schema_hash.clone();
-            let options = options.clone();
-            let cancelled = cancelled.clone();
-            let item_request_id = format!("{prefix}.{index}");
-            tasks.spawn(async move {
-                let _permit = permit.acquire_owned().await.ok();
-                let response = host
-                    .invoke_with_parent_cancellation(
-                        DriverRequest::Invoke {
-                            request_id: item_request_id,
-                            operation,
-                            input_schema_hash,
-                            input,
-                            options,
-                        },
-                        Some(cancelled),
-                    )
-                    .await;
-                (index, response)
-            });
-        }
+            .skip(usize::try_from(checkpoint).unwrap_or(usize::MAX));
         let mut completed = BTreeMap::new();
-        while let Some(joined) = tasks.join_next().await {
-            if let Ok((index, response)) = joined {
-                completed.insert(index, response);
+        let mut dispatched = BTreeSet::new();
+        let mut batch_cancelled = false;
+
+        loop {
+            if *cancelled.borrow_and_update() {
+                batch_cancelled = true;
+                break;
+            }
+            while tasks.len() < limit {
+                if *cancelled.borrow_and_update() {
+                    batch_cancelled = true;
+                    break;
+                }
+                let Some((index, input)) = pending.next() else {
+                    break;
+                };
+                dispatched.insert(index);
+                let host = self.clone();
+                let operation = operation.clone();
+                let input_schema_hash = input_schema_hash.clone();
+                let options = options.clone();
+                let item_cancelled = cancelled.clone();
+                let item_request_id = format!("{prefix}.{index}");
+                tasks.spawn(async move {
+                    let response = host
+                        .invoke_with_parent_cancellation(
+                            DriverRequest::Invoke {
+                                request_id: item_request_id,
+                                operation,
+                                input_schema_hash,
+                                input,
+                                options,
+                            },
+                            Some(item_cancelled),
+                        )
+                        .await;
+                    (index, response)
+                });
+            }
+            if batch_cancelled || tasks.is_empty() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = wait_cancelled(&mut cancelled) => {
+                    batch_cancelled = true;
+                    break;
+                }
+                joined = tasks.join_next() => {
+                    if let Some(Ok((index, response))) = joined {
+                        dispatched.remove(&index);
+                        completed.insert(index, response);
+                    }
+                }
+            }
+        }
+        if batch_cancelled {
+            tasks.abort_all();
+            while let Some(joined) = tasks.join_next().await {
+                if let Ok((index, response)) = joined {
+                    dispatched.remove(&index);
+                    completed.insert(index, response);
+                }
             }
         }
         let checkpoint_usize = usize::try_from(checkpoint).unwrap_or(0);
         let total_usize = usize::try_from(total).unwrap_or(0);
         for index in checkpoint_usize..total_usize {
-            completed
-                .entry(index)
-                .or_insert_with(|| DriverResponse::Error {
-                    request_id: Some(format!("{prefix}.{index}")),
-                    code: "RDB-UNCERTAIN-0101".to_owned(),
-                    category: "uncertainty".to_owned(),
-                    operation: Some(operation.clone()),
-                    symbol_path: Vec::new(),
-                    authorization_diagnostic: None,
-                    idempotency_diagnostic: None,
-                    resource: None,
-                    contract_lineage: None,
-                    contract_version: None,
-                    trace_id: None,
-                    incident_id: None,
-                    message: "the RiffDB driver batch item terminated unexpectedly".to_owned(),
-                    retryability: "not_retryable".to_owned(),
-                    recovery_action: "resolve_with_same_idempotency_key".to_owned(),
-                    outcome_uncertain: true,
-                });
+            let was_dispatched = dispatched.contains(&index);
+            completed.entry(index).or_insert_with(|| {
+                if batch_cancelled && !was_dispatched {
+                    local_error(
+                        Some(format!("{prefix}.{index}")),
+                        Some(operation.clone()),
+                        "RDB-APP-0002",
+                        "control",
+                        "application batch was cancelled before submission",
+                        false,
+                        "none",
+                    )
+                } else {
+                    DriverResponse::Error {
+                        request_id: Some(format!("{prefix}.{index}")),
+                        code: "RDB-UNCERTAIN-0101".to_owned(),
+                        category: "uncertainty".to_owned(),
+                        operation: Some(operation.clone()),
+                        symbol_path: Vec::new(),
+                        authorization_diagnostic: None,
+                        idempotency_diagnostic: None,
+                        resource: None,
+                        contract_lineage: None,
+                        contract_version: None,
+                        trace_id: None,
+                        incident_id: None,
+                        message: "the RiffDB driver batch item terminated unexpectedly".to_owned(),
+                        retryability: "not_retryable".to_owned(),
+                        recovery_action: "resolve_with_same_idempotency_key".to_owned(),
+                        outcome_uncertain: true,
+                    }
+                }
+            });
         }
         let mut next = usize::try_from(checkpoint).unwrap_or(0);
         while completed

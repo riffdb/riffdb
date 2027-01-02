@@ -177,9 +177,14 @@ established local Unix socket sessions.
 > and `allowed_peer_uids` entirely by setting `RIFFDB_ENDPOINT`,
 > `RIFFDB_CREDENTIAL_FILE`, and `RIFFDB_TLS_TRUST_ROOT`. `@riffdb/client` loads
 > the prebuilt platform Rust N-API addon in-process with identical TLS,
-> credential-redaction, retry, and error semantics. Keep the sidecar pattern
-> below for Go applications or when you want strict OS-process isolation between
-> the application and its role credential.
+> credential-redaction, retry, and error semantics. Direct connections verify
+> `database`, `contractLineage`, `contractVersion`, `contractBundleHash`, and
+> `remoteIdentityHash` against `riffdbd`, and fail closed with `RDB-DRIVER-0002`
+> if lock-only assertions (`RIFFDB_ROLE`, `RIFFDB_ROLE_HASH`,
+> `RIFFDB_MANIFEST_HASH`, or `RIFFDB_CATALOG_HASH`) are set — unset those
+> variables when migrating from `riffdb-driverd` to direct TLS, or keep the
+> sidecar pattern below for Go applications, strict OS-process isolation between
+> the application and its role credential, or role/lock identity pinning.
 
 ```mermaid
 flowchart LR

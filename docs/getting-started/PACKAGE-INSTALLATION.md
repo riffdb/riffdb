@@ -21,7 +21,7 @@ not an invitation to run an unverified binary.
 
 | Language | Runtime requirement | CLI + local server (`riffdb`, `riffdbd`, `riffdb-driverd`) | Application runtime |
 |---|---|---|---|
-| TypeScript | Node.js 24+ | `npm install -g @riffdb/cli@0.3.1` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client@0.3.1` *(uses `riffdb-driverd` in `0.3.1`; optional `@riffdb/client-<os>-<arch>` N-API addons for direct TLS without `riffdb-driverd` ship in the next release and are available on `main`)* |
+| TypeScript | Node.js 24+ | `npm install -g @riffdb/cli@0.3.1` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client@0.3.1` *(installs optional platform `@riffdb/client-<os>-<arch>` N-API addons for direct TLS alongside `riffdb-driverd` Unix-socket support)* |
 | Python | **CPython 3.11+** (`cp311-abi3`) | `pip install riffdb-cli==0.3.1` | `pip install riffdb==0.3.1` |
 | Go | Go 1.24+ | signed binary installer / prebuilt archive | `GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.1` (or vendored by `riffdb new --language go`) |
 | Rust | Rust 1.99.1 | prebuilt release archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.1 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.1` |

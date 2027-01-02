@@ -135,11 +135,11 @@ fn encode_hex_32(bytes: &[u8; 32]) -> String {
 }
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
+    if *rx.borrow_and_update() {
         return;
     }
     loop {
-        if rx.changed().await.is_err() || *rx.borrow() {
+        if rx.changed().await.is_err() || *rx.borrow_and_update() {
             return;
         }
     }
@@ -580,7 +580,11 @@ impl NativeTransportInner {
         Ok(())
     }
 
-    fn reserve_in_flight(&self, request_id: &str) -> Result<()> {
+    fn reserve_in_flight(
+        &self,
+        request_id: &str,
+        operation: Option<String>,
+    ) -> Result<Option<String>> {
         if request_id.is_empty() || request_id.len() > 128 {
             return Err(invalid_input("invalid RiffDB native request identity"));
         }
@@ -593,16 +597,32 @@ impl NativeTransportInner {
             return Err(connection_error("RiffDB native transport is closed"));
         }
         if map.len() >= MAX_IN_FLIGHT {
-            return Err(connection_error("RiffDB native transport is over capacity"));
+            let response = local_driver_error(
+                Some(request_id.to_owned()),
+                operation,
+                "RDB-CAPACITY-0101",
+                "capacity",
+                "service is over capacity",
+                false,
+                "retry",
+            );
+            return Ok(Some(serialize_driver_response(&response)?));
         }
         if map.contains_key(request_id) {
-            return Err(invalid_input(
-                "RiffDB native request identity is already in flight",
-            ));
+            let response = local_driver_error(
+                Some(request_id.to_owned()),
+                operation,
+                "RDB-DRIVER-0005",
+                "input",
+                "driver request identity is already in flight",
+                false,
+                "correct_request",
+            );
+            return Ok(Some(serialize_driver_response(&response)?));
         }
         let (cancel_tx, _) = watch::channel(false);
         map.insert(request_id.to_owned(), InFlightEntry::Reserved { cancel_tx });
-        Ok(())
+        Ok(None)
     }
 
     fn finish_in_flight(&self, request_id: &str) {
@@ -1212,9 +1232,17 @@ impl NativeTransport {
 
     /// Synchronously reserves a request slot before invoking an async operation
     /// so immediate `AbortController.abort()` calls can never race dispatch.
+    ///
+    /// Returns `None` on successful reservation, or `Some(driver_response_json)`
+    /// carrying a typed structured refusal (such as `RDB-CAPACITY-0101` or
+    /// `RDB-DRIVER-0005`).
     #[napi]
-    pub fn begin_request(&self, request_id: String) -> Result<()> {
-        self.inner.reserve_in_flight(&request_id)
+    pub fn begin_request(
+        &self,
+        request_id: String,
+        operation: Option<String>,
+    ) -> Result<Option<String>> {
+        self.inner.reserve_in_flight(&request_id, operation)
     }
 
     /// Releases a reserved request slot if dispatch failed synchronously before
@@ -1229,9 +1257,15 @@ impl NativeTransport {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.remove(&request_id)
         };
-        if let Some(InFlightEntry::Running { abort, cancel_tx }) = entry {
-            let _ = cancel_tx.send(true);
-            abort.abort();
+        match entry {
+            Some(InFlightEntry::Reserved { cancel_tx }) => {
+                cancel_tx.send_replace(true);
+            }
+            Some(InFlightEntry::Running { abort, cancel_tx }) => {
+                cancel_tx.send_replace(true);
+                abort.abort();
+            }
+            None => {}
         }
     }
 
@@ -2230,12 +2264,12 @@ impl NativeTransport {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match map.get(&request_id) {
             Some(InFlightEntry::Reserved { cancel_tx }) => {
-                let _ = cancel_tx.send(true);
+                cancel_tx.send_replace(true);
                 true
             }
             Some(InFlightEntry::Running { .. }) => {
                 if let Some(InFlightEntry::Running { abort, cancel_tx }) = map.remove(&request_id) {
-                    let _ = cancel_tx.send(true);
+                    cancel_tx.send_replace(true);
                     abort.abort();
                 }
                 true
@@ -2259,10 +2293,10 @@ impl NativeTransport {
         for entry in entries {
             match entry {
                 InFlightEntry::Reserved { cancel_tx } => {
-                    let _ = cancel_tx.send(true);
+                    cancel_tx.send_replace(true);
                 }
                 InFlightEntry::Running { abort, cancel_tx } => {
-                    let _ = cancel_tx.send(true);
+                    cancel_tx.send_replace(true);
                     abort.abort();
                 }
             }

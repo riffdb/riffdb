@@ -423,6 +423,7 @@ pub(crate) async fn native_node_transport_executes_commands_queries_reactive_and
     let note_4 = uuid_str(9005);
     let missing_note = uuid_str(9099);
     let batch_org_id = uuid_str(9050);
+    let socket_batch_org_id = uuid_str(9051);
     let saga_id = uuid_str(9060);
     let saga_note_id = uuid_str(9061);
 
@@ -447,6 +448,7 @@ pub(crate) async fn native_node_transport_executes_commands_queries_reactive_and
         .env("PARITY_NOTE_4", &note_4)
         .env("PARITY_MISSING_NOTE", &missing_note)
         .env("PARITY_BATCH_ORG_ID", &batch_org_id)
+        .env("PARITY_SOCKET_BATCH_ORG_ID", &socket_batch_org_id)
         .env("PARITY_SAGA_ID", &saga_id)
         .env("PARITY_SAGA_NOTE_ID", &saga_note_id);
 
@@ -583,6 +585,7 @@ const note3 = process.env.PARITY_NOTE_3;
 const note4 = process.env.PARITY_NOTE_4;
 const missingNote = process.env.PARITY_MISSING_NOTE;
 const batchOrgId = process.env.PARITY_BATCH_ORG_ID;
+const socketBatchOrgId = process.env.PARITY_SOCKET_BATCH_ORG_ID;
 const sagaId = process.env.PARITY_SAGA_ID;
 const sagaNoteId = process.env.PARITY_SAGA_NOTE_ID;
 
@@ -998,6 +1001,52 @@ await check("issue-1-batch-shutdown-cancellation", async () => {
   );
 });
 
+// Socket batch shutdown cancellation: Unix-socket riffdb-driverd batches must also stop
+// admitting queued commands on shutdown() instead of draining all 24 items in the background.
+await check("socket-batch-shutdown-cancellation", async () => {
+  const socketBatchTransport = await DriverApplicationTransport.connect({
+    socketPath: driverAppSocket,
+    identity: { role: appRole },
+  });
+  const socketBatchClient = new NativeParityClient(socketBatchTransport);
+  const items = Array.from({ length: 24 }, (_, idx) => ({
+    idempotency_key: `socket-batch-cancel-${idx}`,
+    org_id: socketBatchOrgId,
+    note_id: `00000000-0000-7000-8001-${String(idx + 1).padStart(12, "0")}`,
+    title: `Socket Batch Item ${String(idx).padStart(2, "0")}`,
+  }));
+  const batchPromise = socketBatchClient.createNoteBatch(items, { concurrency: 1 });
+  batchPromise.catch(() => {});
+
+  let seenAtShutdown = 0;
+  for (let probe = 0; probe < 200; probe += 1) {
+    const res = await directClient.listNotes({ org_id: socketBatchOrgId }, { consistency: "admissionHead" });
+    seenAtShutdown = res.value.notes.length;
+    if (seenAtShutdown >= 1) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(seenAtShutdown >= 1, "expected at least 1 socket batch record committed before shutdown");
+  await socketBatchTransport.shutdown();
+
+  let batchErr;
+  try {
+    await batchPromise;
+  } catch (err) {
+    batchErr = err;
+  }
+  assert.ok(
+    batchErr instanceof DriverApplicationError && batchErr.details.code === "RDB-UNCERTAIN-0101",
+    `expected RDB-UNCERTAIN-0101 after shutdown during socket batch, got ${batchErr}`,
+  );
+
+  await new Promise((r) => setTimeout(r, 400));
+  const afterRes = await directClient.listNotes({ org_id: socketBatchOrgId }, { consistency: "admissionHead" });
+  assert.ok(
+    afterRes.value.notes.length < 24 && afterRes.value.notes.length <= seenAtShutdown + 2,
+    `socket batch continued writing after shutdown: saw ${seenAtShutdown} at shutdown, ${afterRes.value.notes.length}/24 after shutdown`,
+  );
+});
+
 // Issue #4: Native cancellation must register before dispatch (0/60 immediately aborted
 // commands reach HTTP/2 peer) and cancel in-flight unresponsive requests promptly.
 await check("issue-4-cancellation-registration-race", async () => {
@@ -1122,6 +1171,58 @@ await check("issue-4-cancellation-registration-race", async () => {
     );
     const elapsedMs = Date.now() - startedAt;
     assert.ok(elapsedMs < 3_000, `in-flight abort took ${elapsedMs}ms (expected < 3000ms)`);
+
+    // 4c. One-microtask-later abort must not lose cancellation and wait for the 150ms deadline.
+    await check("native-microtask-cancellation-race", async () => {
+      const microtaskStart = Date.now();
+      for (let i = 0; i < 15; i += 1) {
+        const ac = new AbortController();
+        const promise = mockTransport.executeCommand(dummyRequest, 1, {
+          signal: ac.signal,
+          deadlineMillis: 150,
+        });
+        await Promise.resolve();
+        ac.abort();
+        await assert.rejects(promise);
+      }
+      const microtaskElapsedMs = Date.now() - microtaskStart;
+      assert.ok(
+        microtaskElapsedMs < 800,
+        `one-microtask-later aborts lost cancellation and waited for deadlines (${microtaskElapsedMs}ms across 15 iterations)`,
+      );
+    });
+
+    // 4d. Native capacity exhaustion (257th concurrent reservation) must return typed RDB-CAPACITY-0101.
+    await check("native-capacity-exhaustion-typed-error", async () => {
+      const capacityControllers = [];
+      const capacityPromises = [];
+      for (let i = 0; i < 256; i += 1) {
+        const ac = new AbortController();
+        capacityControllers.push(ac);
+        const p = mockTransport.executeCommand(dummyRequest, 1, {
+          signal: ac.signal,
+          deadlineMillis: 30_000,
+        });
+        p.catch(() => {});
+        capacityPromises.push(p);
+      }
+      let capacityErr;
+      try {
+        await mockTransport.executeCommand(dummyRequest, 1, { deadlineMillis: 30_000 });
+      } catch (err) {
+        capacityErr = err;
+      } finally {
+        for (const ac of capacityControllers) ac.abort();
+        await Promise.allSettled(capacityPromises);
+      }
+      assert.ok(
+        capacityErr instanceof DriverApplicationError
+          && capacityErr.details.code === "RDB-CAPACITY-0101"
+          && capacityErr.details.category === "capacity"
+          && capacityErr.details.outcomeUncertain === false,
+        `expected typed DriverApplicationError(RDB-CAPACITY-0101) at 257th reservation, got ${capacityErr}`,
+      );
+    });
   } finally {
     await mockTransport.shutdown();
     for (const s of openStreams) s.close();

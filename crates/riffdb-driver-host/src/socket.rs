@@ -455,11 +455,18 @@ async fn serve_connection(
     }
     let mut operations = JoinSet::new();
     let operation_admission = std::sync::Arc::new(Semaphore::new(MAX_INFLIGHT_PER_CONNECTION));
+    let mut client_disconnected = false;
     loop {
         while operations.try_join_next().is_some() {}
         let request = tokio::select! {
             changed=drain.changed()=>{let _=changed;break;}
-            request=FrameCodec::read_request(&mut reader)=>match request{Ok(request)=>request,Err(_)=>break},
+            request=FrameCodec::read_request(&mut reader)=>match request{
+                Ok(request)=>request,
+                Err(_)=>{
+                    client_disconnected = true;
+                    break;
+                }
+            },
         };
         if matches!(
             (protocol_version, &request),
@@ -563,6 +570,9 @@ async fn serve_connection(
                 }
             }
         }
+    }
+    if client_disconnected {
+        host.cancel_all_inflight();
     }
     if tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while operations.join_next().await.is_some() {}

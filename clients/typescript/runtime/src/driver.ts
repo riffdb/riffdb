@@ -264,6 +264,7 @@ type DriverResponse = Record<string, unknown>;
 interface PendingRequest {
   readonly resolve: (response: DriverResponse) => void;
   readonly reject: (error: Error, uncertain: boolean) => void;
+  readonly cancel?: () => void;
 }
 
 export interface NativeDriverBackend {
@@ -617,8 +618,13 @@ export class DriverApplicationTransport {
     if (this.#closed) return;
     this.#closed = true;
     this.#disconnected = true;
-    this.#fail(new Error("RiffDB driver session closed"), true);
     const socket = this.#socket;
+    if (socket !== undefined && !socket.destroyed) {
+      for (const pending of this.#pending.values()) {
+        pending.cancel?.();
+      }
+    }
+    this.#fail(new Error("RiffDB driver session closed"), true);
     await new Promise<void>((resolve) => {
       if (socket === undefined || socket.destroyed) { resolve(); return; }
       socket.end(resolve);
@@ -776,6 +782,7 @@ export class DriverApplicationTransport {
         reject: (error, uncertain) => reject(
           uncertain && operation !== undefined ? outcomeUnknown(operation) : error,
         ),
+        ...(operation === undefined ? {} : { cancel }),
       });
       deadline.addEventListener("abort", timeout, { once: true });
       signal?.addEventListener("abort", abort, { once: true });

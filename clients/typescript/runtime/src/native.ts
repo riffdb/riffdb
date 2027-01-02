@@ -47,7 +47,7 @@ interface NativeTransportBinding {
   readonly database: string | null;
   readonly role: string | null;
   verifyIdentity(constraintsJson: string): Promise<string>;
-  beginRequest(requestId: string): void;
+  beginRequest(requestId: string, operation?: string | null): string | null;
   abandonRequest(requestId: string): void;
   executeCommand(requestJson: string): Promise<string>;
   executeCommandBatch(requestJson: string): Promise<string>;
@@ -258,7 +258,11 @@ class NativeDriverSession implements NativeDriverBackend {
     // the abort listener before yielding a microtask so same-tick
     // `const p = call({ signal }); controller.abort();` cancels before dispatch
     // and in-flight aborts can never race ahead of Rust registration.
-    this.#binding.beginRequest(requestId);
+    const refusal = this.#binding.beginRequest(requestId, operation);
+    if (refusal !== null) {
+      decodeDriverResponseJson(refusal);
+      throw new Error("RiffDB native transport refused request");
+    }
     let aborted = false;
     const onAbort = (): void => {
       aborted = true;

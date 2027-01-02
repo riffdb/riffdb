@@ -15,8 +15,7 @@ npm install @riffdb/client@0.3.1
 
 On Node.js 24+, connect directly to `riffdbd` over verified TLS using the
 in-process Rust N-API transport without deploying a `riffdb-driverd` sidecar
-container (optional platform addons ship starting in the next release after
-`0.3.1`):
+container:
 
 ```ts
 import { BearerCredential, DriverApplicationTransport } from "@riffdb/client";
@@ -40,7 +39,10 @@ try {
 Or select between `riffdb-driverd` (`RIFFDB_DRIVER_SOCKET`) and direct TLS
 (`RIFFDB_ENDPOINT` + `RIFFDB_CREDENTIAL_FILE` + `RIFFDB_TLS_TRUST_ROOT`)
 automatically from environment variables via
-`DriverApplicationTransport.connectFromEnv()`.
+`DriverApplicationTransport.connectFromEnv()`. Role and lock-hash assertions
+(`RIFFDB_ROLE`, `RIFFDB_ROLE_HASH`, `RIFFDB_MANIFEST_HASH`,
+`RIFFDB_CATALOG_HASH`) require `riffdb-driverd` and fail closed with
+`RDB-DRIVER-0002` on direct connections.
 
 ## Four-step application story
 

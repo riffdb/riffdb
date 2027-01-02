@@ -309,8 +309,13 @@ export class DriverApplicationTransport {
             return;
         this.#closed = true;
         this.#disconnected = true;
-        this.#fail(new Error("RiffDB driver session closed"), true);
         const socket = this.#socket;
+        if (socket !== undefined && !socket.destroyed) {
+            for (const pending of this.#pending.values()) {
+                pending.cancel?.();
+            }
+        }
+        this.#fail(new Error("RiffDB driver session closed"), true);
         await new Promise((resolve) => {
             if (socket === undefined || socket.destroyed) {
                 resolve();
@@ -473,6 +478,7 @@ export class DriverApplicationTransport {
             this.#pending.set(requestId, {
                 resolve,
                 reject: (error, uncertain) => reject(uncertain && operation !== undefined ? outcomeUnknown(operation) : error),
+                ...(operation === undefined ? {} : { cancel }),
             });
             deadline.addEventListener("abort", timeout, { once: true });
             signal?.addEventListener("abort", abort, { once: true });
