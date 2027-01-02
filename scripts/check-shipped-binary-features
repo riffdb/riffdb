@@ -98,6 +98,7 @@ NOT_SHIPPED = {
 SHIPPED_BINARIES = frozenset(
     {"riffdbd", "riffdb", "riffdb-driverd", "riffdb-mcp", "riffdb-builder-mcp", "riffdb-operator"}
 )
+SHIPPED_LIBRARIES = frozenset({"riffdb-client-node-native"})
 CARGO_BUILD = re.compile(r"\bcargo\s+(?:\+\S+\s+)?(build|install|rustc)\b")
 # The same invocation as an argument list: ["cargo", "+1.99.1", "build", ...].
 CARGO_BUILD_LIST = re.compile(r"""["']cargo["']\s*,\s*(?:["']\+[^"']*["']\s*,\s*)?["'](build|install|rustc)["']""")
@@ -149,6 +150,7 @@ def selection(command: str) -> tuple[list[str], list[str]]:
     binaries: list[str] = []
     features: list[str] = []
     paths: list[str] = []
+    lib_target = False
     index = 0
     while index < len(words):
         word = words[index]
@@ -169,6 +171,8 @@ def selection(command: str) -> tuple[list[str], list[str]]:
             index += 1
         elif word == "--bins":
             errors.append("builds every binary instead of naming one")
+        elif word == "--lib":
+            lib_target = True
         elif word in {"--features", "-F"}:
             features.append(following)
             index += 1
@@ -180,7 +184,11 @@ def selection(command: str) -> tuple[list[str], list[str]]:
         errors.append("enables a test-fixtures feature")
     if not packages and not paths:
         errors.append("names no package, so Cargo selects workspace members")
-    if not binaries and "install" not in command:
+    if lib_target and not binaries:
+        for package in packages:
+            if package not in SHIPPED_LIBRARIES:
+                errors.append(f"builds {package} as --lib, which is not a shipped library")
+    elif not binaries and "install" not in command:
         errors.append("names no binary")
     for binary in binaries:
         if binary not in SHIPPED_BINARIES:

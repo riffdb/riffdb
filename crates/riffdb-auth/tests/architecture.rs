@@ -106,6 +106,10 @@ fn reviewed_dependency_owners_and_lock_entries_are_frozen() {
                 "riffdb-api-mcp",
                 "riffdb-auth",
                 "riffdb-cli",
+                // ADR-0454: Node.js N-API transport decodes canonical cursor
+                // and causation-token bytes as standard base64 at the language
+                // boundary.
+                "riffdb-client-node-native",
                 // WP-659's Python packed-result compatibility renders the
                 // existing canonical cursor bytes as standard base64 at the
                 // language boundary.
