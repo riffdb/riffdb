@@ -418,6 +418,11 @@ struct InflightRegistration {
     cancel: watch::Sender<bool>,
 }
 
+pub(crate) struct ReservedInflight {
+    registration: InflightRegistration,
+    cancelled: watch::Receiver<bool>,
+}
+
 impl Drop for InflightRegistration {
     fn drop(&mut self) {
         let mut inflight = self
@@ -731,15 +736,74 @@ impl DriverHost {
         })
     }
 
+    pub(crate) fn submits_command_operation(&self, operation: &str) -> bool {
+        self.inner
+            .catalog
+            .operation(operation)
+            .is_some_and(OperationSpec::submits_command)
+    }
+
+    /// Synchronously reserves an in-flight cancellation identity before spawning
+    /// an async task so an immediately following cancel frame or disconnect can
+    /// never race ahead of registration.
+    pub(crate) fn reserve_inflight(
+        &self,
+        request_id: &str,
+        operation: &str,
+        command: bool,
+    ) -> Result<ReservedInflight, Box<DriverResponse>> {
+        let (cancel, cancelled) = watch::channel(false);
+        {
+            let mut inflight = self.inflight();
+            if inflight.contains_key(request_id) {
+                return Err(Box::new(local_error(
+                    Some(request_id.to_owned()),
+                    Some(operation.to_owned()),
+                    "RDB-DRIVER-0005",
+                    "input",
+                    "driver request identity is already in flight",
+                    false,
+                    "correct_request",
+                )));
+            }
+            inflight.insert(
+                request_id.to_owned(),
+                InflightRequest {
+                    cancel: cancel.clone(),
+                    command,
+                },
+            );
+        }
+        Ok(ReservedInflight {
+            registration: InflightRegistration {
+                inflight: self.inflight.clone(),
+                request_id: request_id.to_owned(),
+                cancel,
+            },
+            cancelled,
+        })
+    }
+
     /// Executes one generated catalog operation with bounded admission and deadline.
     pub async fn invoke(&self, request: DriverRequest) -> DriverResponse {
-        self.invoke_with_parent_cancellation(request, None).await
+        self.invoke_with_parent_cancellation(request, None, None)
+            .await
+    }
+
+    pub(crate) async fn invoke_reserved(
+        &self,
+        request: DriverRequest,
+        reserved: ReservedInflight,
+    ) -> DriverResponse {
+        self.invoke_with_parent_cancellation(request, None, Some(reserved))
+            .await
     }
 
     async fn invoke_with_parent_cancellation(
         &self,
         request: DriverRequest,
         mut parent_cancelled: Option<watch::Receiver<bool>>,
+        reserved: Option<ReservedInflight>,
     ) -> DriverResponse {
         let DriverRequest::Invoke {
             request_id,
@@ -785,6 +849,17 @@ impl DriverHost {
                 "regenerate_bindings",
             );
         }
+        if reserved.as_ref().is_some_and(|r| *r.cancelled.borrow()) {
+            return local_error(
+                Some(request_id),
+                Some(operation),
+                "RDB-APP-0002",
+                "control",
+                "application request was cancelled before submission",
+                false,
+                "none",
+            );
+        }
         if parent_cancelled.as_ref().is_some_and(|rx| *rx.borrow()) {
             return local_error(
                 Some(request_id),
@@ -811,33 +886,27 @@ impl DriverHost {
             }
         };
         let submits_command = spec.submits_command();
-        let (cancel, mut cancelled) = watch::channel(false);
-        {
-            let mut inflight = self.inflight();
-            if inflight.contains_key(&request_id) {
-                return local_error(
-                    Some(request_id),
-                    Some(operation),
-                    "RDB-DRIVER-0005",
-                    "input",
-                    "driver request identity is already in flight",
-                    false,
-                    "correct_request",
-                );
-            }
-            inflight.insert(
-                request_id.clone(),
-                InflightRequest {
-                    cancel: cancel.clone(),
-                    command: submits_command,
-                },
+        let ReservedInflight {
+            registration: _registration,
+            mut cancelled,
+        } = match reserved {
+            Some(reserved) => reserved,
+            None => match self.reserve_inflight(&request_id, &operation, submits_command) {
+                Ok(reserved) => reserved,
+                Err(error) => return *error,
+            },
+        };
+        if *cancelled.borrow() {
+            return local_error(
+                Some(request_id),
+                Some(operation),
+                "RDB-APP-0002",
+                "control",
+                "application request was cancelled before submission",
+                false,
+                "none",
             );
         }
-        let _registration = InflightRegistration {
-            inflight: self.inflight.clone(),
-            request_id: request_id.clone(),
-            cancel,
-        };
         let deadline = invocation_deadline(
             spec.kind(),
             spec.reactive_action(),
@@ -896,6 +965,22 @@ impl DriverHost {
     /// Executes independently idempotent generated commands with bounded
     /// concurrency and a contiguous resume checkpoint.
     pub async fn batch(&self, request: DriverRequest) -> DriverResponse {
+        self.batch_inner(request, None).await
+    }
+
+    pub(crate) async fn batch_reserved(
+        &self,
+        request: DriverRequest,
+        reserved: ReservedInflight,
+    ) -> DriverResponse {
+        self.batch_inner(request, Some(reserved)).await
+    }
+
+    async fn batch_inner(
+        &self,
+        request: DriverRequest,
+        reserved: Option<ReservedInflight>,
+    ) -> DriverResponse {
         let DriverRequest::Batch {
             request_id,
             operation,
@@ -955,32 +1040,15 @@ impl DriverHost {
                 );
             }
         };
-        let (cancel, mut cancelled) = watch::channel(false);
-        {
-            let mut inflight = self.inflight();
-            if inflight.contains_key(&request_id) {
-                return local_error(
-                    Some(request_id),
-                    Some(operation),
-                    "RDB-DRIVER-0005",
-                    "input",
-                    "driver request identity is already in flight",
-                    false,
-                    "correct_request",
-                );
-            }
-            inflight.insert(
-                request_id.clone(),
-                InflightRequest {
-                    cancel: cancel.clone(),
-                    command: true,
-                },
-            );
-        }
-        let _registration = InflightRegistration {
-            inflight: self.inflight.clone(),
-            request_id: request_id.clone(),
-            cancel,
+        let ReservedInflight {
+            registration: _registration,
+            mut cancelled,
+        } = match reserved {
+            Some(reserved) => reserved,
+            None => match self.reserve_inflight(&request_id, &operation, true) {
+                Ok(reserved) => reserved,
+                Err(error) => return *error,
+            },
         };
         let limit = usize::try_from(concurrency).unwrap_or(1).max(1);
         let mut tasks = tokio::task::JoinSet::new();
@@ -1024,6 +1092,7 @@ impl DriverHost {
                                 options,
                             },
                             Some(item_cancelled),
+                            None,
                         )
                         .await;
                     (index, response)

@@ -499,41 +499,89 @@ async fn serve_connection(
             continue;
         }
         match request {
-            DriverRequest::Invoke { .. } => {
+            DriverRequest::Invoke {
+                request_id,
+                operation,
+                input_schema_hash,
+                input,
+                options,
+            } => {
+                let may_have_mutated = host.is_mutating_operation(&operation);
+                let submits_command = host.submits_command_operation(&operation);
+                let reserved = host.reserve_inflight(&request_id, &operation, submits_command);
+                let request = DriverRequest::Invoke {
+                    request_id,
+                    operation,
+                    input_schema_hash,
+                    input,
+                    options,
+                };
                 let Ok(permit) = operation_admission.clone().try_acquire_owned() else {
+                    drop(reserved);
                     let response = local_capacity_error(&request);
                     if responses.send((response, false)).await.is_err() {
                         break;
                     }
                     continue;
                 };
-                let may_have_mutated = match &request {
-                    DriverRequest::Invoke { operation, .. } => {
-                        host.is_mutating_operation(operation)
+                let reserved = match reserved {
+                    Ok(reserved) => reserved,
+                    Err(response) => {
+                        if responses.send((*response, false)).await.is_err() {
+                            break;
+                        }
+                        continue;
                     }
-                    _ => false,
                 };
                 let host = host.clone();
                 let responses = responses.clone();
                 operations.spawn(async move {
                     let _permit = permit;
-                    let response = host.invoke(request).await;
+                    let response = host.invoke_reserved(request, reserved).await;
                     let _ = responses.send((response, may_have_mutated)).await;
                 });
             }
-            DriverRequest::Batch { .. } => {
+            DriverRequest::Batch {
+                request_id,
+                operation,
+                input_schema_hash,
+                items,
+                concurrency,
+                checkpoint,
+                options,
+            } => {
+                let reserved = host.reserve_inflight(&request_id, &operation, true);
+                let request = DriverRequest::Batch {
+                    request_id,
+                    operation,
+                    input_schema_hash,
+                    items,
+                    concurrency,
+                    checkpoint,
+                    options,
+                };
                 let Ok(permit) = operation_admission.clone().try_acquire_owned() else {
+                    drop(reserved);
                     let response = local_capacity_error(&request);
                     if responses.send((response, false)).await.is_err() {
                         break;
                     }
                     continue;
                 };
+                let reserved = match reserved {
+                    Ok(reserved) => reserved,
+                    Err(response) => {
+                        if responses.send((*response, false)).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 let host = host.clone();
                 let responses = responses.clone();
                 operations.spawn(async move {
                     let _permit = permit;
-                    let response = host.batch(request).await;
+                    let response = host.batch_reserved(request, reserved).await;
                     let _ = responses.send((response, true)).await;
                 });
             }
@@ -787,6 +835,174 @@ mod tests {
 
         drain.send(true).expect("request drain");
         serving.await.expect("connection task");
+    }
+
+    async fn read_response(stream: &mut UnixStream) -> DriverResponse {
+        let mut prefix = [0_u8; 4];
+        stream
+            .read_exact(&mut prefix)
+            .await
+            .expect("read response prefix");
+        let length = usize::try_from(u32::from_be_bytes(prefix)).expect("frame length");
+        let mut body = vec![0_u8; length];
+        stream
+            .read_exact(&mut body)
+            .await
+            .expect("read response body");
+        let mut frame = prefix.to_vec();
+        frame.extend_from_slice(&body);
+        FrameCodec::decode_response(&frame).expect("response frame")
+    }
+
+    fn batch_request_for_socket_test(request_id: &str) -> DriverRequest {
+        let catalog = ApplicationCatalog::from_exact_artifacts(
+            include_bytes!("../../../examples/agent-alpha/riffdb.application.lock.json"),
+            include_bytes!("../../../examples/agent-alpha/generated/riffdb.application.exact.json"),
+            include_bytes!("../../../examples/agent-alpha/generated/mcp/tools.json"),
+            "default",
+            "AgentAlphaApplication",
+        )
+        .expect("catalog");
+        let spec = catalog
+            .operation("agent_alpha_create_item")
+            .expect("agent_alpha_create_item command");
+        let items = (0..4)
+            .map(|idx| {
+                std::collections::BTreeMap::from([
+                    (
+                        "idempotency_key".to_owned(),
+                        crate::DriverValue::String(format!("{request_id}-k-{idx}")),
+                    ),
+                    (
+                        "item_id".to_owned(),
+                        crate::DriverValue::Uuid(format!(
+                            "018f0f8b-7c6d-7e31-8a4f-2c2d37a5{:04}",
+                            idx + 1
+                        )),
+                    ),
+                    (
+                        "title".to_owned(),
+                        crate::DriverValue::String(format!("Item {idx}")),
+                    ),
+                ])
+            })
+            .collect();
+        DriverRequest::Batch {
+            request_id: request_id.to_owned(),
+            operation: spec.public_name().to_owned(),
+            input_schema_hash: spec.input_schema_hash(),
+            items,
+            concurrency: 1,
+            checkpoint: 0,
+            options: crate::InvokeOptions {
+                deadline_millis: 30_000,
+                maximum_attempts: 1,
+                read_after_commit: None,
+                cursor: None,
+                query_consistency: None,
+                accept_compact_result: false,
+                accept_packed_result: false,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn immediate_batch_cancel_and_disconnect_admit_zero_items() {
+        // 1. Back-to-back Batch + Cancel in a single write buffer must cancel before any item is admitted.
+        let (host, handshake) = host_and_handshake();
+        let batch_req = batch_request_for_socket_test("imm-batch-cancel");
+        let cancel_req = DriverRequest::Cancel {
+            request_id: "imm-cancel-1".to_owned(),
+            target_request_id: "imm-batch-cancel".to_owned(),
+        };
+        let (mut client, server) = UnixStream::pair().expect("local stream pair");
+        let (drain, receiver) = watch::channel(false);
+        let (queue, _deliveries) = tokio::sync::mpsc::channel(1);
+        let rejections = super::RejectionSender {
+            queue,
+            dropped: std::sync::Arc::default(),
+            owner_uid: 0,
+            allowed_peer_uids: [0; super::MAX_ALLOWED_PEER_UIDS],
+            allowed_peer_uid_count: 0,
+        };
+        let serving = tokio::spawn(serve_connection(server, host, receiver, rejections, None));
+
+        assert!(matches!(
+            exchange(&mut client, &handshake).await,
+            DriverResponse::Handshake { .. }
+        ));
+        let mut combined = FrameCodec::encode_request(&batch_req).expect("batch frame");
+        combined.extend_from_slice(&FrameCodec::encode_request(&cancel_req).expect("cancel frame"));
+        client
+            .write_all(&combined)
+            .await
+            .expect("write combined frames");
+
+        let mut saw_cancelled = false;
+        let mut saw_batch = false;
+        for _ in 0..2 {
+            match read_response(&mut client).await {
+                DriverResponse::Cancelled {
+                    target_request_id,
+                    terminal,
+                    ..
+                } => {
+                    assert_eq!(target_request_id, "imm-batch-cancel");
+                    assert!(!terminal, "cancel must hit reserved batch registration");
+                    saw_cancelled = true;
+                }
+                DriverResponse::BatchResult {
+                    checkpoint, items, ..
+                } => {
+                    assert_eq!(checkpoint, 0);
+                    assert_eq!(items.len(), 4);
+                    for item in items {
+                        assert!(matches!(
+                            item.outcome,
+                            crate::DriverBatchOutcome::Error {
+                                ref code,
+                                outcome_uncertain: false,
+                                ..
+                            } if code == "RDB-APP-0002"
+                        ));
+                    }
+                    saw_batch = true;
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        assert!(saw_cancelled && saw_batch);
+        drain.send(true).expect("request drain");
+        serving.await.expect("connection task");
+
+        // 2. Batch followed immediately by EOF disconnect must cancel synchronously and exit promptly.
+        let (host, handshake) = host_and_handshake();
+        let batch_req = batch_request_for_socket_test("imm-batch-eof");
+        let (mut client, server) = UnixStream::pair().expect("local stream pair");
+        let (_drain, receiver) = watch::channel(false);
+        let (queue, _deliveries) = tokio::sync::mpsc::channel(1);
+        let rejections = super::RejectionSender {
+            queue,
+            dropped: std::sync::Arc::default(),
+            owner_uid: 0,
+            allowed_peer_uids: [0; super::MAX_ALLOWED_PEER_UIDS],
+            allowed_peer_uid_count: 0,
+        };
+        let serving = tokio::spawn(serve_connection(server, host, receiver, rejections, None));
+
+        assert!(matches!(
+            exchange(&mut client, &handshake).await,
+            DriverResponse::Handshake { .. }
+        ));
+        client
+            .write_all(&FrameCodec::encode_request(&batch_req).expect("batch frame"))
+            .await
+            .expect("write batch frame");
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), serving)
+            .await
+            .expect("socket connection must terminate promptly on immediate EOF after batch")
+            .expect("connection task");
     }
 
     const QUIET_REJECTION_CHILD: &str = "RIFFDB_DH_QUIET_REJECTION_CHILD";

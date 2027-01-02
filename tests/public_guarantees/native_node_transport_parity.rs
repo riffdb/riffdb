@@ -1047,6 +1047,90 @@ await check("socket-batch-shutdown-cancellation", async () => {
   );
 });
 
+// Socket immediate shutdown registration race: submitting a batch and calling shutdown()
+// immediately (before the first item commits) must not race ahead of host cancellation
+// registration and commit all 12 items.
+await check("socket-batch-immediate-shutdown-race", async () => {
+  const sessionCount = 20;
+  const itemsPerBatch = 12;
+  const sessionOrgs = [];
+  for (let s = 0; s < sessionCount; s += 1) {
+    const sessOrgId = `00000000-0000-7000-8100-${String(s + 1).padStart(12, "0")}`;
+    sessionOrgs.push(sessOrgId);
+    const t = await DriverApplicationTransport.connect({
+      socketPath: driverAppSocket,
+      identity: { role: appRole },
+    });
+    const c = new NativeParityClient(t);
+    const items = Array.from({ length: itemsPerBatch }, (_, idx) => ({
+      idempotency_key: `imm-shutdown-${s}-${idx}`,
+      org_id: sessOrgId,
+      note_id: `00000000-0000-7000-8101-${String(s * 100 + idx + 1).padStart(12, "0")}`,
+      title: `Immediate Shutdown ${s}-${idx}`,
+    }));
+    const pending = c.createNoteBatch(items, { concurrency: 1 });
+    pending.catch(() => {});
+    await t.shutdown();
+  }
+  await new Promise((r) => setTimeout(r, 350));
+  let batchesWithExcessWrites = 0;
+  let maxCommitted = 0;
+  for (const sessOrgId of sessionOrgs) {
+    const res = await directClient.listNotes({ org_id: sessOrgId }, { consistency: "admissionHead" });
+    const count = res.value.notes.length;
+    if (count > maxCommitted) maxCommitted = count;
+    if (count > 1) batchesWithExcessWrites += 1;
+  }
+  assert.equal(
+    batchesWithExcessWrites,
+    0,
+    `immediate shutdown lost cancellation registration: ${batchesWithExcessWrites}/${sessionCount} batches committed >1 item (max ${maxCommitted}/${itemsPerBatch})`,
+  );
+});
+
+// Socket immediate AbortSignal on lower-level transport.batch() must cancel synchronously
+// before host admits queued items (not commit all 12 items).
+await check("socket-batch-immediate-abort-signal-race", async () => {
+  const sampleReq = generated.createNote({
+    idempotency_key: "sample",
+    org_id: orgId,
+    note_id: note1,
+    title: "Sample",
+  });
+  const op = sampleReq.driverOperation;
+  const iterations = 8;
+  const itemsPerBatch = 12;
+  const batchOrgs = [];
+  for (let s = 0; s < iterations; s += 1) {
+    const abortOrgId = `00000000-0000-7000-8200-${String(s + 1).padStart(12, "0")}`;
+    batchOrgs.push(abortOrgId);
+    const wireItems = Array.from({ length: itemsPerBatch }, (_, idx) => ({
+      idempotency_key: { type: "string", value: `imm-abort-${s}-${idx}` },
+      org_id: { type: "uuid", value: abortOrgId },
+      note_id: { type: "uuid", value: `00000000-0000-7000-8201-${String(s * 100 + idx + 1).padStart(12, "0")}` },
+      title: { type: "string", value: `Immediate Abort ${s}-${idx}` },
+    }));
+    const ac = new AbortController();
+    const pending = socketTransport.batch(op, wireItems, 1, 0, { signal: ac.signal });
+    ac.abort();
+    await pending.catch(() => {});
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  let batchesWithExcessWrites = 0;
+  let maxCommitted = 0;
+  for (const abortOrgId of batchOrgs) {
+    const res = await directClient.listNotes({ org_id: abortOrgId }, { consistency: "admissionHead" });
+    const count = res.value.notes.length;
+    if (count > maxCommitted) maxCommitted = count;
+    if (count > 1) batchesWithExcessWrites += 1;
+  }
+  assert.equal(
+    batchesWithExcessWrites,
+    0,
+    `immediate AbortSignal on socketTransport.batch() lost cancellation registration: ${batchesWithExcessWrites}/${iterations} batches committed >1 item (max ${maxCommitted}/${itemsPerBatch})`,
+  );
+});
+
 // Issue #4: Native cancellation must register before dispatch (0/60 immediately aborted
 // commands reach HTTP/2 peer) and cancel in-flight unresponsive requests promptly.
 await check("issue-4-cancellation-registration-race", async () => {

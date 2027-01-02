@@ -137,8 +137,11 @@ driver socket, bearer credential, or generated server client to browser
 JavaScript. `CliApplicationTransport` remains a compatibility/debug adapter; new
 generated repositories use the retained host or in-process N-API path.
 
-`AbortSignal` is accepted by generated reactive methods (`EventStreamOptions`,
-`ContextualWorkOptions`, and `LiveQueryOptions` on `*ReactiveClient`) and by
+`AbortSignal` is accepted by generated reactive client methods — event streams
+via `ReactiveConsumerOptions` (`{ signal }`), contextual subscriptions via the
+positional `signal` parameter on `next<Subscription>(parameters, consumerName,
+maximumWaitMs?, signal?)`, and live-query watches via the positional `signal`
+parameter on `watch<Query>(parameters, cursor?, signal?)` — as well as
 lower-level transport methods (`DriverApplicationTransport.invoke`,
 `DriverApplicationTransport.batch`,
 `DriverGeneratedApplicationTransport.executeNamedQuery`, and
