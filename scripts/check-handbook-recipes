@@ -75,6 +75,10 @@ def verify_typescript_handbook(ts_doc_text: str, tmp: pathlib.Path) -> None:
         ROOT / "clients" / "typescript" / "runtime",
         scope_dir / "application",
     )
+    os.symlink(
+        ROOT / "clients" / "typescript" / "runtime",
+        scope_dir / "client",
+    )
     shutil.copy2(
         ROOT / "examples" / "agent-alpha" / "web" / "src" / "generated" / "client.ts",
         gen_dir / "client.ts",
@@ -797,14 +801,17 @@ def run_self_test() -> int:
         tmp = pathlib.Path(raw_tmp)
         os.chmod(tmp, 0o700)
 
-        # Canary 1: mutating @riffdb/application -> @riffdb/client in TS import must fail TypeScript check.
-        bad_ts = ts_doc.replace('from "@riffdb/application"', 'from "@riffdb/client"', 1)
+        # Canary 1: mutating @riffdb/client -> @riffdb/nonexistent in TS import must fail TypeScript check.
+        bad_ts = ts_doc.replace('from "@riffdb/client"', 'from "@riffdb/nonexistent"', 1)
+        if bad_ts == ts_doc:
+            print("self-test failed: could not locate @riffdb/client import in TYPESCRIPT-APPLICATIONS.md", file=sys.stderr)
+            return 1
         try:
             verify_typescript_handbook(bad_ts, tmp / "canary-ts")
         except RuntimeError:
             pass
         else:
-            print("self-test failed: @riffdb/client import was accepted", file=sys.stderr)
+            print("self-test failed: @riffdb/nonexistent import was accepted", file=sys.stderr)
             return 1
 
         # Canary 2: mutating "status":"created" -> "status":"bootstrapped" must fail live bootstrap loop.

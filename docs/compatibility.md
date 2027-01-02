@@ -42,6 +42,18 @@ evidence, not retroactively as caller-version protection. See the
 [write cookbook](contracts/COMMAND-INVARIANT-COOKBOOK.md#declare-the-evidence-for-each-write)
 for the proof limits and supported shapes.
 
+## Three-state `patch<T>` command inputs in contract bundle V28
+
+Contract grammar, executable IR, and bundle format V28 (`ADR-0453`) add closed
+three-state `patch<T>` command inputs and the `apply_patch(patch_input, target)`
+expression for atomic preserve/clear/replace updates on nullable entity fields.
+V28 is strictly additive: contracts that do not declare `patch<T>` continue
+compiling to their predecessor bundle versions with byte-identical hashes and
+identities, while any contract using `patch<T>` requires a V28-capable reader
+and server (older readers reject V28 bundles fail-closed by format version).
+Stored entity state, durable journal envelopes, and public gRPC schemas are
+unchanged.
+
 ## Boundaries
 
 | Boundary | Compatibility policy |
@@ -61,10 +73,13 @@ fixtures, and interface checkpoints are compatibility evidence. The current
 source release also carries:
 
 RiffQL V9, query IR V12, and query-module V12 are additive identities for the
-compiler-declared `Limit<MAX>` page type (and later additive versions through
+compiler-declared `Limit<MAX>` page type; later additive versions through
 RiffQL V14, query IR V18, and query-module V18 cover relationship algebra,
 multi-column `group by` / `having` / `order by`, and event/scalar columnar
-projected queries). Earlier language sources and IR/module artifacts retain
+projected queries; and additive **query IR V19** (`ADR-0452`) encodes direct
+primary-key-prefix ordered range scans (`PrimaryKeyRange`) over fixed-width
+byte-ordered primary-key suffixes without requiring a duplicate secondary index.
+Earlier language sources and IR/module artifacts retain
 their existing writers and strict
 readers. A bounded maximum is immutable operation identity: changing it
 requires module/application rotation and invalidates predecessor cursors, but

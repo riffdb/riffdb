@@ -540,8 +540,9 @@ pub fn parse_in_process_command(source: &str) -> Result<InProcessCommand, Protoc
 
 /// Whether a command input is a saga get, await, cancel, or resume, the
 /// operations that act on an already pinned instance (`ADR-0409` Amendment 1).
+#[doc(hidden)]
 #[must_use]
-pub(crate) fn is_saga_by_identity_input(input: &BTreeMap<String, ApplicationValue>) -> bool {
+pub fn is_saga_by_identity_input(input: &BTreeMap<String, ApplicationValue>) -> bool {
     matches!(
         input.get("__saga_op"),
         Some(ApplicationValue::String(operation))

@@ -70,6 +70,7 @@ pub use reactive_module::{
     canonicalize_reactive_source, compile_reactive_source, decode_and_validate_reactive_module,
     reactive_module_query_dependencies, reactive_query_catalog,
 };
+pub use riffdb_query_compiler::is_primary_key_range_ordered_scalar;
 pub use template_generation::generate_canonical_generation_model;
 pub use tokenized_text_result_set::*;
 
@@ -111,8 +112,9 @@ use std::fmt;
 
 pub use riffdb_query_ir::{
     CompiledReactiveOperationV1, ProjectionResultSetPlanV1, ProjectionResultSetPlanV2,
-    QueryAccessProgramV1, QueryRowLimit, ReactiveModulePlanV1, ReactiveOperationPlanV1,
-    ReactivePredicateNodeV1, ResultSetOutputShapeV1, ResultSetWindowBoundsV2, ResultSetWindowV1,
+    QueryAccessKind, QueryAccessProgramV1, QueryPredicateOperator, QueryRowLimit,
+    ReactiveModulePlanV1, ReactiveOperationPlanV1, ReactivePredicateNodeV1, ResultSetOutputShapeV1,
+    ResultSetWindowBoundsV2, ResultSetWindowV1,
 };
 pub use riffdb_types::{QueryModuleName, QueryModuleVersion};
 

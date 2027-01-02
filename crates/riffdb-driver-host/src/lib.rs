@@ -56,7 +56,7 @@ pub use socket::{
 #[doc(hidden)]
 pub mod in_process {
     pub use riffdb_client_rust::{
-        ApplicationCardinality, ApplicationClientError, ApplicationCommand,
+        ActiveContractIdentity, ApplicationCardinality, ApplicationClientError, ApplicationCommand,
         ApplicationCommandResult, ApplicationContextualBatch, ApplicationContextualReaction,
         ApplicationContract, ApplicationError, ApplicationErrorCode,
         ApplicationEventAcknowledgement, ApplicationEventBatch, ApplicationEventCheckpoint,
@@ -72,6 +72,7 @@ pub mod in_process {
         load_protected_bearer_credential, raise_query_result, raise_value,
     };
 
+    pub use crate::config::compute_remote_identity_hash;
     pub use crate::host::{
         acknowledgements as raise_event_acknowledgements,
         application_error_response as application_error_to_driver_response,
@@ -82,4 +83,5 @@ pub mod in_process {
         take_leases as parse_event_leases,
         vector_inspection_response as vector_inspection_to_driver_response,
     };
+    pub use crate::protocol_core::is_saga_by_identity_input;
 }

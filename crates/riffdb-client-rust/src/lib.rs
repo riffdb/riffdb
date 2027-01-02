@@ -43,6 +43,8 @@ pub use riffdb_proto::{
 };
 pub use riffdb_types::{CanonicalValue, decode_canonical_value};
 
+#[doc(hidden)]
+pub use application::{ActiveContractIdentity, raise_query_result, raise_value};
 pub use application::{
     ApplicationCardinality, ApplicationCatalogFeature, ApplicationCatalogFeatureState,
     ApplicationCatalogFeatureView, ApplicationCatalogPreflight, ApplicationClientError,
@@ -61,8 +63,6 @@ pub use application::{
 pub use application::{
     clear_raised_query_caches_for_test, install_before_raise_query_result_hook_for_test,
 };
-#[doc(hidden)]
-pub use application::{raise_query_result, raise_value};
 pub use capability::{
     BootstrapCapabilityCreateTemplate, CapabilityCreateTemplateError,
     NormalCapabilityCreateTemplate,

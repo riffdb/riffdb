@@ -5977,6 +5977,23 @@ fn is_primary_key_membership_access(
     true
 }
 
+/// Whether a primary-key suffix scalar type uses a byte-order-preserving
+/// fixed-width canonical key codec eligible for `PrimaryKeyRange` ordered scans
+/// (`ADR-0452`, `ADR-0455`).
+#[must_use]
+pub const fn is_primary_key_range_ordered_scalar(tag: ValueTypeTag) -> bool {
+    matches!(
+        tag,
+        ValueTypeTag::Bool
+            | ValueTypeTag::I64
+            | ValueTypeTag::U64
+            | ValueTypeTag::Timestamp
+            | ValueTypeTag::Date
+            | ValueTypeTag::Uuid
+            | ValueTypeTag::Enum
+    )
+}
+
 enum PrimaryKeyRangeMatch {
     Matched(Box<QueryAccessKind>),
     LengthPrefixedSuffix {
@@ -6089,15 +6106,12 @@ fn primary_key_range_access_candidate(
         let Some(field) = entity.field(field_name) else {
             return PrimaryKeyRangeMatch::NotApplicable;
         };
-        match field.value_type().tag() {
-            ValueTypeTag::Bool
-            | ValueTypeTag::I64
-            | ValueTypeTag::U64
-            | ValueTypeTag::Timestamp
-            | ValueTypeTag::Date
-            | ValueTypeTag::Uuid
-            | ValueTypeTag::Enum => {}
-            tag @ (ValueTypeTag::String | ValueTypeTag::Bytes) => {
+        let tag = field.value_type().tag();
+        if is_primary_key_range_ordered_scalar(tag) {
+            continue;
+        }
+        match tag {
+            ValueTypeTag::String | ValueTypeTag::Bytes => {
                 non_ordered_fields.push((field_name.clone(), tag));
             }
             _ => return PrimaryKeyRangeMatch::NotApplicable,

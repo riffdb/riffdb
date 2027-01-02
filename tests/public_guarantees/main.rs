@@ -22,6 +22,7 @@ mod reaction_uncertainty_reexecution;
 mod rolling_client_rollout;
 mod selection_row_policy_agreement;
 mod serving_window_evolution;
+mod streaming_aggregate_order;
 mod support;
 mod uncertainty_and_restart_recovery;
 mod warming_provider_retry;
@@ -247,6 +248,16 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         native_node_transport_parity::native_node_transport_executes_commands_queries_reactive_and_matches_driverd_errors().await?;
         eprintln!(
             "[public_guarantees] native_node_transport_parity passed ({:.2?})",
+            started.elapsed()
+        );
+        executed += 1;
+    }
+
+    if should_run(filter, "streaming_aggregate_order") {
+        let started = Instant::now();
+        streaming_aggregate_order::run().await?;
+        eprintln!(
+            "[public_guarantees] streaming_aggregate_order passed ({:.2?})",
             started.elapsed()
         );
         executed += 1;

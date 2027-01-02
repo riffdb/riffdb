@@ -31,20 +31,20 @@ use riffdb_driver_host::in_process::{
     EventConsumerOptions, LiveQueryCursor, NamedQuery, QueryOptions, StableApplicationClient,
     TraceParent, VectorStateInspection, VectorStateInspectionKind,
     application_error_to_driver_response, command_result_to_driver_response,
-    load_protected_bearer_credential, local_driver_error, parse_event_checkpoint,
-    parse_event_lease, parse_event_leases, query_dispatch_to_driver_response,
-    raise_consumer_public_status, raise_contextual_batch, raise_event_acknowledgements,
-    raise_event_batch, raise_event_mutation_result, raise_live_update,
-    vector_inspection_to_driver_response,
+    compute_remote_identity_hash, is_saga_by_identity_input, load_protected_bearer_credential,
+    local_driver_error, parse_event_checkpoint, parse_event_lease, parse_event_leases,
+    query_dispatch_to_driver_response, raise_consumer_public_status, raise_contextual_batch,
+    raise_event_acknowledgements, raise_event_batch, raise_event_mutation_result,
+    raise_live_update, vector_inspection_to_driver_response,
 };
 use riffdb_driver_host::{
     DriverBatchItem, DriverBatchOutcome, DriverPool, DriverResponse, DriverValue, dispatch_command,
-    dispatch_named_query, lower_driver_value, validate_driver_role_name,
+    dispatch_named_query, lower_driver_value,
 };
 use serde::Deserialize;
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::{Semaphore, oneshot};
-use tokio::task::AbortHandle;
+use tokio::sync::{oneshot, watch};
+use tokio::task::{AbortHandle, JoinSet};
 
 const MAX_BRIDGE_BYTES: usize = 4 * 1_024 * 1_024;
 const MAX_IN_FLIGHT: usize = 256;
@@ -124,16 +124,35 @@ fn decode_hex_nibble(byte: u8) -> std::result::Result<u8, ()> {
     }
 }
 
-fn is_loopback_http_endpoint(endpoint: &str) -> bool {
-    let Some(rest) = endpoint.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.starts_with("[::1]:") || authority == "[::1]" {
-        return true;
+fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0xf)]));
     }
-    let host = authority.split(':').next().unwrap_or("");
-    host == "127.0.0.1" || host == "localhost"
+    out
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() || *rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn loopback_http_authority_host(endpoint: &str) -> Option<&str> {
+    let rest = endpoint.strip_prefix("http://")?;
+    let authority = rest.split('/').next()?;
+    if authority.starts_with("[::1]:") || authority == "[::1]" {
+        return Some("::1");
+    }
+    let host = authority.split(':').next()?;
+    (host == "127.0.0.1" || host == "localhost").then_some(host)
 }
 
 fn validate_tenant(value: &str) -> Result<String> {
@@ -373,8 +392,6 @@ struct ConnectConfig {
     #[serde(default)]
     database: Option<String>,
     #[serde(default)]
-    role: Option<String>,
-    #[serde(default)]
     tenant: Option<String>,
     #[serde(default)]
     trace_parent: Option<String>,
@@ -385,6 +402,28 @@ struct ConnectConfig {
 }
 
 #[derive(Deserialize)]
+struct IdentityConstraintsJson {
+    #[serde(default)]
+    database: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    contract_lineage: Option<String>,
+    #[serde(default)]
+    contract_version: Option<u64>,
+    #[serde(default)]
+    contract_bundle_hash: Option<String>,
+    #[serde(default)]
+    application_manifest_hash: Option<String>,
+    #[serde(default)]
+    operation_catalog_hash: Option<String>,
+    #[serde(default)]
+    role_definition_hash: Option<String>,
+    #[serde(default)]
+    remote_identity_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CommandRequestJson {
     request_id: String,
     contract_lineage: String,
@@ -392,6 +431,8 @@ struct CommandRequestJson {
     command_name: String,
     plan_hash: String,
     input: BTreeMap<String, DriverValue>,
+    #[serde(default)]
+    by_identity: bool,
     #[serde(default = "default_attempts")]
     maximum_attempts: u32,
     #[serde(default = "default_deadline")]
@@ -490,13 +531,43 @@ const fn default_deadline() -> u64 {
     30_000
 }
 
+enum InFlightEntry {
+    /// Synchronously reserved before the async N-API dispatch starts polling.
+    Reserved { cancel_tx: watch::Sender<bool> },
+    /// Spawned Tokio task with both cooperative watch signal and hard abort handle.
+    Running {
+        abort: AbortHandle,
+        cancel_tx: watch::Sender<bool>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedDirectIdentity {
+    database_alias: String,
+    contract_lineage: String,
+    pinned_version: Option<u64>,
+    pinned_bundle_hash: Option<String>,
+}
+
+struct InFlightCleanupGuard {
+    inner: Arc<NativeTransportInner>,
+    request_id: String,
+}
+
+impl Drop for InFlightCleanupGuard {
+    fn drop(&mut self) {
+        self.inner.finish_in_flight(&self.request_id);
+    }
+}
+
 struct NativeTransportInner {
     pool: DriverPool,
     metadata: CallMetadata,
     database: Option<String>,
-    role: Option<String>,
     tenant: Option<String>,
-    in_flight: Mutex<BTreeMap<String, AbortHandle>>,
+    remote_identity_hash: String,
+    verified_identity: Mutex<Option<VerifiedDirectIdentity>>,
+    in_flight: Mutex<BTreeMap<String, InFlightEntry>>,
     watches: Mutex<BTreeMap<String, (LiveQueryCursor, ApplicationLiveQueryStream)>>,
     closed: AtomicBool,
 }
@@ -509,19 +580,28 @@ impl NativeTransportInner {
         Ok(())
     }
 
-    fn register_in_flight(
-        &self,
-        request_id: &str,
-        handle: AbortHandle,
-    ) -> std::result::Result<(), ()> {
+    fn reserve_in_flight(&self, request_id: &str) -> Result<()> {
+        if request_id.is_empty() || request_id.len() > 128 {
+            return Err(invalid_input("invalid RiffDB native request identity"));
+        }
+        self.ensure_open()?;
         let mut map = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.len() >= MAX_IN_FLIGHT || map.contains_key(request_id) {
-            return Err(());
+        if self.closed.load(Ordering::Acquire) {
+            return Err(connection_error("RiffDB native transport is closed"));
         }
-        map.insert(request_id.to_owned(), handle);
+        if map.len() >= MAX_IN_FLIGHT {
+            return Err(connection_error("RiffDB native transport is over capacity"));
+        }
+        if map.contains_key(request_id) {
+            return Err(invalid_input(
+                "RiffDB native request identity is already in flight",
+            ));
+        }
+        let (cancel_tx, _) = watch::channel(false);
+        map.insert(request_id.to_owned(), InFlightEntry::Reserved { cancel_tx });
         Ok(())
     }
 
@@ -531,6 +611,64 @@ impl NativeTransportInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.remove(request_id);
+    }
+
+    fn verified_identity(&self) -> Option<VerifiedDirectIdentity> {
+        self.verified_identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn check_operation_identity(
+        &self,
+        request_id: &str,
+        operation: &str,
+        contract_lineage: &str,
+        expected_version: Option<u64>,
+        expected_bundle_hash: Option<&str>,
+    ) -> std::result::Result<(), Box<DriverResponse>> {
+        let Some(verified) = self.verified_identity() else {
+            return Err(Box::new(local_driver_error(
+                Some(request_id.to_owned()),
+                Some(operation.to_owned()),
+                "RDB-DRIVER-0001",
+                "protocol",
+                "driver session handshake is required before invoking operations",
+                false,
+                "restart_handshake",
+            )));
+        };
+        let mut mismatched = Vec::new();
+        if contract_lineage != verified.contract_lineage {
+            mismatched.push("contract_lineage");
+        }
+        if let (Some(pinned), Some(requested)) = (verified.pinned_version, expected_version)
+            && pinned != requested
+        {
+            mismatched.push("contract_version");
+        }
+        if let (Some(pinned), Some(requested)) =
+            (verified.pinned_bundle_hash.as_deref(), expected_bundle_hash)
+            && pinned != requested
+        {
+            mismatched.push("contract_bundle_hash");
+        }
+        if !mismatched.is_empty() {
+            return Err(Box::new(local_driver_error(
+                Some(request_id.to_owned()),
+                Some(operation.to_owned()),
+                "RDB-DRIVER-0002",
+                "identity",
+                &format!(
+                    "driver application identity does not match (mismatched: {})",
+                    mismatched.join(", ")
+                ),
+                false,
+                "regenerate_bindings",
+            )));
+        }
+        Ok(())
     }
 
     fn watch_key(module_hash: &str, operation_name: &str) -> String {
@@ -579,51 +717,119 @@ impl NativeTransportInner {
         watches.insert(key, (cursor, stream));
     }
 
-    async fn run_cancellable<F>(
+    async fn run_cancellable<M, F>(
         self: &Arc<Self>,
         request_id: String,
         operation: String,
         is_command: bool,
         deadline_millis: u64,
-        future: F,
+        make_future: M,
     ) -> Result<String>
     where
+        M: FnOnce(watch::Receiver<bool>) -> F,
         F: std::future::Future<Output = DriverResponse> + Send + 'static,
     {
-        self.ensure_open()?;
         let rt = runtime()?;
         let (tx, rx) = oneshot::channel::<DriverResponse>();
-        let inner = Arc::clone(self);
-        let req_id_for_cleanup = request_id.clone();
-        let req_id_for_timeout = request_id.clone();
-        let op_for_timeout = operation.clone();
         let bounded_deadline = deadline_millis.clamp(
             1,
             MAX_DEADLINE_MILLIS + REACTIVE_PROCESSING_ALLOWANCE_MILLIS,
         );
 
-        let join_handle = rt.spawn(async move {
-            let response =
-                match tokio::time::timeout(Duration::from_millis(bounded_deadline), future).await {
-                    Ok(resp) => resp,
-                    Err(_) => deadline_error(req_id_for_timeout, &op_for_timeout, is_command),
-                };
-            inner.finish_in_flight(&req_id_for_cleanup);
-            let _ = tx.send(response);
-        });
+        // Transition Reserved -> Running (or create Running) atomically while
+        // holding `in_flight` BEFORE spawning any Tokio task, eliminating the
+        // cancellation registration race.
+        {
+            let mut map = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.closed.load(Ordering::Acquire) {
+                map.remove(&request_id);
+                return Err(connection_error("RiffDB native transport is closed"));
+            }
+            let cancel_tx = match map.remove(&request_id) {
+                Some(InFlightEntry::Reserved { cancel_tx }) => {
+                    if *cancel_tx.borrow() {
+                        // Cancelled synchronously before dispatch; zero wire work.
+                        return serialize_driver_response(&local_driver_error(
+                            Some(request_id),
+                            Some(operation),
+                            "RDB-APP-0002",
+                            "control",
+                            "application request was cancelled before submission",
+                            false,
+                            "none",
+                        ));
+                    }
+                    cancel_tx
+                }
+                Some(existing @ InFlightEntry::Running { .. }) => {
+                    map.insert(request_id.clone(), existing);
+                    return serialize_driver_response(&local_driver_error(
+                        Some(request_id),
+                        Some(operation),
+                        "RDB-DRIVER-0005",
+                        "input",
+                        "driver request identity is already in flight",
+                        false,
+                        "correct_request",
+                    ));
+                }
+                None => {
+                    if map.len() >= MAX_IN_FLIGHT {
+                        return serialize_driver_response(&local_driver_error(
+                            Some(request_id),
+                            Some(operation),
+                            "RDB-CAPACITY-0101",
+                            "capacity",
+                            "service is over capacity",
+                            false,
+                            "retry",
+                        ));
+                    }
+                    let (cancel_tx, _) = watch::channel(false);
+                    cancel_tx
+                }
+            };
 
-        let abort_handle = join_handle.abort_handle();
-        if self.register_in_flight(&request_id, abort_handle).is_err() {
-            join_handle.abort();
-            return serialize_driver_response(&local_driver_error(
-                Some(request_id),
-                Some(operation),
-                "RDB-CAPACITY-0101",
-                "capacity",
-                "service is over capacity",
-                false,
-                "retry",
-            ));
+            let mut cancel_rx_outer = cancel_tx.subscribe();
+            let cancel_rx_inner = cancel_tx.subscribe();
+            let future = make_future(cancel_rx_inner);
+            let cleanup = InFlightCleanupGuard {
+                inner: Arc::clone(self),
+                request_id: request_id.clone(),
+            };
+            let req_id_for_timeout = request_id.clone();
+            let op_for_timeout = operation.clone();
+            let join_handle = rt.spawn(async move {
+                let _cleanup = cleanup;
+                let response = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx_outer) => {
+                        if is_command {
+                            outcome_unknown_error(req_id_for_timeout, &op_for_timeout)
+                        } else {
+                            cancelled_query_error(req_id_for_timeout, &op_for_timeout)
+                        }
+                    }
+                    timed = tokio::time::timeout(Duration::from_millis(bounded_deadline), future) => {
+                        match timed {
+                            Ok(resp) => resp,
+                            Err(_) => deadline_error(req_id_for_timeout, &op_for_timeout, is_command),
+                        }
+                    }
+                };
+                let _ = tx.send(response);
+            });
+
+            map.insert(
+                request_id.clone(),
+                InFlightEntry::Running {
+                    abort: join_handle.abort_handle(),
+                    cancel_tx,
+                },
+            );
         }
 
         let response = match rx.await {
@@ -698,13 +904,6 @@ impl NativeTransport {
                 .map_err(|_| invalid_input("invalid RiffDB trace_parent"))?;
             metadata = metadata.with_trace_parent(tp);
         }
-        let validated_role = config
-            .role
-            .as_deref()
-            .filter(|r| !r.is_empty())
-            .map(validate_driver_role_name)
-            .transpose()
-            .map_err(|_| invalid_input("invalid RiffDB role name"))?;
         let validated_tenant = config
             .tenant
             .as_deref()
@@ -717,7 +916,7 @@ impl NativeTransport {
         let tls_server_name = config.tls_server_name.filter(|v| !v.is_empty());
 
         let rt = runtime()?;
-        let (tx, rx) = oneshot::channel::<Result<DriverPool>>();
+        let (tx, rx) = oneshot::channel::<Result<(DriverPool, String)>>();
         rt.spawn(async move {
             let pool_result = async {
                 if endpoint.starts_with("https://") {
@@ -745,15 +944,23 @@ impl NativeTransport {
                         streams_nz,
                     )
                     .map_err(|_| invalid_input("invalid RiffDB TLS configuration"))?;
-                    DriverPool::connect_verified_tls(&tls)
+                    let remote_identity_hash = compute_remote_identity_hash(
+                        &endpoint,
+                        &tls.expected_server_identity().as_str(),
+                    );
+                    let pool = DriverPool::connect_verified_tls(&tls)
                         .await
-                        .map_err(|_| connection_error("failed to connect verified TLS RiffDB peer"))
-                } else if is_loopback_http_endpoint(&endpoint) {
+                        .map_err(|_| {
+                            connection_error("failed to connect verified TLS RiffDB peer")
+                        })?;
+                    Ok((pool, remote_identity_hash))
+                } else if let Some(host) = loopback_http_authority_host(&endpoint) {
                     if tls_trust_root.is_some() || tls_server_name.is_some() {
                         return Err(invalid_input(
                             "TLS trust root or server name requires an https:// RiffDB endpoint",
                         ));
                     }
+                    let remote_identity_hash = compute_remote_identity_hash(&endpoint, host);
                     let count = usize::try_from(pool_connections_nz.get()).unwrap_or(1);
                     let streams = usize::try_from(streams_nz.get()).unwrap_or(64);
                     let mut clients = Vec::with_capacity(count);
@@ -765,8 +972,10 @@ impl NativeTransport {
                             })?;
                         clients.push(client);
                     }
-                    DriverPool::from_in_process_clients(clients, count.saturating_mul(streams))
-                        .map_err(|_| invalid_input("invalid RiffDB pool configuration"))
+                    let pool =
+                        DriverPool::from_in_process_clients(clients, count.saturating_mul(streams))
+                            .map_err(|_| invalid_input("invalid RiffDB pool configuration"))?;
+                    Ok((pool, remote_identity_hash))
                 } else {
                     Err(invalid_input(
                         "RiffDB endpoint must use https:// (or http:// on loopback for local development)",
@@ -777,7 +986,7 @@ impl NativeTransport {
             let _ = tx.send(pool_result);
         });
 
-        let pool = rx
+        let (pool, remote_identity_hash) = rx
             .await
             .map_err(|_| connection_error("RiffDB connect task aborted"))??;
 
@@ -786,13 +995,244 @@ impl NativeTransport {
                 pool,
                 metadata,
                 database: validated_db,
-                role: validated_role,
                 tenant: validated_tenant,
+                remote_identity_hash,
+                verified_identity: Mutex::new(None),
                 in_flight: Mutex::new(BTreeMap::new()),
                 watches: Mutex::new(BTreeMap::new()),
                 closed: AtomicBool::new(false),
             }),
         })
+    }
+
+    /// Verifies caller-supplied identity assertions against the authoritative
+    /// remote contract (`GetActiveContract` / `GetContractVersion`) and fails
+    /// closed with `RDB-DRIVER-0002` on any mismatch or unverifiable assertion.
+    #[napi]
+    pub async fn verify_identity(&self, constraints_json: String) -> Result<String> {
+        let constraints: IdentityConstraintsJson = parse_bounded_json(&constraints_json)?;
+        self.inner.ensure_open()?;
+        let inner = Arc::clone(&self.inner);
+        let rt = runtime()?;
+        let (tx, rx) = oneshot::channel::<DriverResponse>();
+        rt.spawn(async move {
+            let response = async move {
+                let mut unverified = Vec::new();
+                if constraints
+                    .role
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    unverified.push("role");
+                }
+                if constraints
+                    .role_definition_hash
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    unverified.push("role_definition_hash");
+                }
+                if constraints
+                    .application_manifest_hash
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    unverified.push("application_manifest_hash");
+                }
+                if constraints
+                    .operation_catalog_hash
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    unverified.push("operation_catalog_hash");
+                }
+
+                let Ok((mut client, _permit)) = inner.pool.try_admit_in_process() else {
+                    return local_driver_error(
+                        Some("handshake".to_owned()),
+                        None,
+                        "RDB-CAPACITY-0101",
+                        "capacity",
+                        "service is over capacity",
+                        false,
+                        "retry",
+                    );
+                };
+                let metadata = metadata_with_deadline(&inner.metadata, 10_000);
+                let requested_version = constraints.contract_version.filter(|v| *v > 0);
+                let active = match client
+                    .describe_active_contract_identity(requested_version, &metadata)
+                    .await
+                {
+                    Ok(Some(active)) => active,
+                    Ok(None) => {
+                        return local_driver_error(
+                            Some("handshake".to_owned()),
+                            None,
+                            "RDB-DRIVER-0002",
+                            "identity",
+                            "driver application identity does not match (no active contract deployed)",
+                            false,
+                            "regenerate_bindings",
+                        );
+                    }
+                    Err(err) => {
+                        return application_error_to_driver_response(
+                            "handshake".to_owned(),
+                            "handshake",
+                            err,
+                            false,
+                        );
+                    }
+                };
+
+                let bundle_hash_hex = encode_hex_32(&active.bundle_hash);
+                let mut mismatched = Vec::new();
+                if let Some(expected_db) = constraints.database.as_deref().filter(|v| !v.is_empty())
+                    && expected_db != active.database_alias
+                {
+                    mismatched.push("database");
+                }
+                if let Some(expected_db) = inner.database.as_deref().filter(|v| !v.is_empty())
+                    && expected_db != active.database_alias
+                    && !mismatched.contains(&"database")
+                {
+                    mismatched.push("database");
+                }
+                if let Some(expected_lineage) = constraints
+                    .contract_lineage
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    && expected_lineage != active.contract_lineage
+                {
+                    mismatched.push("contract_lineage");
+                }
+                if let Some(expected_version) = requested_version
+                    && expected_version != active.contract_version
+                {
+                    mismatched.push("contract_version");
+                }
+                if let Some(expected_bundle) = constraints
+                    .contract_bundle_hash
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    && expected_bundle != bundle_hash_hex
+                {
+                    mismatched.push("contract_bundle_hash");
+                }
+                if let Some(expected_remote) = constraints
+                    .remote_identity_hash
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    && expected_remote != inner.remote_identity_hash
+                {
+                    mismatched.push("remote_identity_hash");
+                }
+
+                if !mismatched.is_empty() || !unverified.is_empty() {
+                    let mut parts = Vec::new();
+                    if !mismatched.is_empty() {
+                        parts.push(format!("mismatched: {}", mismatched.join(", ")));
+                    }
+                    if !unverified.is_empty() {
+                        parts.push(format!(
+                            "unverified on direct connection without riffdb-driverd: {}",
+                            unverified.join(", ")
+                        ));
+                    }
+                    return local_driver_error(
+                        Some("handshake".to_owned()),
+                        None,
+                        "RDB-DRIVER-0002",
+                        "identity",
+                        &format!(
+                            "driver application identity does not match ({})",
+                            parts.join("; ")
+                        ),
+                        false,
+                        "regenerate_bindings",
+                    );
+                }
+
+                let pinned_bundle_hash = constraints
+                    .contract_bundle_hash
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .map(|_| bundle_hash_hex.clone());
+                let verified = VerifiedDirectIdentity {
+                    database_alias: active.database_alias.clone(),
+                    contract_lineage: active.contract_lineage.clone(),
+                    pinned_version: requested_version,
+                    pinned_bundle_hash,
+                };
+                *inner
+                    .verified_identity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(verified);
+
+                let fields = BTreeMap::from([
+                    (
+                        "database".to_owned(),
+                        DriverValue::String(active.database_alias),
+                    ),
+                    (
+                        "contract_lineage".to_owned(),
+                        DriverValue::String(active.contract_lineage),
+                    ),
+                    (
+                        "contract_version".to_owned(),
+                        DriverValue::U64(active.contract_version.to_string()),
+                    ),
+                    (
+                        "contract_bundle_hash".to_owned(),
+                        DriverValue::String(bundle_hash_hex),
+                    ),
+                    (
+                        "remote_identity_hash".to_owned(),
+                        DriverValue::String(inner.remote_identity_hash.clone()),
+                    ),
+                ]);
+                DriverResponse::Result {
+                    request_id: "handshake".to_owned(),
+                    value: DriverValue::Record(fields),
+                    application_head: None,
+                    cursor: None,
+                    disposition: None,
+                    replayed: false,
+                }
+            }
+            .await;
+            let _ = tx.send(response);
+        });
+        let response = rx
+            .await
+            .map_err(|_| connection_error("RiffDB handshake task aborted"))?;
+        serialize_driver_response(&response)
+    }
+
+    /// Synchronously reserves a request slot before invoking an async operation
+    /// so immediate `AbortController.abort()` calls can never race dispatch.
+    #[napi]
+    pub fn begin_request(&self, request_id: String) -> Result<()> {
+        self.inner.reserve_in_flight(&request_id)
+    }
+
+    /// Releases a reserved request slot if dispatch failed synchronously before
+    /// reaching the async runtime.
+    #[napi]
+    pub fn abandon_request(&self, request_id: String) {
+        let entry = {
+            let mut map = self
+                .inner
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&request_id)
+        };
+        if let Some(InFlightEntry::Running { abort, cancel_tx }) = entry {
+            let _ = cancel_tx.send(true);
+            abort.abort();
+        }
     }
 
     /// Returns the validated tenant configured on this transport, if any.
@@ -801,16 +1241,19 @@ impl NativeTransport {
         self.inner.tenant.clone()
     }
 
-    /// Returns the validated database alias configured on this transport, if any.
+    /// Returns the verified database alias on this transport, if any.
     #[napi(getter)]
     pub fn database(&self) -> Option<String> {
-        self.inner.database.clone()
+        self.inner
+            .verified_identity()
+            .map(|id| id.database_alias)
+            .or_else(|| self.inner.database.clone())
     }
 
     /// Returns the validated application role configured on this transport, if any.
     #[napi(getter)]
     pub fn role(&self) -> Option<String> {
-        self.inner.role.clone()
+        None
     }
 
     /// Executes one compiled command and returns the exact `DriverResponse` JSON.
@@ -828,7 +1271,7 @@ impl NativeTransport {
                 operation.clone(),
                 true,
                 deadline_millis,
-                async move {
+                move |_cancel_rx| async move {
                     if req.contract_lineage.is_empty() {
                         return application_error_to_driver_response(
                             request_id,
@@ -836,6 +1279,15 @@ impl NativeTransport {
                             ApplicationClientError::InvalidInput,
                             true,
                         );
+                    }
+                    if let Err(err_resp) = inner.check_operation_identity(
+                        &request_id,
+                        &operation,
+                        &req.contract_lineage,
+                        (!req.by_identity).then_some(req.contract_version),
+                        None,
+                    ) {
+                        return *err_resp;
                     }
                     let Ok(plan_hash) = decode_hex_32(&req.plan_hash) else {
                         return application_error_to_driver_response(
@@ -861,9 +1313,22 @@ impl NativeTransport {
                             true,
                         );
                     };
+                    // Only a saga get, await, cancel, or resume may be sent by
+                    // identity (`ADR-0409` Amendment 1).
+                    if req.by_identity && !is_saga_by_identity_input(&lowered) {
+                        return application_error_to_driver_response(
+                            request_id,
+                            &operation,
+                            ApplicationClientError::InvalidInput,
+                            true,
+                        );
+                    }
+                    let expected_version = (!req.by_identity).then_some(req.contract_version);
+                    let expected_identity =
+                        (!req.by_identity).then_some((req.contract_version, plan_hash));
                     let command = match ApplicationCommand::new(
                         req.command_name.clone(),
-                        Some(req.contract_version),
+                        expected_version,
                         lowered,
                     ) {
                         Ok(cmd) => cmd,
@@ -890,7 +1355,7 @@ impl NativeTransport {
                         &metadata,
                         command,
                         attempts,
-                        Some((req.contract_version, plan_hash)),
+                        expected_identity,
                     )
                     .await
                     {
@@ -906,7 +1371,8 @@ impl NativeTransport {
             .await
     }
 
-    /// Executes a bounded-concurrency command batch and returns the exact `DriverResponse::BatchResult` JSON.
+    /// Executes a bounded-concurrency, cancellation-aware command batch and returns
+    /// the exact `DriverResponse::BatchResult` JSON.
     #[napi]
     pub async fn execute_command_batch(&self, request_json: String) -> Result<String> {
         let req: CommandBatchRequestJson = parse_bounded_json(&request_json)?;
@@ -930,7 +1396,7 @@ impl NativeTransport {
                 operation.clone(),
                 true,
                 deadline_millis,
-                async move {
+                move |mut cancel_rx| async move {
                     if req.contract_lineage.is_empty() {
                         return application_error_to_driver_response(
                             request_id,
@@ -938,6 +1404,15 @@ impl NativeTransport {
                             ApplicationClientError::InvalidInput,
                             true,
                         );
+                    }
+                    if let Err(err_resp) = inner.check_operation_identity(
+                        &request_id,
+                        &operation,
+                        &req.contract_lineage,
+                        Some(req.contract_version),
+                        None,
+                    ) {
+                        return *err_resp;
                     }
                     let Ok(plan_hash) = decode_hex_32(&req.plan_hash) else {
                         return application_error_to_driver_response(
@@ -956,61 +1431,82 @@ impl NativeTransport {
                         );
                     };
                     let total = req.items.len();
-                    let gate = Arc::new(Semaphore::new(req.concurrency));
-                    let mut handles = Vec::with_capacity(total.saturating_sub(req.checkpoint));
-                    for (index, item_input) in
-                        req.items.into_iter().enumerate().skip(req.checkpoint)
-                    {
-                        let index_u32 = u32::try_from(index).unwrap_or(u32::MAX);
-                        let gate = Arc::clone(&gate);
-                        let inner = Arc::clone(&inner);
-                        let command_name = req.command_name.clone();
-                        let contract_version = req.contract_version;
-                        let item_req_id = format!("{request_id}.{index}");
-                        let deadline_ms = req.deadline_millis;
-                        handles.push(tokio::spawn(async move {
-                            let Ok(_slot) = gate.acquire_owned().await else {
-                                return DriverBatchItem {
-                                    index: index_u32,
-                                    outcome: driver_response_to_batch_outcome(
-                                        outcome_unknown_error(item_req_id, &command_name),
-                                    ),
-                                };
+                    let expected_count = total.saturating_sub(req.checkpoint);
+                    let mut pending = req.items.into_iter().enumerate().skip(req.checkpoint);
+                    // `JoinSet` automatically aborts every active child task if
+                    // this future is dropped on parent abort, `close()`, or deadline.
+                    let mut tasks: JoinSet<(usize, DriverBatchItem)> = JoinSet::new();
+                    let mut completed: BTreeMap<usize, DriverBatchItem> = BTreeMap::new();
+
+                    while completed.len() < expected_count {
+                        while tasks.len() < req.concurrency {
+                            if *cancel_rx.borrow() || inner.closed.load(Ordering::Acquire) {
+                                tasks.abort_all();
+                                return outcome_unknown_error(request_id, &operation);
+                            }
+                            let Some((index, item_input)) = pending.next() else {
+                                break;
                             };
-                            let response =
-                                match lower_driver_record(item_input).and_then(|lowered| {
-                                    ApplicationCommand::new(
-                                        command_name.clone(),
-                                        Some(contract_version),
-                                        lowered,
-                                    )
-                                }) {
+                            let index_u32 = u32::try_from(index).unwrap_or(u32::MAX);
+                            let inner = Arc::clone(&inner);
+                            let command_name = req.command_name.clone();
+                            let contract_version = req.contract_version;
+                            let item_req_id = format!("{request_id}.{index}");
+                            let deadline_ms = req.deadline_millis;
+                            let mut item_cancel_rx = cancel_rx.clone();
+                            tasks.spawn(async move {
+                                if *item_cancel_rx.borrow()
+                                    || inner.closed.load(Ordering::Acquire)
+                                {
+                                    return (
+                                        index,
+                                        DriverBatchItem {
+                                            index: index_u32,
+                                            outcome: driver_response_to_batch_outcome(
+                                                outcome_unknown_error(item_req_id, &command_name),
+                                            ),
+                                        },
+                                    );
+                                }
+                                let response = match lower_driver_record(item_input).and_then(
+                                    |lowered| {
+                                        ApplicationCommand::new(
+                                            command_name.clone(),
+                                            Some(contract_version),
+                                            lowered,
+                                        )
+                                    },
+                                ) {
                                     Ok(command) => match inner.pool.try_admit_in_process() {
                                         Ok((mut client, _permit)) => {
                                             let metadata = metadata_with_deadline(
                                                 &inner.metadata,
                                                 deadline_ms,
                                             );
-                                            match dispatch_command(
-                                                &mut client,
-                                                &metadata,
-                                                command,
-                                                attempts,
-                                                Some((contract_version, plan_hash)),
-                                            )
-                                            .await
-                                            {
-                                                Ok(result) => command_result_to_driver_response(
-                                                    item_req_id,
-                                                    &command_name,
-                                                    result,
-                                                ),
-                                                Err(err) => application_error_to_driver_response(
-                                                    item_req_id,
-                                                    &command_name,
-                                                    err,
-                                                    true,
-                                                ),
+                                            tokio::select! {
+                                                biased;
+                                                _ = wait_cancelled(&mut item_cancel_rx) => {
+                                                    outcome_unknown_error(item_req_id, &command_name)
+                                                }
+                                                dispatched = dispatch_command(
+                                                    &mut client,
+                                                    &metadata,
+                                                    command,
+                                                    attempts,
+                                                    Some((contract_version, plan_hash)),
+                                                ) => match dispatched {
+                                                    Ok(result) => command_result_to_driver_response(
+                                                        item_req_id,
+                                                        &command_name,
+                                                        result,
+                                                    ),
+                                                    Err(err) => application_error_to_driver_response(
+                                                        item_req_id,
+                                                        &command_name,
+                                                        err,
+                                                        true,
+                                                    ),
+                                                }
                                             }
                                         }
                                         Err(_) => local_driver_error(
@@ -1030,27 +1526,52 @@ impl NativeTransport {
                                         true,
                                     ),
                                 };
-                            DriverBatchItem {
-                                index: index_u32,
-                                outcome: driver_response_to_batch_outcome(response),
+                                (
+                                    index,
+                                    DriverBatchItem {
+                                        index: index_u32,
+                                        outcome: driver_response_to_batch_outcome(response),
+                                    },
+                                )
+                            });
+                        }
+
+                        if tasks.is_empty() {
+                            break;
+                        }
+
+                        tokio::select! {
+                            biased;
+                            _ = wait_cancelled(&mut cancel_rx) => {
+                                tasks.abort_all();
+                                return outcome_unknown_error(request_id, &operation);
                             }
-                        }));
+                            joined = tasks.join_next() => {
+                                match joined {
+                                    Some(Ok((index, item))) => {
+                                        completed.insert(index, item);
+                                    }
+                                    Some(Err(_)) => {
+                                        tasks.abort_all();
+                                        return outcome_unknown_error(request_id, &operation);
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
                     }
 
-                    let mut items = Vec::with_capacity(handles.len());
-                    for (offset, handle) in handles.into_iter().enumerate() {
-                        let index = req.checkpoint + offset;
+                    let mut items = Vec::with_capacity(expected_count);
+                    for index in req.checkpoint..total {
                         let index_u32 = u32::try_from(index).unwrap_or(u32::MAX);
-                        match handle.await {
-                            Ok(item) => items.push(item),
-                            Err(_) => items.push(DriverBatchItem {
-                                index: index_u32,
-                                outcome: driver_response_to_batch_outcome(outcome_unknown_error(
-                                    format!("{request_id}.{index}"),
-                                    &operation,
-                                )),
-                            }),
-                        }
+                        let item = completed.remove(&index).unwrap_or_else(|| DriverBatchItem {
+                            index: index_u32,
+                            outcome: driver_response_to_batch_outcome(outcome_unknown_error(
+                                format!("{request_id}.{index}"),
+                                &operation,
+                            )),
+                        });
+                        items.push(item);
                     }
                     let mut next_checkpoint = req.checkpoint;
                     for item in &items {
@@ -1086,7 +1607,16 @@ impl NativeTransport {
                 operation.clone(),
                 false,
                 deadline_millis,
-                async move {
+                move |_cancel_rx| async move {
+                    if let Err(err_resp) = inner.check_operation_identity(
+                        &request_id,
+                        &operation,
+                        &req.contract_lineage,
+                        Some(req.contract_version),
+                        Some(&req.contract_bundle_hash),
+                    ) {
+                        return *err_resp;
+                    }
                     let Ok(bundle_hash) = decode_hex_32(&req.contract_bundle_hash) else {
                         return application_error_to_driver_response(
                             request_id,
@@ -1230,7 +1760,16 @@ impl NativeTransport {
                 operation.clone(),
                 false,
                 deadline_millis,
-                async move {
+                move |_cancel_rx| async move {
+                    if let Err(err_resp) = inner.check_operation_identity(
+                        &request_id,
+                        &operation,
+                        &req.contract_lineage,
+                        Some(req.contract_version),
+                        Some(&req.contract_bundle_hash),
+                    ) {
+                        return *err_resp;
+                    }
                     let Ok(bundle_hash) = decode_hex_32(&req.contract_bundle_hash) else {
                         return application_error_to_driver_response(
                             request_id,
@@ -1342,7 +1881,18 @@ impl NativeTransport {
                 operation_label.clone(),
                 is_command,
                 effective_deadline,
-                async move {
+                move |_cancel_rx| async move {
+                    if inner.verified_identity().is_none() {
+                        return local_driver_error(
+                            Some(request_id),
+                            Some(operation_label),
+                            "RDB-DRIVER-0001",
+                            "protocol",
+                            "driver session handshake is required before invoking operations",
+                            false,
+                            "restart_handshake",
+                        );
+                    }
                     let Ok((mut client, _permit)) = inner.pool.try_admit_in_process() else {
                         return local_driver_error(
                             Some(request_id),
@@ -1670,30 +2220,35 @@ impl NativeTransport {
             .await
     }
 
-    /// Cancels an in-flight native request by its request identifier.
+    /// Cancels an in-flight or reserved native request by its request identifier.
     #[napi]
     pub fn cancel_request(&self, request_id: String) -> bool {
-        let handle = {
-            let mut map = self
-                .inner
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.remove(&request_id)
-        };
-        if let Some(handle) = handle {
-            handle.abort();
-            true
-        } else {
-            false
+        let mut map = self
+            .inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match map.get(&request_id) {
+            Some(InFlightEntry::Reserved { cancel_tx }) => {
+                let _ = cancel_tx.send(true);
+                true
+            }
+            Some(InFlightEntry::Running { .. }) => {
+                if let Some(InFlightEntry::Running { abort, cancel_tx }) = map.remove(&request_id) {
+                    let _ = cancel_tx.send(true);
+                    abort.abort();
+                }
+                true
+            }
+            None => false,
         }
     }
 
-    /// Marks the transport closed, cancels all in-flight RPCs, and drops cached streams.
+    /// Marks the transport closed, cancels all in-flight and reserved RPCs, and drops cached streams.
     #[napi]
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
-        let handles: Vec<AbortHandle> = {
+        let entries: Vec<InFlightEntry> = {
             let mut map = self
                 .inner
                 .in_flight
@@ -1701,8 +2256,16 @@ impl NativeTransport {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *map).into_values().collect()
         };
-        for handle in handles {
-            handle.abort();
+        for entry in entries {
+            match entry {
+                InFlightEntry::Reserved { cancel_tx } => {
+                    let _ = cancel_tx.send(true);
+                }
+                InFlightEntry::Running { abort, cancel_tx } => {
+                    let _ = cancel_tx.send(true);
+                    abort.abort();
+                }
+            }
         }
         let mut watches = self
             .inner

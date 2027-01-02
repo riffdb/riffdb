@@ -196,6 +196,7 @@ export interface NativeDriverBackend {
         readonly commandName: string;
         readonly planHash: string;
         readonly input: Readonly<Record<string, DriverValue>>;
+        readonly byIdentity?: boolean;
         readonly maximumAttempts: number;
         readonly deadlineMillis?: number;
         readonly signal?: AbortSignal;
@@ -259,6 +260,7 @@ export interface NativeDriverBackend {
     }): Promise<DriverResult>;
     shutdown(): Promise<void>;
 }
+declare const CREATE_NATIVE_TRANSPORT: unique symbol;
 export declare function getNativeBackend(transport: DriverApplicationTransport): NativeDriverBackend | undefined;
 export declare function createNativeDriverTransport(backend: NativeDriverBackend): DriverApplicationTransport;
 export declare function decodeDriverResponseJson(raw: string): DriverResult;
@@ -272,6 +274,7 @@ export declare function makeOutcomeUnknownError(operation: string): DriverApplic
 export declare class DriverApplicationTransport {
     #private;
     private constructor();
+    static [CREATE_NATIVE_TRANSPORT](backend: NativeDriverBackend): DriverApplicationTransport;
     /** Returns the bound tenant identifier when this session is tenant-scoped. */
     get tenant(): string | undefined;
     /** Returns the resolved application identity verified during driver handshake. */
@@ -285,3 +288,4 @@ export declare class DriverApplicationTransport {
     shutdown(): Promise<void>;
 }
 export declare function resolveTransportOptionsFromEnv(options?: DriverConnectFromEnvOptions): DriverApplicationTransportOptions;
+export {};

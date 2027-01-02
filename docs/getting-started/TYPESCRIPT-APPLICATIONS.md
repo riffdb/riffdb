@@ -9,7 +9,7 @@ RiffDB TypeScript applications require **Node.js 24+** (`"engines": { "node": ">
 generated named operations
         |
         v
-@riffdb/application (or @riffdb/client)
+@riffdb/client (or vendored @riffdb/application in offline scaffolds)
         |
         +--> In-process Rust N-API addon (RIFFDB_ENDPOINT) -> verified TLS riffdbd
         |
@@ -27,7 +27,7 @@ omitted identity hashes from `riffdb-driverd` when unambiguous and reconnects if
 `riffdb-driverd` restarts):
 
 ```ts
-import { DriverGeneratedApplicationTransport } from "@riffdb/application";
+import { DriverGeneratedApplicationTransport } from "@riffdb/client";
 import { AgentAlphaClient } from "../generated/typescript/client.js";
 
 const db = await AgentAlphaClient.connectFromEnv(
@@ -83,7 +83,7 @@ Exact decimals and money never pass through a JavaScript `number`. Use the
 first-party constructors instead of manually encoding coefficient bytes:
 
 ```ts
-import { exactDecimal, exactMoney } from "@riffdb/application";
+import { exactDecimal, exactMoney } from "@riffdb/client";
 
 const unitPrice = exactMoney("USD", "25.00");       // money<USD>
 const taxRate = exactDecimal("0.0825", 8, 4);       // decimal<8,4>
@@ -95,7 +95,7 @@ precision in tagged results. Generated decoding also restores it from the
 exact result schema when a compatible older tagged value omits the redundant
 field, while still rejecting a conflicting precision, scale, or currency.
 
-For commands declaring three-state `patch<T>` inputs (`ADR-0453`, `ADR-0455`), `@riffdb/application`
+For commands declaring three-state `patch<T>` inputs (`ADR-0453`, `ADR-0455`), `@riffdb/client`
 exports the closed `Patch<T>` union along with `patchKeep()`, `patchClear()`,
 `patchSet(value)`, and `patchFromNullableInput(value)` (`undefined -> keep`,
 `null -> clear`, present value `-> set`) so preserving, clearing, and replacing
@@ -127,18 +127,22 @@ socket, bearer credential, or generated server client to browser JavaScript.
 `CliApplicationTransport` remains a compatibility/debug adapter; new generated
 repositories use the retained host or in-process N-API path.
 
-`AbortSignal` cancels query, command, batch, stream, contextual, and live-query
-waits through the local protocol. Stream batch, in-flight, lease, wait, and
-negative-acknowledgement delay bounds are transmitted exactly rather than
-being advisory client values. Async iterators retain cursors and stop on typed
-terminal results. Call `shutdown()` during server drain.
+`AbortSignal` cancels query, command, stream, contextual, and live-query waits
+(as well as lower-level `DriverApplicationTransport.batch` calls) through the
+local protocol. Generated `CommandBatchOptions` exposes `concurrency`,
+`checkpoint`, and `onProgress`; calling `transport.shutdown()` stops queued
+batch admission, cancels active items, and preserves `RDB-UNCERTAIN-0101`
+uncertainty for already-dispatched writes. Stream batch, in-flight, lease,
+wait, and negative-acknowledgement delay bounds are transmitted exactly rather
+than being advisory client values. Async iterators retain cursors and stop on
+typed terminal results. Call `shutdown()` during server drain.
 
 ## JSON serialization and web framework responses
 
 Both decoded payloads (`result.value`, `result.outcome`, and individual decoded
 rows) and complete result envelopes (`result` returned by `executeNamedQuery`
 and `executeCommand`) carry non-enumerable `toJSON()` methods attached by
-`@riffdb/application`:
+`@riffdb/client`:
 
 | Expression | Behavior |
 |---|---|
@@ -153,11 +157,11 @@ and `executeCommand`) carry non-enumerable `toJSON()` methods attached by
 > JavaScript object spread (`{ ...todo }`) copies only **own enumerable
 > properties** and drops the non-enumerable `toJSON()` method. If you need to
 > merge extra fields into a decoded record before serializing, convert it first
-> with `toJsonValue` from `@riffdb/application` rather than spreading raw
+> with `toJsonValue` from `@riffdb/client` rather than spreading raw
 > `bigint` fields directly.
 
 ```ts
-import { toJsonValue } from "@riffdb/application";
+import { toJsonValue } from "@riffdb/client";
 
 // Next.js App Router (NextResponse.json) or Express (res.json):
 // 1. Pass decoded payloads or complete envelopes directly:
@@ -186,8 +190,10 @@ src/main.ts
 ```
 
 The sealed installation copies its exact TypeScript 7 compiler, Node type
-definitions, and product runtime into the staged repository. No registry access
-or manual package edit is required:
+definitions, and vendored `@riffdb/application` product runtime into
+`vendor/riffdb-application/` (offline scaffolds import `@riffdb/application`
+rather than `@riffdb/client` so no registry access or manual package edit is
+required):
 
 ```text
 npm_config_offline=true npm run check

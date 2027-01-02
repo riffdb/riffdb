@@ -111,14 +111,8 @@ build_handbook() {
 
 check_first_application_tutorial() {
     local target_dir="${CARGO_TARGET_DIR:-target}"
-    local riffdb_bin="$target_dir/release/riffdb"
-    if [[ ! -x "$riffdb_bin" ]]; then
-        riffdb_bin="$target_dir/debug/riffdb"
-    fi
-    if [[ ! -x "$riffdb_bin" ]]; then
-        cargo build --locked --bin riffdb >/dev/null
-        riffdb_bin="$target_dir/debug/riffdb"
-    fi
+    cargo build --locked --bin riffdb >/dev/null
+    local riffdb_bin="$target_dir/debug/riffdb"
     python3 - "$riffdb_bin" <<'PY'
 import pathlib
 import re
@@ -226,7 +220,6 @@ with tempfile.TemporaryDirectory() as tmp:
       "agent_subscriptions": [],
       "commands": [
         "BulkUpdateTodos",
-        "ClearTodoNotes",
         "CreateTodo",
         "DeleteTodo",
         "RenameTodo",
@@ -256,11 +249,12 @@ with tempfile.TemporaryDirectory() as tmp:
         stdout=subprocess.DEVNULL,
     )
     todo_ts = (todo_root / "generated" / "typescript" / "client.ts").read_text()
-    for required in ("createTodo(", "updateTodo(", "clearTodoNotes(", "deleteTodo(", "bulkUpdateTodos(", "listTodosPages(", "todosByIdsAll("):
+    for required in ("createTodo(", "updateTodo(", "deleteTodo(", "bulkUpdateTodos(", "listTodosPages(", "todosByIdsAll("):
         if required not in todo_ts:
             raise SystemExit(f"docs/contracts/README.md generated TypeScript client missing {required!r}")
     tsc_bin = pathlib.Path("clients/typescript/runtime/node_modules/.bin/tsc")
     type_roots = pathlib.Path("clients/typescript/runtime/node_modules/@types")
+    runtime_dts = pathlib.Path("clients/typescript/runtime/dist/index.d.ts")
     if tsc_bin.exists() and type_roots.exists():
         subprocess.run(
             [
@@ -281,6 +275,41 @@ with tempfile.TemporaryDirectory() as tmp:
             ],
             check=True,
         )
+        # Compile the HTTP error-mapping TypeScript cookbook in APPLICATION-ERRORS.md
+        # against the real @riffdb/client runtime declarations so DriverErrorDetails
+        # changes cannot silently break documented recipes.
+        if runtime_dts.exists():
+            errors_doc = pathlib.Path("docs/getting-started/APPLICATION-ERRORS.md").read_text()
+            ts_blocks = re.findall(r"```ts\n(.*?)\n```", errors_doc, re.S)
+            mapper_blocks = [b for b in ts_blocks if "export function mapRiffDbErrorToHttp" in b]
+            if not mapper_blocks:
+                raise SystemExit("docs/getting-started/APPLICATION-ERRORS.md missing mapRiffDbErrorToHttp TypeScript block")
+            cookbook_dir = pathlib.Path(tmp) / "http-error-cookbook"
+            cookbook_dir.mkdir()
+            (cookbook_dir / "mapper.ts").write_text(mapper_blocks[0] + "\n")
+            (cookbook_dir / "tsconfig.json").write_text(
+                f"""{{
+  "compilerOptions": {{
+    "noEmit": true,
+    "strict": true,
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "skipLibCheck": true,
+    "typeRoots": ["{type_roots.resolve()}"],
+    "types": ["node"],
+    "paths": {{
+      "@riffdb/client": ["{runtime_dts.resolve()}"]
+    }}
+  }},
+  "files": ["mapper.ts"]
+}}
+"""
+            )
+            subprocess.run(
+                [str(tsc_bin.resolve()), "-p", str(cookbook_dir / "tsconfig.json")],
+                check=True,
+            )
 PY
 }
 

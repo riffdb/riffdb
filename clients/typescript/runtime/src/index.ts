@@ -1340,6 +1340,7 @@ export class DriverGeneratedApplicationTransport {
           commandName: request.commandName,
           planHash: request.planHash,
           input: encodedInput,
+          ...(request.byIdentity === true ? { byIdentity: true } : {}),
           maximumAttempts: attempts,
           ...(options?.deadlineMillis === undefined ? {} : { deadlineMillis: options.deadlineMillis }),
           ...(options?.signal === undefined ? {} : { signal: options.signal }),

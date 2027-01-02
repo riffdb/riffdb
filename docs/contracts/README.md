@@ -143,7 +143,7 @@ example, `SetTodoDone` next to `UpdateTodo`). Declare optional inputs with
     input todo_id: string<64>
     input expected_revision: i64
     input title: optional<string<200>>
-    input notes: optional<string<2000>>
+    input notes: patch<string<2000>>
     input done: optional<bool>
     service now: transaction_time
     idempotency_key idempotency_key
@@ -154,44 +154,34 @@ example, `SetTodoDone` next to `UpdateTodo`). Declare optional inputs with
       else RevisionConflict { current_revision: todo.revision }
 
     set todo.title = title ?? todo.title
-    set todo.notes = coalesce(notes, todo.notes)
+    set todo.notes = apply_patch(notes, todo.notes)
     set todo.done = done ?? todo.done
     set todo.updated_at = now
     set todo.revision = todo.revision + 1
     return Updated {
       todo_id: todo.todo_id,
       title: todo.title,
+      notes: todo.notes,
       done: todo.done,
       revision: todo.revision
     }
   }
-
-  command ClearTodoNotes {
-    input idempotency_key: string<128>
-    input org_id: string<64>
-    input todo_id: string<64>
-    input expected_revision: i64
-    service now: transaction_time
-    idempotency_key idempotency_key
-
-    mutate Todo(org_id, todo_id) as todo
-      else TodoNotFound { todo_id: todo_id }
-    require fresh_rev: todo.revision == expected_revision
-      else RevisionConflict { current_revision: todo.revision }
-
-    set todo.notes = null
-    set todo.updated_at = now
-    set todo.revision = todo.revision + 1
-    return Cleared { todo_id: todo.todo_id, revision: todo.revision }
-  }
 ```
 
-- `a ?? b` (and `coalesce(a, b, ...)`) returns `a` whenever `a` is non-null—even
-  when `a` is `false`, `0`, or `""`—and falls back to `b` only when `a` is
-  `null`. Because `null` means "keep existing value" in a `??` expression, use
-  an explicit `set todo.notes = null` command (`ClearTodoNotes` above) when a
-  nullable field must be cleared back to `null`.
-- Generated TypeScript, Go, and Python SDKs emit `optional<T>` command inputs as
+- For **nullable fields** that callers need to preserve, replace, or clear to
+  `null` in one atomic command, declare `input <field>: patch<T>` and write
+  `set entity.<field> = apply_patch(<field>, entity.<field>)` (`ADR-0453`,
+  `ADR-0455`). `patch<T>` has three explicit closed states—`keep` (preserve the
+  stored value), `clear` (write `null`), and `set(value)` (write a new non-null
+  value)—eliminating separate `Clear*` commands and partial-update windows.
+  Generated SDKs provide ergonomic constructors (`patchKeep()`, `patchClear()`,
+  `patchSet(v)`, and `patchFromNullableInput(v)` in TypeScript; `Patch::Keep` /
+  `Clear` / `Set` in Rust; `Patch[T]` with JSON support in Go; `Patch.keep()` /
+  `clear()` / `set(v)` / `from_nullable(...)` in Python).
+- For **non-nullable optional partial updates** (`title`, `done`), `a ?? b`
+  (and `coalesce(a, b, ...)`) returns `a` whenever `a` is non-null—even when
+  `a` is `false`, `0`, or `""`—and falls back to `b` only when `a` is `null`.
+  Generated TypeScript, Go, and Python SDKs emit `optional<T>` command inputs as
   omissible fields (`title?: string | null` in TypeScript, `*string` in Go, and
   `title: str | None = None` in Python), so callers pass only the fields they
   want to change.

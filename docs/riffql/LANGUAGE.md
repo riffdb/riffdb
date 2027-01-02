@@ -93,10 +93,24 @@ Multiple declared outcomes use `|`, never commas or whitespace alone:
 outcomes Found | NotFound | IntegrityFailure
 ```
 
-Every `many` binding must have a declared contract index whose equality prefix
-and ordering match the query. When one is absent, add the compiler-suggested
-bounded index to the contract rather than filtering or sorting in application
-code.
+Every `many` binding must be proved by either a declared contract index whose
+equality prefix and ordering match the query, or directly by the entity's
+primary key (`PrimaryKeyRange`, `ADR-0452`) when all of the following hold:
+
+- the `where` clause constrains a leading primary-key prefix that includes the
+  entity's partition field using `==` (with optional terminal range/complement
+  bounds on the first ordered suffix column and no unindexed residual filters);
+- `order by` matches the **entire** remaining primary-key suffix in a single
+  uniform direction (`asc` or `desc`); and
+- every ordered suffix component uses a fixed-width byte-ordered scalar
+  (`bool`, `i64`, `u64`, `timestamp`, `date`, `uuid`, or `enum`).
+
+Length-prefixed `string`/`bytes` primary-key suffix components, shorter
+primary-key prefixes, mixed sort directions, and residual filters still require
+an explicit declared secondary index (using `text_key(<field>, binary_utf8_v1)`
+for lexicographic `string` ordering). When no compatible index or
+primary-key-range proof exists, add the compiler-suggested bounded index to the
+contract rather than filtering or sorting in application code.
 
 The ordinary operational expression set is `==`, `!=`, `<`, `<=`, `>`, `>=`,
 bounded `in`, and `&&` (comparisons must place the field path on the left-hand

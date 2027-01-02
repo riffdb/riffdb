@@ -138,12 +138,10 @@ impl DriverRuntime {
             document.driver.allowed_peer_uids,
         )
         .map_err(|_| DriverRuntimeError::SocketUnavailable)?;
-        let remote_identity_hash = hex(&Sha256::digest(format!(
-            "{}|{}",
-            document.remote.endpoint,
-            tls.expected_server_identity().as_str()
-        ))
-        .into());
+        let remote_identity_hash = compute_remote_identity_hash(
+            &document.remote.endpoint,
+            &tls.expected_server_identity().as_str(),
+        );
         let mut targets_iter = prepared_targets.into_iter();
         let (first_catalog, first_metadata, first_cred_path, first_db) = targets_iter
             .next()
@@ -358,6 +356,13 @@ fn build_remote_tls(
         streams,
     )
     .map_err(|_| DriverRuntimeError::InvalidConfiguration)
+}
+
+/// Computes the canonical `remote_identity_hash` matching `riffdb-driverd`.
+#[doc(hidden)]
+#[must_use]
+pub fn compute_remote_identity_hash(endpoint: &str, server_identity: &str) -> String {
+    hex(&Sha256::digest(format!("{endpoint}|{server_identity}")).into())
 }
 
 fn hex(bytes: &[u8; 32]) -> String {

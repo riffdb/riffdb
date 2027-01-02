@@ -11,6 +11,37 @@ npm install -g @riffdb/cli@0.3.1
 npm install @riffdb/client@0.3.1
 ```
 
+## Direct in-process TLS connection (`ADR-0454`, Node.js 24+)
+
+On Node.js 24+, connect directly to `riffdbd` over verified TLS using the
+in-process Rust N-API transport without deploying a `riffdb-driverd` sidecar
+container (optional platform addons ship starting in the next release after
+`0.3.1`):
+
+```ts
+import { BearerCredential, DriverApplicationTransport } from "@riffdb/client";
+import { InventoryClient } from "./generated/typescript/client.js";
+
+const transport = await DriverApplicationTransport.connectDirect({
+  endpoint: "https://riffdbd.internal:7443",
+  credential: BearerCredential.fromProtectedFile("/run/secrets/app.credential"),
+  tlsTrustRoot: "/run/secrets/ca.pem",
+  database: "default",
+});
+
+const db = new InventoryClient(transport);
+try {
+  // Invoke compiled commands and named queries directly over verified TLS.
+} finally {
+  await db.close();
+}
+```
+
+Or select between `riffdb-driverd` (`RIFFDB_DRIVER_SOCKET`) and direct TLS
+(`RIFFDB_ENDPOINT` + `RIFFDB_CREDENTIAL_FILE` + `RIFFDB_TLS_TRUST_ROOT`)
+automatically from environment variables via
+`DriverApplicationTransport.connectFromEnv()`.
+
 ## Four-step application story
 
 1. **schema** — Declare the selected generated client and author the symbolic schema and bounded named operations.

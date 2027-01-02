@@ -275,6 +275,7 @@ export interface NativeDriverBackend {
     readonly commandName: string;
     readonly planHash: string;
     readonly input: Readonly<Record<string, DriverValue>>;
+    readonly byIdentity?: boolean;
     readonly maximumAttempts: number;
     readonly deadlineMillis?: number;
     readonly signal?: AbortSignal;
@@ -340,15 +341,14 @@ export interface NativeDriverBackend {
 }
 
 const NATIVE_BACKEND = Symbol("riffdb.nativeBackend");
+const CREATE_NATIVE_TRANSPORT = Symbol("riffdb.createNativeTransport");
 
 export function getNativeBackend(transport: DriverApplicationTransport): NativeDriverBackend | undefined {
   return (transport as unknown as Record<PropertyKey, unknown>)[NATIVE_BACKEND] as NativeDriverBackend | undefined;
 }
 
 export function createNativeDriverTransport(backend: NativeDriverBackend): DriverApplicationTransport {
-  const transport = Object.create(DriverApplicationTransport.prototype) as DriverApplicationTransport;
-  Object.defineProperty(transport, NATIVE_BACKEND, { value: backend, enumerable: false });
-  return transport;
+  return DriverApplicationTransport[CREATE_NATIVE_TRANSPORT](backend);
 }
 
 export function decodeDriverResponseJson(raw: string): DriverResult {
@@ -383,8 +383,9 @@ export function makeOutcomeUnknownError(operation: string): DriverApplicationErr
  * One retained, bounded local session to `riffdb-driverd` or an in-process Rust N-API backend.
  */
 export class DriverApplicationTransport {
+  readonly #nativeBackend: NativeDriverBackend | undefined;
   readonly #socketPath: string;
-  #socket: Socket;
+  #socket: Socket | undefined;
   #identity: DriverApplicationIdentity;
   #resolvedIdentity: ResolvedDriverApplicationIdentity | undefined;
   readonly #tenant: string | undefined;
@@ -398,18 +399,42 @@ export class DriverApplicationTransport {
   #reconnecting: Promise<void> | undefined;
 
   private constructor(
-    socketPath: string,
-    socket: Socket,
-    identity: DriverApplicationIdentity,
-    tenant: string | undefined,
+    init:
+      | {
+          readonly kind: "socket";
+          readonly socketPath: string;
+          readonly socket: Socket;
+          readonly identity: DriverApplicationIdentity;
+          readonly tenant: string | undefined;
+        }
+      | {
+          readonly kind: "native";
+          readonly backend: NativeDriverBackend;
+        },
   ) {
-    this.#socketPath = socketPath;
-    this.#socket = socket;
-    this.#identity = identity;
-    this.#tenant = tenant;
     nextSession = nextSession === Number.MAX_SAFE_INTEGER ? 1 : nextSession + 1;
-    this.#requestPrefix = `ts.${process.pid}.${nextSession}`;
-    this.#attachSocket(socket);
+    if (init.kind === "native") {
+      this.#nativeBackend = init.backend;
+      this.#socketPath = "";
+      this.#socket = undefined;
+      this.#identity = init.backend.identity;
+      this.#resolvedIdentity = init.backend.identity;
+      this.#tenant = init.backend.tenant;
+      this.#requestPrefix = `ts.native.${process.pid}.${nextSession}`;
+      Object.defineProperty(this, NATIVE_BACKEND, { value: init.backend, enumerable: false });
+    } else {
+      this.#nativeBackend = undefined;
+      this.#socketPath = init.socketPath;
+      this.#socket = init.socket;
+      this.#identity = init.identity;
+      this.#tenant = init.tenant;
+      this.#requestPrefix = `ts.${process.pid}.${nextSession}`;
+      this.#attachSocket(init.socket);
+    }
+  }
+
+  public static [CREATE_NATIVE_TRANSPORT](backend: NativeDriverBackend): DriverApplicationTransport {
+    return new DriverApplicationTransport({ kind: "native", backend });
   }
 
   #attachSocket(socket: Socket): void {
@@ -455,7 +480,13 @@ export class DriverApplicationTransport {
     validateTransportOptions(options);
     const deadline = AbortSignal.timeout(DEFAULT_DEADLINE_MILLIS);
     const socket = await openDriverSocket(options.socketPath, deadline);
-    const transport = new DriverApplicationTransport(options.socketPath, socket, options.identity ?? {}, tenant);
+    const transport = new DriverApplicationTransport({
+      kind: "socket",
+      socketPath: options.socketPath,
+      socket,
+      identity: options.identity ?? {},
+      tenant,
+    });
     try {
       await transport.#handshake(deadline);
       return transport;
@@ -498,7 +529,20 @@ export class DriverApplicationTransport {
     const lowered = lowerOptions(options);
     const deadline = AbortSignal.timeout(lowered.deadline_millis + processingAllowanceMillis);
     if (options.signal?.aborted) throw new Error("RiffDB driver request aborted");
-    if (this.#closed || this.#disconnected || this.#socket.destroyed || this.#reconnecting !== undefined) {
+    if (this.#nativeBackend !== undefined) {
+      if (this.#closed) throw new Error("RiffDB driver session closed");
+      throw new DriverApplicationError({
+        code: "RDB-DRIVER-0003",
+        category: "input",
+        operation: operation.name,
+        symbolPath: [],
+        message: "direct native transport requires generated typed client operations; raw catalog invoke requires riffdb-driverd",
+        retryability: "not_retryable",
+        recoveryAction: "correct_request",
+        outcomeUncertain: false,
+      });
+    }
+    if (this.#closed || this.#disconnected || this.#socket === undefined || this.#socket.destroyed || this.#reconnecting !== undefined) {
       await waitForDriver(this.#ensureConnected(), deadline, options.signal);
     }
     const requestId = this.#requestId("invoke");
@@ -532,7 +576,20 @@ export class DriverApplicationTransport {
     const lowered = lowerOptions(options);
     const deadline = AbortSignal.timeout(lowered.deadline_millis);
     if (options.signal?.aborted) throw new Error("RiffDB driver request aborted");
-    if (this.#closed || this.#disconnected || this.#socket.destroyed || this.#reconnecting !== undefined) {
+    if (this.#nativeBackend !== undefined) {
+      if (this.#closed) throw new Error("RiffDB driver session closed");
+      throw new DriverApplicationError({
+        code: "RDB-DRIVER-0003",
+        category: "input",
+        operation: operation.name,
+        symbolPath: [],
+        message: "direct native transport requires generated typed client operations; raw catalog batch requires riffdb-driverd",
+        retryability: "not_retryable",
+        recoveryAction: "correct_request",
+        outcomeUncertain: false,
+      });
+    }
+    if (this.#closed || this.#disconnected || this.#socket === undefined || this.#socket.destroyed || this.#reconnecting !== undefined) {
       await waitForDriver(this.#ensureConnected(), deadline, options.signal);
     }
     const requestId = this.#requestId("batch");
@@ -551,18 +608,20 @@ export class DriverApplicationTransport {
 
   /** Stops new work, sends a clean local EOF, and rejects unfinished waits. */
   public async shutdown(): Promise<void> {
-    const native = getNativeBackend(this);
-    if (native !== undefined) {
-      await native.shutdown();
+    if (this.#nativeBackend !== undefined) {
+      if (this.#closed) return;
+      this.#closed = true;
+      await this.#nativeBackend.shutdown();
       return;
     }
     if (this.#closed) return;
     this.#closed = true;
     this.#disconnected = true;
     this.#fail(new Error("RiffDB driver session closed"), true);
+    const socket = this.#socket;
     await new Promise<void>((resolve) => {
-      if (this.#socket.destroyed) { resolve(); return; }
-      this.#socket.end(resolve);
+      if (socket === undefined || socket.destroyed) { resolve(); return; }
+      socket.end(resolve);
     });
   }
 
@@ -572,7 +631,7 @@ export class DriverApplicationTransport {
       await this.#reconnecting;
       return;
     }
-    if (!this.#disconnected && !this.#socket.destroyed) return;
+    if (!this.#disconnected && this.#socket !== undefined && !this.#socket.destroyed) return;
     const task = (async () => {
       const deadline = AbortSignal.timeout(DEFAULT_DEADLINE_MILLIS);
       const socket = await openDriverSocket(this.#socketPath, deadline);
@@ -684,7 +743,7 @@ export class DriverApplicationTransport {
     operation?: string,
     signal?: AbortSignal,
   ): Promise<DriverResponse> {
-    if (this.#closed || this.#socket.destroyed) throw new Error("RiffDB driver session closed");
+    if (this.#closed || this.#socket === undefined || this.#socket.destroyed) throw new Error("RiffDB driver session closed");
     if (this.#pending.size >= MAX_PENDING_REQUESTS) throw new Error("RiffDB driver session is over capacity");
     if (signal?.aborted === true) throw new Error("RiffDB driver request was cancelled before submission");
     if (deadline.aborted) throw new Error("RiffDB driver request deadline elapsed before submission");
@@ -754,7 +813,7 @@ export class DriverApplicationTransport {
         this.#inputChunks.length = 0;
         this.#inputLength = 0;
         this.#fail(new Error("RiffDB driver returned an invalid frame"));
-        this.#socket.destroy();
+        this.#socket?.destroy();
         return;
       }
       if (this.#inputLength < length + 4) return;
@@ -767,7 +826,7 @@ export class DriverApplicationTransport {
         this.#inputChunks.length = 0;
         this.#inputLength = 0;
         this.#fail(new Error("RiffDB driver returned an invalid message"));
-        this.#socket.destroy();
+        this.#socket?.destroy();
         return;
       }
       const requestId = response.request_id;
@@ -776,7 +835,7 @@ export class DriverApplicationTransport {
         this.#inputChunks.length = 0;
         this.#inputLength = 0;
         this.#fail(new Error("RiffDB driver returned an invalid request identity"));
-        this.#socket.destroy();
+        this.#socket?.destroy();
         return;
       }
       const pending = this.#pending.get(requestId);

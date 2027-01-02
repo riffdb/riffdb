@@ -118,7 +118,7 @@ socket = "/run/user/1000/riffdb/driver.sock"
 
 [[applications]]
 lock_file = "/srv/todos/riffdb.application.lock.json"
-manifest_file = "/srv/todos/riffdb.application.json"
+manifest_file = "/srv/todos/generated/riffdb.application.exact.json"
 operation_catalog_file = "/srv/todos/generated/mcp/tools.json"
 database = "todos"
 role = "TodoService"
@@ -126,7 +126,7 @@ credential_file = "/run/secrets/todos-service.credential"
 
 [[applications]]
 lock_file = "/srv/auth/riffdb.application.lock.json"
-manifest_file = "/srv/auth/riffdb.application.json"
+manifest_file = "/srv/auth/generated/riffdb.application.exact.json"
 operation_catalog_file = "/srv/auth/generated/mcp/tools.json"
 database = "better-auth"
 role = "BetterAuthAdapter"
@@ -220,7 +220,7 @@ allowed_peer_uids = [1000]
 
 [[applications]]
 lock_file = "/opt/riffdb-apps/todos/riffdb.application.lock.json"
-manifest_file = "/opt/riffdb-apps/todos/riffdb.application.json"
+manifest_file = "/opt/riffdb-apps/todos/generated/riffdb.application.exact.json"
 operation_catalog_file = "/opt/riffdb-apps/todos/generated/mcp/tools.json"
 database = "todos"
 role = "TodosApplication"
@@ -260,6 +260,11 @@ services:
       - riffdb-runtime:/var/lib/riffdb/runtime:ro
       - riffdb-public:/var/lib/riffdb/public:ro
       - riffdb-socket:/run/riffdb
+    healthcheck:
+      test: ["CMD", "sh", "-c", "test -S /run/riffdb/driver.sock"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
 
   web-api:
     image: node:24-slim
@@ -307,7 +312,7 @@ version its own lock, manifest, operation catalog and `credential_file`:
 ```toml
 [[applications]]
 lock_file = "/srv/todos/v1/riffdb.application.lock.json"
-manifest_file = "/srv/todos/v1/riffdb.application.json"
+manifest_file = "/srv/todos/v1/generated/riffdb.application.exact.json"
 operation_catalog_file = "/srv/todos/v1/generated/mcp/tools.json"
 database = "todos"
 role = "TodoService"
@@ -315,7 +320,7 @@ credential_file = "/run/secrets/todos-service-v1.credential"
 
 [[applications]]
 lock_file = "/srv/todos/v2/riffdb.application.lock.json"
-manifest_file = "/srv/todos/v2/riffdb.application.json"
+manifest_file = "/srv/todos/v2/generated/riffdb.application.exact.json"
 operation_catalog_file = "/srv/todos/v2/generated/mcp/tools.json"
 database = "todos"
 role = "TodoService"

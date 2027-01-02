@@ -94,6 +94,17 @@ surface, plan, module, hash, and cursor bytes. V18 adds no provider descriptor,
 provider epoch, provider state, service port, generated input, or durable
 storage format.
 
+When a `many` binding is proved directly by the entity's primary key rather
+than a declared secondary index (`PrimaryKeyRange`, `ADR-0452`), the planner
+selects additive **query IR V19** (and matching query-module V19 carriage). The
+V19 access encodes the exact primary-key field list and physical scan direction
+(`Forward` or `Reverse`) over a partition-bearing equality prefix followed by a
+complete fixed-width byte-ordered scalar suffix (`bool`, `i64`, `u64`,
+`timestamp`, `date`, `uuid`, `enum`). Queries that match declared secondary
+indexes or do not use `PrimaryKeyRange` retain byte-exact V1 through V18 plans,
+modules, hashes, and cursors; older readers reject V19 artifacts fail-closed by
+format version.
+
 Resolution diagnostics are bounded and value-free:
 
 | Code | Meaning |

@@ -21,7 +21,7 @@ not an invitation to run an unverified binary.
 
 | Language | Runtime requirement | CLI + local server (`riffdb`, `riffdbd`, `riffdb-driverd`) | Application runtime |
 |---|---|---|---|
-| TypeScript | Node.js 24+ | `npm install -g @riffdb/cli@0.3.1` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client@0.3.1` *(bundles optional `@riffdb/client-<os>-<arch>` N-API addon for direct TLS without `riffdb-driverd`)* |
+| TypeScript | Node.js 24+ | `npm install -g @riffdb/cli@0.3.1` *(or `--save-dev` + `npx riffdb`)* | `npm install @riffdb/client@0.3.1` *(uses `riffdb-driverd` in `0.3.1`; optional `@riffdb/client-<os>-<arch>` N-API addons for direct TLS without `riffdb-driverd` ship in the next release and are available on `main`)* |
 | Python | **CPython 3.11+** (`cp311-abi3`) | `pip install riffdb-cli==0.3.1` | `pip install riffdb==0.3.1` |
 | Go | Go 1.24+ | signed binary installer / prebuilt archive | `GONOSUMDB=riffdb.dev/application GOPROXY=file:///path/to/dist/go-proxy,off go get riffdb.dev/application@v0.3.1` (or vendored by `riffdb new --language go`) |
 | Rust | Rust 1.99.1 | prebuilt release archive or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.1 --locked riffdb-cli riffdb-server` | `cargo add riffdb-client-rust@0.3.1` |
@@ -30,11 +30,11 @@ not an invitation to run an unverified binary.
 > **Self-contained local development:** `@riffdb/cli` (npm), `riffdb-cli`
 > (PyPI), and the signed native installer (`install/riffdb-install`) bundle
 > `riffdb`, `riffdbd`, and `riffdb-driverd` together so `riffdb dev --seed --run`
-> works without a separate server install. On Rust, `riffdb-cli` and
-> `riffdb-server` are not published on crates.io yet while upstream `redb`
-> integrates RiffDB's storage patch; install them from the prebuilt release
-> archive ([Installation](../installation.md#option-1-install-from-a-prebuilt-release-archive-fastest))
-> or via `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.1 --locked riffdb-cli riffdb-server`.
+> works without a separate server install. On Rust, `riffdb-client-rust` is
+> published on crates.io, while the `riffdb-cli` and `riffdb-server` binaries
+> are distributed via the prebuilt release archive
+> ([Installation](../installation.md#option-1-install-from-a-prebuilt-release-archive-fastest)),
+> container image, or `cargo install --git https://github.com/riffdb/riffdb --tag v0.3.1 --locked riffdb-cli riffdb-server`.
 >
 > **Go module resolution:** `riffdb.dev/application` is distributed through the
 > signed driver distribution archive (`riffdb-driver-distribution-0.3.1-<target>.tar.gz`,

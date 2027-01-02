@@ -2642,8 +2642,6 @@ fn compile_symbolic_application_source_mode(
             ));
         }
     }
-    let index_warnings =
-        redundant_primary_key_index_warnings(source.contract().source(), &contract);
     let mut policy_warnings = selector_warnings(&contract_source, &contract)
         .into_iter()
         .map(|(span, warning)| LocatedPolicyWarning {
@@ -2705,6 +2703,8 @@ fn compile_symbolic_application_source_mode(
         }
         modules.push(module);
     }
+    let index_warnings =
+        redundant_primary_key_index_warnings(source.contract().source(), &contract, &modules);
     let mut reactive_modules = Vec::with_capacity(source.reactive_modules().len());
     let mut reactive_outputs = Vec::with_capacity(source.reactive_modules().len());
     for declared in source.reactive_modules() {
@@ -2928,11 +2928,73 @@ fn compile_symbolic_application_source_mode(
 fn redundant_primary_key_index_warnings(
     contract_path: &str,
     contract: &ContractBundle,
+    modules: &[riffdb_query_module::QueryModule],
 ) -> Vec<String> {
-    use riffdb_contract_ir::{ExpressionKind, IndexFieldEncodingV1, ValueTypeTag};
+    use riffdb_contract_ir::{ExpressionKind, IndexFieldEncodingV1};
+    use std::collections::BTreeSet;
+
+    let mut required_for_ineligible_query: BTreeSet<(
+        riffdb_types::EntityTypeId,
+        riffdb_types::IndexId,
+    )> = BTreeSet::new();
+    let schema = contract.schema();
+
+    let mut inspect_program = |program: &riffdb_query_module::QueryAccessProgramV1,
+                               family_ineligible: bool| {
+        for step in program.steps() {
+            let Some(index_id) = step.internal_index_id() else {
+                continue;
+            };
+            let entity_id = step.internal_entity_id();
+            let Some(entity) = schema.entity(entity_id) else {
+                continue;
+            };
+            let pk_field_names: BTreeSet<&str> = entity
+                .primary_key_fields()
+                .iter()
+                .filter_map(|fid| entity.record().field(*fid).map(|field| field.name()))
+                .collect();
+            let has_non_pk_predicate = step
+                .predicate_fields()
+                .iter()
+                .any(|field| !pk_field_names.contains(field.as_str()));
+            let has_in_predicate = step.predicates().iter().any(|predicate| {
+                matches!(
+                    predicate.operator(),
+                    riffdb_query_module::QueryPredicateOperator::In
+                )
+            });
+            let is_non_index_range = !matches!(
+                step.access(),
+                riffdb_query_module::QueryAccessKind::Index { .. }
+            );
+            if family_ineligible || has_non_pk_predicate || has_in_predicate || is_non_index_range {
+                required_for_ineligible_query.insert((entity_id, index_id));
+            }
+        }
+    };
+
+    for module in modules {
+        for query in module.queries() {
+            match query.plan() {
+                CompiledNamedQueryPlan::OperationalV1(family) => {
+                    let multi = family.members().len() > 1;
+                    for member in family.members() {
+                        inspect_program(member.program(), multi);
+                    }
+                }
+                CompiledNamedQueryPlan::OrderFamilyV1(family) => {
+                    let multi = family.members().len() > 1;
+                    for member in family.members() {
+                        inspect_program(member.program(), multi);
+                    }
+                }
+                plan => inspect_program(plan.representative_program(), false),
+            }
+        }
+    }
 
     let mut warnings = Vec::new();
-    let schema = contract.schema();
     for entity in schema.entities() {
         let pk = entity.primary_key_fields();
         if pk.len() < 2 {
@@ -2995,7 +3057,15 @@ fn redundant_primary_key_index_warnings(
                 continue;
             }
             let fields = index.fields();
-            if fields.len() < 2 || fields.len() > pk.len() || !pk.starts_with(fields) {
+            // `PrimaryKeyRange` requires `order by` to match the entire
+            // remaining primary-key suffix (`crates/riffdb-query-compiler/src/lib.rs`).
+            // Strict primary-key prefixes (e.g., `(org_id, seq)` on
+            // `key (org_id, seq, part)`) can serve shorter `order by` prefixes
+            // that `PrimaryKeyRange` declines and therefore are NOT redundant.
+            if fields != pk {
+                continue;
+            }
+            if required_for_ineligible_query.contains(&(entity.id(), index.id())) {
                 continue;
             }
             let Some(partition_pos) = fields
@@ -3010,15 +3080,8 @@ fn redundant_primary_key_index_warnings(
             }
             let suffix_is_fixed_width_ordered = suffix.iter().all(|field_id| {
                 entity.record().field(*field_id).is_some_and(|field| {
-                    matches!(
+                    riffdb_query_module::is_primary_key_range_ordered_scalar(
                         field.value_type().tag(),
-                        ValueTypeTag::Bool
-                            | ValueTypeTag::I64
-                            | ValueTypeTag::U64
-                            | ValueTypeTag::Timestamp
-                            | ValueTypeTag::Date
-                            | ValueTypeTag::Uuid
-                            | ValueTypeTag::Enum
                     )
                 })
             });
@@ -3031,7 +3094,7 @@ fn redundant_primary_key_index_warnings(
                 .collect::<Vec<_>>()
                 .join(", ");
             warnings.push(format!(
-                "{contract_path}: warning: entity `{}` index `{}` ({field_names}) duplicates a fixed-width primary-key prefix already served directly by PrimaryKeyRange (ADR-0452) and can be removed unless covering fields are needed",
+                "{contract_path}: warning: entity `{}` index `{}` ({field_names}) duplicates the fixed-width primary key already served directly by PrimaryKeyRange (ADR-0452) and can be removed unless covering fields are needed",
                 entity.name(),
                 index.name(),
             ));

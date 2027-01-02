@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  DriverApplicationError,
   createNativeDriverTransport,
   decodeDriverBatchResponseJson,
   decodeDriverResponseJson,
@@ -26,7 +27,6 @@ const PLATFORM_PACKAGES: Readonly<Record<string, string>> = {
   "linux-x64": "@riffdb/client-linux-x64",
 };
 
-const ZERO_HASH = "0".repeat(64);
 const DEFAULT_DEADLINE_MILLIS = 30_000;
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 const UNWRAP_NATIVE_CREDENTIAL = Symbol("riffdb.unwrapNativeCredential");
@@ -46,6 +46,9 @@ interface NativeTransportBinding {
   readonly tenant: string | null;
   readonly database: string | null;
   readonly role: string | null;
+  verifyIdentity(constraintsJson: string): Promise<string>;
+  beginRequest(requestId: string): void;
+  abandonRequest(requestId: string): void;
   executeCommand(requestJson: string): Promise<string>;
   executeCommandBatch(requestJson: string): Promise<string>;
   executeNamedQuery(requestJson: string): Promise<string>;
@@ -251,21 +254,46 @@ class NativeDriverSession implements NativeDriverBackend {
     if (signal?.aborted === true) {
       throw new Error("RiffDB driver request was cancelled before submission");
     }
+    // Synchronously reserve the in-flight cancellation slot in Rust and register
+    // the abort listener before yielding a microtask so same-tick
+    // `const p = call({ signal }); controller.abort();` cancels before dispatch
+    // and in-flight aborts can never race ahead of Rust registration.
+    this.#binding.beginRequest(requestId);
     let aborted = false;
     const onAbort = (): void => {
       aborted = true;
       this.#binding.cancelRequest(requestId);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal !== undefined) {
+      await Promise.resolve();
+      if (aborted || signal.aborted || this.#closed) {
+        signal.removeEventListener("abort", onAbort);
+        this.#binding.abandonRequest(requestId);
+        if (this.#closed) {
+          throw new Error("RiffDB driver session closed");
+        }
+        throw new Error("RiffDB driver request was cancelled before submission");
+      }
+    }
+    let pending: Promise<string>;
     try {
-      return await invoke();
+      pending = invoke();
     } catch (error) {
-      if (aborted && isCommand) {
+      signal?.removeEventListener("abort", onAbort);
+      this.#binding.abandonRequest(requestId);
+      throw error;
+    }
+    try {
+      return await pending;
+    } catch (error) {
+      if (aborted && isCommand && !(error instanceof DriverApplicationError)) {
         throw makeOutcomeUnknownError(operation);
       }
       throw error;
     } finally {
       signal?.removeEventListener("abort", onAbort);
+      this.#binding.abandonRequest(requestId);
     }
   }
 
@@ -275,6 +303,7 @@ class NativeDriverSession implements NativeDriverBackend {
     readonly commandName: string;
     readonly planHash: string;
     readonly input: Readonly<Record<string, DriverValue>>;
+    readonly byIdentity?: boolean;
     readonly maximumAttempts: number;
     readonly deadlineMillis?: number;
     readonly signal?: AbortSignal;
@@ -288,6 +317,7 @@ class NativeDriverSession implements NativeDriverBackend {
       command_name: request.commandName,
       plan_hash: request.planHash,
       input: request.input,
+      by_identity: request.byIdentity === true,
       maximum_attempts: request.maximumAttempts,
       deadline_millis: request.deadlineMillis ?? DEFAULT_DEADLINE_MILLIS,
     });
@@ -469,6 +499,40 @@ class NativeDriverSession implements NativeDriverBackend {
   }
 }
 
+function expectHandshakeStringField(
+  fields: Readonly<Record<string, DriverValue>>,
+  name: string,
+): string {
+  const field = fields[name];
+  if (field === undefined || field.type !== "string" || field.value.length === 0) {
+    throw new Error(`RiffDB native handshake omitted ${name}`);
+  }
+  return field.value;
+}
+
+function expectHandshakePositiveBigIntField(
+  fields: Readonly<Record<string, DriverValue>>,
+  name: string,
+): bigint {
+  const field = fields[name];
+  if (field === undefined || field.type !== "u64" || !/^[1-9][0-9]*$/.test(field.value)) {
+    throw new Error(`RiffDB native handshake omitted ${name}`);
+  }
+  return BigInt(field.value);
+}
+
+function identityConflictError(field: string): DriverApplicationError {
+  return new DriverApplicationError({
+    code: "RDB-DRIVER-0002",
+    category: "identity",
+    symbolPath: [],
+    message: `conflicting RiffDB driver identity option for ${field}`,
+    retryability: "not_retryable",
+    recoveryAction: "regenerate_bindings",
+    outcomeUncertain: false,
+  });
+}
+
 export async function connectDirectNativeTransport(
   options: DriverDirectConnectOptions,
 ): Promise<DriverApplicationTransport> {
@@ -477,6 +541,27 @@ export async function connectDirectNativeTransport(
   }
   const addon = loadNativeAddon();
   const baseIdentity = options.identity ?? {};
+  if (
+    options.database !== undefined &&
+    baseIdentity.database !== undefined &&
+    options.database !== baseIdentity.database
+  ) {
+    throw identityConflictError("database");
+  }
+  if (
+    options.role !== undefined &&
+    baseIdentity.role !== undefined &&
+    options.role !== baseIdentity.role
+  ) {
+    throw identityConflictError("role");
+  }
+  if (
+    options.tenant !== undefined &&
+    baseIdentity.tenant !== undefined &&
+    options.tenant !== baseIdentity.tenant
+  ) {
+    throw identityConflictError("tenant");
+  }
   const database = options.database ?? baseIdentity.database;
   const role = options.role ?? baseIdentity.role;
   const tenant = options.tenant ?? baseIdentity.tenant;
@@ -486,7 +571,6 @@ export async function connectDirectNativeTransport(
     tls_trust_root: options.tlsTrustRoot ?? null,
     tls_server_name: options.tlsServerName ?? null,
     database: database ?? null,
-    role: role ?? null,
     tenant: tenant ?? null,
     trace_parent: options.traceParent ?? null,
     pool_connections: options.poolConnections ?? null,
@@ -496,19 +580,40 @@ export async function connectDirectNativeTransport(
     ? null
     : options.credential[UNWRAP_NATIVE_CREDENTIAL]();
   const binding = await addon.NativeTransport.connect(configJson, nativeCred);
+  let verifiedRecord: Readonly<Record<string, DriverValue>>;
+  try {
+    const constraintsJson = encodeDriverJsonBody({
+      database: database ?? null,
+      role: role ?? null,
+      contract_lineage: baseIdentity.contractLineage ?? null,
+      contract_version: baseIdentity.contractVersion ?? null,
+      contract_bundle_hash: baseIdentity.contractBundleHash ?? null,
+      application_manifest_hash: baseIdentity.applicationManifestHash ?? null,
+      operation_catalog_hash: baseIdentity.operationCatalogHash ?? null,
+      role_definition_hash: baseIdentity.roleDefinitionHash ?? null,
+      remote_identity_hash: baseIdentity.remoteIdentityHash ?? null,
+    });
+    const raw = await binding.verifyIdentity(constraintsJson);
+    const decoded = decodeDriverResponseJson(raw);
+    if (decoded.value === undefined || decoded.value.type !== "record") {
+      throw new Error("RiffDB native handshake returned an invalid identity payload");
+    }
+    verifiedRecord = decoded.value.value;
+  } catch (error) {
+    binding.close();
+    throw error;
+  }
   const resolvedTenant = binding.tenant ?? undefined;
   const resolvedIdentity: ResolvedDriverApplicationIdentity = {
-    applicationManifestHash: baseIdentity.applicationManifestHash ?? ZERO_HASH,
-    operationCatalogHash: baseIdentity.operationCatalogHash ?? ZERO_HASH,
-    contractLineage: baseIdentity.contractLineage ?? "direct",
-    contractVersion: baseIdentity.contractVersion && baseIdentity.contractVersion > 0n
-      ? baseIdentity.contractVersion
-      : 1n,
-    contractBundleHash: baseIdentity.contractBundleHash ?? ZERO_HASH,
-    database: binding.database ?? database ?? "default",
-    role: binding.role ?? role ?? "direct",
-    roleDefinitionHash: baseIdentity.roleDefinitionHash ?? ZERO_HASH,
-    remoteIdentityHash: baseIdentity.remoteIdentityHash ?? ZERO_HASH,
+    applicationManifestHash: "",
+    operationCatalogHash: "",
+    contractLineage: expectHandshakeStringField(verifiedRecord, "contract_lineage"),
+    contractVersion: expectHandshakePositiveBigIntField(verifiedRecord, "contract_version"),
+    contractBundleHash: expectHandshakeStringField(verifiedRecord, "contract_bundle_hash"),
+    database: expectHandshakeStringField(verifiedRecord, "database"),
+    role: "",
+    roleDefinitionHash: "",
+    remoteIdentityHash: expectHandshakeStringField(verifiedRecord, "remote_identity_hash"),
     ...(resolvedTenant === undefined ? {} : { tenant: resolvedTenant }),
   };
   return createNativeDriverTransport(new NativeDriverSession(binding, resolvedIdentity, resolvedTenant));
@@ -592,13 +697,21 @@ export function resolveDirectOptionsFromEnv(
     contractVersion = BigInt(rawVersion);
   }
   const contractBundleHash = base.contractBundleHash ?? readEnv("BUNDLE_HASH");
+  const applicationManifestHash = base.applicationManifestHash ?? readEnv("MANIFEST_HASH");
+  const operationCatalogHash = base.operationCatalogHash ?? readEnv("CATALOG_HASH");
+  const roleDefinitionHash = base.roleDefinitionHash ?? readEnv("ROLE_HASH");
+  const remoteIdentityHash = base.remoteIdentityHash ?? readEnv("REMOTE_HASH");
   const identity: Partial<DriverApplicationIdentity> = {
     ...base,
+    ...(applicationManifestHash === undefined ? {} : { applicationManifestHash }),
+    ...(operationCatalogHash === undefined ? {} : { operationCatalogHash }),
     ...(contractLineage === undefined ? {} : { contractLineage }),
     ...(contractVersion === undefined ? {} : { contractVersion }),
     ...(contractBundleHash === undefined ? {} : { contractBundleHash }),
     ...(database === undefined ? {} : { database }),
     ...(role === undefined ? {} : { role }),
+    ...(roleDefinitionHash === undefined ? {} : { roleDefinitionHash }),
+    ...(remoteIdentityHash === undefined ? {} : { remoteIdentityHash }),
     ...(tenant === undefined ? {} : { tenant }),
   };
 

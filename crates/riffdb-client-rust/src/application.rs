@@ -114,6 +114,23 @@ impl fmt::Display for IdempotentTransportBatchError {
 
 impl std::error::Error for IdempotentTransportBatchError {}
 
+/// Authoritative active (or retained serving-window) contract identity
+/// returned by `riffdbd` for direct in-process handshake verification (`ADR-0454`).
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveContractIdentity {
+    /// Authoritative database alias served by the remote peer.
+    pub database_alias: String,
+    /// Authoritative contract lineage name.
+    pub contract_lineage: String,
+    /// Authoritative contract version (active version or requested retained version).
+    pub contract_version: u64,
+    /// Authoritative 32-byte contract bundle hash for `contract_version`.
+    pub bundle_hash: [u8; 32],
+    /// Lowest contract version retained in the remote serving window.
+    pub serving_floor_version: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PinnedContractIdentity {
     database: String,
@@ -439,6 +456,66 @@ impl PeerClient {
             return Ok(ContractReadiness::ActiveIsLockedAncestor);
         }
         Err(ApplicationClientError::InvalidResponse)
+    }
+
+    async fn describe_active_contract_identity(
+        &mut self,
+        requested_version: Option<u64>,
+        metadata: &CallMetadata,
+    ) -> Result<Option<ActiveContractIdentity>, ApplicationClientError> {
+        let request_id = Vec::from(
+            generate_request_id()
+                .map_err(|_| ApplicationClientError::IdentifierUnavailable)?
+                .into_bytes(),
+        );
+        let response = if let Some(scripted) = &self.scripted {
+            scripted
+                .active_contract
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .ok_or(ClientError::ConnectionFailure)?
+        } else {
+            self.inner
+                .get_active_contract(v1::GetActiveContractRequest { request_id }, metadata)
+                .await?
+        };
+        let contract = match response.result {
+            Some(v1::get_active_contract_response::Result::Present(contract)) => contract,
+            Some(v1::get_active_contract_response::Result::Absent(_)) => return Ok(None),
+            None => return Err(ApplicationClientError::InvalidResponse),
+        };
+        let active_bundle_hash: [u8; 32] = contract
+            .bundle_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| ApplicationClientError::InvalidResponse)?;
+        let serving_floor = contract
+            .serving_floor_version
+            .filter(|floor| *floor > 0)
+            .unwrap_or(contract.contract_version);
+        if let Some(version) = requested_version
+            && serving_floor <= version
+            && version < contract.contract_version
+        {
+            let retained_hash = self
+                .get_contract_version_bundle_hash(&contract.contract_lineage, version, metadata)
+                .await?;
+            return Ok(Some(ActiveContractIdentity {
+                database_alias: response.database_alias,
+                contract_lineage: contract.contract_lineage,
+                contract_version: version,
+                bundle_hash: retained_hash,
+                serving_floor_version: serving_floor,
+            }));
+        }
+        Ok(Some(ActiveContractIdentity {
+            database_alias: response.database_alias,
+            contract_lineage: contract.contract_lineage,
+            contract_version: contract.contract_version,
+            bundle_hash: active_bundle_hash,
+            serving_floor_version: serving_floor,
+        }))
     }
 
     async fn get_contract_version_bundle_hash(
@@ -1292,6 +1369,20 @@ impl StableApplicationClient {
             record_pinned_contract(&mut topology.lock_state().pinned_contracts, expected);
         }
         Ok(())
+    }
+
+    /// Queries the remote peer's authoritative active (or retained serving-window)
+    /// contract identity for direct in-process handshake verification (`ADR-0454`).
+    #[doc(hidden)]
+    pub async fn describe_active_contract_identity(
+        &mut self,
+        requested_version: Option<u64>,
+        metadata: &CallMetadata,
+    ) -> Result<Option<ActiveContractIdentity>, ApplicationClientError> {
+        self.sync_active_from_topology();
+        self.peer_client()
+            .describe_active_contract_identity(requested_version, metadata)
+            .await
     }
 
     /// Reads and validates the symbolic feature catalog for one exact contract.

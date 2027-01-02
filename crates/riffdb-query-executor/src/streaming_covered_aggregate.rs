@@ -2390,6 +2390,8 @@ pub(crate) fn try_execute<H: OwnedSnapshotHandle>(
             if let Some(error) = sort_error {
                 return Err(error);
             }
+        } else if surviving.len() > 1 {
+            surviving.sort_unstable_by(|(left_key, _), (right_key, _)| left_key.cmp(right_key));
         }
         let group_limit =
             usize::try_from(maximum_groups).map_err(|_| QueryExecutionError::BoundExceeded)?;

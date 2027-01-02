@@ -157,9 +157,10 @@ outcomes** from **`RiffDbApplicationError` failures**:
 - **Declared business outcomes** (`NotFound`, `StaleRevision`, `AlreadyExists`,
   `InsufficientBalance`) return normally inside `TypedCommandResult.outcome` or
   `TypedQueryResult.value`—they are **not** thrown as transport errors.
-- **`RiffDbApplicationError` failures** are structured errors with a closed
-  `code`, `category`, `recovery_action`, `fixes`, and opaque `trace_id` /
-  `incident_id` correlation identifiers.
+- **`DriverApplicationError` / `RiffDbApplicationError` failures** are structured
+  errors with a closed `code`, `category`, `recoveryAction` (`recovery_action`),
+  `outcomeUncertain`, optional `authorizationDiagnostic` / `idempotencyDiagnostic`,
+  and opaque `traceId` / `incidentId` correlation identifiers.
 
 ### Recommended HTTP status mapping
 
@@ -183,7 +184,7 @@ requests correlate cleanly without leaking values:
 import {
   DriverApplicationError,
   InputBudgetError,
-} from "@riffdb/application";
+} from "@riffdb/client";
 
 export interface HttpErrorResponse {
   readonly status: number;
@@ -192,7 +193,7 @@ export interface HttpErrorResponse {
     readonly code: string;
     readonly message: string;
     readonly recovery_action: string;
-    readonly fixes?: ReadonlyArray<string>;
+    readonly outcome_uncertain?: boolean;
     readonly trace_id?: string;
     readonly incident_id?: string;
   };
@@ -255,7 +256,7 @@ export function mapRiffDbErrorToHttp(err: unknown): HttpErrorResponse {
         code: d.code,
         message: d.message,
         recovery_action: d.recoveryAction,
-        ...(d.fixes.length > 0 ? { fixes: d.fixes } : {}),
+        ...(d.outcomeUncertain ? { outcome_uncertain: true } : {}),
         ...(d.traceId !== undefined ? { trace_id: d.traceId } : {}),
         ...(d.incidentId !== undefined ? { incident_id: d.incidentId } : {}),
       },

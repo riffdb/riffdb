@@ -3476,3 +3476,97 @@ fn pk_ordering_diagnostics_and_redundant_index_lint_guide_authors_precisely() {
         "expected by_redundant_pk in json index_warnings: {parsed}"
     );
 }
+
+#[test]
+fn strict_primary_key_prefix_index_is_not_flagged_redundant() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let init = Command::new(riffdb_bin())
+        .current_dir(dir.path())
+        .args(["init", "prefix-idx", "--generator", "rust"])
+        .output()
+        .expect("riffdb init prefix-idx");
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    fs::write(
+        dir.path().join("riffdb/contract.riff"),
+        r#"contract PrefixIdxApp version 1 {
+  entity LogPart {
+    key (org_id: string<64>, seq: u64, part: u64)
+    field body: string<128>
+    index by_seq (org_id, seq)
+  }
+
+  aggregate LogPartRoot {
+    root LogPart
+    partition_by org_id
+    conflict_key (org_id, seq, part)
+  }
+
+  command PutLogPart {
+    input idempotency_key: string<128>
+    input org_id: string<64>
+    input seq: u64
+    input part: u64
+    input body: string<128>
+    idempotency_key idempotency_key
+    create LogPart(org_id, seq, part) as rec
+      else Exists { seq: seq }
+    set rec.body = body
+    return Created { rec: rec }
+  }
+}
+"#,
+    )
+    .expect("write contract");
+    fs::create_dir_all(dir.path().join("riffdb/queries")).expect("mkdir queries");
+    fs::write(
+        dir.path().join("riffdb/queries/list_by_seq.riffq"),
+        r#"query ListBySeq($org_id: LogPart.org_id) {
+  many parts from LogPart
+    where org_id == $org_id
+    order by seq asc
+    take 25
+  return Found {
+    parts: parts { seq part body }
+  }
+  outcomes Found
+}
+"#,
+    )
+    .expect("write query");
+    let mut manifest: Value = serde_json::from_slice(
+        &fs::read(dir.path().join("riffdb.application.json")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    manifest["contract"]["lineage"] = serde_json::json!("PrefixIdxApp");
+    manifest["query_modules"][0]["queries"] = serde_json::json!([
+        { "name": "ListBySeq", "source": "riffdb/queries/list_by_seq.riffq" }
+    ]);
+    fs::write(
+        dir.path().join("riffdb.application.json"),
+        serde_json::to_vec_pretty(&manifest).expect("encode manifest"),
+    )
+    .expect("write manifest");
+
+    let check = Command::new(riffdb_bin())
+        .current_dir(dir.path())
+        .args(["--output", "json", "check", "--source-only"])
+        .output()
+        .expect("riffdb --output json check --source-only");
+    assert!(
+        check.status.success(),
+        "check must succeed with by_seq present: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&check.stdout).expect("parse check json");
+    let warnings = parsed["index_warnings"]
+        .as_array()
+        .expect("index_warnings array");
+    assert!(
+        warnings.is_empty(),
+        "strict primary-key prefix index by_seq is required for `order by seq asc` and must not be flagged redundant: {warnings:?}"
+    );
+}
