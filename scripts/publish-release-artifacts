@@ -663,12 +663,16 @@ def publish_release_registries(
         ("aarch64-unknown-linux-gnu", "linux", "arm64"),
         ("aarch64-apple-darwin", "darwin", "arm64"),
     ):
+        if target not in targets:
+            continue
         cand = drivers_root / target / "npm" / f"riffdb-cli-{platform_os}-{arch}-{version}.tgz"
-        if cand.is_file():
-            npm_packages.append(cand)
+        if not cand.is_file():
+            fail(f"required platform CLI npm package is absent from {target}: {cand.name}")
+        npm_packages.append(cand)
         client_cand = drivers_root / target / "npm" / f"riffdb-client-{platform_os}-{arch}-{version}.tgz"
-        if client_cand.is_file():
-            npm_packages.append(client_cand)
+        if not client_cand.is_file():
+            fail(f"required platform Node N-API npm package is absent from {target}: {client_cand.name}")
+        npm_packages.append(client_cand)
     npm_packages.append(primary_dist / "npm" / f"riffdb-cli-{version}.tgz")
     npm_packages.append(primary_dist / "npm" / f"riffdb-client-{version}.tgz")
 
@@ -1103,6 +1107,7 @@ def run_self_test() -> None:
             info.mode = 0o644
             archive.addfile(info, io.BytesIO(ts_bytes))
         write_bytes(dist / "npm" / f"riffdb-client-{version}.tgz", npm_buf.getvalue())
+        write_bytes(dist / "npm" / f"riffdb-client-linux-x64-{version}.tgz", npm_buf.getvalue())
         write_bytes(dist / "npm" / f"riffdb-cli-{version}.tgz", npm_buf.getvalue())
         write_bytes(dist / "npm" / f"riffdb-cli-linux-x64-{version}.tgz", npm_buf.getvalue())
 
@@ -1258,6 +1263,27 @@ def run_self_test() -> None:
             != f"ghcr.io/riffdb/riffdb-operator:{release_tag}"
         ):
             fail("self-test registry receipt omitted operator image or Helm chart metadata")
+
+        if f"riffdb-client-linux-x64-{version}.tgz" not in receipt_doc["registries"]["npm"]["packages"]:
+            fail("self-test registry receipt omitted platform Node N-API npm package")
+        # 2b. Negative test: missing platform Node N-API package must fail closed before publish.
+        missing_addon_path = pub_out / "drivers" / target / "npm" / f"riffdb-client-linux-x64-{version}.tgz"
+        saved_addon_bytes = missing_addon_path.read_bytes()
+        missing_addon_path.unlink()
+        try:
+            publish_release_registries(
+                publication_dir=pub_out,
+                release_tag=release_tag,
+                repository="riffdb/riffdb",
+                notes_file=ROOT / "release/RELEASE_NOTES.md",
+                dry_run=True,
+            )
+        except SystemExit:
+            pass
+        else:
+            fail("self-test did not refuse publication missing platform Node N-API npm package")
+        finally:
+            write_bytes(missing_addon_path, saved_addon_bytes)
 
         # 3. Verify static token and OIDC Trusted Publishing credential resolution.
         token_modes = resolve_registry_auth_modes(

@@ -707,7 +707,14 @@ def artifact_inventory(output: Path, revision: str, target: str, clean: bool) ->
 
 
 def refresh_binaries(
-    output: Path, binary: Path, driverd: Path, server: Path, target: str, platform: dict[str, str], epoch: int
+    output: Path,
+    binary: Path,
+    driverd: Path,
+    server: Path,
+    target: str,
+    platform: dict[str, str],
+    epoch: int,
+    node_native: Path | None = None,
 ) -> int:
     if not output.is_absolute() or not output.is_dir() or output.is_symlink():
         fail("refresh output must be an existing absolute real directory")
@@ -720,12 +727,34 @@ def refresh_binaries(
     runtime_wheels = sorted((output / "pypi").glob(f"riffdb_application-{VERSION}-cp311-abi3-*.whl"))
     if len(runtime_wheels) != 1:
         fail("existing driver distribution must contain exactly one Python runtime wheel")
+    client_platform_leaf = f"riffdb-client-{platform['os']}-{platform['arch']}-{VERSION}.tgz"
+    existing_client_platform = output / "npm" / client_platform_leaf
     scratch_root = Path(os.environ.get("RIFFDB_TMP_ROOT", str(Path.home() / "tmp")))
     scratch_root.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix="riffdb-driver-refresh-", dir=scratch_root))
     try:
         saved_wheel = temporary / runtime_wheels[0].name
         shutil.copyfile(runtime_wheels[0], saved_wheel)
+        saved_node_native: Path | None = node_native
+        if saved_node_native is None:
+            if not existing_client_platform.is_file() or existing_client_platform.is_symlink():
+                fail(
+                    f"existing driver distribution is missing platform Node N-API package: {client_platform_leaf}"
+                )
+            with tarfile.open(existing_client_platform, "r:gz") as existing_tar:
+                try:
+                    member = existing_tar.getmember("package/riffdb.node")
+                except KeyError:
+                    fail(
+                        f"existing platform Node N-API package lacks package/riffdb.node: {client_platform_leaf}"
+                    )
+                extracted = existing_tar.extractfile(member)
+                if extracted is None:
+                    fail(
+                        f"existing platform Node N-API package has non-regular package/riffdb.node: {client_platform_leaf}"
+                    )
+                saved_node_native = temporary / "riffdb.node"
+                saved_node_native.write_bytes(extracted.read())
         for stale in (
             output / f"bin/{target}/riffdb",
             output / f"bin/{target}/riffdb-driverd",
@@ -740,7 +769,7 @@ def refresh_binaries(
         write(output / f"bin/{target}/riffdb", binary.read_bytes(), 0o755)
         write(output / f"bin/{target}/riffdb-driverd", driverd.read_bytes(), 0o755)
         write(output / f"bin/{target}/riffdbd", server.read_bytes(), 0o755)
-        npm_packages(output, binary, driverd, server, platform, epoch)
+        npm_packages(output, binary, driverd, server, platform, epoch, saved_node_native)
         python_packages(output, binary, driverd, server, saved_wheel, platform)
         artifact_inventory(output, revision, target, clean)
     finally:
@@ -787,7 +816,9 @@ def main() -> int:
             node_native = candidate
     epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "1735689600"))
     if arguments.refresh_binaries:
-        return refresh_binaries(arguments.output, binary, driverd, server, arguments.target, platform, epoch)
+        return refresh_binaries(
+            arguments.output, binary, driverd, server, arguments.target, platform, epoch, node_native
+        )
     if not arguments.output.is_absolute() or arguments.output.exists() or not arguments.output.parent.is_dir():
         fail("output must be a new absolute path under an existing parent")
     if (
