@@ -157,7 +157,7 @@ crc32c = { version = "=0.6.9", default-features = false }
 # is the only runtime feature. The leader-id mode, `leader_id_std`, is chosen in
 # the type configuration, not by a feature. Pinned exact: WP-980's tests pin
 # each behaviour ADR-0387 relies on before the pin may move within 0.10.x.
-openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt"] }
+openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt"] }
 # ADR-0443 decision 1: Kubernetes client, derive macros, controller runtime, and
 # WebSocket exec transport for crates/riffdb-operator only. Uses rustls + ring
 # matching RiffDB's TLS stack (no OpenSSL or aws-lc-rs).

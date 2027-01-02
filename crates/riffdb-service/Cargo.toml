@@ -44,7 +44,7 @@ riffdb-storage-api = { version = "0.3.3", path = "../riffdb-storage-api", defaul
 riffdb-storage-redb = { version = "0.3.3", path = "../riffdb-storage-redb", default-features = false }
 riffdb-query-executor = { version = "0.3.3", path = "../riffdb-query-executor", default-features = false, features = ["test-fixtures"] }
 riffdb-testkit = { version = "0.3.3", path = "../riffdb-testkit", default-features = false }
-tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
 
 [[test]]
 name = "service_end_to_end"

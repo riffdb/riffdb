@@ -30,7 +30,7 @@ rustls-webpki = { version = "=0.103.17", default-features = false, features = ["
 hyper = { version = "=1.13.1", default-features = false }
 # Already transitive via tonic; direct dep with only `time` for non-blocking
 # Overloaded backoff (must not block the async runtime during saturation).
-tokio = { version = "=1.54.1", default-features = false, features = ["rt", "sync", "time"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["rt", "sync", "time"] }
 tonic = { version = "=0.14.11", default-features = false, features = ["channel", "codegen", "tls-ring"] }
 tonic-prost = { version = "=0.14.11", default-features = false }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
@@ -42,7 +42,7 @@ serde_json = { version = "=1.0.158", default-features = false, features = ["std"
 tempfile = { workspace = true }
 # Current-thread runtime for batch re-entry tests that exercise real Overloaded
 # backoff sleeps via execute_retry_attempts (needs `rt` + `time`).
-tokio = { version = "=1.54.1", default-features = false, features = ["rt", "time"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["rt", "time"] }
 
 [lints]
 workspace = true
