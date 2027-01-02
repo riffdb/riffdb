@@ -238,6 +238,7 @@ const RIFFDB_APPLICATION_ERROR = Symbol.for("riffdb.application.error");
 /** Checked public error returned by the Rust driver host. */
 export class DriverApplicationError extends Error {
   public override readonly name = "DriverApplicationError";
+  public readonly details: DriverErrorDetails;
 
   public static override [Symbol.hasInstance](value: unknown): value is DriverApplicationError {
     return (
@@ -246,7 +247,7 @@ export class DriverApplicationError extends Error {
     );
   }
 
-  public constructor(public readonly details: DriverErrorDetails) {
+  public constructor(details: DriverErrorDetails) {
     let text = `${details.code}: ${details.message}`;
     if (details.symbolPath.length > 0) {
       text += ` (${details.symbolPath.join(".")})`;
@@ -256,6 +257,7 @@ export class DriverApplicationError extends Error {
       text += ` [diagnostic: ${diagnostic}]`;
     }
     super(text);
+    this.details = details;
     Object.defineProperty(this, RIFFDB_APPLICATION_ERROR, { value: true });
   }
 }
@@ -1102,8 +1104,11 @@ function decodeJson(value: string): unknown {
 
 class ExactJsonParser {
   #position = 0;
+  private readonly source: string;
 
-  public constructor(private readonly source: string) {}
+  public constructor(source: string) {
+    this.source = source;
+  }
 
   public parse(): unknown {
     const value = this.#value(0);

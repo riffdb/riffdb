@@ -39,9 +39,9 @@ export class InputBudgetError extends Error {
     path;
     constructor(cause, path) {
         super("generated command input exceeds its compiled budget");
+        this.name = "InputBudgetError";
         this.cause = cause;
         this.path = path;
-        this.name = "InputBudgetError";
     }
 }
 export class RiffTimestamp {
@@ -338,12 +338,12 @@ export function exactMoney(currency, value) {
 export class CliApplicationTransport {
     options;
     constructor(options) {
-        this.options = options;
         if (options.riffdbPath.length === 0 || options.riffdbPath.length > 4096
             || options.endpoint.length === 0 || options.endpoint.length > 2048
             || options.credentialFile.length === 0 || options.credentialFile.length > 4096) {
             throw new Error("invalid RiffDB application transport configuration");
         }
+        this.options = options;
     }
     async executeNamedQuery(request, options = {}) {
         validateIdentity(request);

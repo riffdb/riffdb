@@ -81,9 +81,14 @@ export function patchFromNullableInput<T>(value: T | null | undefined): Patch<T>
 export type InputBudgetCause = "collection_count" | "individual_value_bytes" | "aggregate_canonical_element_bytes";
 export interface InputBudgetPath { readonly collection: string; readonly index?: number; readonly leaf?: string }
 export class InputBudgetError extends Error {
-  public constructor(public override readonly cause: InputBudgetCause, public readonly path: InputBudgetPath) {
+  public override readonly cause: InputBudgetCause;
+  public readonly path: InputBudgetPath;
+
+  public constructor(cause: InputBudgetCause, path: InputBudgetPath) {
     super("generated command input exceeds its compiled budget");
     this.name = "InputBudgetError";
+    this.cause = cause;
+    this.path = path;
   }
 }
 
@@ -641,12 +646,15 @@ export type LiveQueryUpdate<T> =
   | { readonly type: "terminal"; readonly reason: string; readonly lastApplicationHead?: bigint; readonly historyIncarnation?: bigint };
 
 export class CliApplicationTransport {
-  public constructor(private readonly options: CliApplicationTransportOptions) {
+  private readonly options: CliApplicationTransportOptions;
+
+  public constructor(options: CliApplicationTransportOptions) {
     if (options.riffdbPath.length === 0 || options.riffdbPath.length > 4096
       || options.endpoint.length === 0 || options.endpoint.length > 2048
       || options.credentialFile.length === 0 || options.credentialFile.length > 4096) {
       throw new Error("invalid RiffDB application transport configuration");
     }
+    this.options = options;
   }
 
   public async executeNamedQuery<P, R>(
@@ -1198,7 +1206,11 @@ export class CliApplicationTransport {
  * trust, credentials, retries, pooling, and uncertainty remain in Rust.
  */
 export class DriverGeneratedApplicationTransport {
-  public constructor(private readonly driver: DriverApplicationTransport) {}
+  private readonly driver: DriverApplicationTransport;
+
+  public constructor(driver: DriverApplicationTransport) {
+    this.driver = driver;
+  }
 
   public static async connect(
     options: DriverApplicationTransportOptions,

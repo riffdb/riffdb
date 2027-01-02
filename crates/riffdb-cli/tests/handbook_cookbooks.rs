@@ -686,3 +686,154 @@ fn reliable_cross_system_authorization_cookbook_compiles_and_verifies_outbox_con
         "generated TypeScript client connectFromEnv must expose explicit `env` option"
     );
 }
+
+#[test]
+fn scoped_analytics_and_authorization_cookbook_compiles_all_queries_and_generates_client() {
+    let doc = include_str!("../../../docs/contracts/SCOPED-ANALYTICS-AND-AUTHORIZATION.md");
+    let riff_blocks = extract_fenced_blocks(doc, "riff");
+    let riffql_blocks = extract_fenced_blocks(doc, "riffql");
+    let ts_blocks = extract_fenced_blocks(doc, "ts");
+
+    assert_eq!(
+        riff_blocks.len(),
+        1,
+        "expected 1 contract block in SCOPED-ANALYTICS-AND-AUTHORIZATION.md"
+    );
+    assert_eq!(
+        riffql_blocks.len(),
+        4,
+        "expected 4 RiffQL query blocks in SCOPED-ANALYTICS-AND-AUTHORIZATION.md"
+    );
+    assert_eq!(
+        ts_blocks.len(),
+        1,
+        "expected 1 TypeScript snippet in SCOPED-ANALYTICS-AND-AUTHORIZATION.md"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_dir = dir.path().join("scoped-analytics");
+    fs::create_dir_all(app_dir.join("riffdb/queries")).expect("mkdir queries");
+    fs::write(app_dir.join("riffdb/contract.riff"), &riff_blocks[0]).expect("write contract");
+
+    let query_files = [
+        ("GetWorkspacePolicy", "riffdb/queries/get_policy.riffq"),
+        ("GetDepartmentBudget", "riffdb/queries/get_budget.riffq"),
+        ("ListExpenses", "riffdb/queries/list_expenses.riffq"),
+        (
+            "ExpenseSummaryByDepartment",
+            "riffdb/queries/expense_summary.riffq",
+        ),
+    ];
+    for ((_, rel), src) in query_files.iter().zip(riffql_blocks.iter()) {
+        fs::write(app_dir.join(rel), src).expect("write query");
+    }
+
+    let manifest = serde_json::json!({
+        "schema": "riffdb.application-source/v7",
+        "application": "scoped-analytics",
+        "contract": {
+            "lineage": "ScopedWorkAnalytics",
+            "version": 1,
+            "source": "riffdb/contract.riff"
+        },
+        "generation": {
+            "typescript": "generated/typescript/client.ts"
+        },
+        "migrations": [],
+        "query_modules": [{
+            "name": "workspace_analytics",
+            "version": 1,
+            "queries": query_files.iter().map(|(name, rel)| serde_json::json!({
+                "name": name,
+                "source": rel
+            })).collect::<Vec<_>>()
+        }],
+        "reactive_modules": [],
+        "roles": [{
+            "name": "WorkspaceAnalyticsService",
+            "environment": "development",
+            "tenant_scope": "global",
+            "commands": [
+                "InitWorkspacePolicy",
+                "BumpWorkspaceAuthzEpoch",
+                "SetDepartmentBudget",
+                "RecordExpense"
+            ],
+            "queries": [
+                "ExpenseSummaryByDepartment",
+                "GetDepartmentBudget",
+                "GetWorkspacePolicy",
+                "ListExpenses"
+            ],
+            "watch_queries": [],
+            "event_streams": [],
+            "agent_subscriptions": [],
+            "row_policies": []
+        }],
+        "seed_inputs": []
+    });
+    fs::write(
+        app_dir.join("riffdb.application.json"),
+        serde_json::to_vec_pretty(&manifest).expect("manifest json"),
+    )
+    .expect("write manifest");
+
+    let lock = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["application", "lock", "--write"])
+        .output()
+        .expect("riffdb application lock --write");
+    assert!(
+        lock.status.success(),
+        "SCOPED-ANALYTICS-AND-AUTHORIZATION.md cookbook failed lock/generate:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&lock.stdout),
+        String::from_utf8_lossy(&lock.stderr)
+    );
+
+    let gen_ts = app_dir.join("generated/typescript/client.ts");
+    assert!(gen_ts.is_file(), "expected generated TypeScript client");
+    let ts_text = fs::read_to_string(&gen_ts).expect("read generated ts");
+    assert!(
+        ts_text.contains("expenseSummaryByDepartment(")
+            && ts_text.contains("listExpenses(")
+            && !ts_text.contains("public constructor(public readonly"),
+        "generated TypeScript client must expose projected aggregation and remain strip-only compatible"
+    );
+
+    // Also type-check the extracted TypeScript snippet against the generated client under strict tsc.
+    let tsc = repo_root().join("clients/typescript/runtime/node_modules/.bin/tsc");
+    let runtime_pkg = repo_root().join("clients/typescript/runtime");
+    assert!(tsc.is_file(), "expected tsc at {}", tsc.display());
+    let node_modules_pkg = app_dir.join("node_modules/@riffdb/client");
+    fs::create_dir_all(node_modules_pkg.parent().expect("parent")).expect("create node_modules");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&runtime_pkg, &node_modules_pkg).expect("symlink @riffdb/client");
+    fs::write(app_dir.join("cookbook_check.ts"), &ts_blocks[0]).expect("write ts snippet");
+    fs::write(
+        app_dir.join("tsconfig.json"),
+        serde_json::json!({
+            "compilerOptions": {
+                "target": "ES2022",
+                "module": "NodeNext",
+                "moduleResolution": "NodeNext",
+                "strict": true,
+                "noEmit": true,
+                "skipLibCheck": true
+            },
+            "include": ["cookbook_check.ts", "generated/typescript/client.ts"]
+        })
+        .to_string(),
+    )
+    .expect("write tsconfig");
+    let tsc_out = Command::new(&tsc)
+        .current_dir(&app_dir)
+        .args(["--project", "tsconfig.json"])
+        .output()
+        .expect("run tsc on SCOPED-ANALYTICS-AND-AUTHORIZATION TypeScript snippet");
+    assert!(
+        tsc_out.status.success(),
+        "SCOPED-ANALYTICS-AND-AUTHORIZATION.md TypeScript snippet failed strict `tsc --noEmit`:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&tsc_out.stdout),
+        String::from_utf8_lossy(&tsc_out.stderr)
+    );
+}

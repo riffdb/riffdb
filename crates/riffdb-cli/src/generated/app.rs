@@ -4536,6 +4536,34 @@ async fn application_command(
                 serde_json::Value::String("[breaking_client_cutover]".to_owned()),
             );
         }
+        let mut emitted_event_names = std::collections::BTreeSet::new();
+        for command in locked.contract().commands() {
+            for event_id in riffdb_contract_ir::CommandExplain::from_plan(command).events() {
+                if let Some(event) = locked.contract().schema().event(*event_id) {
+                    emitted_event_names.insert(event.name().to_owned());
+                }
+            }
+        }
+        if !emitted_event_names.is_empty() {
+            let alias = config.database.as_str();
+            let emitted_event_count = emitted_event_names.len();
+            let emitted_events: Vec<String> = emitted_event_names.into_iter().take(16).collect();
+            let config_example = format!(
+                "[databases.{alias}.outbox]\nkind = \"durable_local\"\ndirectory = \"/var/lib/riffdb/data/outbox/{alias}\"\nquota_encoded_bytes = 268435456"
+            );
+            obj.insert(
+                "outbox_requirement".to_owned(),
+                serde_json::json!({
+                    "database": alias,
+                    "emitted_event_count": emitted_event_count,
+                    "emitted_events": emitted_events,
+                    "message": format!(
+                        "contract emits domain events; ensure [databases.{alias}.outbox] is configured in riffdbd.toml so emitted outbox intents are drained instead of degrading database readiness"
+                    ),
+                    "config_example": config_example,
+                }),
+            );
+        }
     }
     success(identity, "deployed", &deployed_payload)
 }

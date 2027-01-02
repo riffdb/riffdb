@@ -1,4 +1,6 @@
 //! Refusal diagnostics derived from the already-authenticated deployment health response.
+use std::borrow::Cow;
+
 use crate::output::{CommandIdentity, Terminal, local_error};
 use riffdb_client_rust::v1;
 use riffdb_types::DatabaseAlias;
@@ -19,6 +21,7 @@ pub(crate) struct ReadinessDiagnostic {
     component: Option<v1::HealthComponentKind>,
     status: Option<v1::HealthComponentStatus>,
     bootstrap: Option<v1::PreBootstrapLifecycle>,
+    database: Option<String>,
 }
 impl ReadinessDiagnostic {
     fn simple(cause: Cause) -> Self {
@@ -27,6 +30,7 @@ impl ReadinessDiagnostic {
             component: None,
             status: None,
             bootstrap: None,
+            database: None,
         }
     }
     fn cause(&self) -> &'static str {
@@ -84,49 +88,56 @@ impl ReadinessDiagnostic {
             Cause::ComponentNotHealthy => "healthy component before database readiness is proven",
         }
     }
-    fn fix(&self) -> &'static str {
+    fn fix(&self) -> Cow<'static, str> {
         match self.cause {
-            Cause::AliasMismatch => {
-                "check the selected database alias and operator inventory; retry against the intended database"
-            }
-            Cause::AudienceMissing => {
-                "verify server authentication-audience configuration before retrying deployment"
-            }
-            Cause::PreBootstrap => {
-                "finish startup validation and the documented operator bootstrap, then retry authenticated deployment"
-            }
-            Cause::MissingEvidence => {
-                "inspect authenticated server health and incident logs; retry when complete readiness evidence is available"
-            }
+            Cause::AliasMismatch => Cow::Borrowed(
+                "check the selected database alias and operator inventory; retry against the intended database",
+            ),
+            Cause::AudienceMissing => Cow::Borrowed(
+                "verify server authentication-audience configuration before retrying deployment",
+            ),
+            Cause::PreBootstrap => Cow::Borrowed(
+                "finish startup validation and the documented operator bootstrap, then retry authenticated deployment",
+            ),
+            Cause::MissingEvidence => Cow::Borrowed(
+                "inspect authenticated server health and incident logs; retry when complete readiness evidence is available",
+            ),
             Cause::ComponentNotHealthy => match self.component {
-                Some(v1::HealthComponentKind::Projection) => {
-                    "inspect projection build/recovery health and retry after the component becomes healthy"
-                }
-                Some(v1::HealthComponentKind::Outbox) => {
-                    "inspect outbox destination configuration and worker health; retry after the component becomes healthy"
-                }
-                Some(v1::HealthComponentKind::Replication) => {
-                    "inspect replication frontier and peer health; retry after the component becomes healthy"
-                }
-                Some(v1::HealthComponentKind::VectorStaleness) => {
-                    "inspect vector projection freshness; retry after the component becomes healthy"
-                }
-                Some(v1::HealthComponentKind::Catalog) => {
-                    "inspect catalog startup/reload diagnostics; retry after the component becomes healthy"
-                }
-                Some(v1::HealthComponentKind::AuthoritativeStorage) => {
-                    "inspect authoritative-storage health and incident logs; retry after the component becomes healthy"
-                }
-                Some(v1::HealthComponentKind::PromotionReceipt) => {
-                    "restore the exact promotion receipt into the receipt ledger, or acknowledge its loss with `riffdb follower acknowledge-receipt-loss`"
-                }
-                Some(v1::HealthComponentKind::Archive) => {
-                    "inspect the archive collector's RDB-LOG-0004 and riffdb-archive-v1 diagnostics; correct its sink or backup"
-                }
-                Some(v1::HealthComponentKind::CommitCoordinator) => {
-                    "inspect commit-coordinator health and incident logs; retry after the component becomes healthy"
-                }
-                _ => "inspect authenticated health and server incident logs before retrying",
+                Some(v1::HealthComponentKind::Projection) => Cow::Borrowed(
+                    "inspect projection build/recovery health and retry after the component becomes healthy",
+                ),
+                Some(v1::HealthComponentKind::Outbox) => match self.database.as_deref() {
+                    Some(alias) => Cow::Owned(format!(
+                        "if the active contract emits domain events, configure [databases.{alias}.outbox] (kind = \"durable_local\", directory = \"/var/lib/riffdb/data/outbox/{alias}\", quota_encoded_bytes = 268435456) and restart riffdbd; inspect outbox destination configuration and worker health, then retry after the component becomes healthy"
+                    )),
+                    None => Cow::Borrowed(
+                        "inspect outbox destination configuration and worker health; retry after the component becomes healthy",
+                    ),
+                },
+                Some(v1::HealthComponentKind::Replication) => Cow::Borrowed(
+                    "inspect replication frontier and peer health; retry after the component becomes healthy",
+                ),
+                Some(v1::HealthComponentKind::VectorStaleness) => Cow::Borrowed(
+                    "inspect vector projection freshness; retry after the component becomes healthy",
+                ),
+                Some(v1::HealthComponentKind::Catalog) => Cow::Borrowed(
+                    "inspect catalog startup/reload diagnostics; retry after the component becomes healthy",
+                ),
+                Some(v1::HealthComponentKind::AuthoritativeStorage) => Cow::Borrowed(
+                    "inspect authoritative-storage health and incident logs; retry after the component becomes healthy",
+                ),
+                Some(v1::HealthComponentKind::PromotionReceipt) => Cow::Borrowed(
+                    "restore the exact promotion receipt into the receipt ledger, or acknowledge its loss with `riffdb follower acknowledge-receipt-loss`",
+                ),
+                Some(v1::HealthComponentKind::Archive) => Cow::Borrowed(
+                    "inspect the archive collector's RDB-LOG-0004 and riffdb-archive-v1 diagnostics; correct its sink or backup",
+                ),
+                Some(v1::HealthComponentKind::CommitCoordinator) => Cow::Borrowed(
+                    "inspect commit-coordinator health and incident logs; retry after the component becomes healthy",
+                ),
+                _ => Cow::Borrowed(
+                    "inspect authenticated health and server incident logs before retrying",
+                ),
             },
         }
     }
@@ -154,7 +165,7 @@ impl Serialize for ReadinessDiagnostic {
             map.serialize_entry("status", status)?;
         }
         map.serialize_entry("expected", self.expected())?;
-        map.serialize_entry("fix", self.fix())?;
+        map.serialize_entry("fix", self.fix().as_ref())?;
         map.end()
     }
 }
@@ -204,6 +215,7 @@ fn observations(selected: &DatabaseAlias, health: &v1::HealthResponse) -> Vec<Re
             component: Some(component),
             status: Some(status),
             bootstrap: None,
+            database: Some(selected.as_str().to_owned()),
         })
         .collect::<Vec<_>>();
     if diagnostics.is_empty() {

@@ -792,6 +792,144 @@ read_burst = 1000
 idle_hibernate_seconds = 300
 ```
 
+## Five-Database Application Stack Pattern (Docker Compose)
+
+Larger platforms commonly host several independent subsystems on a single
+`riffdbd` process—for example `app`, `identity`, `policy`, `workflows`, and
+`events`—so every subsystem gets its own storage file, catalog, credentials,
+projections, and outbox without running five separate database servers.
+
+To keep multi-database deployments concise and idempotent across restarts:
+
+1. **Declare `[databases.<alias>.outbox]` up front on every database whose
+   contract executes `emit`.** `riffdb application deploy` emits an
+   `outbox_requirement` notice when a contract emits domain events; configuring
+   `[databases.<alias>.outbox]` before first boot avoids degraded `outbox`
+   readiness after the first emitted event.
+2. **Drive bootstrap and `application deploy` from a single table-driven loop**
+   rather than duplicating per-database shell blocks.
+3. **Choose the lightest transport per service:** use the in-process Rust N-API
+   addon (`RIFFDB_ENDPOINT` + `RIFFDB_CREDENTIAL_FILE` + `RIFFDB_TLS_TRUST_ROOT`)
+   for standalone Node.js 24+ services, a shared `riffdb-driverd` Unix socket
+   (`RIFFDB_DRIVER_SOCKET`) when you want privilege-separated local services
+   sharing one driver host, and direct TLS for remote or non-socket services.
+
+```toml
+# riffdbd.toml — five isolated databases hosted by one riffdbd process
+[server]
+audience = "platform-cluster"
+capability_keys = "/run/secrets/capability.keys"
+idempotency_keys = "/run/secrets/idempotency.keys"
+
+[server.application_listener]
+mode = "direct_tls"
+listen = "0.0.0.0:7443"
+public_endpoint = "https://riffdbd:7443"
+certificate_chain = "/run/secrets/server.pem"
+private_key = "/run/secrets/server.key"
+
+[databases.app]
+path = "/var/lib/riffdb/data/app.redb"
+backup_root = "/var/lib/riffdb/backups/app"
+projections_root = "/var/lib/riffdb/data/projections/app"
+environment = "production"
+
+[databases.app.outbox]
+kind = "durable_local"
+directory = "/var/lib/riffdb/data/outbox/app"
+quota_encoded_bytes = 268435456
+
+[databases.identity]
+path = "/var/lib/riffdb/data/identity.redb"
+backup_root = "/var/lib/riffdb/backups/identity"
+projections_root = "/var/lib/riffdb/data/projections/identity"
+environment = "production"
+
+[databases.policy]
+path = "/var/lib/riffdb/data/policy.redb"
+backup_root = "/var/lib/riffdb/backups/policy"
+projections_root = "/var/lib/riffdb/data/projections/policy"
+environment = "production"
+
+[databases.workflows]
+path = "/var/lib/riffdb/data/workflows.redb"
+backup_root = "/var/lib/riffdb/backups/workflows"
+projections_root = "/var/lib/riffdb/data/projections/workflows"
+environment = "production"
+
+[databases.workflows.outbox]
+kind = "durable_local"
+directory = "/var/lib/riffdb/data/outbox/workflows"
+quota_encoded_bytes = 268435456
+
+[databases.events]
+path = "/var/lib/riffdb/data/events.redb"
+backup_root = "/var/lib/riffdb/backups/events"
+projections_root = "/var/lib/riffdb/data/projections/events"
+environment = "production"
+
+[databases.events.outbox]
+kind = "durable_local"
+directory = "/var/lib/riffdb/data/outbox/events"
+quota_encoded_bytes = 268435456
+```
+
+A single one-shot deployment script can deploy all five locked applications,
+provision each service's least-privilege credential, and emit per-service
+driver environment files (`--driver-env-output`) plus a shared `driverd.toml`:
+
+```bash
+#!/bin/sh
+set -eu
+
+# Format: "<database-alias> <manifest-path> <role-name>"
+APPS="
+app       /apps/app/riffdb.application.json       AppService
+identity  /apps/identity/riffdb.application.json  IdentityService
+policy    /apps/policy/riffdb.application.json    PolicyService
+workflows /apps/workflows/riffdb.application.json WorkflowService
+events    /apps/events/riffdb.application.json    EventService
+"
+
+printf '%s\n' "$APPS" | while read -r db manifest role; do
+  [ -n "$db" ] || continue
+  riffdb \
+    --output json \
+    --endpoint https://riffdbd:7443 \
+    --tls-trust-root /run/secrets/ca.pem \
+    --tls-server-name riffdbd \
+    --database "$db" \
+    --credential-file "/var/lib/riffdb/bootstrap/operator-${db}.credential" \
+    application deploy "$manifest" \
+    --deployment-dir "/var/lib/riffdb/deployments/${db}" \
+    --provision-role "$role" \
+    --credential-output "/var/lib/riffdb/credentials/${db}.credential" \
+    --driver-config-output /var/lib/riffdb/driver/driverd.toml \
+    --driver-env-output "/var/lib/riffdb/driver/${db}.env" \
+    --driver-socket /run/riffdb/driver.sock
+done
+```
+
+Because each service receives its own `<alias>.env` file (and optional
+`<alias>.credential` file for direct TLS / N-API clients), a single Node.js 24+
+process that needs to call multiple databases can load separate environment
+maps without mutating `process.env`:
+
+```ts
+import { DriverGeneratedApplicationTransport } from "@riffdb/client";
+import { AppClient } from "./generated/app/client.ts";
+import { IdentityClient } from "./generated/identity/client.ts";
+
+const app = await AppClient.connectFromEnv(
+  DriverGeneratedApplicationTransport,
+  { env: appEnv },
+);
+const identity = await IdentityClient.connectFromEnv(
+  DriverGeneratedApplicationTransport,
+  { env: identityEnv },
+);
+```
+
 ## Isolation and operations
 
 Backup, restore, reset, and removal operate on one database while the service is

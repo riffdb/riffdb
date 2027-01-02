@@ -54,8 +54,8 @@ export function exactMoney(currency, value) {
 const RIFFDB_APPLICATION_ERROR = Symbol.for("riffdb.application.error");
 /** Checked public error returned by the Rust driver host. */
 export class DriverApplicationError extends Error {
-    details;
     name = "DriverApplicationError";
+    details;
     static [Symbol.hasInstance](value) {
         return (value instanceof Error &&
             value[RIFFDB_APPLICATION_ERROR] === true);
@@ -810,8 +810,8 @@ function decodeJson(value) {
     return parser.parse();
 }
 class ExactJsonParser {
-    source;
     #position = 0;
+    source;
     constructor(source) {
         this.source = source;
     }

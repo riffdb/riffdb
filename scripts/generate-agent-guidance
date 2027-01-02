@@ -29,8 +29,14 @@ def outputs(source: dict[str, object]) -> dict[Path, str]:
     contract_reference = str(source["contract_reference"])
     query_reference = str(source["query_reference"])
     manifest_reference = str(source["manifest_reference"])
+    authoring_rules = list(source.get("authoring_rules", []))
     sdk_reference = list(source["sdk_reference"])
     limitations = str(source["limitations"])
+    authoring_section = (
+        f"\n## Authoring and operations checklist\n\n{bullets(authoring_rules)}\n"
+        if authoring_rules
+        else ""
+    )
     skill = f"""---
 name: riffdb
 description: Safely author and operate the RiffDB project in this repository.
@@ -67,7 +73,7 @@ description: Safely author and operate the RiffDB project in this repository.
 ## Role grants (`riffdb.application.json`)
 
 {manifest_reference}
-
+{authoring_section}
 ## Safe-by-default generated SDKs
 
 {bullets(sdk_reference)}

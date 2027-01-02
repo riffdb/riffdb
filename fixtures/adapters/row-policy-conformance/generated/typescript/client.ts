@@ -89,12 +89,14 @@ const RIFFDB_APPLICATION_ERROR = Symbol.for("riffdb.application.error");
 
 export class RiffDbApplicationError extends Error {
   public override readonly name = "RiffDbApplicationError";
+  public readonly details: ApplicationErrorDetails;
   public static override [Symbol.hasInstance](value: unknown): value is RiffDbApplicationError {
     return value instanceof Error && (value as unknown as Record<PropertyKey, unknown>)[RIFFDB_APPLICATION_ERROR] === true;
   }
-  public constructor(public readonly details: ApplicationErrorDetails) {
+  public constructor(details: ApplicationErrorDetails) {
     const diagnostic = details.authorizationDiagnostic ?? details.idempotencyDiagnostic;
     super(`${details.code}: ${details.message}${diagnostic === undefined ? "" : ` [diagnostic: ${diagnostic}]`} [${details.operation}]`);
+    this.details = details;
     Object.defineProperty(this, RIFFDB_APPLICATION_ERROR, { value: true });
   }
 }
@@ -679,16 +681,22 @@ export function logMetric(input: LogMetricInput): CommandRequest<LogMetricInput,
 }
 
 export class AdapterRowPolicyConformanceClient {
+  private readonly transport: ApplicationTransport;
+  private readonly commandAttemptBudget: number;
+  private readonly trackCausalWrites: boolean;
   private lastCommitSeq: bigint | undefined;
 
   public constructor(
-    private readonly transport: ApplicationTransport,
-    private readonly commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,
+    transport: ApplicationTransport,
+    commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,
     defaultReadAfterCommit?: bigint,
-    private readonly trackCausalWrites: boolean = true,
+    trackCausalWrites: boolean = true,
   ) {
     if (!Number.isInteger(commandAttemptBudget) || commandAttemptBudget < 1) throw new Error("invalid command attempt budget");
     if (defaultReadAfterCommit !== undefined && defaultReadAfterCommit < 0n) throw new Error("invalid read-after-commit sequence");
+    this.transport = transport;
+    this.commandAttemptBudget = commandAttemptBudget;
+    this.trackCausalWrites = trackCausalWrites;
     this.lastCommitSeq = defaultReadAfterCommit;
   }
 
@@ -1161,7 +1169,10 @@ export const DocumentListWatchParameterSchema: ReactiveParameterSchema = { kind:
 
 export type DocumentListWatchUpdate = LiveQueryUpdate<ListDocumentsResult>;
 export class AdapterRowPolicyConformanceReactiveClient {
-  public constructor(private readonly transport: ReactiveApplicationTransport) {}
+  private readonly transport: ReactiveApplicationTransport;
+  public constructor(transport: ReactiveApplicationTransport) {
+    this.transport = transport;
+  }
   public watchDocumentListWatch(parameters: DocumentListWatchParams, cursor?: string, signal?: AbortSignal): AsyncIterable<DocumentListWatchUpdate> { return this.transport.watchNamedQuery({ driverOperations: { "watch": { name: "document_activity_document_list_watch_watch", inputSchemaHash: "0b1d2bf51ff41d9ae17706efe8b2e8ff63141abd0f68ca88aaef24b12eb61665" } }, reactiveModuleHash: DOCUMENT_ACTIVITY_REACTIVE_MODULE_HASH, operationName: "DocumentListWatch", parameters, parameterSchema: DocumentListWatchParameterSchema, ...(cursor === undefined ? {} : { cursor }), ...(signal === undefined ? {} : { signal }) }); }
 }
 

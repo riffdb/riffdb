@@ -43,8 +43,8 @@ export interface OperatorErrorDetails {
 }
 /** Typed public-safe failure returned by the Rust operator host. */
 export declare class OperatorError extends Error {
-    readonly details: OperatorErrorDetails;
     readonly name = "OperatorError";
+    readonly details: OperatorErrorDetails;
     constructor(details: OperatorErrorDetails);
 }
 export declare class OperatorTransport {

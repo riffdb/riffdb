@@ -56,8 +56,10 @@ export interface OperatorErrorDetails {
 /** Typed public-safe failure returned by the Rust operator host. */
 export class OperatorError extends Error {
   public override readonly name = "OperatorError";
-  public constructor(public readonly details: OperatorErrorDetails) {
+  public readonly details: OperatorErrorDetails;
+  public constructor(details: OperatorErrorDetails) {
     super(`${details.code}: ${details.message}`);
+    this.details = details;
   }
 }
 

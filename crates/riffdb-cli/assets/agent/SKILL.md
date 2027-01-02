@@ -67,13 +67,12 @@ contract SafeApp version 1 {
 query ItemPage(
   $tenant_id: Item.tenant_id,
   $after: Cursor?,
-  $limit: Limit<100> = 25,
+  $limit: Limit<100> = 25
 ) {
   many items from Item
     where tenant_id == $tenant_id
     order by item_id asc
-    after $after
-    take $limit
+    take $limit after $after
   return Found { items: items { item_id title created_at } }
   outcomes Found
 }
@@ -81,11 +80,22 @@ query ItemPage(
 
 ## Role grants (`riffdb.application.json`)
 
-Every compiled command and named query that an application or MCP client calls MUST be listed in `roles[].commands` or `roles[].queries` inside `riffdb.application.json` (`RDB-AR011` reports any unreferenced operation).
+Use `"schema": "riffdb.application-source/v7"` with a sparse `generation` object declaring at least one target (for example `"generation": { "typescript": "generated/typescript/client.ts" }`). Every compiled command and named query that an application or MCP client calls MUST be listed in `roles[].commands` or `roles[].queries` inside `riffdb.application.json` (`RDB-AR011` reports any unreferenced operation).
+
+## Authoring and operations checklist
+
+- Statement order in commands: declare `input` and `idempotency_key` first, then `read`/`mutate`/`create` bindings, then named `require CheckName: <expr> else Outcome { ... }` checks, `set` assignments (with `checked_by CheckName` on guarded mutations), `emit` statements, and finally `return`.
+- Static binding keys: every `read`/`mutate`/`create` key expression must derive directly from command inputs (never `read Parent(child.parent_id)`). Pass the parent key explicitly as an input and assert `require ParentMatches: child.parent_id == parent_id else InvalidParent {}`.
+- Deleting referenced entities: declare an explicit delete policy (for example `delete_policy no_inbound`) on relationships targeting entities that commands delete.
+- Exact money and numeric types: use integer minor units (`i64`) or fixed-point `decimal<P, S>` / `money<CURRENCY>` for financial values; never use floating point.
+- RiffQL outcomes and optional predicates: separate multiple outcomes with pipes (`outcomes Found | NotFound`), omit braces after `one ... else NotFound`, and declare physical indexes covering every presence combination of `when $param { ... }` optional filters.
+- Database-side analytical totals: declare a `columnar_projection` in `.riff` and query it with `source projected <Name>` + `aggregate ... { group by ... count() sum(...) order by ... take N }` so totals stay exact beyond interactive page limits. Keep mutable balances in authoritative entities and handle `RDB-PROJECTION-0103` gracefully when a projection is warming.
+- Event-emitting contracts require outbox configuration: whenever any command uses `emit`, configure `[databases.<alias>.outbox]` (`kind = "durable_local"`, `directory`, `quota_encoded_bytes`) in `riffdbd.toml` so undelivered event intents are drained and database readiness stays healthy across restarts.
+- Multi-database deployment and multi-app clients: deploy each locked application against its own `--database <alias>` with `--deployment-dir`, `--credential-output`, and `--driver-env-output`; in Node.js 24+, generated TypeScript clients run natively under strip-only type stripping without `tsx`, and `connectFromEnv(transport, { env })` isolates multiple databases in one process without mutating `process.env`.
 
 ## Safe-by-default generated SDKs
 
-- TypeScript: `const client = SafeAppClient.connect(transport); await client.createItem({ tenantId, itemId, title }); for await (const page of client.itemPagePages({ tenantId })) { ... }` (pass `{ env: appEnv }` to `connectFromEnv` when connecting multiple applications in one process).
+- TypeScript: `const client = SafeAppClient.connect(transport); await client.createItem({ tenantId, itemId, title }); for await (const page of client.itemPagePages({ tenantId })) { ... }` (pass `{ env: appEnv }` to `connectFromEnv` when connecting multiple applications in one process; generated `.ts` runs directly under Node 24+ strip-only mode).
 - Python: `client = SafeAppClient.connect(endpoint, credential_token=token); client.create_item(tenant_id=..., item_id=..., title=...); list(client.item_page_pages(tenant_id=...))`
 - Rust: `let mut client = SafeAppClient::connect(&config).await?; client.create_item(&mut session, &input).await?;`
 - Go: `client, err := ConnectSafeApp(ctx, config); res, err := client.CreateItem(ctx, session, input)`

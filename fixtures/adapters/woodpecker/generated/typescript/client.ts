@@ -89,12 +89,14 @@ const RIFFDB_APPLICATION_ERROR = Symbol.for("riffdb.application.error");
 
 export class RiffDbApplicationError extends Error {
   public override readonly name = "RiffDbApplicationError";
+  public readonly details: ApplicationErrorDetails;
   public static override [Symbol.hasInstance](value: unknown): value is RiffDbApplicationError {
     return value instanceof Error && (value as unknown as Record<PropertyKey, unknown>)[RIFFDB_APPLICATION_ERROR] === true;
   }
-  public constructor(public readonly details: ApplicationErrorDetails) {
+  public constructor(details: ApplicationErrorDetails) {
     const diagnostic = details.authorizationDiagnostic ?? details.idempotencyDiagnostic;
     super(`${details.code}: ${details.message}${diagnostic === undefined ? "" : ` [diagnostic: ${diagnostic}]`} [${details.operation}]`);
+    this.details = details;
     Object.defineProperty(this, RIFFDB_APPLICATION_ERROR, { value: true });
   }
 }
@@ -379,16 +381,22 @@ export function startPipeline(input: StartPipelineInput): CommandRequest<StartPi
 }
 
 export class WoodpeckerSchedulerClient {
+  private readonly transport: ApplicationTransport;
+  private readonly commandAttemptBudget: number;
+  private readonly trackCausalWrites: boolean;
   private lastCommitSeq: bigint | undefined;
 
   public constructor(
-    private readonly transport: ApplicationTransport,
-    private readonly commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,
+    transport: ApplicationTransport,
+    commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,
     defaultReadAfterCommit?: bigint,
-    private readonly trackCausalWrites: boolean = true,
+    trackCausalWrites: boolean = true,
   ) {
     if (!Number.isInteger(commandAttemptBudget) || commandAttemptBudget < 1) throw new Error("invalid command attempt budget");
     if (defaultReadAfterCommit !== undefined && defaultReadAfterCommit < 0n) throw new Error("invalid read-after-commit sequence");
+    this.transport = transport;
+    this.commandAttemptBudget = commandAttemptBudget;
+    this.trackCausalWrites = trackCausalWrites;
     this.lastCommitSeq = defaultReadAfterCommit;
   }
 
@@ -667,7 +675,10 @@ export type PipelineTransitionsEvent = PipelineTransitionsPipelineStartedEvent;
 export type PipelineTransitionsDelivery = ReactiveEventDelivery<PipelineTransitionsEvent>;
 export type PipelineTransitionsStream = AsyncIterable<ReactiveConsumerBatch<PipelineTransitionsEvent>>;
 export class WoodpeckerSchedulerReactiveClient {
-  public constructor(private readonly transport: ReactiveApplicationTransport) {}
+  private readonly transport: ReactiveApplicationTransport;
+  public constructor(transport: ReactiveApplicationTransport) {
+    this.transport = transport;
+  }
   public pipelineTransitions(parameters: PipelineTransitionsParams, consumerName: string, options: ReactiveConsumerOptions = {}): AsyncIterable<ReactiveConsumerBatch<PipelineTransitionsEvent>> { return this.transport.consumeEventStream({ driverOperations: { "ack": { name: "pipeline_activity_pipeline_transitions_ack", inputSchemaHash: "1c04c7447726851f2899d07421316cdfdb3aa5410cc21e40affdd1e6e67dd62e" }, "nack": { name: "pipeline_activity_pipeline_transitions_nack", inputSchemaHash: "c7d8c0340efee49d6b56fef61efdeced9bfb4c6fd694d3a1b44ba3fee3896bba" }, "next": { name: "pipeline_activity_pipeline_transitions_next", inputSchemaHash: "0ef04b4b8ba3235f84dab270feb2d1d328c2d88dfdd74dbf94c5845e6684049a" }, "seek": { name: "pipeline_activity_pipeline_transitions_seek", inputSchemaHash: "cf7c07afabefbb52f32064553dc16af44f92f25ac6470410a56e9138baf5b981" }, "status": { name: "pipeline_activity_pipeline_transitions_status", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" } }, reactiveModuleHash: PIPELINE_ACTIVITY_REACTIVE_MODULE_HASH, operationName: "PipelineTransitions", parameters, parameterSchema: PipelineTransitionsParameterSchema, consumerName }, options); }
   public ackPipelineTransitions(parameters: PipelineTransitionsParams, consumerName: string, delivery: PipelineTransitionsDelivery): Promise<ReactiveEventMutationResult> { return this.transport.acknowledgeEvent({ driverOperations: { "ack": { name: "pipeline_activity_pipeline_transitions_ack", inputSchemaHash: "1c04c7447726851f2899d07421316cdfdb3aa5410cc21e40affdd1e6e67dd62e" }, "nack": { name: "pipeline_activity_pipeline_transitions_nack", inputSchemaHash: "c7d8c0340efee49d6b56fef61efdeced9bfb4c6fd694d3a1b44ba3fee3896bba" }, "next": { name: "pipeline_activity_pipeline_transitions_next", inputSchemaHash: "0ef04b4b8ba3235f84dab270feb2d1d328c2d88dfdd74dbf94c5845e6684049a" }, "seek": { name: "pipeline_activity_pipeline_transitions_seek", inputSchemaHash: "cf7c07afabefbb52f32064553dc16af44f92f25ac6470410a56e9138baf5b981" }, "status": { name: "pipeline_activity_pipeline_transitions_status", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" } }, reactiveModuleHash: PIPELINE_ACTIVITY_REACTIVE_MODULE_HASH, operationName: "PipelineTransitions", parameters, parameterSchema: PipelineTransitionsParameterSchema, consumerName }, delivery); }
   public ackPipelineTransitionsBatch(parameters: PipelineTransitionsParams, consumerName: string, deliveries: ReadonlyArray<PipelineTransitionsDelivery>): Promise<ReadonlyArray<ReactiveEventAcknowledgement>> { return this.transport.acknowledgeEvents({ driverOperations: { "ack": { name: "pipeline_activity_pipeline_transitions_ack", inputSchemaHash: "1c04c7447726851f2899d07421316cdfdb3aa5410cc21e40affdd1e6e67dd62e" }, "nack": { name: "pipeline_activity_pipeline_transitions_nack", inputSchemaHash: "c7d8c0340efee49d6b56fef61efdeced9bfb4c6fd694d3a1b44ba3fee3896bba" }, "next": { name: "pipeline_activity_pipeline_transitions_next", inputSchemaHash: "0ef04b4b8ba3235f84dab270feb2d1d328c2d88dfdd74dbf94c5845e6684049a" }, "seek": { name: "pipeline_activity_pipeline_transitions_seek", inputSchemaHash: "cf7c07afabefbb52f32064553dc16af44f92f25ac6470410a56e9138baf5b981" }, "status": { name: "pipeline_activity_pipeline_transitions_status", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" } }, reactiveModuleHash: PIPELINE_ACTIVITY_REACTIVE_MODULE_HASH, operationName: "PipelineTransitions", parameters, parameterSchema: PipelineTransitionsParameterSchema, consumerName }, deliveries); }

@@ -89,12 +89,14 @@ const RIFFDB_APPLICATION_ERROR = Symbol.for("riffdb.application.error");
 
 export class RiffDbApplicationError extends Error {
   public override readonly name = "RiffDbApplicationError";
+  public readonly details: ApplicationErrorDetails;
   public static override [Symbol.hasInstance](value: unknown): value is RiffDbApplicationError {
     return value instanceof Error && (value as unknown as Record<PropertyKey, unknown>)[RIFFDB_APPLICATION_ERROR] === true;
   }
-  public constructor(public readonly details: ApplicationErrorDetails) {
+  public constructor(details: ApplicationErrorDetails) {
     const diagnostic = details.authorizationDiagnostic ?? details.idempotencyDiagnostic;
     super(`${details.code}: ${details.message}${diagnostic === undefined ? "" : ` [diagnostic: ${diagnostic}]`} [${details.operation}]`);
+    this.details = details;
     Object.defineProperty(this, RIFFDB_APPLICATION_ERROR, { value: true });
   }
 }
@@ -548,16 +550,22 @@ export function setInventoryFrozen(input: SetInventoryFrozenInput): CommandReque
 }
 
 export class OrderDeskClient {
+  private readonly transport: ApplicationTransport;
+  private readonly commandAttemptBudget: number;
+  private readonly trackCausalWrites: boolean;
   private lastCommitSeq: bigint | undefined;
 
   public constructor(
-    private readonly transport: ApplicationTransport,
-    private readonly commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,
+    transport: ApplicationTransport,
+    commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,
     defaultReadAfterCommit?: bigint,
-    private readonly trackCausalWrites: boolean = true,
+    trackCausalWrites: boolean = true,
   ) {
     if (!Number.isInteger(commandAttemptBudget) || commandAttemptBudget < 1) throw new Error("invalid command attempt budget");
     if (defaultReadAfterCommit !== undefined && defaultReadAfterCommit < 0n) throw new Error("invalid read-after-commit sequence");
+    this.transport = transport;
+    this.commandAttemptBudget = commandAttemptBudget;
+    this.trackCausalWrites = trackCausalWrites;
     this.lastCommitSeq = defaultReadAfterCommit;
   }
 

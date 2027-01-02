@@ -4855,7 +4855,7 @@ async function* applicationSseRelay<T>(authorized: () => Promise<boolean>, updat
     );
     writeln!(
         output,
-        "export class {client_name} {{\n  public constructor(private readonly transport: ReactiveApplicationTransport) {{}}"
+        "export class {client_name} {{\n  private readonly transport: ReactiveApplicationTransport;\n  public constructor(transport: ReactiveApplicationTransport) {{\n    this.transport = transport;\n  }}"
     )
     .infallible();
     for operation in reactive.operations() {
@@ -5176,12 +5176,14 @@ const RIFFDB_APPLICATION_ERROR = Symbol.for("riffdb.application.error");
 
 export class RiffDbApplicationError extends Error {
   public override readonly name = "RiffDbApplicationError";
+  public readonly details: ApplicationErrorDetails;
   public static override [Symbol.hasInstance](value: unknown): value is RiffDbApplicationError {
     return value instanceof Error && (value as unknown as Record<PropertyKey, unknown>)[RIFFDB_APPLICATION_ERROR] === true;
   }
-  public constructor(public readonly details: ApplicationErrorDetails) {
+  public constructor(details: ApplicationErrorDetails) {
     const diagnostic = details.authorizationDiagnostic ?? details.idempotencyDiagnostic;
     super(`${details.code}: ${details.message}${diagnostic === undefined ? "" : ` [diagnostic: ${diagnostic}]`} [${details.operation}]`);
+    this.details = details;
     Object.defineProperty(this, RIFFDB_APPLICATION_ERROR, { value: true });
   }
 }
@@ -5297,9 +5299,9 @@ fn emit_typescript_client_facade(
     let close_method = claim_typescript_close_method(&mut ts_claimed_methods);
     writeln!(
         output,
-        "export class {client_name} {{\n  private lastCommitSeq: bigint | undefined;\n\n  public constructor(\n    private readonly transport: ApplicationTransport,\n    \
-         private readonly commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,\n    defaultReadAfterCommit?: bigint,\n    private readonly trackCausalWrites: boolean = true,\n  ) {{\n    if (!Number.isInteger(commandAttemptBudget) || commandAttemptBudget < 1) \
-         throw new Error(\"invalid command attempt budget\");\n    if (defaultReadAfterCommit !== undefined && defaultReadAfterCommit < 0n) throw new Error(\"invalid read-after-commit sequence\");\n    this.lastCommitSeq = defaultReadAfterCommit;\n  }}\n\n  \
+        "export class {client_name} {{\n  private readonly transport: ApplicationTransport;\n  private readonly commandAttemptBudget: number;\n  private readonly trackCausalWrites: boolean;\n  private lastCommitSeq: bigint | undefined;\n\n  public constructor(\n    transport: ApplicationTransport,\n    \
+         commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,\n    defaultReadAfterCommit?: bigint,\n    trackCausalWrites: boolean = true,\n  ) {{\n    if (!Number.isInteger(commandAttemptBudget) || commandAttemptBudget < 1) \
+         throw new Error(\"invalid command attempt budget\");\n    if (defaultReadAfterCommit !== undefined && defaultReadAfterCommit < 0n) throw new Error(\"invalid read-after-commit sequence\");\n    this.transport = transport;\n    this.commandAttemptBudget = commandAttemptBudget;\n    this.trackCausalWrites = trackCausalWrites;\n    this.lastCommitSeq = defaultReadAfterCommit;\n  }}\n\n  \
          public static fromTransport(transport: ApplicationTransport, commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET): {client_name} {{\n    return new {client_name}(transport, commandAttemptBudget);\n  }}\n\n  \
          public static driverIdentity(role: string, database?: string): ContractDriverIdentity {{\n    return driverIdentity(role, database);\n  }}\n\n  \
          public static async connect(\n    driver: {{ connect(config: {{ readonly socketPath: string; readonly identity: ContractDriverIdentity }}): Promise<ApplicationTransport> }} | ((config: {{ readonly socketPath: string; readonly identity: ContractDriverIdentity }}) => Promise<ApplicationTransport>),\n    options: {{ readonly socketPath: string; readonly role?: string; readonly database?: string; readonly commandAttemptBudget?: number }},\n  ): Promise<{client_name}> {{\n    const identity = driverIdentity(options.role ?? \"\", options.database);\n    const transport = \"connect\" in driver ? await driver.connect({{ socketPath: options.socketPath, identity }}) : await driver({{ socketPath: options.socketPath, identity }});\n    return new {client_name}(transport, options.commandAttemptBudget ?? DEFAULT_COMMAND_ATTEMPT_BUDGET);\n  }}\n\n  \
@@ -7062,9 +7064,9 @@ mod tests {
         ));
 
         assert!(typescript.contains("export const DEFAULT_COMMAND_ATTEMPT_BUDGET = 3;"));
-        assert!(typescript.contains(
-            "private readonly commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,"
-        ));
+        assert!(
+            typescript.contains("commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,")
+        );
         assert!(typescript.contains("public static fromTransport(transport: ApplicationTransport, commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET): TicketDeskClient"));
 
         assert!(python.contains("command_attempts: AttemptBudget = AttemptBudget(3)"));
@@ -7095,7 +7097,7 @@ mod tests {
         assert!(rust.contains("pub async fn list_comments_pages(&mut self, mut parameters: ListCommentsParams, max_pages: usize, options: QueryOptions)"));
 
         assert!(typescript.contains("readonly idempotency_key?: string;"));
-        assert!(typescript.contains("private readonly trackCausalWrites: boolean = true,"));
+        assert!(typescript.contains("trackCausalWrites: boolean = true,"));
         assert!(
             typescript.contains(
                 "withReadAfterCommit(commitSequence: bigint | undefined): TicketDeskClient"

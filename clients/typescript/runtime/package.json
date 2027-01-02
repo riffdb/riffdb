@@ -14,7 +14,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test dist/index.test.js dist/driver.test.js dist/operator.test.js"
+    "test": "npm run build && node --test dist/index.test.js dist/driver.test.js dist/operator.test.js src/strip_only.test.ts"
   },
   "devDependencies": {
     "@types/node": "26.6.12",

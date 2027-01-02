@@ -813,4 +813,390 @@ quota_encoded_bytes = 67108864
             "delayed mutation after revocation must fail closed: {delayed_update}"
         );
     }
+
+    #[test]
+    fn event_emitting_contract_without_outbox_reports_database_and_config_on_deploy_and_readiness_refusal()
+     {
+        let work = tempfile::tempdir().expect("tempdir");
+        let riffdbd = resolve_riffdbd(work.path());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let fixtures = workspace_root().join("crates/riffdb-server/tests/fixtures");
+        let server_pem = work.path().join("server.pem");
+        let server_key = work.path().join("server.key");
+        let ca_pem = work.path().join("ca.pem");
+        fs::copy(fixtures.join("localhost-cert.pem"), &server_pem).expect("copy server cert");
+        fs::copy(fixtures.join("localhost-key.pem"), &server_key).expect("copy server key");
+        fs::copy(fixtures.join("test-ca.pem"), &ca_pem).expect("copy ca cert");
+        fs::set_permissions(&server_pem, fs::Permissions::from_mode(0o444)).expect("chmod cert");
+        fs::set_permissions(&ca_pem, fs::Permissions::from_mode(0o444)).expect("chmod ca");
+        fs::set_permissions(&server_key, fs::Permissions::from_mode(0o600)).expect("chmod key");
+
+        let cap_keys = work.path().join("capability.keys");
+        let idem_keys = work.path().join("idempotency.keys");
+        write_mode_0600(
+            &cap_keys,
+            b"riffdb-capability-digest-keys-v1\n1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n",
+        );
+        write_mode_0600(
+            &idem_keys,
+            b"riffdb-idempotency-digest-keys-v1\n1:202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\n",
+        );
+
+        let db_dir = work.path().join("data/events");
+        let backup_dir = work.path().join("backups/events");
+        let proj_dir = work.path().join("projections/events");
+        for sub in [&db_dir, &backup_dir, &proj_dir] {
+            fs::create_dir_all(sub).expect("mkdir");
+            fs::set_permissions(sub, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        }
+
+        // Deliberately omit `[databases.events.outbox]` so an event-emitting contract triggers
+        // proactive deploy guidance and later outbox readiness degradation.
+        let config_path = work.path().join("riffdbd.toml");
+        let toml_body = format!(
+            r#"[server]
+audience = "riffdb-outbox-diag-test"
+capability_keys = "{cap_keys}"
+idempotency_keys = "{idem_keys}"
+
+[server.application_listener]
+mode = "direct_tls"
+listen = "127.0.0.1:{port}"
+public_endpoint = "https://127.0.0.1:{port}"
+certificate_chain = "{server_pem}"
+private_key = "{server_key}"
+
+[server.application_listener.bounds]
+max_connections = 64
+max_streams_per_connection = 64
+handshake_timeout_seconds = 5
+drain_timeout_seconds = 5
+
+[databases.events]
+path = "{events_db}"
+backup_root = "{events_backups}"
+projections_root = "{events_projections}"
+environment = "development"
+"#,
+            cap_keys = cap_keys.display(),
+            idem_keys = idem_keys.display(),
+            server_pem = server_pem.display(),
+            server_key = server_key.display(),
+            events_db = db_dir.join("events.redb").display(),
+            events_backups = backup_dir.display(),
+            events_projections = proj_dir.display(),
+        );
+        fs::write(&config_path, toml_body).expect("write riffdbd.toml");
+
+        let stderr_log = work.path().join("riffdbd.stderr.log");
+        let stderr_file = fs::File::create(&stderr_log).expect("create stderr log");
+        let mut child = Command::new(&riffdbd)
+            .args(["--config", config_path.to_str().expect("utf8")])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .expect("spawn riffdbd");
+
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let stdout = child.stdout.take().expect("stdout");
+        let _guard = KillOnDrop(child);
+
+        let mut reader = BufReader::new(stdout);
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read ready line");
+            if n == 0 {
+                break;
+            }
+            if line.starts_with("riffdbd-ready-v1\t") {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "riffdbd did not become ready");
+
+        let endpoint = format!("https://localhost:{port}");
+        let operator_cred = work.path().join("operator-events.credential");
+        let bootstrap = Command::new(riffdb_bin())
+            .args([
+                "--endpoint",
+                &endpoint,
+                "--tls-trust-root",
+                ca_pem.to_str().expect("utf8"),
+                "--tls-server-name",
+                "localhost",
+                "--database",
+                "events",
+                "capability",
+                "bootstrap",
+                "--operator",
+                "--bearer-output",
+                operator_cred.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("bootstrap");
+        assert!(bootstrap.status.success(), "bootstrap failed");
+
+        let app_dir = work.path().join("event-app");
+        fs::create_dir_all(app_dir.join("riffdb/queries")).expect("mkdir app");
+        fs::write(
+            app_dir.join("riffdb/contract.riff"),
+            r#"contract EventDemo version 1 {
+  entity Note {
+    key (org_id: string<64>, note_id: string<64>)
+    field body: string<256>
+  }
+
+  aggregate NoteRoot {
+    root Note
+    partition_by org_id
+    conflict_key (org_id, note_id)
+  }
+
+  event NoteCreated {
+    org_id: string<64>
+    note_id: string<64>
+  }
+
+  command CreateNote {
+    input idempotency_key: string<128>
+    input org_id: string<64>
+    input note_id: string<64>
+    input body: string<256>
+    idempotency_key idempotency_key
+    create Note(org_id, note_id) as note
+      else Exists { note_id: note_id }
+    set note.body = body
+    emit NoteCreated { org_id: org_id, note_id: note_id }
+    return Created { note: note }
+  }
+}
+"#,
+        )
+        .expect("write contract");
+        fs::write(
+            app_dir.join("riffdb/queries/get_note.riffq"),
+            r#"query GetNote($org_id: Note.org_id, $note_id: Note.note_id) {
+  one note from Note where org_id == $org_id && note_id == $note_id else NotFound
+  return Found { note: note { note_id body } }
+  outcomes Found | NotFound
+}
+"#,
+        )
+        .expect("write query");
+        fs::write(
+            app_dir.join("riffdb.application.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema": "riffdb.application-source/v7",
+                "application": "event-demo",
+                "contract": {
+                    "lineage": "EventDemo",
+                    "version": 1,
+                    "source": "riffdb/contract.riff"
+                },
+                "generation": {
+                    "rust": "generated/rust/mod.rs"
+                },
+                "migrations": [],
+                "query_modules": [{
+                    "name": "notes",
+                    "version": 1,
+                    "queries": [{
+                        "name": "GetNote",
+                        "source": "riffdb/queries/get_note.riffq"
+                    }]
+                }],
+                "reactive_modules": [],
+                "roles": [{
+                    "name": "EventDemoService",
+                    "environment": "development",
+                    "tenant_scope": "global",
+                    "commands": ["CreateNote"],
+                    "queries": ["GetNote"],
+                    "watch_queries": [],
+                    "event_streams": [],
+                    "agent_subscriptions": [],
+                    "row_policies": []
+                }],
+                "seed_inputs": []
+            }))
+            .expect("manifest json"),
+        )
+        .expect("write manifest");
+
+        let lock = Command::new(riffdb_bin())
+            .current_dir(&app_dir)
+            .args(["application", "lock", "--write"])
+            .output()
+            .expect("lock");
+        assert!(
+            lock.status.success(),
+            "lock failed: {}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
+
+        let deploy_dir = work.path().join("deploy-state");
+        let app_cred = work.path().join("event-app.credential");
+
+        // 1. Initial deployment of an event-emitting contract must proactively surface
+        //    the outbox requirement naming the `events` database and TOML config example.
+        let initial_deploy = Command::new(riffdb_bin())
+            .args([
+                "--output",
+                "json",
+                "--endpoint",
+                &endpoint,
+                "--tls-trust-root",
+                ca_pem.to_str().expect("utf8"),
+                "--tls-server-name",
+                "localhost",
+                "--database",
+                "events",
+                "--credential-file",
+                operator_cred.to_str().expect("utf8"),
+                "application",
+                "deploy",
+                app_dir
+                    .join("riffdb.application.json")
+                    .to_str()
+                    .expect("utf8"),
+                "--deployment-dir",
+                deploy_dir.to_str().expect("utf8"),
+                "--provision-role",
+                "EventDemoService",
+                "--credential-output",
+                app_cred.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("initial deploy");
+        assert!(
+            initial_deploy.status.success(),
+            "initial deploy failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&initial_deploy.stdout),
+            String::from_utf8_lossy(&initial_deploy.stderr)
+        );
+        let initial_json: Value =
+            serde_json::from_slice(&initial_deploy.stdout).expect("parse deploy json");
+        let req = &initial_json["result"]["outbox_requirement"];
+        assert_eq!(
+            req["database"], "events",
+            "initial deploy must name target database in outbox_requirement: {initial_json}"
+        );
+        assert_eq!(req["emitted_event_count"], 1, "{initial_json}");
+        let config_example = req["config_example"].as_str().unwrap_or("");
+        assert!(
+            config_example.contains("[databases.events.outbox]")
+                && config_example.contains("kind = \"durable_local\""),
+            "initial deploy must include concrete [databases.events.outbox] snippet: {initial_json}"
+        );
+
+        // 2. Emit one domain event without an outbox destination configured, causing
+        //    retained undelivered outbox intent to degrade the `outbox` health component.
+        let input_path = work.path().join("create-note.json");
+        fs::write(
+            &input_path,
+            serde_json::to_vec(&serde_json::json!({
+                "idempotency_key": "note-1",
+                "org_id": "org-1",
+                "note_id": "note-1",
+                "body": "hello"
+            }))
+            .expect("input json"),
+        )
+        .expect("write input");
+        let exec = Command::new(riffdb_bin())
+            .current_dir(&app_dir)
+            .args([
+                "--output",
+                "json",
+                "--endpoint",
+                &endpoint,
+                "--tls-trust-root",
+                ca_pem.to_str().expect("utf8"),
+                "--tls-server-name",
+                "localhost",
+                "--database",
+                "events",
+                "--credential-file",
+                app_cred.to_str().expect("utf8"),
+                "command",
+                "run",
+                "CreateNote",
+                "--input",
+                input_path.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("execute CreateNote");
+        assert!(
+            exec.status.success(),
+            "CreateNote failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&exec.stdout),
+            String::from_utf8_lossy(&exec.stderr)
+        );
+
+        // 3. Re-running `application deploy --provision-role` while outbox health is degraded
+        //    must fail closed with `database_readiness_unavailable` and name `[databases.events.outbox]`.
+        let degraded_deploy = Command::new(riffdb_bin())
+            .args([
+                "--output",
+                "json-v2",
+                "--endpoint",
+                &endpoint,
+                "--tls-trust-root",
+                ca_pem.to_str().expect("utf8"),
+                "--tls-server-name",
+                "localhost",
+                "--database",
+                "events",
+                "--credential-file",
+                operator_cred.to_str().expect("utf8"),
+                "application",
+                "deploy",
+                app_dir
+                    .join("riffdb.application.json")
+                    .to_str()
+                    .expect("utf8"),
+                "--deployment-dir",
+                deploy_dir.to_str().expect("utf8"),
+                "--provision-role",
+                "EventDemoService",
+                "--credential-output",
+                app_cred.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("degraded deploy");
+        assert!(
+            !degraded_deploy.status.success(),
+            "degraded deploy must fail closed when outbox health is degraded"
+        );
+        let degraded_json: Value =
+            serde_json::from_slice(&degraded_deploy.stdout).expect("parse degraded json-v2");
+        assert_eq!(
+            degraded_json["error"]["code"],
+            "database_readiness_unavailable"
+        );
+        let diags = degraded_json["diagnostics"]
+            .as_array()
+            .expect("diagnostics array");
+        let outbox_diag = diags
+            .iter()
+            .find(|d| d["component"] == "outbox")
+            .expect("outbox diagnostic present");
+        let fix = outbox_diag["fix"].as_str().unwrap_or("");
+        assert!(
+            fix.contains("[databases.events.outbox]") && fix.contains("kind = \"durable_local\""),
+            "outbox readiness fix must name [databases.events.outbox] and durable_local config: {degraded_json}"
+        );
+    }
 }

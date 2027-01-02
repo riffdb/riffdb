@@ -1,6 +1,6 @@
 # TypeScript applications
 
-RiffDB TypeScript applications require **Node.js 24+** (`"engines": { "node": ">=24" }`) and support two first-party Rust transport paths beneath the same generated client API (`ADR-0454`):
+RiffDB TypeScript applications require **Node.js 24+** (`"engines": { "node": ">=24" }`), generate strip-only-compatible TypeScript (no parameter properties, namespaces, or runtime enums — generated `client.ts` files run directly under stock `node` type stripping without `tsx` or a separate `tsc` emit step), and support two first-party Rust transport paths beneath the same generated client API (`ADR-0454`):
 
 1. **In-process Rust N-API transport (recommended for single-container / serverless deployments):** `@riffdb/client` ships prebuilt platform N-API addons (`@riffdb/client-darwin-arm64`, `@riffdb/client-linux-arm64`, `@riffdb/client-linux-x64`) built directly over `riffdb-driver-host`. Set `RIFFDB_ENDPOINT`, `RIFFDB_CREDENTIAL_FILE` (or `RIFFDB_CREDENTIAL`), and `RIFFDB_TLS_TRUST_ROOT` (or call `DriverApplicationTransport.connectDirect(...)` with an opaque `BearerCredential`) — no `riffdb-driverd` sidecar container, shared socket volume, or `allowed_peer_uids` is required.
 2. **Local `riffdb-driverd` Unix-socket transport (shared sidecar / privilege separation):** Set `RIFFDB_DRIVER_SOCKET` so the TypeScript process never holds remote credentials or TLS configuration and delegates over a local Unix socket:
