@@ -47,6 +47,7 @@ partitioned `TodoAuthzIntent` event inside `CreateTodo`:
 ```riff
 contract TodoAuthzOutbox version 1 {
   enum AuthzSyncState { Pending, Synced, Revoked }
+  enum SyncJobState { Pending, Completed }
 
   entity Todo {
     key (org_id: uuid, todo_id: uuid)
@@ -56,12 +57,17 @@ contract TodoAuthzOutbox version 1 {
     field revision: u64
     field authz_epoch: u64
     field authz_state: AuthzSyncState
+
+    index by_authz_state (org_id, authz_state, todo_id)
+  }
+
+  entity TodoAuthzSyncJob {
+    key (org_id: uuid, todo_id: uuid)
+    field job_state: SyncJobState
     field sync_lease_owner: optional<uuid>
     field sync_lease_expires_at: optional<timestamp>
     field sync_lease_fence: u64
     field sync_lease_attempts: u64
-
-    index by_authz_state (org_id, authz_state, todo_id)
   }
 
   workflow TodoAuthzLifecycle {
@@ -70,6 +76,13 @@ contract TodoAuthzOutbox version 1 {
     initial Pending
     transition ConfirmSynced from (Pending) to Synced
     transition MarkRevoked from (Pending, Synced) to Revoked
+  }
+
+  workflow TodoAuthzSyncLease {
+    entity TodoAuthzSyncJob
+    state job_state
+    initial Pending
+    transition CompleteSyncJob from (Pending) to Completed
     lease authz_sync {
       owner sync_lease_owner
       expires_at sync_lease_expires_at
@@ -81,6 +94,7 @@ contract TodoAuthzOutbox version 1 {
 
   aggregate Todos {
     root Todo
+    child TodoAuthzSyncJob
     partition_by org_id
     conflict_key (org_id, todo_id)
   }
@@ -112,13 +126,15 @@ contract TodoAuthzOutbox version 1 {
 
     create Todo(org_id, todo_id) as todo
       else AlreadyExists { todo_id: todo_id }
+    create TodoAuthzSyncJob(org_id, todo_id) as job
+      else AlreadyExists { todo_id: todo_id }
     set todo.owner_id = owner_id
     set todo.title = title
     set todo.due_date = due_date
     set todo.revision = 1
     set todo.authz_epoch = 1
-    set todo.sync_lease_fence = 0
-    set todo.sync_lease_attempts = 0
+    set job.sync_lease_fence = 0
+    set job.sync_lease_attempts = 0
 
     emit TodoAuthzIntent {
       org_id: org_id,
@@ -143,20 +159,19 @@ contract TodoAuthzOutbox version 1 {
     input expected_revision: u64
     idempotency_key idempotency_key
 
-    mutate Todo(org_id, todo_id) as todo
+    mutate TodoAuthzSyncJob(org_id, todo_id) as job
       else NotFound { todo_id: todo_id }
-    lease claim authz_sync on todo
+    lease claim authz_sync on job
       owner worker_id
       duration_seconds lease_seconds
       revision expected_revision
-      stale StaleRevision { current_revision: todo.revision }
+      stale StaleRevision {}
       unavailable AlreadyClaimed {}
       invalid InvalidDuration {}
-    set todo.revision = todo.revision + 1
+      exhausted LeaseCounterExhausted {}
     return Claimed {
       todo_id: todo_id,
-      revision: todo.revision,
-      fence: todo.sync_lease_fence
+      fence: job.sync_lease_fence
     }
   }
 
@@ -250,7 +265,6 @@ query ListPendingAuthzTodos(
       owner_id
       revision
       authz_epoch
-      sync_lease_expires_at
     }
   }
   outcomes Found
@@ -260,10 +274,10 @@ query ListPendingAuthzTodos(
 And declare a durable event stream in a `.riffr` reactive module:
 
 ```riffr
-reactive module todo_authz_sync version 1 for contract TodoAuthzOutbox {
-  stream TodoAuthzEvents($org_id: TodoAuthzIntent.org_id) {
-    from event TodoAuthzIntent where org_id == $org_id
-    select { org_id todo_id owner_id authz_epoch }
+reactive TodoAuthzSync version 1 {
+  stream TodoAuthzEvents($org_id: Todo.org_id) {
+    partition (org_id = $org_id);
+    event TodoAuthzIntent select (org_id, todo_id, owner_id, authz_epoch);
   }
 }
 ```
@@ -387,10 +401,11 @@ retention, or accidental tuple deletion in OpenFGA:
 
 1. Page through `ListPendingAuthzTodos` (`take 100 after $after`) with an
    explicit per-run page budget.
-2. For each `Pending` todo whose `sync_lease_expires_at` is absent or expired,
-   call `ClaimPendingAuthzSync` with a unique `worker_id` and bounded lease
+2. For each `Pending` todo, call `ClaimPendingAuthzSync` against its
+   companion `TodoAuthzSyncJob` with a unique `worker_id` and bounded lease
    (`30` seconds). Fenced leases ensure only one reconciler repairs a given row
-   at a time.
+   at a time without requiring user-facing `UpdateTodo` commands to hold a
+   background reconciliation lease.
 3. Call `writeOwnerTupleIdempotent(fga, org_id, todo_id, owner_id)` and then
    `ConfirmTodoAuthzSynced` with the post-claim revision.
 4. For periodic full drift audits (detecting tuples externally deleted from

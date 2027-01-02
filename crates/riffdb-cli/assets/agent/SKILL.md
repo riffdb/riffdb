@@ -85,10 +85,11 @@ Every compiled command and named query that an application or MCP client calls M
 
 ## Safe-by-default generated SDKs
 
-- TypeScript: `const client = SafeAppClient.connect(transport); await client.createItem({ tenantId, itemId, title }); for await (const page of client.itemPagePages({ tenantId })) { ... }`
+- TypeScript: `const client = SafeAppClient.connect(transport); await client.createItem({ tenantId, itemId, title }); for await (const page of client.itemPagePages({ tenantId })) { ... }` (pass `{ env: appEnv }` to `connectFromEnv` when connecting multiple applications in one process).
 - Python: `client = SafeAppClient.connect(endpoint, credential_token=token); client.create_item(tenant_id=..., item_id=..., title=...); list(client.item_page_pages(tenant_id=...))`
 - Rust: `let mut client = SafeAppClient::connect(&config).await?; client.create_item(&mut session, &input).await?;`
 - Go: `client, err := ConnectSafeApp(ctx, config); res, err := client.CreateItem(ctx, session, input)`
+- Nullable field partial updates: declare `input field: patch<T>` and `set rec.field = apply_patch(field, rec.field)` (instead of `optional<T>` with `??`) whenever callers must preserve, replace, or clear a nullable field to `null` in one atomic command (`patchFromNullableInput(v)` in TypeScript, `Patch::Keep|Clear|Set` in Rust, `Patch.from_nullable(...)` in Python, `Patch[T]` in Go).
 - Safety owned by RiffDB by default: omitted `idempotencyKey` / `idempotency_key` is auto-generated and held stable across retries; `read_after_commit` causal watermarks are tracked automatically on every client handle; pagination iterators enforce a bounded `max_pages` ceiling (`64` by default, capped at `1024`).
 
 Remote project commands require an already running RiffDB service and an ordinary authorized capability credential supplied through protected environment or configuration. Agent initialization never creates or embeds a credential.

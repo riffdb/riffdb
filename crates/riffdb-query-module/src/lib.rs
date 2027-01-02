@@ -43,8 +43,9 @@ pub use application_source::{
     APPLICATION_SOURCE_SCHEMA_V7, ApplicationSourceContract, ApplicationSourceError,
     ApplicationSourceErrorKind, ApplicationSourceGeneration, ApplicationSourceManifest,
     ApplicationSourceMigration, ApplicationSourceQuery, ApplicationSourceQueryModule,
-    ApplicationSourceReactiveModule, ApplicationSourceRole, ApplicationSourceTenantScope,
-    ApplicationSourceV7MigrationPreview, MAX_APPLICATION_MIGRATIONS, MAX_APPLICATION_SOURCE_BYTES,
+    ApplicationSourceReactiveModule, ApplicationSourceRole, ApplicationSourceShapeReason,
+    ApplicationSourceTenantScope, ApplicationSourceV7MigrationPreview, MAX_APPLICATION_MIGRATIONS,
+    MAX_APPLICATION_SOURCE_BYTES,
 };
 pub use exact_predicate_result_set::*;
 pub use exact_text::*;

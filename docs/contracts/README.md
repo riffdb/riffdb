@@ -171,7 +171,9 @@ example, `SetTodoDone` next to `UpdateTodo`). Declare optional inputs with
 - For **nullable fields** that callers need to preserve, replace, or clear to
   `null` in one atomic command, declare `input <field>: patch<T>` and write
   `set entity.<field> = apply_patch(<field>, entity.<field>)` (`ADR-0453`,
-  `ADR-0455`). `patch<T>` has three explicit closed states—`keep` (preserve the
+  `ADR-0455`; see the full
+  [atomic nullable-field update recipe](COMMAND-INVARIANT-COOKBOOK.md#preserve-replace-and-clear-nullable-fields-in-one-atomic-command)).
+  `patch<T>` has three explicit closed states—`keep` (preserve the
   stored value), `clear` (write `null`), and `set(value)` (write a new non-null
   value)—eliminating separate `Clear*` commands and partial-update windows.
   Generated SDKs provide ergonomic constructors (`patchKeep()`, `patchClear()`,
@@ -181,6 +183,9 @@ example, `SetTodoDone` next to `UpdateTodo`). Declare optional inputs with
 - For **non-nullable optional partial updates** (`title`, `done`), `a ?? b`
   (and `coalesce(a, b, ...)`) returns `a` whenever `a` is non-null—even when
   `a` is `false`, `0`, or `""`—and falls back to `b` only when `a` is `null`.
+  Do **not** use `optional<T>` + `??` when callers also need to clear a
+  nullable field to `null`—use `patch<T>` and `apply_patch(...)` instead (see
+  [Command Invariant Cookbook](COMMAND-INVARIANT-COOKBOOK.md#preserve-replace-and-clear-nullable-fields-in-one-atomic-command)).
   Generated TypeScript, Go, and Python SDKs emit `optional<T>` command inputs as
   omissible fields (`title?: string | null` in TypeScript, `*string` in Go, and
   `title: str | None = None` in Python), so callers pass only the fields they

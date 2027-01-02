@@ -712,8 +712,55 @@ The compiler enumerates the complete presence family at deployment: at most
 eight parameters and 256 ordinary bounded plans. Every member must independently
 prove the same partition route, result schema, locality, declared access path,
 and ordinary RiffQL safety properties. One missing index or unsafe member
-rejects the whole query with a source-spanned diagnostic; there is no runtime
-planner, scan fallback, predicate object, or caller-selected field/operator.
+rejects the whole query with source-spanned diagnostics—collecting and
+deduplicating missing-index suggestions across the entire bounded plan family
+so you can add every required index in one pass. There is no runtime planner,
+scan fallback, predicate object, or caller-selected field/operator.
+
+For example, consider a tenant-scoped task list with an optional `$status`
+filter:
+
+```riff
+entity Todo {
+  key (tenant_id: string<64>, todo_id: string<64>)
+  field owner_id: string<64>
+  field status: string<32>
+  field created_at: timestamp
+
+  index by_owner_created (tenant_id, owner_id, created_at, todo_id)
+  index by_owner_status_created (tenant_id, owner_id, status, created_at, todo_id)
+}
+```
+
+```riffql
+query ListTodos(
+    $tenant_id: Todo.tenant_id,
+    $owner_id: Todo.owner_id,
+    $status: Todo.status?
+) {
+    many todos from Todo
+        where tenant_id == $tenant_id
+          && owner_id == $owner_id
+          && when $status { status == $status }
+        order by created_at asc, todo_id asc
+        take 25
+
+    return Found { todos: todos { todo_id status created_at } }
+    outcomes Found
+}
+```
+
+- When `$status` is **absent** (omitted or `null`), the predicate prefix is
+  `(tenant_id, owner_id)` followed by `order by created_at asc, todo_id asc`,
+  which is proved by `by_owner_created (tenant_id, owner_id, created_at, todo_id)`.
+- When `$status` is **present**, the predicate prefix is
+  `(tenant_id, owner_id, status)` followed by `order by created_at asc, todo_id asc`,
+  which is proved by `by_owner_status_created (tenant_id, owner_id, status, created_at, todo_id)`.
+
+Every presence combination does **not** necessarily require a distinct physical
+index: multiple combinations may share one access path when their equality
+prefix and order align (for instance, an index whose leading equality fields
+cover one combination and whose range or post-filter bounds satisfy another).
 
 At invocation, a value selects the present member; omission or explicit null
 selects the absent member. Generated bindings expose the parameter as an

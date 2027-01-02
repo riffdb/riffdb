@@ -5,8 +5,9 @@ use std::fmt::{self, Write as _};
 
 use riffdb_contract_compiler::CompilationError;
 use riffdb_query_module::{
-    ApplicationLockErrorKind, ApplicationRoleErrorKind, ApplicationSourceErrorKind,
-    ManifestErrorKind, QueryCompilationDiagnostics, QueryModuleError, QueryModuleErrorKind,
+    ApplicationLockErrorKind, ApplicationRoleErrorKind, ApplicationSourceError,
+    ApplicationSourceErrorKind, ApplicationSourceShapeReason, ManifestErrorKind,
+    QueryCompilationDiagnostics, QueryModuleError, QueryModuleErrorKind,
 };
 use serde_json::{Value, json};
 
@@ -693,6 +694,83 @@ impl AuthoringDiagnostics {
         kind: ApplicationSourceErrorKind,
     ) -> Result<Self, AuthoringDiagnosticBoundsError> {
         Self::from_application_source_member(path, kind, None)
+    }
+
+    /// Converts a symbolic application-source failure carrying member and shape detail.
+    pub fn from_application_source_error(
+        path: AuthoringSourcePath,
+        error: &ApplicationSourceError,
+    ) -> Result<Self, AuthoringDiagnosticBoundsError> {
+        let kind = error.kind();
+        let member = error.member();
+        let manifest_path = path.as_str().to_owned();
+        let (summary, help) = match (kind, error.shape_reason(), member) {
+            (
+                ApplicationSourceErrorKind::InvalidShape,
+                Some(ApplicationSourceShapeReason::EmptyGeneration),
+                _,
+            ) => (
+                "`generation` must declare at least one SDK target".to_owned(),
+                Some(
+                    "add a generation target, for example `\"generation\": { \"typescript\": \"generated/typescript/client.ts\" }`"
+                        .to_owned(),
+                ),
+            ),
+            (
+                ApplicationSourceErrorKind::InvalidShape,
+                Some(ApplicationSourceShapeReason::MissingMember),
+                Some(member),
+            ) => (
+                format!("application source is missing required member `{member}`"),
+                Some(format!("add `{member}` to `{manifest_path}`")),
+            ),
+            (
+                ApplicationSourceErrorKind::InvalidShape,
+                Some(ApplicationSourceShapeReason::UnexpectedMember { allowed }),
+                Some(member),
+            ) => (
+                format!("application source contains unexpected member `{member}`"),
+                Some(format!(
+                    "remove `{member}` from `{manifest_path}` (allowed members: {})",
+                    allowed.join(", ")
+                )),
+            ),
+            (
+                ApplicationSourceErrorKind::InvalidShape,
+                Some(ApplicationSourceShapeReason::WrongType { expected }),
+                Some(member),
+            ) => (
+                format!("application source member `{member}` must be a {expected}"),
+                Some(format!(
+                    "update `{member}` in `{manifest_path}` to a valid {expected}"
+                )),
+            ),
+            (
+                ApplicationSourceErrorKind::InvalidShape,
+                Some(ApplicationSourceShapeReason::InvalidEnumValue { allowed }),
+                Some(member),
+            ) => (
+                format!("application source member `{member}` has an unsupported value"),
+                Some(format!(
+                    "set `{member}` in `{manifest_path}` to one of: {}",
+                    allowed.join(", ")
+                )),
+            ),
+            _ => return Self::from_application_source_member(path, kind, member),
+        };
+        Self::new(vec![
+            diagnostic_value(
+                AuthoringStage::ApplicationSource,
+                application_source_code(kind),
+                path,
+                None,
+                Vec::new(),
+                &summary,
+                application_source_cause(kind),
+                vec![application_source_fix(kind)],
+            )?
+            .with_help_owned(help),
+        ])
     }
 
     /// Converts a symbolic application-source failure that names its member.

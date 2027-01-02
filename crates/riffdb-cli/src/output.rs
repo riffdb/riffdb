@@ -339,6 +339,30 @@ const fn domain_failure_message(code: &str) -> &'static str {
         b"expected_application_identity_mismatch" => {
             "application identity does not match the expected identity"
         }
+        b"locked_contract_invalid" => "the server rejected the locked contract during deployment",
+        b"locked_contract_incompatible" => {
+            "the locked contract is incompatible with the active lineage"
+        }
+        b"locked_contract_requires_migration" => {
+            "the locked contract requires a migration from the active lineage"
+        }
+        b"active_contract_mismatch" => "the selected database has a different active contract",
+        b"contract_bundle_conflict" => {
+            "the locked contract identity conflicts with retained catalog state"
+        }
+        b"query_module_version_conflict" => {
+            "the locked query module version conflicts with retained state"
+        }
+        b"query_module_contract_unavailable" => "the locked query module contract is unavailable",
+        b"reactive_module_version_conflict" => {
+            "the locked reactive module version conflicts with retained state"
+        }
+        b"reactive_module_contract_unavailable" => {
+            "the locked reactive module contract is unavailable"
+        }
+        b"reactive_module_query_module_unavailable" => {
+            "an exact query module required by the locked reactive module is unavailable"
+        }
         b"wait_timed_out" => "projection wait timed out before reaching the required frontier",
         b"degraded" => "projection is degraded",
         b"invalid" => "request or target state is invalid",
@@ -809,36 +833,30 @@ fn line_column_for_byte_offset(source: &str, offset: u32) -> (usize, usize) {
     (line, column)
 }
 
-fn format_compilation_diagnostics_human(
-    command: CommandIdentity,
-    code: &'static str,
+fn append_compilation_diagnostics_human(
+    human: &mut String,
     diagnostics: &v1::CompilationDiagnostics,
     source_ctx: Option<(&str, &str)>,
-) -> String {
+) {
     use std::fmt::Write as _;
     use v1::compilation_diagnostics::Diagnostics;
 
     const MAX_RENDERED_DIAGNOSTICS: usize = 16;
     const MAX_RENDERED_EXPECTED: usize = 8;
 
-    let mut human = format!(
-        "{}: {code}: {}",
-        command.as_str(),
-        domain_failure_message(code)
-    );
     match diagnostics.diagnostics.as_ref() {
         Some(Diagnostics::Syntax(list)) => {
             for diagnostic in list.diagnostics.iter().take(MAX_RENDERED_DIAGNOSTICS) {
-                let _ = write!(&mut human, "\n  {}", diagnostic.code);
+                let _ = write!(human, "\n  {}", diagnostic.code);
                 if let Some(span) = diagnostic.span.as_ref() {
                     if let Some((path, source)) = source_ctx {
                         let (line, column) = line_column_for_byte_offset(source, span.start);
-                        let _ = write!(&mut human, " --> {path}:{line}:{column}");
+                        let _ = write!(human, " --> {path}:{line}:{column}");
                     } else {
-                        let _ = write!(&mut human, " [byte {}..{}]", span.start, span.end);
+                        let _ = write!(human, " [byte {}..{}]", span.start, span.end);
                     }
                 }
-                let _ = write!(&mut human, ": {}", diagnostic.summary);
+                let _ = write!(human, ": {}", diagnostic.summary);
                 if !diagnostic.expected.is_empty() {
                     let expected: Vec<&str> = diagnostic
                         .expected
@@ -846,41 +864,269 @@ fn format_compilation_diagnostics_human(
                         .take(MAX_RENDERED_EXPECTED)
                         .map(String::as_str)
                         .collect();
-                    let _ = write!(&mut human, "\n    expected: {}", expected.join(", "));
+                    let _ = write!(human, "\n    expected: {}", expected.join(", "));
                 }
                 if let Some(help) = diagnostic.help.as_deref() {
-                    let _ = write!(&mut human, "\n    help: {help}");
+                    let _ = write!(human, "\n    help: {help}");
                 }
             }
             if list.diagnostics.len() > MAX_RENDERED_DIAGNOSTICS {
                 let omitted = list.diagnostics.len() - MAX_RENDERED_DIAGNOSTICS;
-                let _ = write!(&mut human, "\n  ... ({omitted} more diagnostic(s) omitted)");
+                let _ = write!(human, "\n  ... ({omitted} more diagnostic(s) omitted)");
             }
         }
         Some(Diagnostics::Semantic(list)) => {
             for diagnostic in list.diagnostics.iter().take(MAX_RENDERED_DIAGNOSTICS) {
-                let _ = write!(&mut human, "\n  {}", diagnostic.code);
+                let _ = write!(human, "\n  {}", diagnostic.code);
                 if let Some(span) = diagnostic.primary_span.as_ref() {
                     if let Some((path, source)) = source_ctx {
                         let (line, column) = line_column_for_byte_offset(source, span.start);
-                        let _ = write!(&mut human, " --> {path}:{line}:{column}");
+                        let _ = write!(human, " --> {path}:{line}:{column}");
                     } else {
-                        let _ = write!(&mut human, " [byte {}..{}]", span.start, span.end);
+                        let _ = write!(human, " [byte {}..{}]", span.start, span.end);
                     }
                 }
-                let _ = write!(&mut human, ": {}", diagnostic.summary);
+                let _ = write!(human, ": {}", diagnostic.summary);
                 if let Some(help) = diagnostic.help.as_deref() {
-                    let _ = write!(&mut human, "\n    help: {help}");
+                    let _ = write!(human, "\n    help: {help}");
                 }
             }
             if list.diagnostics.len() > MAX_RENDERED_DIAGNOSTICS {
                 let omitted = list.diagnostics.len() - MAX_RENDERED_DIAGNOSTICS;
-                let _ = write!(&mut human, "\n  ... ({omitted} more diagnostic(s) omitted)");
+                let _ = write!(human, "\n  ... ({omitted} more diagnostic(s) omitted)");
             }
         }
         None => {}
     }
+}
+
+fn format_compilation_diagnostics_human(
+    command: CommandIdentity,
+    code: &'static str,
+    diagnostics: &v1::CompilationDiagnostics,
+    source_ctx: Option<(&str, &str)>,
+) -> String {
+    let mut human = format!(
+        "{}: {code}: {}",
+        command.as_str(),
+        domain_failure_message(code)
+    );
+    append_compilation_diagnostics_human(&mut human, diagnostics, source_ctx);
     human
+}
+
+#[derive(Serialize)]
+pub(crate) struct DeployContractIdentity<'a> {
+    pub(crate) lineage: &'a str,
+    pub(crate) version: u64,
+    pub(crate) bundle_hash: String,
+}
+
+fn append_deploy_identity_context(
+    human: &mut String,
+    database: &str,
+    candidate: &DeployContractIdentity<'_>,
+    active_contract: Option<&DeployContractIdentity<'_>>,
+) {
+    use std::fmt::Write as _;
+
+    let _ = write!(human, "\n  database: {database}");
+    let _ = write!(
+        human,
+        "\n  candidate: {} v{} ({})",
+        candidate.lineage, candidate.version, candidate.bundle_hash
+    );
+    if let Some(active) = active_contract {
+        let _ = write!(
+            human,
+            "\n  active: {} v{} ({})",
+            active.lineage, active.version, active.bundle_hash
+        );
+    }
+}
+
+#[derive(Serialize)]
+struct ApplicationDeployInvalidSyntaxDetails<'a> {
+    database: &'a str,
+    candidate: &'a DeployContractIdentity<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_contract: Option<&'a DeployContractIdentity<'a>>,
+    diagnostic_kind: &'static str,
+    diagnostics: SyntaxDiagnostics<'a>,
+}
+
+#[derive(Serialize)]
+struct ApplicationDeployInvalidSemanticDetails<'a> {
+    database: &'a str,
+    candidate: &'a DeployContractIdentity<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_contract: Option<&'a DeployContractIdentity<'a>>,
+    diagnostic_kind: &'static str,
+    diagnostics: SemanticDiagnostics<'a>,
+}
+
+#[derive(Serialize)]
+struct ApplicationDeployInvalidFallbackDetails<'a> {
+    database: &'a str,
+    candidate: &'a DeployContractIdentity<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_contract: Option<&'a DeployContractIdentity<'a>>,
+    diagnostics: &'static [&'static str],
+}
+
+pub(crate) fn render_application_deploy_invalid_source(
+    command: CommandIdentity,
+    database: &str,
+    candidate: &DeployContractIdentity<'_>,
+    active_contract: Option<&DeployContractIdentity<'_>>,
+    diagnostics: &v1::CompilationDiagnostics,
+    source_ctx: Option<(&str, &str)>,
+) -> Terminal {
+    use v1::compilation_diagnostics::Diagnostics;
+
+    let mut human = format!(
+        "{}: locked_contract_invalid: {}",
+        command.as_str(),
+        domain_failure_message("locked_contract_invalid")
+    );
+    append_deploy_identity_context(&mut human, database, candidate, active_contract);
+    append_compilation_diagnostics_human(&mut human, diagnostics, source_ctx);
+
+    match diagnostics.diagnostics.as_ref() {
+        Some(Diagnostics::Syntax(list)) => domain_failure_with_human(
+            command,
+            "locked_contract_invalid",
+            &ApplicationDeployInvalidSyntaxDetails {
+                database,
+                candidate,
+                active_contract,
+                diagnostic_kind: "syntax",
+                diagnostics: SyntaxDiagnostics(&list.diagnostics),
+            },
+            human,
+        ),
+        Some(Diagnostics::Semantic(list)) => domain_failure_with_human(
+            command,
+            "locked_contract_invalid",
+            &ApplicationDeployInvalidSemanticDetails {
+                database,
+                candidate,
+                active_contract,
+                diagnostic_kind: "semantic",
+                diagnostics: SemanticDiagnostics(&list.diagnostics),
+            },
+            human,
+        ),
+        None => domain_failure_with_human(
+            command,
+            "locked_contract_invalid",
+            &ApplicationDeployInvalidFallbackDetails {
+                database,
+                candidate,
+                active_contract,
+                diagnostics: &[],
+            },
+            human,
+        ),
+    }
+}
+
+#[derive(Serialize)]
+struct ApplicationDeployContractRejectionDetails<'a> {
+    database: &'a str,
+    candidate: &'a DeployContractIdentity<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_contract: Option<&'a DeployContractIdentity<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_active_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual_active_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_contract: Option<ContractDescriptorWithCompatibilityDto<'a>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_application_deploy_contract_rejection(
+    command: CommandIdentity,
+    code: &'static str,
+    database: &str,
+    candidate: &DeployContractIdentity<'_>,
+    active_contract: Option<&DeployContractIdentity<'_>>,
+    expected_active_version: Option<u64>,
+    actual_active_version: Option<u64>,
+    server_contract: Option<&v1::ContractDescriptor>,
+) -> Terminal {
+    use std::fmt::Write as _;
+
+    let mut human = format!(
+        "{}: {code}: {}",
+        command.as_str(),
+        domain_failure_message(code)
+    );
+    append_deploy_identity_context(&mut human, database, candidate, active_contract);
+    if let Some(expected) = expected_active_version {
+        let _ = write!(&mut human, "\n  expected_active_version: {expected}");
+    }
+    if let Some(actual) = actual_active_version {
+        let _ = write!(&mut human, "\n  actual_active_version: {actual}");
+    }
+    domain_failure_with_human(
+        command,
+        code,
+        &ApplicationDeployContractRejectionDetails {
+            database,
+            candidate,
+            active_contract,
+            expected_active_version,
+            actual_active_version,
+            server_contract: server_contract.map(ContractDescriptorWithCompatibilityDto),
+        },
+        human,
+    )
+}
+
+#[derive(Serialize)]
+struct ApplicationDeployModuleRejectionDetails<'a> {
+    database: &'a str,
+    candidate: &'a DeployContractIdentity<'a>,
+    module_name: &'a str,
+    module_version: u64,
+    module_hash: String,
+}
+
+pub(crate) fn render_application_deploy_module_rejection(
+    command: CommandIdentity,
+    code: &'static str,
+    database: &str,
+    candidate: &DeployContractIdentity<'_>,
+    module_name: &str,
+    module_version: u64,
+    module_hash: String,
+) -> Terminal {
+    use std::fmt::Write as _;
+
+    let mut human = format!(
+        "{}: {code}: {}",
+        command.as_str(),
+        domain_failure_message(code)
+    );
+    append_deploy_identity_context(&mut human, database, candidate, None);
+    let _ = write!(
+        &mut human,
+        "\n  module: {module_name} v{module_version} ({module_hash})"
+    );
+    domain_failure_with_human(
+        command,
+        code,
+        &ApplicationDeployModuleRejectionDetails {
+            database,
+            candidate,
+            module_name,
+            module_version,
+            module_hash,
+        },
+        human,
+    )
 }
 
 pub(crate) fn render_compilation_diagnostics_with_source(

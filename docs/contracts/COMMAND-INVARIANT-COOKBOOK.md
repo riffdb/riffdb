@@ -251,7 +251,20 @@ fail-closed ergonomics over the exact same closed wire shape:
 
 - **TypeScript:** `patchFromNullableInput(body.dueAt)` maps `undefined` to
   `patchKeep()`, `null` to `patchClear()`, and any present value to
-  `patchSet(value)`.
+  `patchSet(value)`:
+
+  ```ts
+  import { patchFromNullableInput } from "@riffdb/client";
+
+  // PATCH /todos/:todoId with JSON body { title?: string, dueAt?: string | null, expectedRevision: number }
+  const result = await todos.updateTodo({
+    org_id: orgId,
+    todo_id: todoId,
+    expected_revision: BigInt(body.expectedRevision),
+    title: body.title,
+    due_at: patchFromNullableInput(body.dueAt),
+  });
+  ```
 - **Go:** `Patch[T]` implements `json.Marshaler` and `json.Unmarshaler` for the
   closed `{"op":"keep"}`, `{"op":"clear"}`, and `{"op":"set","value":...}` JSON
   format (rejecting unknown fields, extra `"value"` on `keep`/`clear`, or

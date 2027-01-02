@@ -1,9 +1,10 @@
 // req: DRV-008, DRV-012
 import assert from "node:assert/strict";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { DRIVER_ERROR_REGISTRY_HASH, DRIVER_PROTOCOL_VERSION, DRIVER_VALUE_REGISTRY_HASH, DriverApplicationError, DriverApplicationTransport, exactDecimal, exactMoney, } from "./driver.js";
 import { DriverGeneratedApplicationTransport, InputBudgetError } from "./index.js";
@@ -1872,3 +1873,85 @@ async function typescript_driver_errors_match_generated_riffdb_application_error
     }
 }
 test("typescript_driver_errors_match_generated_riffdb_application_error_instanceof", typescript_driver_errors_match_generated_riffdb_application_error_instanceof);
+test("generated TypeScript connectFromEnv supports independent env maps for multiple applications without mutating process.env", async () => {
+    const root = join(homedir(), "tmp", `riffdb-ts-multi-env-${process.pid}`);
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    const savedSocket = process.env.RIFFDB_DRIVER_SOCKET;
+    const savedDb = process.env.RIFFDB_DATABASE;
+    delete process.env.RIFFDB_DRIVER_SOCKET;
+    delete process.env.RIFFDB_DATABASE;
+    let fixtureA;
+    let fixtureB;
+    try {
+        // Compile the generated TicketDesk client AND a consumer file that calls
+        // `TicketDeskClient.connectFromEnv(DriverGeneratedApplicationTransport, { env })`
+        // directly under strict TypeScript to prove the generated type signature exposes `env`.
+        const tscPath = new URL("../node_modules/typescript/bin/tsc", import.meta.url).pathname;
+        const nodeTypesRoot = new URL("../node_modules/@types", import.meta.url).pathname;
+        const clientTsSource = new URL("../../ticketdesk/client.ts", import.meta.url).pathname;
+        const clientTs = join(root, "client.ts");
+        await writeFile(clientTs, await readFile(clientTsSource, "utf8"));
+        const consumerSrc = join(root, "multi-app-consumer.ts");
+        const runtimeImport = new URL("./index.js", import.meta.url).pathname;
+        await writeFile(consumerSrc, [
+            `import { DriverGeneratedApplicationTransport } from ${JSON.stringify(runtimeImport)};`,
+            `import { TicketDeskClient } from "./client.js";`,
+            `export async function connectTwo(envA: Readonly<Record<string, string | undefined>>, envB: Readonly<Record<string, string | undefined>>) {`,
+            `  const [clientA, clientB] = await Promise.all([`,
+            `    TicketDeskClient.connectFromEnv(DriverGeneratedApplicationTransport, { env: envA }),`,
+            `    TicketDeskClient.connectFromEnv(DriverGeneratedApplicationTransport, { env: envB }),`,
+            `  ]);`,
+            `  await Promise.all([clientA.close(), clientB.close()]);`,
+            `}`,
+        ].join("\n"));
+        const { execFileSync } = await import("node:child_process");
+        execFileSync(process.execPath, [
+            tscPath,
+            "--ignoreConfig",
+            "--strict",
+            "--module",
+            "NodeNext",
+            "--moduleResolution",
+            "NodeNext",
+            "--target",
+            "ES2022",
+            "--typeRoots",
+            nodeTypesRoot,
+            "--types",
+            "node",
+            "--outDir",
+            root,
+            clientTs,
+            consumerSrc,
+        ], { cwd: root, stdio: "pipe" });
+        const compiledClient = await import(pathToFileURL(join(root, "client.js")).href);
+        fixtureA = await DriverFixture.start(() => undefined, {
+            contract_lineage: compiledClient.CONTRACT_LINEAGE,
+            contract_version: compiledClient.CONTRACT_VERSION,
+            contract_bundle_hash: compiledClient.CONTRACT_BUNDLE_HASH,
+            database: "todos",
+        });
+        fixtureB = await DriverFixture.start(() => undefined, {
+            contract_lineage: compiledClient.CONTRACT_LINEAGE,
+            contract_version: compiledClient.CONTRACT_VERSION,
+            contract_bundle_hash: compiledClient.CONTRACT_BUNDLE_HASH,
+            database: "billing",
+        });
+        const consumer = await import(pathToFileURL(join(root, "multi-app-consumer.js")).href);
+        await consumer.connectTwo({ RIFFDB_DRIVER_SOCKET: fixtureA.path, RIFFDB_DATABASE: "todos" }, { RIFFDB_DRIVER_SOCKET: fixtureB.path, RIFFDB_DATABASE: "billing" });
+        assert.equal(fixtureA.handshakes, 1);
+        assert.equal(fixtureB.handshakes, 1);
+        assert.equal(JSON.parse(fixtureA.lastRequest).database, "todos");
+        assert.equal(JSON.parse(fixtureB.lastRequest).database, "billing");
+        assert.equal(process.env.RIFFDB_DRIVER_SOCKET, undefined);
+        assert.equal(process.env.RIFFDB_DATABASE, undefined);
+    }
+    finally {
+        if (savedSocket !== undefined)
+            process.env.RIFFDB_DRIVER_SOCKET = savedSocket;
+        if (savedDb !== undefined)
+            process.env.RIFFDB_DATABASE = savedDb;
+        await Promise.all([fixtureA?.close(), fixtureB?.close()]);
+        await rm(root, { recursive: true, force: true });
+    }
+});

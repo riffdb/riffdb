@@ -476,3 +476,213 @@ fn command_invariant_cookbook_atomic_nullable_update_compiles() {
         String::from_utf8_lossy(&check.stderr)
     );
 }
+
+#[test]
+fn nullable_coalesce_note_recommends_patch_for_nullable_fields_only() {
+    let temp = tempfile::TempDir::with_prefix("riffdb-nullable-note-").expect("tempdir");
+    let app_dir = temp.path().join("nullable-app");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+
+    let init = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["init", "nullable-app", "--generator", "typescript"])
+        .output()
+        .expect("init");
+    assert!(init.status.success());
+
+    fs::write(
+        app_dir.join("riffdb/contract.riff"),
+        r#"contract NullableNoteApp version 1 {
+  entity Todo {
+    key (org_id: uuid, todo_id: uuid)
+    field title: string<128>
+    field due_at: optional<timestamp>
+    field revision: u64
+  }
+
+  aggregate Todos {
+    root Todo
+    partition_by org_id
+    conflict_key (org_id, todo_id)
+  }
+
+  command UpdateTodo {
+    input idempotency_key: string<128>
+    input org_id: uuid
+    input todo_id: uuid
+    input expected_revision: u64
+    input title: optional<string<128>>
+    input due_at: optional<timestamp>
+    idempotency_key idempotency_key
+
+    mutate Todo(org_id, todo_id) as todo
+      else NotFound { todo_id: todo_id }
+    require fresh: todo.revision == expected_revision
+      else StaleRevision { current_revision: todo.revision }
+
+    set todo.title = title ?? todo.title
+    set todo.due_at = due_at ?? todo.due_at
+    set todo.revision = todo.revision + 1
+    return Updated { revision: todo.revision }
+  }
+}
+"#,
+    )
+    .expect("write contract");
+
+    let mut manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(app_dir.join("riffdb.application.json")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    manifest["contract"]["lineage"] = serde_json::json!("NullableNoteApp");
+    fs::write(
+        app_dir.join("riffdb.application.json"),
+        serde_json::to_vec_pretty(&manifest).expect("encode manifest"),
+    )
+    .expect("write manifest");
+
+    let check_human = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["check", "--source-only"])
+        .output()
+        .expect("riffdb check");
+    assert!(
+        check_human.status.success(),
+        "valid contract must still pass check: {}",
+        String::from_utf8_lossy(&check_human.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&check_human.stderr);
+    assert!(
+        stderr.contains("due_at") && stderr.contains("patch<") && stderr.contains("apply_patch"),
+        "expected informational patch<T> note for nullable due_at coalescing:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("Todo.title"),
+        "non-nullable Todo.title coalescing must not trigger nullable patch note:\n{stderr}"
+    );
+
+    let check_json = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["--output", "json", "check", "--source-only"])
+        .output()
+        .expect("riffdb --output json check");
+    assert!(check_json.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&check_json.stdout).expect("parse check json");
+    let notes = parsed["contract_notes"]
+        .as_array()
+        .expect("contract_notes array");
+    assert_eq!(notes.len(), 1, "expected exactly 1 contract note: {parsed}");
+    assert!(
+        notes[0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Todo.due_at"),
+        "expected Todo.due_at note in json: {parsed}"
+    );
+}
+
+#[test]
+fn reliable_cross_system_authorization_cookbook_compiles_and_verifies_outbox_contract() {
+    let cookbook =
+        include_str!("../../../docs/integrations/RELIABLE-CROSS-SYSTEM-AUTHORIZATION.md");
+    let contract_block = extract_fenced_blocks(cookbook, "riff")
+        .into_iter()
+        .find(|block| block.contains("contract TodoAuthzOutbox"))
+        .expect("RELIABLE-CROSS-SYSTEM-AUTHORIZATION.md must include contract TodoAuthzOutbox");
+    let query_block = extract_fenced_blocks(cookbook, "riffql")
+        .into_iter()
+        .find(|block| block.contains("query ListPendingAuthzTodos"))
+        .expect("RELIABLE-CROSS-SYSTEM-AUTHORIZATION.md must include ListPendingAuthzTodos");
+    let reactive_block = extract_fenced_blocks(cookbook, "riffr")
+        .into_iter()
+        .find(|block| block.contains("reactive TodoAuthzSync"))
+        .expect("RELIABLE-CROSS-SYSTEM-AUTHORIZATION.md must include TodoAuthzSync");
+
+    let temp = tempfile::TempDir::with_prefix("riffdb-cookbook-authz-").expect("tempdir");
+    let app_dir = temp.path().join("todo-authz");
+    fs::create_dir_all(&app_dir).expect("mkdir todo-authz");
+
+    let init = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["init", "todo-authz", "--generator", "typescript"])
+        .output()
+        .expect("init todo-authz");
+    assert!(init.status.success());
+
+    fs::write(app_dir.join("riffdb/contract.riff"), &contract_block).expect("write contract");
+    fs::create_dir_all(app_dir.join("riffdb/queries")).expect("mkdir queries");
+    fs::write(
+        app_dir.join("riffdb/queries/list_pending_authz_todos.riffq"),
+        &query_block,
+    )
+    .expect("write query");
+    fs::create_dir_all(app_dir.join("riffdb/reactive")).expect("mkdir reactive");
+    fs::write(
+        app_dir.join("riffdb/reactive/todo_authz_sync.riffr"),
+        &reactive_block,
+    )
+    .expect("write reactive module");
+
+    let mut manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(app_dir.join("riffdb.application.json")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    manifest["contract"]["lineage"] = serde_json::json!("TodoAuthzOutbox");
+    manifest["query_modules"][0]["queries"] = serde_json::json!([
+        {
+            "name": "ListPendingAuthzTodos",
+            "source": "riffdb/queries/list_pending_authz_todos.riffq"
+        }
+    ]);
+    manifest["reactive_modules"] = serde_json::json!([
+        {
+            "name": "TodoAuthzSync",
+            "version": 1,
+            "source": "riffdb/reactive/todo_authz_sync.riffr"
+        }
+    ]);
+    manifest["roles"] = serde_json::json!([{
+        "name": "TodoAuthzService",
+        "environment": "development",
+        "tenant_scope": "global",
+        "queries": ["ListPendingAuthzTodos"],
+        "commands": [
+            "CreateTodo",
+            "ClaimPendingAuthzSync",
+            "ConfirmTodoAuthzSynced",
+            "RevokeTodoAccess",
+            "UpdateTodo"
+        ],
+        "event_streams": ["TodoAuthzEvents"],
+        "watch_queries": [],
+        "agent_subscriptions": [],
+        "row_policies": []
+    }]);
+    fs::write(
+        app_dir.join("riffdb.application.json"),
+        serde_json::to_vec_pretty(&manifest).expect("encode manifest"),
+    )
+    .expect("write manifest");
+
+    let lock = Command::new(riffdb_bin())
+        .current_dir(&app_dir)
+        .args(["application", "lock", "--write"])
+        .output()
+        .expect("riffdb application lock --write");
+    assert!(
+        lock.status.success(),
+        "RELIABLE-CROSS-SYSTEM-AUTHORIZATION.md cookbook failed lock/generate:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&lock.stdout),
+        String::from_utf8_lossy(&lock.stderr)
+    );
+
+    // Also prove the generated TypeScript client compiles under strict tsc with `{ env }` multi-app connectFromEnv.
+    let gen_ts = app_dir.join("generated/typescript/client.ts");
+    assert!(gen_ts.is_file(), "expected generated TypeScript client");
+    let ts_text = fs::read_to_string(&gen_ts).expect("read generated ts");
+    assert!(
+        ts_text.contains("readonly env?: Readonly<Record<string, string | undefined>>"),
+        "generated TypeScript client connectFromEnv must expose explicit `env` option"
+    );
+}

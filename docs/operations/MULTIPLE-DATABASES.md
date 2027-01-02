@@ -108,6 +108,15 @@ Do not copy a credential from one alias into another configuration. Create or
 bind the application role against the target database so the credential,
 audience, active contract, and named operations agree.
 
+> [!TIP]
+> **Coordinating application writes with an external authorization database (such as OpenFGA):**
+> When one `riffdbd` instance hosts both your application database (for example
+> `todos`) and an authorization datastore (`openfga`), avoid dual-writing them
+> directly in an HTTP handler. Follow the
+> [Reliable Cross-System Authorization Writes](../integrations/RELIABLE-CROSS-SYSTEM-AUTHORIZATION.md)
+> cookbook to commit entities and durable outbox intents atomically, deliver
+> OpenFGA tuples idempotently with crash recovery, and reconcile missing tuples.
+
 ## Multi-Database `riffdbd.toml` and Docker Compose Bootstrap
 
 When using `[databases.<alias>]` tables, `[server]` defines only process-wide

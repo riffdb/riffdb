@@ -362,11 +362,21 @@ impl ApplicationSourceManifest {
         }
         let value: Value = serde_json::from_str(source)
             .map_err(|_| ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidJson))?;
-        let schema_value = value
-            .as_object()
-            .and_then(|root| root.get("schema"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidShape))?;
+        let root_obj = value.as_object().ok_or_else(|| {
+            ApplicationSourceError::shape(
+                "$",
+                ApplicationSourceShapeReason::WrongType { expected: "object" },
+            )
+        })?;
+        let schema_raw = root_obj.get("schema").ok_or_else(|| {
+            ApplicationSourceError::shape("schema", ApplicationSourceShapeReason::MissingMember)
+        })?;
+        let schema_value = schema_raw.as_str().ok_or_else(|| {
+            ApplicationSourceError::shape(
+                "schema",
+                ApplicationSourceShapeReason::WrongType { expected: "string" },
+            )
+        })?;
         let root_keys = if matches!(
             schema_value,
             APPLICATION_SOURCE_SCHEMA_V4
@@ -407,8 +417,8 @@ impl ApplicationSourceManifest {
                 "seed_inputs",
             ][..]
         };
-        let root = object(&value, root_keys)?;
-        let schema = match string(root, "schema")? {
+        let root = object_at(&value, "", root_keys)?;
+        let schema = match string_at(root, "", "schema")? {
             APPLICATION_SOURCE_SCHEMA_V1 => APPLICATION_SOURCE_SCHEMA_V1,
             APPLICATION_SOURCE_SCHEMA_V2 => APPLICATION_SOURCE_SCHEMA_V2,
             APPLICATION_SOURCE_SCHEMA_V3 => APPLICATION_SOURCE_SCHEMA_V3,
@@ -417,14 +427,15 @@ impl ApplicationSourceManifest {
             APPLICATION_SOURCE_SCHEMA_V6 => APPLICATION_SOURCE_SCHEMA_V6,
             APPLICATION_SOURCE_SCHEMA_V7 => APPLICATION_SOURCE_SCHEMA_V7,
             _ => {
-                return Err(ApplicationSourceError::new(
+                return Err(ApplicationSourceError::at(
                     ApplicationSourceErrorKind::UnsupportedVersion,
+                    "schema",
                 ));
             }
         };
-        let application_name = checked_name(string(root, "application")?)?;
-        let contract = parse_contract(required(root, "contract")?)?;
-        let query_modules = parse_modules(required(root, "query_modules")?)?;
+        let application_name = checked_name_at(string_at(root, "", "application")?, "application")?;
+        let contract = parse_contract(required_at(root, "", "contract")?)?;
+        let query_modules = parse_modules(required_at(root, "", "query_modules")?)?;
         let reactive_modules = if matches!(
             schema,
             APPLICATION_SOURCE_SCHEMA_V4
@@ -432,13 +443,17 @@ impl ApplicationSourceManifest {
                 | APPLICATION_SOURCE_SCHEMA_V6
                 | APPLICATION_SOURCE_SCHEMA_V7
         ) {
-            parse_reactive_modules(required(root, "reactive_modules")?)?
+            parse_reactive_modules(required_at(root, "", "reactive_modules")?)?
         } else {
             Vec::new()
         };
-        let roles = parse_roles(required(root, "roles")?, &query_modules, schema)?;
-        let generation = parse_generation(required(root, "generation")?, schema)?;
-        let seed_inputs = parse_paths(required(root, "seed_inputs")?, MAX_SEED_INPUTS)?;
+        let roles = parse_roles(required_at(root, "", "roles")?, &query_modules, schema)?;
+        let generation = parse_generation(required_at(root, "", "generation")?, schema)?;
+        let seed_inputs = parse_paths(
+            required_at(root, "", "seed_inputs")?,
+            "seed_inputs",
+            MAX_SEED_INPUTS,
+        )?;
         let migrations = if matches!(
             schema,
             APPLICATION_SOURCE_SCHEMA_V3
@@ -447,7 +462,7 @@ impl ApplicationSourceManifest {
                 | APPLICATION_SOURCE_SCHEMA_V6
                 | APPLICATION_SOURCE_SCHEMA_V7
         ) {
-            parse_migrations(required(root, "migrations")?)?
+            parse_migrations(required_at(root, "", "migrations")?)?
         } else {
             Vec::new()
         };
@@ -885,46 +900,80 @@ pub enum ApplicationSourceErrorKind {
     IdentityMismatch,
 }
 
+/// Specific shape reason carried by [`ApplicationSourceError`] for `InvalidShape`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ApplicationSourceShapeReason {
+    /// A required object member was absent.
+    MissingMember,
+    /// An object declared a member outside its closed schema.
+    UnexpectedMember {
+        /// Allowed member names when known.
+        allowed: &'static [&'static str],
+    },
+    /// A member had a different JSON type than expected.
+    WrongType {
+        /// Expected JSON type description.
+        expected: &'static str,
+    },
+    /// The V7 `generation` object declared zero targets.
+    EmptyGeneration,
+    /// A closed enum string member held an unsupported value.
+    InvalidEnumValue {
+        /// Allowed closed values.
+        allowed: &'static [&'static str],
+    },
+}
+
 /// Bounded symbolic source error.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApplicationSourceError {
     kind: ApplicationSourceErrorKind,
-    member: Option<&'static str>,
+    member: Option<String>,
+    reason: Option<ApplicationSourceShapeReason>,
 }
 
 impl ApplicationSourceError {
     const fn new(kind: ApplicationSourceErrorKind) -> Self {
-        Self { kind, member: None }
-    }
-
-    /// Records the exact schema member the failure concerns.
-    ///
-    /// The parser already knows which member it rejected; carrying the name
-    /// spares the caller a binary search across the whole document.
-    const fn at(kind: ApplicationSourceErrorKind, member: &'static str) -> Self {
         Self {
             kind,
-            member: Some(member),
+            member: None,
+            reason: None,
         }
     }
 
-    const fn with_member(mut self, member: &'static str) -> Self {
-        if self.member.is_none() {
-            self.member = Some(member);
+    /// Records the exact schema member path the failure concerns.
+    fn at(kind: ApplicationSourceErrorKind, member: impl Into<String>) -> Self {
+        Self {
+            kind,
+            member: Some(member.into()),
+            reason: None,
         }
-        self
+    }
+
+    fn shape(member: impl Into<String>, reason: ApplicationSourceShapeReason) -> Self {
+        Self {
+            kind: ApplicationSourceErrorKind::InvalidShape,
+            member: Some(member.into()),
+            reason: Some(reason),
+        }
     }
 
     /// Closed failure kind.
     #[must_use]
-    pub const fn kind(self) -> ApplicationSourceErrorKind {
+    pub const fn kind(&self) -> ApplicationSourceErrorKind {
         self.kind
     }
 
-    /// The schema member this failure concerns, when the parser knows it.
+    /// The schema member path this failure concerns, when the parser knows it.
     #[must_use]
-    pub const fn member(self) -> Option<&'static str> {
-        self.member
+    pub fn member(&self) -> Option<&str> {
+        self.member.as_deref()
+    }
+
+    /// Specific shape reason when `kind()` is [`ApplicationSourceErrorKind::InvalidShape`].
+    #[must_use]
+    pub const fn shape_reason(&self) -> Option<&ApplicationSourceShapeReason> {
+        self.reason.as_ref()
     }
 }
 
@@ -1097,16 +1146,49 @@ fn reactive_role_value(role: &ApplicationSourceRole, schema: &str) -> Value {
     value
 }
 
+const V7_GENERATION_TARGETS: &[&str] = &["go", "mcp", "python", "rust", "typescript"];
+
+fn join_member_path(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+fn sanitize_unexpected_key(key: &str) -> String {
+    let mut sanitized = String::with_capacity(key.len().min(64));
+    for ch in key.chars().take(64) {
+        if ch.is_ascii_graphic() && !matches!(ch, '"' | '\\' | '`') {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('?');
+        }
+    }
+    if sanitized.is_empty() {
+        "<empty>".to_owned()
+    } else {
+        sanitized
+    }
+}
+
 fn parse_migrations(
     value: &Value,
 ) -> Result<Vec<ApplicationSourceMigration>, ApplicationSourceError> {
-    let values = array(value, 0, MAX_APPLICATION_MIGRATIONS)?;
+    let values = array_at(value, "migrations", 0, MAX_APPLICATION_MIGRATIONS)?;
     let mut migrations = Vec::with_capacity(values.len());
-    for value in values {
-        let migration = object(value, &["parent_bundle", "source"])?;
+    for (index, value) in values.iter().enumerate() {
+        let item_path = format!("migrations[{index}]");
+        let migration = object_at(value, &item_path, &["parent_bundle", "source"])?;
         migrations.push(ApplicationSourceMigration {
-            source: checked_path(string(migration, "source")?)?,
-            parent_bundle: checked_path(string(migration, "parent_bundle")?)?,
+            source: checked_path_at(
+                string_at(migration, &item_path, "source")?,
+                &join_member_path(&item_path, "source"),
+            )?,
+            parent_bundle: checked_path_at(
+                string_at(migration, &item_path, "parent_bundle")?,
+                &join_member_path(&item_path, "parent_bundle"),
+            )?,
         });
     }
     migrations.sort_by(|left, right| {
@@ -1114,52 +1196,84 @@ fn parse_migrations(
             .cmp(&right.parent_bundle)
             .then_with(|| left.source.cmp(&right.source))
     });
-    ensure_unique(
+    ensure_unique_at(
         migrations
             .iter()
             .map(|migration| migration.parent_bundle.as_str()),
+        "migrations",
     )?;
-    ensure_unique(migrations.iter().map(|migration| migration.source.as_str()))?;
+    ensure_unique_at(
+        migrations.iter().map(|migration| migration.source.as_str()),
+        "migrations",
+    )?;
     Ok(migrations)
 }
 
 fn parse_contract(value: &Value) -> Result<ApplicationSourceContract, ApplicationSourceError> {
-    let object = object(value, &["lineage", "source", "version"])?;
+    let object = object_at(value, "contract", &["lineage", "source", "version"])?;
     Ok(ApplicationSourceContract {
-        source: checked_path(string(object, "source")?)?,
-        lineage: checked_name(string(object, "lineage")?)?,
-        version: positive_u64(object, "version")?,
+        source: checked_path_at(string_at(object, "contract", "source")?, "contract.source")?,
+        lineage: checked_name_at(
+            string_at(object, "contract", "lineage")?,
+            "contract.lineage",
+        )?,
+        version: positive_u64_at(object, "contract", "version")?,
     })
 }
 
 fn parse_modules(
     value: &Value,
 ) -> Result<Vec<ApplicationSourceQueryModule>, ApplicationSourceError> {
-    let values =
-        array(value, 1, MAX_QUERY_MODULES).map_err(|error| error.with_member("query_modules"))?;
+    let values = array_at(value, "query_modules", 1, MAX_QUERY_MODULES)?;
     let mut modules = Vec::with_capacity(values.len());
-    for value in values {
-        let module_object = object(value, &["name", "queries", "version"])?;
-        let query_values = array(required(module_object, "queries")?, 0, MAX_QUERY_SOURCES)?;
+    for (index, value) in values.iter().enumerate() {
+        let module_path = format!("query_modules[{index}]");
+        let module_object = object_at(value, &module_path, &["name", "queries", "version"])?;
+        let queries_path = join_member_path(&module_path, "queries");
+        let query_values = array_at(
+            required_at(module_object, &module_path, "queries")?,
+            &queries_path,
+            0,
+            MAX_QUERY_SOURCES,
+        )?;
         let mut queries = Vec::with_capacity(query_values.len());
-        for query in query_values {
-            let query = object(query, &["name", "source"])?;
+        for (query_index, query) in query_values.iter().enumerate() {
+            let query_path = format!("{queries_path}[{query_index}]");
+            let query = object_at(query, &query_path, &["name", "source"])?;
             queries.push(ApplicationSourceQuery {
-                name: checked_name(string(query, "name")?)?,
-                source: checked_path(string(query, "source")?)?,
+                name: checked_name_at(
+                    string_at(query, &query_path, "name")?,
+                    &join_member_path(&query_path, "name"),
+                )?,
+                source: checked_path_at(
+                    string_at(query, &query_path, "source")?,
+                    &join_member_path(&query_path, "source"),
+                )?,
             });
         }
         queries.sort_by(|left, right| left.name.cmp(&right.name));
-        ensure_unique(queries.iter().map(|query| query.name.as_str()))?;
-        ensure_unique(queries.iter().map(|query| query.source.as_str()))?;
+        ensure_unique_at(
+            queries.iter().map(|query| query.name.as_str()),
+            &queries_path,
+        )?;
+        ensure_unique_at(
+            queries.iter().map(|query| query.source.as_str()),
+            &queries_path,
+        )?;
         modules.push(ApplicationSourceQueryModule {
-            name: checked_name(string(module_object, "name")?)?,
-            version: positive_u64(module_object, "version")?,
+            name: checked_name_at(
+                string_at(module_object, &module_path, "name")?,
+                &join_member_path(&module_path, "name"),
+            )?,
+            version: positive_u64_at(module_object, &module_path, "version")?,
             queries,
         });
     }
     modules.sort_by(|left, right| left.name.cmp(&right.name));
-    ensure_unique(modules.iter().map(|module| module.name.as_str()))?;
+    ensure_unique_at(
+        modules.iter().map(|module| module.name.as_str()),
+        "query_modules",
+    )?;
     Ok(modules)
 }
 
@@ -1170,21 +1284,35 @@ fn parse_reactive_modules(
     // still carry the closed member so the exact schema cannot be confused
     // with an older version, but an application that only has named reads and
     // commands must not invent a dummy reactive module.
-    let values = array(value, 0, MAX_REACTIVE_MODULES)?;
+    let values = array_at(value, "reactive_modules", 0, MAX_REACTIVE_MODULES)?;
     let mut modules = values
         .iter()
-        .map(|value| {
-            let object = object(value, &["name", "source", "version"])?;
+        .enumerate()
+        .map(|(index, value)| {
+            let item_path = format!("reactive_modules[{index}]");
+            let object = object_at(value, &item_path, &["name", "source", "version"])?;
             Ok(ApplicationSourceReactiveModule {
-                name: checked_name(string(object, "name")?)?,
-                source: checked_path(string(object, "source")?)?,
-                version: positive_u64(object, "version")?,
+                name: checked_name_at(
+                    string_at(object, &item_path, "name")?,
+                    &join_member_path(&item_path, "name"),
+                )?,
+                source: checked_path_at(
+                    string_at(object, &item_path, "source")?,
+                    &join_member_path(&item_path, "source"),
+                )?,
+                version: positive_u64_at(object, &item_path, "version")?,
             })
         })
         .collect::<Result<Vec<_>, ApplicationSourceError>>()?;
     modules.sort_by(|left, right| left.name.cmp(&right.name));
-    ensure_unique(modules.iter().map(|module| module.name.as_str()))?;
-    ensure_unique(modules.iter().map(|module| module.source.as_str()))?;
+    ensure_unique_at(
+        modules.iter().map(|module| module.name.as_str()),
+        "reactive_modules",
+    )?;
+    ensure_unique_at(
+        modules.iter().map(|module| module.source.as_str()),
+        "reactive_modules",
+    )?;
     Ok(modules)
 }
 
@@ -1193,19 +1321,21 @@ fn parse_roles(
     modules: &[ApplicationSourceQueryModule],
     schema: &str,
 ) -> Result<Vec<ApplicationSourceRole>, ApplicationSourceError> {
-    let values = array(value, 0, MAX_ROLES)?;
+    let values = array_at(value, "roles", 0, MAX_ROLES)?;
     let available = modules
         .iter()
         .flat_map(|module| module.queries.iter().map(|query| query.name.as_str()))
         .collect::<BTreeSet<_>>();
     let mut roles = Vec::with_capacity(values.len());
-    for value in values {
+    for (index, value) in values.iter().enumerate() {
+        let role_path = format!("roles[{index}]");
         let object = if matches!(
             schema,
             APPLICATION_SOURCE_SCHEMA_V6 | APPLICATION_SOURCE_SCHEMA_V7
         ) {
-            object(
+            object_at(
                 value,
+                &role_path,
                 &[
                     "agent_subscriptions",
                     "commands",
@@ -1222,8 +1352,9 @@ fn parse_roles(
             schema,
             APPLICATION_SOURCE_SCHEMA_V4 | APPLICATION_SOURCE_SCHEMA_V5
         ) {
-            object(
+            object_at(
                 value,
+                &role_path,
                 &[
                     "agent_subscriptions",
                     "commands",
@@ -1236,13 +1367,24 @@ fn parse_roles(
                 ],
             )?
         } else {
-            object(
+            object_at(
                 value,
+                &role_path,
                 &["commands", "environment", "name", "queries", "tenant_scope"],
             )?
         };
-        let mut queries = parse_names(required(object, "queries")?, MAX_ROLE_OPERATIONS)?;
-        let mut commands = parse_names(required(object, "commands")?, MAX_ROLE_OPERATIONS)?;
+        let queries_path = join_member_path(&role_path, "queries");
+        let commands_path = join_member_path(&role_path, "commands");
+        let mut queries = parse_names(
+            required_at(object, &role_path, "queries")?,
+            &queries_path,
+            MAX_ROLE_OPERATIONS,
+        )?;
+        let mut commands = parse_names(
+            required_at(object, &role_path, "commands")?,
+            &commands_path,
+            MAX_ROLE_OPERATIONS,
+        )?;
         queries.sort();
         commands.sort();
         let mut event_streams = if matches!(
@@ -1252,7 +1394,12 @@ fn parse_roles(
                 | APPLICATION_SOURCE_SCHEMA_V6
                 | APPLICATION_SOURCE_SCHEMA_V7
         ) {
-            parse_names(required(object, "event_streams")?, MAX_ROLE_OPERATIONS)?
+            let path = join_member_path(&role_path, "event_streams");
+            parse_names(
+                required_at(object, &role_path, "event_streams")?,
+                &path,
+                MAX_ROLE_OPERATIONS,
+            )?
         } else {
             Vec::new()
         };
@@ -1263,7 +1410,12 @@ fn parse_roles(
                 | APPLICATION_SOURCE_SCHEMA_V6
                 | APPLICATION_SOURCE_SCHEMA_V7
         ) {
-            parse_names(required(object, "watch_queries")?, MAX_ROLE_OPERATIONS)?
+            let path = join_member_path(&role_path, "watch_queries");
+            parse_names(
+                required_at(object, &role_path, "watch_queries")?,
+                &path,
+                MAX_ROLE_OPERATIONS,
+            )?
         } else {
             Vec::new()
         };
@@ -1274,8 +1426,10 @@ fn parse_roles(
                 | APPLICATION_SOURCE_SCHEMA_V6
                 | APPLICATION_SOURCE_SCHEMA_V7
         ) {
+            let path = join_member_path(&role_path, "agent_subscriptions");
             parse_names(
-                required(object, "agent_subscriptions")?,
+                required_at(object, &role_path, "agent_subscriptions")?,
+                &path,
                 MAX_ROLE_OPERATIONS,
             )?
         } else {
@@ -1285,7 +1439,12 @@ fn parse_roles(
             schema,
             APPLICATION_SOURCE_SCHEMA_V6 | APPLICATION_SOURCE_SCHEMA_V7
         ) {
-            parse_names(required(object, "row_policies")?, MAX_ROLE_OPERATIONS)?
+            let path = join_member_path(&role_path, "row_policies");
+            parse_names(
+                required_at(object, &role_path, "row_policies")?,
+                &path,
+                MAX_ROLE_OPERATIONS,
+            )?
         } else {
             Vec::new()
         };
@@ -1293,29 +1452,51 @@ fn parse_roles(
         watch_queries.sort();
         agent_subscriptions.sort();
         row_policies.sort();
-        ensure_unique(queries.iter().map(String::as_str))?;
-        ensure_unique(commands.iter().map(String::as_str))?;
-        ensure_unique(event_streams.iter().map(String::as_str))?;
-        ensure_unique(watch_queries.iter().map(String::as_str))?;
-        ensure_unique(agent_subscriptions.iter().map(String::as_str))?;
-        ensure_unique(row_policies.iter().map(String::as_str))?;
+        ensure_unique_at(queries.iter().map(String::as_str), &queries_path)?;
+        ensure_unique_at(commands.iter().map(String::as_str), &commands_path)?;
+        ensure_unique_at(
+            event_streams.iter().map(String::as_str),
+            &join_member_path(&role_path, "event_streams"),
+        )?;
+        ensure_unique_at(
+            watch_queries.iter().map(String::as_str),
+            &join_member_path(&role_path, "watch_queries"),
+        )?;
+        ensure_unique_at(
+            agent_subscriptions.iter().map(String::as_str),
+            &join_member_path(&role_path, "agent_subscriptions"),
+        )?;
+        ensure_unique_at(
+            row_policies.iter().map(String::as_str),
+            &join_member_path(&role_path, "row_policies"),
+        )?;
         if queries
             .iter()
             .any(|query| !available.contains(query.as_str()))
         {
-            return Err(ApplicationSourceError::new(
+            return Err(ApplicationSourceError::at(
                 ApplicationSourceErrorKind::UnknownOperation,
+                queries_path,
             ));
         }
         roles.push(ApplicationSourceRole {
-            name: checked_name(string(object, "name")?)?,
-            environment: checked_name(string(object, "environment")?)?,
-            tenant_scope: match string(object, "tenant_scope")? {
+            name: checked_name_at(
+                string_at(object, &role_path, "name")?,
+                &join_member_path(&role_path, "name"),
+            )?,
+            environment: checked_name_at(
+                string_at(object, &role_path, "environment")?,
+                &join_member_path(&role_path, "environment"),
+            )?,
+            tenant_scope: match string_at(object, &role_path, "tenant_scope")? {
                 "global" => ApplicationSourceTenantScope::Global,
                 "tenant" => ApplicationSourceTenantScope::Tenant,
                 _ => {
-                    return Err(ApplicationSourceError::new(
-                        ApplicationSourceErrorKind::InvalidShape,
+                    return Err(ApplicationSourceError::shape(
+                        join_member_path(&role_path, "tenant_scope"),
+                        ApplicationSourceShapeReason::InvalidEnumValue {
+                            allowed: &["global", "tenant"],
+                        },
                     ));
                 }
             },
@@ -1328,7 +1509,7 @@ fn parse_roles(
         });
     }
     roles.sort_by(|left, right| left.name.cmp(&right.name));
-    ensure_unique(roles.iter().map(|role| role.name.as_str()))?;
+    ensure_unique_at(roles.iter().map(|role| role.name.as_str()), "roles")?;
     Ok(roles)
 }
 
@@ -1337,52 +1518,80 @@ fn parse_generation(
     schema: &str,
 ) -> Result<ApplicationSourceGeneration, ApplicationSourceError> {
     let object = if schema == APPLICATION_SOURCE_SCHEMA_V7 {
-        let object = value
-            .as_object()
-            .ok_or_else(|| ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidShape))?;
-        if object.is_empty()
-            || object.len() > 5
-            || object
-                .keys()
-                .any(|key| crate::GeneratedApplicationSurface::parse(key).is_none())
+        let object = value.as_object().ok_or_else(|| {
+            ApplicationSourceError::shape(
+                "generation",
+                ApplicationSourceShapeReason::WrongType { expected: "object" },
+            )
+        })?;
+        if object.is_empty() {
+            return Err(ApplicationSourceError::shape(
+                "generation",
+                ApplicationSourceShapeReason::EmptyGeneration,
+            ));
+        }
+        if let Some(unexpected) = object
+            .keys()
+            .find(|key| crate::GeneratedApplicationSurface::parse(key).is_none())
         {
-            return Err(ApplicationSourceError::new(
+            return Err(ApplicationSourceError::shape(
+                join_member_path("generation", &sanitize_unexpected_key(unexpected)),
+                ApplicationSourceShapeReason::UnexpectedMember {
+                    allowed: V7_GENERATION_TARGETS,
+                },
+            ));
+        }
+        if object.len() > 5 {
+            return Err(ApplicationSourceError::at(
                 ApplicationSourceErrorKind::InvalidShape,
+                "generation",
             ));
         }
         object
     } else if schema == APPLICATION_SOURCE_SCHEMA_V1 {
-        object(value, &["mcp", "rust", "typescript"])?
+        object_at(value, "generation", &["mcp", "rust", "typescript"])?
     } else if matches!(
         schema,
         APPLICATION_SOURCE_SCHEMA_V5 | APPLICATION_SOURCE_SCHEMA_V6
     ) {
-        object(value, &["go", "mcp", "python", "rust", "typescript"])?
+        object_at(value, "generation", V7_GENERATION_TARGETS)?
     } else {
-        object(value, &["mcp", "python", "rust", "typescript"])?
+        object_at(
+            value,
+            "generation",
+            &["mcp", "python", "rust", "typescript"],
+        )?
     };
     let optional_path = |key: &str| {
+        let member_path = join_member_path("generation", key);
         object
             .get(key)
             .map(|value| {
                 value.as_str().ok_or_else(|| {
-                    ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidShape)
+                    ApplicationSourceError::shape(
+                        member_path.clone(),
+                        ApplicationSourceShapeReason::WrongType { expected: "string" },
+                    )
                 })
             })
             .transpose()?
-            .map(checked_path)
+            .map(|raw| checked_path_at(raw, &member_path))
             .transpose()
+    };
+    let required_gen_path = |key: &str| {
+        let member_path = join_member_path("generation", key);
+        checked_path_at(string_at(object, "generation", key)?, &member_path)
     };
     let generation = ApplicationSourceGeneration {
         rust: if schema == APPLICATION_SOURCE_SCHEMA_V7 {
             optional_path("rust")?
         } else {
-            Some(checked_path(string(object, "rust")?)?)
+            Some(required_gen_path("rust")?)
         },
         typescript: if schema == APPLICATION_SOURCE_SCHEMA_V7 {
             optional_path("typescript")?
         } else {
-            Some(checked_path(string(object, "typescript")?)?)
+            Some(required_gen_path("typescript")?)
         },
         go: if schema == APPLICATION_SOURCE_SCHEMA_V7 {
             optional_path("go")?
@@ -1390,24 +1599,24 @@ fn parse_generation(
             schema,
             APPLICATION_SOURCE_SCHEMA_V5 | APPLICATION_SOURCE_SCHEMA_V6
         ) {
-            Some(checked_path(string(object, "go")?)?)
+            Some(required_gen_path("go")?)
         } else {
             None
         },
         mcp: if schema == APPLICATION_SOURCE_SCHEMA_V7 {
             optional_path("mcp")?
         } else {
-            Some(checked_path(string(object, "mcp")?)?)
+            Some(required_gen_path("mcp")?)
         },
         python: if schema == APPLICATION_SOURCE_SCHEMA_V7 {
             optional_path("python")?
         } else if schema != APPLICATION_SOURCE_SCHEMA_V1 {
-            Some(checked_path(string(object, "python")?)?)
+            Some(required_gen_path("python")?)
         } else {
             None
         },
     };
-    ensure_unique(
+    ensure_unique_at(
         [
             generation.go.as_deref(),
             generation.mcp.as_deref(),
@@ -1417,42 +1626,61 @@ fn parse_generation(
         ]
         .into_iter()
         .flatten(),
+        "generation",
     )?;
     Ok(generation)
 }
 
-fn parse_paths(value: &Value, maximum: usize) -> Result<Vec<String>, ApplicationSourceError> {
-    let mut paths = array(value, 0, maximum)?
+fn parse_paths(
+    value: &Value,
+    path: &str,
+    maximum: usize,
+) -> Result<Vec<String>, ApplicationSourceError> {
+    let mut paths = array_at(value, path, 0, maximum)?
         .iter()
-        .map(|value| {
+        .enumerate()
+        .map(|(index, value)| {
+            let item_path = format!("{path}[{index}]");
             value
                 .as_str()
                 .ok_or_else(|| {
-                    ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidShape)
+                    ApplicationSourceError::shape(
+                        item_path.clone(),
+                        ApplicationSourceShapeReason::WrongType { expected: "string" },
+                    )
                 })
-                .and_then(checked_path)
+                .and_then(|raw| checked_path_at(raw, &item_path))
         })
         .collect::<Result<Vec<_>, _>>()?;
     paths.sort();
-    ensure_unique(paths.iter().map(String::as_str))?;
+    ensure_unique_at(paths.iter().map(String::as_str), path)?;
     Ok(paths)
 }
 
-fn parse_names(value: &Value, maximum: usize) -> Result<Vec<String>, ApplicationSourceError> {
-    array(value, 0, maximum)?
+fn parse_names(
+    value: &Value,
+    path: &str,
+    maximum: usize,
+) -> Result<Vec<String>, ApplicationSourceError> {
+    array_at(value, path, 0, maximum)?
         .iter()
-        .map(|value| {
+        .enumerate()
+        .map(|(index, value)| {
+            let item_path = format!("{path}[{index}]");
             value
                 .as_str()
                 .ok_or_else(|| {
-                    ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidShape)
+                    ApplicationSourceError::shape(
+                        item_path.clone(),
+                        ApplicationSourceShapeReason::WrongType { expected: "string" },
+                    )
                 })
-                .and_then(checked_name)
+                .and_then(|raw| checked_name_at(raw, &item_path))
         })
         .collect()
 }
 
-fn checked_name(value: &str) -> Result<String, ApplicationSourceError> {
+fn checked_name_at(value: &str, path: &str) -> Result<String, ApplicationSourceError> {
     if value.is_empty()
         || value.len() > MAX_NAME_BYTES
         || !value
@@ -1463,14 +1691,15 @@ fn checked_name(value: &str) -> Result<String, ApplicationSourceError> {
             .first()
             .is_some_and(u8::is_ascii_alphabetic)
     {
-        return Err(ApplicationSourceError::new(
+        return Err(ApplicationSourceError::at(
             ApplicationSourceErrorKind::InvalidName,
+            path,
         ));
     }
     Ok(value.to_owned())
 }
 
-fn checked_path(value: &str) -> Result<String, ApplicationSourceError> {
+fn checked_path_at(value: &str, path: &str) -> Result<String, ApplicationSourceError> {
     if value.is_empty()
         || value.len() > MAX_PATH_BYTES
         || value.starts_with('/')
@@ -1483,98 +1712,130 @@ fn checked_path(value: &str) -> Result<String, ApplicationSourceError> {
                 || part.bytes().any(|byte| byte.is_ascii_control())
         })
     {
-        return Err(ApplicationSourceError::new(
+        return Err(ApplicationSourceError::at(
             ApplicationSourceErrorKind::InvalidPath,
+            path,
         ));
     }
     Ok(value.to_owned())
 }
 
-fn required<'a>(
+fn required_at<'a>(
     object: &'a Map<String, Value>,
+    path: &str,
     key: &str,
 ) -> Result<&'a Value, ApplicationSourceError> {
-    object
-        .get(key)
-        .ok_or_else(|| ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidShape))
+    object.get(key).ok_or_else(|| {
+        ApplicationSourceError::shape(
+            join_member_path(path, key),
+            ApplicationSourceShapeReason::MissingMember,
+        )
+    })
 }
 
-fn string<'a>(
+fn string_at<'a>(
     object: &'a Map<String, Value>,
+    path: &str,
     key: &str,
 ) -> Result<&'a str, ApplicationSourceError> {
-    required(object, key)?
-        .as_str()
-        .ok_or_else(|| ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidShape))
+    required_at(object, path, key)?.as_str().ok_or_else(|| {
+        ApplicationSourceError::shape(
+            join_member_path(path, key),
+            ApplicationSourceShapeReason::WrongType { expected: "string" },
+        )
+    })
 }
 
-fn positive_u64(object: &Map<String, Value>, key: &str) -> Result<u64, ApplicationSourceError> {
-    let value = required(object, key)?
-        .as_u64()
-        .ok_or_else(|| ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidShape))?;
+fn positive_u64_at(
+    object: &Map<String, Value>,
+    path: &str,
+    key: &str,
+) -> Result<u64, ApplicationSourceError> {
+    let value = required_at(object, path, key)?.as_u64().ok_or_else(|| {
+        ApplicationSourceError::shape(
+            join_member_path(path, key),
+            ApplicationSourceShapeReason::WrongType {
+                expected: "positive integer",
+            },
+        )
+    })?;
     if value == 0 {
-        return Err(ApplicationSourceError::new(
-            ApplicationSourceErrorKind::InvalidShape,
+        return Err(ApplicationSourceError::shape(
+            join_member_path(path, key),
+            ApplicationSourceShapeReason::WrongType {
+                expected: "positive integer",
+            },
         ));
     }
     Ok(value)
 }
 
-fn object<'a>(
+fn object_at<'a>(
     value: &'a Value,
-    expected: &[&'static str],
+    path: &str,
+    expected: &'static [&'static str],
 ) -> Result<&'a Map<String, Value>, ApplicationSourceError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidShape))?;
-    // Name the first member that is absent, then the first that is unexpected,
-    // so the report points at one concrete key instead of the whole object.
+    let object = value.as_object().ok_or_else(|| {
+        let target = if path.is_empty() { "$" } else { path };
+        ApplicationSourceError::shape(
+            target,
+            ApplicationSourceShapeReason::WrongType { expected: "object" },
+        )
+    })?;
     if let Some(missing) = expected.iter().find(|key| !object.contains_key(**key)) {
-        return Err(ApplicationSourceError::at(
-            ApplicationSourceErrorKind::InvalidShape,
-            missing,
+        return Err(ApplicationSourceError::shape(
+            join_member_path(path, missing),
+            ApplicationSourceShapeReason::MissingMember,
         ));
     }
-    // An unexpected member's name comes from the document, not from this closed
-    // list, so it cannot be reported as a static name and stays unnamed.
-    if object.len() != expected.len() {
-        return Err(ApplicationSourceError::new(
-            ApplicationSourceErrorKind::InvalidShape,
+    if let Some(unexpected) = object
+        .keys()
+        .find(|key| !expected.iter().any(|allowed| allowed == &key.as_str()))
+    {
+        return Err(ApplicationSourceError::shape(
+            join_member_path(path, &sanitize_unexpected_key(unexpected)),
+            ApplicationSourceShapeReason::UnexpectedMember { allowed: expected },
         ));
     }
     Ok(object)
 }
 
-fn array(
-    value: &Value,
+fn array_at<'a>(
+    value: &'a Value,
+    path: &str,
     minimum: usize,
     maximum: usize,
-) -> Result<&[Value], ApplicationSourceError> {
-    let values = value
-        .as_array()
-        .ok_or_else(|| ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidShape))?;
-    // Under the minimum and over the maximum need opposite corrections, so they
-    // are reported as different failures rather than one "bound" failure.
+) -> Result<&'a [Value], ApplicationSourceError> {
+    let values = value.as_array().ok_or_else(|| {
+        ApplicationSourceError::shape(
+            path,
+            ApplicationSourceShapeReason::WrongType { expected: "array" },
+        )
+    })?;
     if values.len() < minimum {
-        return Err(ApplicationSourceError::new(
+        return Err(ApplicationSourceError::at(
             ApplicationSourceErrorKind::MissingRequiredEntry,
+            path,
         ));
     }
     if values.len() > maximum {
-        return Err(ApplicationSourceError::new(
+        return Err(ApplicationSourceError::at(
             ApplicationSourceErrorKind::LimitExceeded,
+            path,
         ));
     }
     Ok(values)
 }
 
-fn ensure_unique<'a>(
+fn ensure_unique_at<'a>(
     values: impl IntoIterator<Item = &'a str>,
+    path: &str,
 ) -> Result<(), ApplicationSourceError> {
     let mut seen = BTreeSet::new();
     if values.into_iter().any(|value| !seen.insert(value)) {
-        return Err(ApplicationSourceError::new(
+        return Err(ApplicationSourceError::at(
             ApplicationSourceErrorKind::Duplicate,
+            path,
         ));
     }
     Ok(())
@@ -1861,21 +2122,23 @@ mod tests {
 
     #[test]
     fn symbolic_source_rejects_unknown_members_and_paths() {
-        assert_eq!(
-            ApplicationSourceManifest::parse(&SOURCE.replace(
-                "\"application\": \"sample\",",
-                "\"application\": \"sample\", \"unknown\": true,"
-            ))
-            .expect_err("closed"),
-            ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidShape)
-        );
-        assert_eq!(
-            ApplicationSourceManifest::parse(
-                &SOURCE.replace("riffdb/contract.riff", "../contract.riff")
-            )
-            .expect_err("path"),
-            ApplicationSourceError::new(ApplicationSourceErrorKind::InvalidPath)
-        );
+        let unknown_err = ApplicationSourceManifest::parse(&SOURCE.replace(
+            "\"application\": \"sample\",",
+            "\"application\": \"sample\", \"unknown\": true,",
+        ))
+        .expect_err("closed");
+        assert_eq!(unknown_err.kind(), ApplicationSourceErrorKind::InvalidShape);
+        assert_eq!(unknown_err.member(), Some("unknown"));
+        assert!(matches!(
+            unknown_err.shape_reason(),
+            Some(ApplicationSourceShapeReason::UnexpectedMember { .. })
+        ));
+        let path_err = ApplicationSourceManifest::parse(
+            &SOURCE.replace("riffdb/contract.riff", "../contract.riff"),
+        )
+        .expect_err("path");
+        assert_eq!(path_err.kind(), ApplicationSourceErrorKind::InvalidPath);
+        assert_eq!(path_err.member(), Some("contract.source"));
     }
 
     #[test]

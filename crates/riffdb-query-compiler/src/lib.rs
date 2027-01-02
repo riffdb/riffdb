@@ -1935,6 +1935,7 @@ fn compile_order_query_family_inner(
         ));
     }
     let mut members = Vec::with_capacity(total_members);
+    let mut collected_diagnostics = Vec::new();
     for mask in 0..presence_count {
         let mut enabled = presence_parameters
             .iter()
@@ -1944,22 +1945,39 @@ fn compile_order_query_family_inner(
         for name in &runtime_optional_guards {
             enabled.insert(name.as_str(), true);
         }
-        let presence_expanded = expand_operational_document(document, &enabled)?;
+        let presence_expanded = match expand_operational_document(document, &enabled) {
+            Ok(expanded) => expanded,
+            Err(diagnostics) => {
+                collect_family_diagnostics(&mut collected_diagnostics, diagnostics);
+                continue;
+            }
+        };
         for variant in &family.variants {
             let mut expanded = presence_expanded.clone();
             let binding = &mut expanded.body.bindings[*binding_index];
             binding.order.clone_from(&variant.order);
             binding.order_family = None;
-            let program = compile_query_member(&expanded, catalog, unwrapped_parameters.clone())?;
-            members.push(OrderFamilyMemberV1::checked_with_presence(
-                u16::try_from(mask).map_err(|_| internal())?,
-                variant.variant.value.as_str().to_owned(),
-                enumeration
-                    .variant(variant.variant.value.as_str())
-                    .ok_or_else(internal)?,
-                program,
-            ));
+            match compile_query_member(&expanded, catalog, unwrapped_parameters.clone()) {
+                Ok(program) => {
+                    if collected_diagnostics.is_empty() {
+                        members.push(OrderFamilyMemberV1::checked_with_presence(
+                            u16::try_from(mask).map_err(|_| internal())?,
+                            variant.variant.value.as_str().to_owned(),
+                            enumeration
+                                .variant(variant.variant.value.as_str())
+                                .ok_or_else(internal)?,
+                            program,
+                        ));
+                    }
+                }
+                Err(diagnostics) => {
+                    collect_family_diagnostics(&mut collected_diagnostics, diagnostics);
+                }
+            }
         }
+    }
+    if !collected_diagnostics.is_empty() {
+        return Err(PlannerDiagnostics(collected_diagnostics));
     }
     OrderQueryFamilyV1::checked_with_presence(
         surface,
@@ -1969,6 +1987,29 @@ fn compile_order_query_family_inner(
         members,
     )
     .ok_or_else(internal)
+}
+
+const MAX_COLLECTED_FAMILY_DIAGNOSTICS: usize = 32;
+
+fn collect_family_diagnostics(
+    collected: &mut Vec<PlannerDiagnostic>,
+    diagnostics: PlannerDiagnostics,
+) {
+    for diagnostic in diagnostics.0 {
+        if collected.len() >= MAX_COLLECTED_FAMILY_DIAGNOSTICS {
+            break;
+        }
+        if !collected.iter().any(|existing| {
+            existing.code == diagnostic.code
+                && existing.primary == diagnostic.primary
+                && existing.symbol_path == diagnostic.symbol_path
+                && existing.summary == diagnostic.summary
+                && existing.suggested_index == diagnostic.suggested_index
+                && existing.bound == diagnostic.bound
+        }) {
+            collected.push(diagnostic);
+        }
+    }
 }
 
 /// Compiles every optional-presence combination into one closed bounded family.
@@ -2015,6 +2056,7 @@ fn compile_operational_query_family_inner(
         .checked_shl(u32::try_from(presence_parameters.len()).map_err(|_| internal())?)
         .ok_or_else(internal)?;
     let mut members = Vec::with_capacity(member_count);
+    let mut collected_diagnostics = Vec::new();
     for mask in 0..member_count {
         let mut enabled = presence_parameters
             .iter()
@@ -2024,12 +2066,29 @@ fn compile_operational_query_family_inner(
         for name in &runtime_optional_guards {
             enabled.insert(name.as_str(), true);
         }
-        let expanded = expand_operational_document(document, &enabled)?;
-        let program = compile_query_member(&expanded, catalog, unwrapped_parameters.clone())?;
-        members.push(OperationalPlanMemberV1::checked(
-            u16::try_from(mask).map_err(|_| internal())?,
-            program,
-        ));
+        let expanded = match expand_operational_document(document, &enabled) {
+            Ok(expanded) => expanded,
+            Err(diagnostics) => {
+                collect_family_diagnostics(&mut collected_diagnostics, diagnostics);
+                continue;
+            }
+        };
+        match compile_query_member(&expanded, catalog, unwrapped_parameters.clone()) {
+            Ok(program) => {
+                if collected_diagnostics.is_empty() {
+                    members.push(OperationalPlanMemberV1::checked(
+                        u16::try_from(mask).map_err(|_| internal())?,
+                        program,
+                    ));
+                }
+            }
+            Err(diagnostics) => {
+                collect_family_diagnostics(&mut collected_diagnostics, diagnostics);
+            }
+        }
+    }
+    if !collected_diagnostics.is_empty() {
+        return Err(PlannerDiagnostics(collected_diagnostics));
     }
     OperationalQueryFamilyV1::checked(surface, presence_parameters, members).ok_or_else(internal)
 }

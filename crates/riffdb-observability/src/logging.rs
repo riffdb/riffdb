@@ -284,6 +284,85 @@ pub fn process_logging_metrics() -> &'static LoggingMetrics {
     &PROCESS_LOGGING
 }
 
+const MAX_LOGGED_DEPLOYMENT_DIAGNOSTIC_CODES: usize = 8;
+const MAX_LOGGED_DIAGNOSTIC_CODE_BYTES: usize = 32;
+const MAX_LOGGED_ALIAS_BYTES: usize = 128;
+
+fn is_safe_closed_token(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn write_json_escaped(output: &mut String, value: &str) {
+    output.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            c if c.is_ascii_control() => {}
+            c => output.push(c),
+        }
+    }
+    output.push('"');
+}
+
+/// Emits a bounded, redacted operational warning when a contract deployment
+/// fails before catalog activation. Never logs contract source, values, or
+/// credentials.
+pub fn log_contract_deployment_rejection(
+    database_alias: &str,
+    request_id: &str,
+    outcome: &'static str,
+    diagnostic_count: usize,
+    diagnostic_codes: &[&str],
+) {
+    let safe_alias = if is_safe_closed_token(database_alias, MAX_LOGGED_ALIAS_BYTES) {
+        database_alias
+    } else {
+        "redacted"
+    };
+    let safe_request_id = if is_safe_closed_token(request_id, 64) {
+        request_id
+    } else {
+        "redacted"
+    };
+    let mut attributes = String::with_capacity(256);
+    attributes.push_str("{\"database_alias\":");
+    write_json_escaped(&mut attributes, safe_alias);
+    attributes.push_str(",\"request_id\":");
+    write_json_escaped(&mut attributes, safe_request_id);
+    attributes.push_str(",\"outcome\":");
+    write_json_escaped(&mut attributes, outcome);
+    let _ = write!(
+        attributes,
+        ",\"diagnostic_count\":{diagnostic_count},\"diagnostic_codes\":["
+    );
+    let mut first = true;
+    for code in diagnostic_codes
+        .iter()
+        .copied()
+        .filter(|code| is_safe_closed_token(code, MAX_LOGGED_DIAGNOSTIC_CODE_BYTES))
+        .take(MAX_LOGGED_DEPLOYMENT_DIAGNOSTIC_CODES)
+    {
+        if !first {
+            attributes.push(',');
+        }
+        first = false;
+        write_json_escaped(&mut attributes, code);
+    }
+    attributes.push_str("]}");
+    tracing::warn!(
+        target: "riffdb_server::operational",
+        event_code = "RDB-LOG-0102",
+        component = "server",
+        message = "contract deployment rejected",
+        attributes_json = attributes.as_str(),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

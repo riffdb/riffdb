@@ -3570,3 +3570,439 @@ fn strict_primary_key_prefix_index_is_not_flagged_redundant() {
         "strict primary-key prefix index by_seq is required for `order by seq asc` and must not be flagged redundant: {warnings:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn application_deploy_preserves_server_diagnostics_on_invalid_source() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let server = spawn_loopback_server(work.path());
+
+    let make_app = |name: &str, lineage: &str, entity: &str| {
+        let dir = work.path().join(name);
+        fs::create_dir_all(&dir).expect("mkdir app");
+        let init = Command::new(riffdb_bin())
+            .current_dir(&dir)
+            .args(["init", name, "--generator", "rust"])
+            .output()
+            .expect("riffdb init");
+        assert!(
+            init.status.success(),
+            "init {name} failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        fs::write(
+            dir.join("riffdb/contract.riff"),
+            format!(
+                r#"contract {lineage} version 1 {{
+  entity {entity} {{
+    key (org_id: string<64>, item_id: string<64>)
+    field title: string<128>
+  }}
+
+  aggregate {entity}Root {{
+    root {entity}
+    partition_by org_id
+    conflict_key (org_id, item_id)
+  }}
+
+  command Create{entity} {{
+    input idempotency_key: string<128>
+    input org_id: string<64>
+    input item_id: string<64>
+    input title: string<128>
+    idempotency_key idempotency_key
+    create {entity}(org_id, item_id) as rec
+      else Exists {{ item_id: item_id }}
+    set rec.title = title
+    return Created {{ rec: rec }}
+  }}
+}}
+"#
+            ),
+        )
+        .expect("write contract");
+        fs::create_dir_all(dir.join("riffdb/queries")).expect("mkdir queries");
+        let query_name = format!("Get{entity}");
+        let query_file = format!("riffdb/queries/get_{}.riffq", entity.to_lowercase());
+        fs::write(
+            dir.join(&query_file),
+            format!(
+                r#"query {query_name}(
+  $org_id: {entity}.org_id,
+  $item_id: {entity}.item_id
+) {{
+  one item from {entity}
+    where org_id == $org_id && item_id == $item_id
+    else NotFound
+  return Found {{ item: item {{ item_id title }} }}
+  outcomes Found | NotFound
+}}
+"#
+            ),
+        )
+        .expect("write query");
+        let mut manifest: Value = serde_json::from_slice(
+            &fs::read(dir.join("riffdb.application.json")).expect("read manifest"),
+        )
+        .expect("parse manifest");
+        manifest["contract"]["lineage"] = serde_json::json!(lineage);
+        manifest["query_modules"][0]["queries"] = serde_json::json!([
+            { "name": query_name, "source": query_file }
+        ]);
+        manifest["roles"] = serde_json::json!([{
+            "agent_subscriptions": [],
+            "commands": [format!("Create{entity}")],
+            "environment": "development",
+            "event_streams": [],
+            "name": format!("{lineage}Role"),
+            "queries": [query_name],
+            "row_policies": [],
+            "tenant_scope": "global",
+            "watch_queries": []
+        }]);
+        fs::write(
+            dir.join("riffdb.application.json"),
+            serde_json::to_vec_pretty(&manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+
+        let lock = Command::new(riffdb_bin())
+            .current_dir(&dir)
+            .args(["application", "lock", "--write"])
+            .output()
+            .expect("riffdb application lock --write");
+        assert!(
+            lock.status.success(),
+            "lock {name} failed: {}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
+        dir
+    };
+
+    let alpha_dir = make_app("alpha-app", "AlphaApp", "AlphaItem");
+    let beta_dir = make_app("beta-app", "BetaApp", "BetaItem");
+
+    let deploy_alpha = Command::new(riffdb_bin())
+        .current_dir(&alpha_dir)
+        .args([
+            "--endpoint",
+            &server.endpoint,
+            "--tls-trust-root",
+            server.ca_pem.to_str().expect("ca"),
+            "--database",
+            "default",
+            "--credential-file",
+            server.operator_cred.to_str().expect("cred"),
+            "application",
+            "deploy",
+        ])
+        .output()
+        .expect("deploy alpha");
+    assert!(
+        deploy_alpha.status.success(),
+        "deploy alpha failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&deploy_alpha.stdout),
+        String::from_utf8_lossy(&deploy_alpha.stderr)
+    );
+
+    let deploy_beta_json = Command::new(riffdb_bin())
+        .current_dir(&beta_dir)
+        .args([
+            "--output",
+            "json",
+            "--endpoint",
+            &server.endpoint,
+            "--tls-trust-root",
+            server.ca_pem.to_str().expect("ca"),
+            "--database",
+            "default",
+            "--credential-file",
+            server.operator_cred.to_str().expect("cred"),
+            "application",
+            "deploy",
+        ])
+        .output()
+        .expect("deploy beta json");
+    assert!(
+        !deploy_beta_json.status.success(),
+        "deploying conflicting valid v1 contract into same DB must fail"
+    );
+    let parsed: Value = serde_json::from_slice(&deploy_beta_json.stdout).unwrap_or_else(|err| {
+        panic!(
+            "expected JSON output on deploy failure ({err}); stdout={} stderr={}",
+            String::from_utf8_lossy(&deploy_beta_json.stdout),
+            String::from_utf8_lossy(&deploy_beta_json.stderr)
+        )
+    });
+    assert_eq!(parsed["ok"], Value::Bool(false));
+    assert_eq!(
+        parsed["error"]["type"],
+        Value::String("domain".to_owned()),
+        "server rejection must not be classified as type=local: {parsed}"
+    );
+    assert_eq!(
+        parsed["error"]["code"],
+        Value::String("locked_contract_invalid".to_owned()),
+        "unexpected error code: {parsed}"
+    );
+    assert_eq!(
+        parsed["error"]["details"]["database"],
+        Value::String("default".to_owned()),
+        "expected target database in details: {parsed}"
+    );
+    assert_eq!(
+        parsed["error"]["details"]["candidate"]["lineage"],
+        Value::String("BetaApp".to_owned()),
+        "expected candidate identity in details: {parsed}"
+    );
+    assert_eq!(
+        parsed["error"]["details"]["active_contract"]["lineage"],
+        Value::String("AlphaApp".to_owned()),
+        "expected active contract identity in details: {parsed}"
+    );
+    let diagnostics = parsed["error"]["details"]["diagnostics"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected server diagnostics array in details: {parsed}"));
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diag| diag["code"] == Value::String("RDB-C022".to_owned())),
+        "expected RDB-C022 in preserved server diagnostics: {parsed}"
+    );
+
+    let deploy_beta_human = Command::new(riffdb_bin())
+        .current_dir(&beta_dir)
+        .args([
+            "--endpoint",
+            &server.endpoint,
+            "--tls-trust-root",
+            server.ca_pem.to_str().expect("ca"),
+            "--database",
+            "default",
+            "--credential-file",
+            server.operator_cred.to_str().expect("cred"),
+            "application",
+            "deploy",
+        ])
+        .output()
+        .expect("deploy beta human");
+    assert!(!deploy_beta_human.status.success());
+    let human_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&deploy_beta_human.stdout),
+        String::from_utf8_lossy(&deploy_beta_human.stderr)
+    );
+    assert!(
+        human_out.contains("RDB-C022"),
+        "expected RDB-C022 in human output:\n{human_out}"
+    );
+    assert!(
+        human_out.contains("default")
+            && human_out.contains("BetaApp")
+            && human_out.contains("AlphaApp"),
+        "expected database, candidate, and active contract identities in human output:\n{human_out}"
+    );
+}
+
+#[test]
+fn application_source_invalid_shape_identifies_offending_member_and_help() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let init = Command::new(riffdb_bin())
+        .current_dir(dir.path())
+        .args(["init", "shape-dx", "--generator", "typescript"])
+        .output()
+        .expect("riffdb init");
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let manifest_path = dir.path().join("riffdb.application.json");
+    let baseline: Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest")).expect("json");
+
+    let run_check = |mutated: &Value| -> String {
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(mutated).expect("encode"),
+        )
+        .expect("write mutated manifest");
+        let output = Command::new(riffdb_bin())
+            .current_dir(dir.path())
+            .args(["check", "--source-only"])
+            .output()
+            .expect("riffdb check --source-only");
+        assert!(
+            !output.status.success(),
+            "mutated manifest should fail check: {mutated}"
+        );
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+
+    // 1. Empty generation object: `"generation": {}`
+    let mut empty_gen = baseline.clone();
+    empty_gen["generation"] = serde_json::json!({});
+    let empty_gen_out = run_check(&empty_gen);
+    assert!(
+        empty_gen_out.contains("RDB-AS003")
+            && empty_gen_out.contains("generation")
+            && empty_gen_out.contains("at least one SDK target")
+            && empty_gen_out.contains("\"typescript\""),
+        "empty generation must identify `generation` and show example:\n{empty_gen_out}"
+    );
+
+    // 2. Unexpected nested generation target: `"generation": { "java": ... }`
+    let mut bad_gen = baseline.clone();
+    bad_gen["generation"] = serde_json::json!({ "java": "generated/java/Client.java" });
+    let bad_gen_out = run_check(&bad_gen);
+    assert!(
+        bad_gen_out.contains("RDB-AS003") && bad_gen_out.contains("generation.java"),
+        "unexpected generation target must identify `generation.java`:\n{bad_gen_out}"
+    );
+
+    // 3. Missing nested member: remove `contract.lineage`
+    let mut missing_nested = baseline.clone();
+    missing_nested["contract"]
+        .as_object_mut()
+        .expect("contract obj")
+        .remove("lineage");
+    let missing_nested_out = run_check(&missing_nested);
+    assert!(
+        missing_nested_out.contains("RDB-AS003") && missing_nested_out.contains("contract.lineage"),
+        "missing nested member must identify `contract.lineage`:\n{missing_nested_out}"
+    );
+
+    // 4. Wrongly typed nested member: `contract.version` as string
+    let mut wrong_type = baseline.clone();
+    wrong_type["contract"]["version"] = serde_json::json!("1");
+    let wrong_type_out = run_check(&wrong_type);
+    assert!(
+        wrong_type_out.contains("RDB-AS003") && wrong_type_out.contains("contract.version"),
+        "wrongly typed nested member must identify `contract.version`:\n{wrong_type_out}"
+    );
+
+    // 5. Unexpected top-level member
+    let mut extra_root = baseline.clone();
+    extra_root["unexpected_key"] = serde_json::json!(true);
+    let extra_root_out = run_check(&extra_root);
+    assert!(
+        extra_root_out.contains("RDB-AS003") && extra_root_out.contains("unexpected_key"),
+        "unexpected top-level member must identify `unexpected_key`:\n{extra_root_out}"
+    );
+}
+
+#[test]
+fn optional_predicate_query_reports_all_missing_index_suggestions_deduplicated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let init = Command::new(riffdb_bin())
+        .current_dir(dir.path())
+        .args(["init", "opt-idx", "--generator", "rust"])
+        .output()
+        .expect("riffdb init");
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    fs::write(
+        dir.path().join("riffdb/contract.riff"),
+        r#"contract OptIdxApp version 1 {
+  entity Todo {
+    key (tenant_id: string<64>, todo_id: string<64>)
+    field owner_id: string<64>
+    field status: string<32>
+    field created_at: timestamp
+  }
+
+  aggregate TodoRoot {
+    root Todo
+    partition_by tenant_id
+    conflict_key (tenant_id, todo_id)
+  }
+
+  command CreateTodo {
+    input idempotency_key: string<128>
+    input tenant_id: string<64>
+    input todo_id: string<64>
+    input owner_id: string<64>
+    input status: string<32>
+    service now: transaction_time
+    idempotency_key idempotency_key
+    create Todo(tenant_id, todo_id) as rec
+      else Exists { todo_id: todo_id }
+    set rec.owner_id = owner_id
+    set rec.status = status
+    set rec.created_at = now
+    return Created { rec: rec }
+  }
+}
+"#,
+    )
+    .expect("write contract");
+    fs::create_dir_all(dir.path().join("riffdb/queries")).expect("mkdir queries");
+    fs::write(
+        dir.path().join("riffdb/queries/list_todos.riffq"),
+        r#"query ListTodos(
+  $tenant_id: Todo.tenant_id,
+  $owner_id: Todo.owner_id,
+  $status: Todo.status?
+) {
+  many todos from Todo
+    where tenant_id == $tenant_id
+      && owner_id == $owner_id
+      && when $status { status == $status }
+    order by created_at asc, todo_id asc
+    take 25
+  return Found {
+    todos: todos { todo_id status created_at }
+  }
+  outcomes Found
+}
+"#,
+    )
+    .expect("write query");
+    let mut manifest: Value = serde_json::from_slice(
+        &fs::read(dir.path().join("riffdb.application.json")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    manifest["contract"]["lineage"] = serde_json::json!("OptIdxApp");
+    manifest["query_modules"][0]["queries"] = serde_json::json!([
+        { "name": "ListTodos", "source": "riffdb/queries/list_todos.riffq" }
+    ]);
+    fs::write(
+        dir.path().join("riffdb.application.json"),
+        serde_json::to_vec_pretty(&manifest).expect("encode manifest"),
+    )
+    .expect("write manifest");
+
+    let check = Command::new(riffdb_bin())
+        .current_dir(dir.path())
+        .args(["check", "--source-only"])
+        .output()
+        .expect("riffdb check --source-only");
+    assert!(
+        !check.status.success(),
+        "optional-predicate query with no secondary indexes must fail check"
+    );
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(
+        output.contains("RDB-QP003"),
+        "expected RDB-QP003:\n{output}"
+    );
+    assert!(
+        output.contains("(tenant_id, owner_id, created_at, todo_id)"),
+        "expected missing index suggestion for absent $status:\n{output}"
+    );
+    assert!(
+        output.contains("(tenant_id, owner_id, status, created_at, todo_id)"),
+        "expected missing index suggestion for present $status:\n{output}"
+    );
+}

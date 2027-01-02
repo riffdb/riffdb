@@ -1726,6 +1726,57 @@ pub fn classify_grpc_deployment_completion(
     }
 }
 
+fn log_contract_deployment_rejection_response(
+    database_alias: &str,
+    request_id: &riffdb_types::RequestId,
+    response: &v1::DeployContractResponse,
+) {
+    use v1::compilation_diagnostics::Diagnostics;
+    use v1::deploy_contract_response::Result as DeployResult;
+
+    let (outcome, count, codes): (&'static str, usize, Vec<&str>) = match response.result.as_ref() {
+        Some(DeployResult::Activated(_) | DeployResult::AlreadyActive(_)) | None => return,
+        Some(DeployResult::InvalidSource(diagnostics)) => match diagnostics.diagnostics.as_ref() {
+            Some(Diagnostics::Syntax(list)) => (
+                "invalid_source",
+                list.diagnostics.len(),
+                list.diagnostics
+                    .iter()
+                    .take(8)
+                    .map(|diag| diag.code.as_str())
+                    .collect(),
+            ),
+            Some(Diagnostics::Semantic(list)) => (
+                "invalid_source",
+                list.diagnostics.len(),
+                list.diagnostics
+                    .iter()
+                    .take(8)
+                    .map(|diag| diag.code.as_str())
+                    .collect(),
+            ),
+            None => ("invalid_source", 0, Vec::new()),
+        },
+        Some(DeployResult::IncompatibleCandidate(_)) => ("incompatible_candidate", 0, Vec::new()),
+        Some(DeployResult::MigrationRequired(_)) => ("migration_required", 0, Vec::new()),
+        Some(DeployResult::ExpectedActiveVersionMismatch(_)) => {
+            ("expected_active_version_mismatch", 0, Vec::new())
+        }
+        Some(DeployResult::ExpectedApplicationIdentityMismatch(_)) => {
+            ("expected_application_identity_mismatch", 0, Vec::new())
+        }
+        Some(DeployResult::BundleConflict(_)) => ("bundle_conflict", 0, Vec::new()),
+    };
+    let request_id_text = request_id.to_string();
+    riffdb_observability::log_contract_deployment_rejection(
+        database_alias,
+        &request_id_text,
+        outcome,
+        count,
+        &codes,
+    );
+}
+
 impl fmt::Debug for GrpcApplication {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("GrpcApplication([CAPABILITY])")
@@ -4423,7 +4474,7 @@ impl ContractService for GrpcApplication {
         request: Request<v1::DeployContractRequest>,
     ) -> Result<Response<v1::DeployContractResponse>, Status> {
         let (metadata, _peer, message) = split_request(request);
-        let lifecycle = self.select_lifecycle(&metadata)?;
+        let (database_alias, lifecycle) = self.select_database(&metadata)?;
         let (service, principal, deadline) = self.normal_batch_invocation_with(
             lifecycle.as_ref(),
             ServiceOperationV1::DeployContract,
@@ -4437,7 +4488,9 @@ impl ContractService for GrpcApplication {
         let completion = classify_grpc_deployment_completion(&result);
         lifecycle_guard.complete(completion);
         let result = map_service(result)?;
-        Ok(Response::new(deploy_contract_result_to_proto(&result)?))
+        let response = deploy_contract_result_to_proto(&result)?;
+        log_contract_deployment_rejection_response(database_alias.as_str(), &request_id, &response);
+        Ok(Response::new(response))
     }
 
     async fn get_active_contract(

@@ -383,6 +383,7 @@ struct CompiledSymbolicApplication {
     role_coverage: RoleCoverageReport,
     policy_warnings: Vec<LocatedPolicyWarning>,
     index_warnings: Vec<String>,
+    contract_notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1234,6 +1235,7 @@ pub(crate) enum ApplicationCheckStatus {
         role_coverage: RoleCoverageReport,
         policy_warnings: Vec<LocatedPolicyWarning>,
         index_warnings: Vec<String>,
+        contract_notes: Vec<String>,
     },
     ExactLock {
         seed_input_count: usize,
@@ -1241,6 +1243,7 @@ pub(crate) enum ApplicationCheckStatus {
         role_coverage: RoleCoverageReport,
         policy_warnings: Vec<LocatedPolicyWarning>,
         index_warnings: Vec<String>,
+        contract_notes: Vec<String>,
     },
 }
 
@@ -1281,6 +1284,14 @@ impl ApplicationCheckStatus {
         }
     }
 
+    pub(crate) fn contract_notes(&self) -> &[String] {
+        match self {
+            Self::SourceOnly { contract_notes, .. } | Self::ExactLock { contract_notes, .. } => {
+                contract_notes
+            }
+        }
+    }
+
     pub(crate) fn role_coverage(&self) -> &RoleCoverageReport {
         match self {
             Self::SourceOnly { role_coverage, .. } | Self::ExactLock { role_coverage, .. } => {
@@ -1311,6 +1322,7 @@ pub(crate) fn check_application(
             role_coverage: compiled.role_coverage,
             policy_warnings: compiled.policy_warnings,
             index_warnings: compiled.index_warnings,
+            contract_notes: compiled.contract_notes,
         })
     } else {
         let compiled = compile_symbolic_application(source_path)?;
@@ -1320,6 +1332,7 @@ pub(crate) fn check_application(
             role_coverage: compiled.role_coverage,
             policy_warnings: compiled.policy_warnings,
             index_warnings: compiled.index_warnings,
+            contract_notes: compiled.contract_notes,
         })
     }
 }
@@ -1338,6 +1351,7 @@ pub(crate) fn check_application_sources(
         role_coverage: compiled.role_coverage,
         policy_warnings: compiled.policy_warnings,
         index_warnings: compiled.index_warnings,
+        contract_notes: compiled.contract_notes,
     })
 }
 
@@ -2705,6 +2719,7 @@ fn compile_symbolic_application_source_mode(
     }
     let index_warnings =
         redundant_primary_key_index_warnings(source.contract().source(), &contract, &modules);
+    let contract_notes = nullable_field_coalesce_notes(source.contract().source(), &contract);
     let mut reactive_modules = Vec::with_capacity(source.reactive_modules().len());
     let mut reactive_outputs = Vec::with_capacity(source.reactive_modules().len());
     for declared in source.reactive_modules() {
@@ -2922,7 +2937,106 @@ fn compile_symbolic_application_source_mode(
         role_coverage,
         policy_warnings,
         index_warnings,
+        contract_notes,
     })
+}
+
+fn nullable_field_coalesce_notes(contract_path: &str, contract: &ContractBundle) -> Vec<String> {
+    use riffdb_contract_ir::{BinaryOperator, ExpressionKind, Instruction, ValueTypeTag};
+
+    const MAX_COALESCE_NOTES: usize = 32;
+    let schema = contract.schema();
+    let mut notes = Vec::new();
+    for command in contract.commands() {
+        let expressions = command.expressions();
+        let bindings = command.bindings();
+        let input_record = command.input().record();
+        let mut inspect_instructions = |instructions: &[Instruction]| {
+            for instruction in instructions {
+                if notes.len() >= MAX_COALESCE_NOTES {
+                    return;
+                }
+                let Instruction::SetField {
+                    binding,
+                    field,
+                    value,
+                    ..
+                } = instruction
+                else {
+                    continue;
+                };
+                let Some(expr) = expressions.get(*value) else {
+                    continue;
+                };
+                let ExpressionKind::Binary {
+                    operator: BinaryOperator::Coalesce,
+                    left,
+                    right,
+                } = expr.kind()
+                else {
+                    continue;
+                };
+                let Some(ExpressionKind::InputField(input_field_id)) =
+                    expressions.get(*left).map(|node| node.kind())
+                else {
+                    continue;
+                };
+                let Some(ExpressionKind::BoundField {
+                    binding: rhs_binding,
+                    field: rhs_field,
+                }) = expressions.get(*right).map(|node| node.kind())
+                else {
+                    continue;
+                };
+                if rhs_binding != binding || rhs_field != field {
+                    continue;
+                }
+                let Some(input_field) = input_record.field(*input_field_id) else {
+                    continue;
+                };
+                if input_field.value_type().tag() != ValueTypeTag::Optional {
+                    continue;
+                }
+                let Some(binding_plan) = bindings.get(binding.get() as usize) else {
+                    continue;
+                };
+                let Some(entity) = schema.entity(binding_plan.entity_type()) else {
+                    continue;
+                };
+                let Some(entity_field) = entity.record().field(*field) else {
+                    continue;
+                };
+                if entity_field.value_type().tag() != ValueTypeTag::Optional {
+                    continue;
+                }
+                let note = format!(
+                    "{contract_path}: note: command `{}` coalesces optional input `{}` into nullable field `{}.{}` with `??`, which preserves or replaces but cannot clear `{}` to null; consider `input {}: patch<...>` with `set {}.{} = apply_patch({}, {}.{})` (see docs/contracts/COMMAND-INVARIANT-COOKBOOK.md#preserve-replace-and-clear-nullable-fields-in-one-atomic-command)",
+                    command.name(),
+                    input_field.name(),
+                    entity.name(),
+                    entity_field.name(),
+                    entity_field.name(),
+                    input_field.name(),
+                    binding_plan.name(),
+                    entity_field.name(),
+                    input_field.name(),
+                    binding_plan.name(),
+                    entity_field.name(),
+                );
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+        };
+        inspect_instructions(command.instructions());
+        for decision in command.decisions() {
+            for arm in decision.when_arms() {
+                inspect_instructions(arm.action().instructions());
+            }
+            inspect_instructions(decision.else_action().instructions());
+        }
+    }
+    notes
 }
 
 fn redundant_primary_key_index_warnings(
@@ -3194,10 +3308,7 @@ fn application_source_diagnostic(
     error: riffdb_query_module::ApplicationSourceError,
 ) -> ScaffoldError {
     diagnostic_path(path)
-        .and_then(|path| {
-            AuthoringDiagnostics::from_application_source_member(path, error.kind(), error.member())
-                .ok()
-        })
+        .and_then(|path| AuthoringDiagnostics::from_application_source_error(path, &error).ok())
         .map_or(ScaffoldError::ApplicationSource, ScaffoldError::Authoring)
 }
 

@@ -89,6 +89,26 @@ const unitPrice = exactMoney("USD", "25.00");       // money<USD>
 const taxRate = exactDecimal("0.0825", 8, 4);       // decimal<8,4>
 ```
 
+## Connecting multiple applications in one process
+
+When one Node.js process talks to **multiple RiffDB applications** (for
+example, sharing one `riffdb-driverd` Unix socket across two database aliases,
+or connecting two distinct applications with separate credentials), pass an
+explicit `env` map to `connectFromEnv` instead of mutating `process.env`. Each
+generated client still injects its own compiled `CONTRACT_DRIVER_IDENTITY`
+automatically:
+
+```ts
+const todos = await TodoAppClient.connectFromEnv(
+  DriverGeneratedApplicationTransport,
+  { env: todosEnv },
+);
+const billing = await BillingAppClient.connectFromEnv(
+  DriverGeneratedApplicationTransport,
+  { env: billingEnv },
+);
+```
+
 The constructors reject exponents, excess scale or precision, invalid
 currencies, and floating-point inputs. The current CLI preserves the compiled
 precision in tagged results. Generated decoding also restores it from the
@@ -100,7 +120,24 @@ exports the closed `Patch<T>` union along with `patchKeep()`, `patchClear()`,
 `patchSet(value)`, and `patchFromNullableInput(value)` (`undefined -> keep`,
 `null -> clear`, present value `-> set`) so preserving, clearing, and replacing
 a nullable field are distinct compile-time states that map cleanly from HTTP
-`PATCH` payloads.
+`PATCH` payloads (see
+[Preserve, replace, and clear nullable fields in one atomic command](../contracts/COMMAND-INVARIANT-COOKBOOK.md#preserve-replace-and-clear-nullable-fields-in-one-atomic-command)):
+
+```ts
+import { patchFromNullableInput } from "@riffdb/client";
+
+// HTTP PATCH /todos/:id body: { title?: string, dueAt?: string | null, expectedRevision: number }
+// - omitted dueAt (undefined) -> patchKeep()  (preserve stored due_at)
+// - explicit dueAt: null      -> patchClear() (clear due_at to null atomically)
+// - explicit dueAt: ISO text  -> patchSet(..) (replace due_at atomically)
+const updated = await todos.updateTodo({
+  org_id: orgId,
+  todo_id: todoId,
+  expected_revision: BigInt(body.expectedRevision),
+  title: body.title,
+  due_at: patchFromNullableInput(body.dueAt),
+});
+```
 
 Generated clients are valid under standard strict TypeScript projects with
 both `noUnusedLocals` and `noUnusedParameters` enabled. Compact-carriage decoder

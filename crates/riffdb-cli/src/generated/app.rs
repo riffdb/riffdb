@@ -261,6 +261,21 @@ struct ApplicationLockResult {
     status: &'static str,
 }
 
+async fn fetch_active_contract_descriptor(
+    client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+) -> Option<v1::ContractDescriptor> {
+    let req_id = request_id().ok()?;
+    let response = client
+        .get_active_contract(v1::GetActiveContractRequest { request_id: req_id }, metadata)
+        .await
+        .ok()?;
+    match response.result {
+        Some(v1::get_active_contract_response::Result::Present(descriptor)) => Some(descriptor),
+        _ => None,
+    }
+}
+
 #[derive(Serialize)]
 struct ApplicationRoleIdentityError<'a> {
     code: &'static str,
@@ -420,6 +435,7 @@ fn emit_check_success(
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
             "index_warnings": status.index_warnings(),
+            "contract_notes": status.contract_notes(),
             "role_coverage_warnings": status
                 .role_coverage()
                 .diagnostics()
@@ -438,6 +454,9 @@ fn emit_check_success(
     }
     for warning in status.index_warnings() {
         let _ = writeln!(stderr, "{warning}");
+    }
+    for note in status.contract_notes() {
+        let _ = writeln!(stderr, "{note}");
     }
     if let Err(code) = writeln_stdout_checked(message)
         .and_then(|()| print_query_survey(status.queries()))
@@ -3541,7 +3560,7 @@ async fn application_command(
         .deploy_contract(
             v1::DeployContractRequest {
                 request_id: deploy_request_id,
-                source: contract_source,
+                source: contract_source.clone(),
                 expected_active_version: locked_parent
                     .map(|parent| parent.contract_version().get()),
                 expected_active_bundle_hash: locked_parent
@@ -3557,6 +3576,11 @@ async fn application_command(
         Err(error) => return client_error(identity, &error),
     };
     let locked_contract = locked.manifest().contract();
+    let candidate_identity = crate::output::DeployContractIdentity {
+        lineage: locked_contract.lineage(),
+        version: locked_contract.version(),
+        bundle_hash: hex(locked_contract.bundle_hash().as_bytes()),
+    };
     if contract_deployment.result.as_ref().is_some_and(|result| {
         let descriptor = match result {
             v1::deploy_contract_response::Result::Activated(descriptor)
@@ -3578,32 +3602,82 @@ async fn application_command(
             v1::deploy_contract_response::Result::Activated(_)
             | v1::deploy_contract_response::Result::AlreadyActive(_),
         ) => {}
-        Some(v1::deploy_contract_response::Result::InvalidSource(_)) => {
-            return local_error(
+        Some(v1::deploy_contract_response::Result::InvalidSource(diagnostics)) => {
+            let active_contract = fetch_active_contract_descriptor(&mut client, &metadata).await;
+            let active_identity = active_contract.as_ref().map(|descriptor| {
+                crate::output::DeployContractIdentity {
+                    lineage: descriptor.contract_lineage.as_str(),
+                    version: descriptor.contract_version,
+                    bundle_hash: hex(&descriptor.bundle_hash),
+                }
+            });
+            return crate::output::render_application_deploy_invalid_source(
                 identity,
-                "locked_contract_invalid",
-                "the exact locked contract was rejected as invalid",
+                config.database.as_str(),
+                &candidate_identity,
+                active_identity.as_ref(),
+                &diagnostics,
+                Some((locked_contract.source(), contract_source.as_str())),
             );
         }
-        Some(v1::deploy_contract_response::Result::IncompatibleCandidate(_)) => {
-            return local_error(
+        Some(v1::deploy_contract_response::Result::IncompatibleCandidate(descriptor)) => {
+            let active_contract = fetch_active_contract_descriptor(&mut client, &metadata).await;
+            let active_identity = active_contract.as_ref().map(|desc| {
+                crate::output::DeployContractIdentity {
+                    lineage: desc.contract_lineage.as_str(),
+                    version: desc.contract_version,
+                    bundle_hash: hex(&desc.bundle_hash),
+                }
+            });
+            return crate::output::render_application_deploy_contract_rejection(
                 identity,
                 "locked_contract_incompatible",
-                "the exact locked contract is incompatible with the active lineage",
+                config.database.as_str(),
+                &candidate_identity,
+                active_identity.as_ref(),
+                locked_parent.map(|parent| parent.contract_version().get()),
+                None,
+                Some(&descriptor),
             );
         }
-        Some(v1::deploy_contract_response::Result::MigrationRequired(_)) => {
-            return local_error(
+        Some(v1::deploy_contract_response::Result::MigrationRequired(descriptor)) => {
+            let active_contract = fetch_active_contract_descriptor(&mut client, &metadata).await;
+            let active_identity = active_contract.as_ref().map(|desc| {
+                crate::output::DeployContractIdentity {
+                    lineage: desc.contract_lineage.as_str(),
+                    version: desc.contract_version,
+                    bundle_hash: hex(&desc.bundle_hash),
+                }
+            });
+            return crate::output::render_application_deploy_contract_rejection(
                 identity,
                 "locked_contract_requires_migration",
-                "the exact locked contract requires a migration from the active lineage",
+                config.database.as_str(),
+                &candidate_identity,
+                active_identity.as_ref(),
+                locked_parent.map(|parent| parent.contract_version().get()),
+                None,
+                Some(&descriptor),
             );
         }
-        Some(v1::deploy_contract_response::Result::ExpectedActiveVersionMismatch(_)) => {
-            return local_error(
+        Some(v1::deploy_contract_response::Result::ExpectedActiveVersionMismatch(mismatch)) => {
+            let active_contract = fetch_active_contract_descriptor(&mut client, &metadata).await;
+            let active_identity = active_contract.as_ref().map(|desc| {
+                crate::output::DeployContractIdentity {
+                    lineage: desc.contract_lineage.as_str(),
+                    version: desc.contract_version,
+                    bundle_hash: hex(&desc.bundle_hash),
+                }
+            });
+            return crate::output::render_application_deploy_contract_rejection(
                 identity,
                 "active_contract_mismatch",
-                "the selected database has a different active contract",
+                config.database.as_str(),
+                &candidate_identity,
+                active_identity.as_ref(),
+                locked_parent.map(|parent| parent.contract_version().get()),
+                mismatch.actual_active_version,
+                None,
             );
         }
         Some(v1::deploy_contract_response::Result::ExpectedApplicationIdentityMismatch(
@@ -3636,10 +3710,23 @@ async fn application_command(
             return local_error_with(identity, &detail, detail.code, detail.message, 2);
         }
         Some(v1::deploy_contract_response::Result::BundleConflict(_)) => {
-            return local_error(
+            let active_contract = fetch_active_contract_descriptor(&mut client, &metadata).await;
+            let active_identity = active_contract.as_ref().map(|desc| {
+                crate::output::DeployContractIdentity {
+                    lineage: desc.contract_lineage.as_str(),
+                    version: desc.contract_version,
+                    bundle_hash: hex(&desc.bundle_hash),
+                }
+            });
+            return crate::output::render_application_deploy_contract_rejection(
                 identity,
                 "contract_bundle_conflict",
-                "the locked contract identity conflicts with retained catalog state",
+                config.database.as_str(),
+                &candidate_identity,
+                active_identity.as_ref(),
+                locked_parent.map(|parent| parent.contract_version().get()),
+                None,
+                None,
             );
         }
         None => {
@@ -3765,17 +3852,25 @@ async fn application_command(
                 );
             }
             Some(app_v1::QueryModuleDeploymentOutcome::VersionConflict) => {
-                return local_error(
+                return crate::output::render_application_deploy_module_rejection(
                     identity,
                     "query_module_version_conflict",
-                    "the locked query module version conflicts with retained state",
+                    config.database.as_str(),
+                    &candidate_identity,
+                    module.name(),
+                    module.version(),
+                    hex(module.module_hash().as_bytes()),
                 );
             }
             Some(app_v1::QueryModuleDeploymentOutcome::ContractUnavailable) => {
-                return local_error(
+                return crate::output::render_application_deploy_module_rejection(
                     identity,
                     "query_module_contract_unavailable",
-                    "the locked query module contract is unavailable",
+                    config.database.as_str(),
+                    &candidate_identity,
+                    module.name(),
+                    module.version(),
+                    hex(module.module_hash().as_bytes()),
                 );
             }
             Some(app_v1::QueryModuleDeploymentOutcome::Unspecified) | None => {
@@ -3881,24 +3976,36 @@ async fn application_command(
                 | app_v1::ReactiveModuleDeploymentOutcome::AlreadyPublished,
             ) => {}
             Some(app_v1::ReactiveModuleDeploymentOutcome::VersionConflict) => {
-                return local_error(
+                return crate::output::render_application_deploy_module_rejection(
                     identity,
                     "reactive_module_version_conflict",
-                    "the locked reactive module version conflicts with retained state",
+                    config.database.as_str(),
+                    &candidate_identity,
+                    module.name(),
+                    module.version(),
+                    hex(module.module_hash().as_bytes()),
                 );
             }
             Some(app_v1::ReactiveModuleDeploymentOutcome::ContractUnavailable) => {
-                return local_error(
+                return crate::output::render_application_deploy_module_rejection(
                     identity,
                     "reactive_module_contract_unavailable",
-                    "the locked reactive module contract is unavailable",
+                    config.database.as_str(),
+                    &candidate_identity,
+                    module.name(),
+                    module.version(),
+                    hex(module.module_hash().as_bytes()),
                 );
             }
             Some(app_v1::ReactiveModuleDeploymentOutcome::QueryModuleUnavailable) => {
-                return local_error(
+                return crate::output::render_application_deploy_module_rejection(
                     identity,
                     "reactive_module_query_module_unavailable",
-                    "an exact query module required by the locked reactive module is unavailable",
+                    config.database.as_str(),
+                    &candidate_identity,
+                    module.name(),
+                    module.version(),
+                    hex(module.module_hash().as_bytes()),
                 );
             }
             Some(app_v1::ReactiveModuleDeploymentOutcome::Unspecified) | None => {

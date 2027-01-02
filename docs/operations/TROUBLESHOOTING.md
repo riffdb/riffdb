@@ -232,6 +232,39 @@ When deploying to a containerized or multi-database `riffdbd` instance:
 3. **Ensure the operator credential includes `read_health` (`Health`).**
    `riffdb application deploy --provision-role <Role>` queries authenticated database health to verify the active contract and authentication audience before binding the application role.
 
+## `application deploy` reports `locked_contract_invalid`
+
+`riffdb application check` compiles the contract in isolation against the local
+workspace, whereas `riffdb application deploy` compiles the locked contract on
+the target `riffdbd` database against that database's **active catalog history**
+before checking application identity. A contract that passes `application check`
+locally can therefore be rejected on the server with `locked_contract_invalid`
+(for example, `RDB-C022` when deploying a different contract lineage or an
+unrelated version `1` contract into a database that already has an active
+contract).
+
+The CLI preserves the server's compilation diagnostics (`code`, source span,
+`summary`, and `help`) alongside the target `database`, `candidate` identity,
+and `active_contract` identity in both human output and `--output json`
+(`error.type == "domain"`). A rejected `InvalidSource` deployment never mutates
+or corrupts the active catalog.
+
+To resolve it:
+
+1. **Confirm the target database alias.** Compare `database`, `candidate`, and
+   `active` in the CLI output. If you intended to deploy a separate application
+   onto a multi-database server, pass `--database <alias>` targeting its own
+   configured database alias instead of an alias owned by another contract
+   lineage.
+2. **Evolve the active lineage instead of replacing it.** If you are upgrading
+   the same application, bump the contract version against the active lineage,
+   run `riffdb application lock --write`, and redeploy (using `--migrate` when a
+   migration is required).
+3. **Inspect server logs when diagnosing unexpected rejections.** `riffdbd`
+   emits a bounded, redacted `RDB-LOG-0102` warning containing `database_alias`,
+   `request_id`, `outcome`, and compiler `diagnostic_codes` (without logging
+   source text or credentials).
+
 ## MCP starts but tools are missing
 
 ```bash
